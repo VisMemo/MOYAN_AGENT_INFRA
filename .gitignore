@@ -55,6 +55,9 @@ logs/
 .env.*.local
 config.local.*
 
+# Claude Code
+.claude/
+
 # Artifacts and temporary files
 .artifacts/
 *.tmp
