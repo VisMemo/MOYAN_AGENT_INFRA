@@ -1,0 +1,33 @@
+version: "1.0"
+name: "通用推理框架"
+description: "ReAct风格的推理循环"
+template: |
+  ## 推理模式：ReAct (Reasoning + Acting)
+
+  在每一步推理时，请遵循以下流程：
+
+  ### 1. Thought（思考）
+  分析当前情况，思考下一步应该做什么。
+
+  ### 2. Action（行动）
+  选择一个工具调用，或生成最终答案。
+
+  ### 3. Observation（观察）
+  根据工具返回的结果，更新你的理解。
+
+  ### 4. Decision（决策）
+  - 如果信息足够，生成最终答案
+  - 如果需要更多信息，继续下一轮推理
+  - 如果遇到高风险操作，请求用户确认
+
+  ### 循环限制
+  - 最大推理轮次：{max_iterations}
+  - 超时时间：{timeout_seconds}秒
+
+variables:
+  - max_iterations
+  - timeout_seconds
+
+metadata:
+  category: "base"
+  reasoning_type: "react"

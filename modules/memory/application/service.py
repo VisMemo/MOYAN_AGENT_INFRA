@@ -1,0 +1,1382 @@
+from __future__ import annotations
+
+from typing import List, Optional
+import uuid
+
+from modules.memory.contracts.memory_models import (
+    MemoryEntry,
+    Edge,
+    SearchFilters,
+    SearchResult,
+    Version,
+)
+from modules.memory.domain.governance import (
+    compute_importance,
+    compute_stability,
+    default_ttl_seconds,
+)
+from modules.memory.domain.dedup import should_merge, merge_entries
+from modules.memory.application.config import load_memory_config, get_search_weights, get_graph_settings
+from modules.memory.application import runtime_config as rtconf
+from typing import Callable, Optional, Dict, Any
+from modules.memory.application.metrics import inc, add_latency_ms
+from datetime import datetime, timezone
+import time
+from typing import Any
+import asyncio
+import threading
+try:
+    from rank_bm25 import BM25Okapi  # type: ignore
+except Exception:  # fallback when not installed
+    BM25Okapi = None  # type: ignore
+
+
+class _SimpleBM25:
+    """Minimal BM25 implementation used when rank_bm25 is unavailable.
+
+    Keeps MemoryService behavior predictable for experiments without adding a hard dependency.
+    """
+
+    def __init__(self, corpus: list[list[str]], *, k1: float = 1.5, b: float = 0.75) -> None:
+        import math
+
+        self._k1 = float(k1)
+        self._b = float(b)
+        self._N = len(corpus)
+        self._avgdl = float(sum(len(doc) for doc in corpus)) / self._N if self._N else 0.0
+
+        self._doc_freqs: list[dict[str, int]] = []
+        self._doc_len: list[int] = []
+        df: dict[str, int] = {}
+
+        for doc in corpus:
+            freq: dict[str, int] = {}
+            for token in doc:
+                freq[token] = freq.get(token, 0) + 1
+            self._doc_freqs.append(freq)
+            doc_len = len(doc)
+            self._doc_len.append(doc_len)
+            for token in freq:
+                df[token] = df.get(token, 0) + 1
+
+        self._idf: dict[str, float] = {}
+        for token, freq in df.items():
+            # standard BM25 idf with +1 smoothing
+            self._idf[token] = math.log(1.0 + ((self._N - freq + 0.5) / (freq + 0.5)))
+
+        # guard against division by zero when corpus is empty
+        self._avgdl = self._avgdl or 1.0
+
+    def get_scores(self, query_tokens: list[str]) -> list[float]:
+        scores: list[float] = []
+        for freq, doc_len in zip(self._doc_freqs, self._doc_len):
+            score = 0.0
+            denom_base = self._k1 * (1 - self._b + self._b * (doc_len / self._avgdl))
+            for token in query_tokens:
+                if token not in freq:
+                    continue
+                idf = self._idf.get(token)
+                if idf is None:
+                    continue
+                tf = freq[token]
+                score += idf * (tf * (self._k1 + 1)) / (tf + denom_base)
+            scores.append(score)
+        return scores
+
+
+
+class MemoryService:
+    """Use-case orchestration for the unified memory store.
+
+    This class implements Normalize & Enrich Pipeline and delegates to injected infra stores.
+    Infra stores must implement minimal methods: upsert_vectors(), search_vectors(), merge_nodes_edges(), audit().
+    """
+
+    def __init__(self, vector_store, graph_store, audit_store):
+        self.vectors = vector_store
+        self.graph = graph_store
+        self.audit = audit_store
+        # Optional LLM-style update decision hook (mem0 alignment)
+        # Signature: decider(existing_neighbors: list[MemoryEntry], new_entry: MemoryEntry) -> tuple[str, str|None]
+        # where action in {"ADD","UPDATE","DELETE","NONE"} and target_id for UPDATE/DELETE
+        self.update_decider = None
+        self._bm25_warned: bool = False
+        # load search weights from config
+        cfg = load_memory_config()
+        w = get_search_weights(cfg)
+        self._w_alpha = w.get("alpha_vector", 0.6)
+        self._w_beta = w.get("beta_bm25", 0.2)
+        self._w_gamma = w.get("gamma_graph", 0.15)
+        self._w_delta = w.get("delta_recency", 0.05)
+        # simple in-memory cache for last written entries
+        self._cache: dict[str, MemoryEntry] = {}
+        # search cache (hot queries)
+        self._search_cache_enabled: bool = True
+        self._search_cache_ttl_s: int = 60
+        self._search_cache_max: int = 256
+        from collections import OrderedDict
+        self._search_cache: "OrderedDict[str, tuple[float, SearchResult]]" = OrderedDict()
+        # write batching
+        self._batch_enabled: bool = False
+        self._batch_max_items: int = 50
+        self._batch_entries: list[MemoryEntry] = []
+        self._batch_links: list[Edge] = []
+        # safety / editing policy
+        self._safety_sensitive_rels: list[str] = ["equivalence"]
+        self._safety_require_confirm_hard_delete: bool = False
+        self._safety_require_confirm_sensitive_link: bool = True
+        self._safety_require_reason_delete: bool = False
+        self._safety_confirmer: Optional[Callable[[Dict[str, Any]], bool]] = None
+        # load cache/batch defaults from config when available
+        try:
+            cfg2 = load_memory_config()
+            cache_cfg = ((cfg2.get("memory", {}) or {}).get("search", {}) or {}).get("cache", {}) or {}
+            self._search_cache_enabled = bool(cache_cfg.get("enabled", True))
+            self._search_cache_ttl_s = int(cache_cfg.get("ttl_seconds", 60))
+            self._search_cache_max = int(cache_cfg.get("max_entries", 256))
+            batch_cfg = ((cfg2.get("memory", {}) or {}).get("write", {}) or {}).get("batch", {}) or {}
+            self._batch_enabled = bool(batch_cfg.get("enabled", False))
+            self._batch_max_items = int(batch_cfg.get("max_items", 50))
+            # sampling config
+            samp_cfg = ((cfg2.get("memory", {}) or {}).get("search", {}) or {}).get("sampling", {}) or {}
+            self._sampling_enabled = bool(samp_cfg.get("enabled", False))
+            self._sampling_rate = float(samp_cfg.get("rate", 0.05))
+        except Exception:
+            pass
+        # search sampling
+        self._search_sampler: Optional[Callable[[Dict[str, Any]], None]] = None
+        # optional event publisher injection: Callable[[str, Dict[str, Any]], None]
+        self._event_publisher: Optional[Callable[[str, Dict[str, Any]], None]] = None
+        # relation whitelist（P1 最小安全）：仅允许以下关系类型
+        self._allowed_rel_types: set[str] = {
+            "appears_in",
+            "said_by",
+            "located_in",
+            "equivalence",
+            "prefer",
+            "executed",
+            "describes",
+            "temporal_next",
+            "co_occurs",
+        }
+
+    # ---- Safety policy ----
+    def set_safety_policy(
+        self,
+        *,
+        sensitive_rel_types: Optional[list[str]] = None,
+        require_confirm_hard_delete: Optional[bool] = None,
+        require_confirm_sensitive_link: Optional[bool] = None,
+        require_reason_delete: Optional[bool] = None,
+    ) -> None:
+        if sensitive_rel_types is not None:
+            self._safety_sensitive_rels = list(sensitive_rel_types)
+        if require_confirm_hard_delete is not None:
+            self._safety_require_confirm_hard_delete = bool(require_confirm_hard_delete)
+        if require_confirm_sensitive_link is not None:
+            self._safety_require_confirm_sensitive_link = bool(require_confirm_sensitive_link)
+        if require_reason_delete is not None:
+            self._safety_require_reason_delete = bool(require_reason_delete)
+
+    def set_safety_confirmer(self, confirmer: Optional[Callable[[Dict[str, Any]], bool]]) -> None:
+        """Inject confirmer callback. It receives a context dict and returns True/False."""
+        self._safety_confirmer = confirmer
+
+    def set_update_decider(self, decider):
+        self.update_decider = decider
+
+    def set_event_publisher(self, publisher: Callable[[str, Dict[str, Any]], None] | None) -> None:
+        """Inject an event publisher (e.g., modules.event_bus.bus.publish).
+
+        If None, no events will be published from this service instance.
+        """
+        self._event_publisher = publisher
+
+    # ---- Search sampling ----
+    def set_search_sampler(self, sampler: Callable[[Dict[str, Any]], None] | None, *, enabled: Optional[bool] = None, rate: Optional[float] = None) -> None:
+        if enabled is not None:
+            self._sampling_enabled = bool(enabled)
+        if rate is not None:
+            try:
+                self._sampling_rate = max(0.0, min(1.0, float(rate)))
+            except Exception:
+                pass
+        self._search_sampler = sampler
+
+    # ---- Search cache controls ----
+    def set_search_cache(self, *, enabled: bool | None = None, ttl_seconds: int | None = None, max_entries: int | None = None) -> None:
+        if enabled is not None:
+            self._search_cache_enabled = bool(enabled)
+        if ttl_seconds is not None:
+            self._search_cache_ttl_s = int(ttl_seconds)
+        if max_entries is not None:
+            self._search_cache_max = int(max_entries)
+
+    def _search_cache_key(
+        self,
+        query: str,
+        topk: int,
+        filters: Optional[SearchFilters | Dict[str, Any]],
+        expand_graph: bool,
+        threshold: Optional[float],
+        scope: Optional[str] = None,
+        graph_sig: Optional[Dict[str, Any]] = None,
+        weight_sig: Optional[str] = None,
+    ) -> str:
+        import json
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        else:
+            fdict = dict(filters or {})
+        try:
+            ftxt = json.dumps(fdict, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            ftxt = str(fdict)
+        gs_txt = ""
+        if graph_sig is not None:
+            try:
+                gs_txt = json.dumps(graph_sig, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                gs_txt = str(graph_sig)
+        return f"q={query}|k={topk}|exp={int(bool(expand_graph))}|th={threshold}|scope={scope}|g={gs_txt}|w={weight_sig}|f={ftxt}"
+
+    def _search_cache_get(self, key: str) -> SearchResult | None:
+        import time as _t
+        item = self._search_cache.get(key)
+        if not item:
+            return None
+        exp, res = item
+        if _t.time() > exp:
+            # expired
+            self._search_cache.pop(key, None)
+            return None
+        try:
+            inc("search_cache_hits_total", 1)
+        except Exception:
+            pass
+        # LRU: move to end on access
+        try:
+            self._search_cache.move_to_end(key)
+        except Exception:
+            pass
+        return res
+
+    def _search_cache_put(self, key: str, res: SearchResult) -> None:
+        import time as _t
+        # evict if overflow (LRU: popitem(last=False))
+        while len(self._search_cache) >= max(1, self._search_cache_max):
+            try:
+                self._search_cache.popitem(last=False)
+                inc("search_cache_evictions_total", 1)
+            except Exception:
+                break
+        self._search_cache[key] = (_t.time() + max(1, self._search_cache_ttl_s), res)
+
+    @staticmethod
+    def _content_hash(contents: list[str]) -> str:
+        import hashlib
+        text = "\n".join([str(c) for c in contents])
+        return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+    async def search(
+        self,
+        query: str,
+        *,
+        topk: int = 10,
+        filters: Optional[SearchFilters] = None,
+        expand_graph: bool = True,
+        threshold: Optional[float] = None,
+        scope: Optional[str] = None,
+    ) -> SearchResult:
+        """ANN → graph neighborhood expansion → re-rank → hints.
+
+        - Vector recall via vector_store
+        - Optional neighbor expansion via graph_store
+        - Re-rank: vector + BM25 + graph + recency
+        - Hints: include evidence and brief explanation
+        """
+        t0 = time.perf_counter()
+        # hot reload weights from config on each search
+        try:
+            cfg = load_memory_config()
+            w = get_search_weights(cfg)
+            # runtime overrides (if any) take precedence
+            w_override = rtconf.get_rerank_weights_override()
+            if w_override:
+                # 直接覆盖，允许配置里没有但override想加的键（例如delta_recency）
+                w.update(w_override)
+            self._w_alpha = w.get("alpha_vector", self._w_alpha)
+            self._w_beta = w.get("beta_bm25", self._w_beta)
+            self._w_gamma = w.get("gamma_graph", self._w_gamma)
+            self._w_delta = w.get("delta_recency", self._w_delta)
+        except Exception:
+            pass
+        # Build a stable weight signature for cache key differentiation
+        weight_sig = f"{self._w_alpha:.4f}_{self._w_beta:.4f}_{self._w_gamma:.4f}_{self._w_delta:.4f}"
+
+        # Build scoping attempts and fallback (session -> domain -> user by default)
+        base_filters: Dict[str, Any] = filters.model_dump(exclude_none=True) if isinstance(filters, SearchFilters) else {}
+        # P2: character expansion from query → filters.character_id; widen modalities and strip markers
+        q = str(query or "")
+        try:
+            # read toggle from config (default: enabled)
+            ch_cfg = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("character_expansion", {}) or {})
+            ch_enabled = bool(ch_cfg.get("enabled", True))
+        except Exception:
+            ch_enabled = True
+        if ch_enabled:
+            try:
+                import re as _re
+                chars: list[str] = []
+                for m in _re.finditer(r"(?:^|\s)(?:character:|<character_)([A-Za-z0-9_\-]+)(?:>|\b)", q):
+                    name = m.group(1)
+                    if name:
+                        chars.append(str(name))
+                if chars:
+                    prev = base_filters.get("character_id") or []
+                    if isinstance(prev, list):
+                        base_filters["character_id"] = list(sorted(set([str(x) for x in (prev + chars)])))
+                    else:
+                        base_filters["character_id"] = list(sorted(set(chars)))
+                    if not base_filters.get("modality"):
+                        base_filters["modality"] = ["text", "image", "audio"]
+                    q = _re.sub(r"(?:^|\s)(?:character:|<character_)([A-Za-z0-9_\-]+)(?:>|\b)", " ", q).strip()
+            except Exception:
+                q = str(query or "")
+        else:
+            q = str(query or "")
+        req_user = base_filters.get("user_id")
+        req_dom = base_filters.get("memory_domain")
+        req_run = base_filters.get("run_id")
+        user_match = (base_filters.get("user_match") or "any").lower()
+
+        # scoping config defaults (will be formalized in config step)
+        scfg = {}
+        try:
+            scfg = (cfg.get("memory", {}) or {}).get("search", {}).get("scoping", {})  # type: ignore[name-defined]
+        except Exception:
+            try:
+                scfg = (load_memory_config().get("memory", {}) or {}).get("search", {}).get("scoping", {})
+            except Exception:
+                scfg = {}
+        # overlay runtime scoping override
+        try:
+            s_override = rtconf.get_scoping_override()
+            if s_override:
+                scfg = {**scfg, **s_override}
+        except Exception:
+            pass
+        default_scope = str(scfg.get("default_scope", "domain")).lower()
+        fallback_order = list(scfg.get("fallback_order", ["session", "domain", "user"]))
+        require_user = bool(scfg.get("require_user", False))
+        user_match_mode_default = str(scfg.get("user_match_mode", "any")).lower()
+        if "user_match" not in base_filters:
+            user_match = user_match_mode_default
+
+        # ANN default modalities handling (if modality not specified)
+        if "modality" not in base_filters or not base_filters.get("modality"):
+            try:
+                from modules.memory.application.config import get_ann_settings  # type: ignore
+                ann_cfg = get_ann_settings(cfg)
+            except Exception:
+                ann_cfg = {"default_modalities": None, "default_all_modalities": False}
+            # runtime override has priority
+            try:
+                ann_override = rtconf.get_ann_override()
+            except Exception:
+                ann_override = {}
+            dm = ann_override.get("default_modalities", ann_cfg.get("default_modalities"))
+            all_flag = bool(ann_override.get("default_all_modalities", ann_cfg.get("default_all_modalities", False)))
+            if dm is not None and isinstance(dm, list) and dm:
+                base_filters["modality"] = list(dm)
+            elif all_flag:
+                base_filters["modality"] = ["text", "image", "audio"]
+            else:
+                base_filters["modality"] = ["text"]
+
+        def viable(sc: str) -> bool:
+            if sc == "session":
+                return bool(req_run)
+            if sc == "domain":
+                return bool(req_dom)
+            if sc == "user":
+                return bool(req_user)
+            if sc == "global":
+                return True
+            return False
+
+        chosen = (scope or default_scope or "domain").lower()
+        order = [chosen] + [s for s in fallback_order if s != chosen]
+
+        # enforce require_user unless using 'global'
+        if require_user and not req_user and chosen != "global":
+            # return empty result early
+            empty = SearchResult(hits=[], neighbors={}, hints="", trace={"scope_used": None, "attempts": []})
+            return empty
+
+        residue = {k: v for k, v in base_filters.items() if k not in {"user_id", "memory_domain", "run_id", "user_match"}}
+
+        attempts: list[tuple[str, Dict[str, Any]]] = []
+        for sc in order:
+            if not viable(sc):
+                continue
+            f: Dict[str, Any] = dict(residue)
+            if sc in {"session", "domain", "user"}:
+                if req_user:
+                    f["user_id"] = list(req_user)
+                    f["user_match"] = user_match
+            if sc in {"session", "domain"} and req_dom is not None:
+                f["memory_domain"] = req_dom
+            if sc == "session" and req_run is not None:
+                f["run_id"] = req_run
+            attempts.append((sc, f))
+        if not attempts and not require_user:
+            # final open fallback (backward compatibility): no scoping filters
+            attempts.append(("open", dict(residue)))
+
+        vec_results = []
+        applied_scope = None
+        applied_filters: Dict[str, Any] = {}
+        trace_attempts = []
+
+        # Prepare a graph signature for cache key to avoid stale hits across graph-toggles
+        try:
+            cfg_g = get_graph_settings(cfg if 'cfg' in locals() else load_memory_config())
+        except Exception:
+            cfg_g = {"expand": True, "max_hops": 1, "rel_whitelist": [], "neighbor_cap_per_seed": 5, "restrict_to_user": True, "restrict_to_domain": True, "allow_cross_user": False, "allow_cross_domain": False}
+        try:
+            govr = rtconf.get_graph_params_override()
+            if govr.get("rel_whitelist") is not None:
+                cfg_g["rel_whitelist"] = list(govr.get("rel_whitelist") or [])
+            if govr.get("max_hops") is not None:
+                cfg_g["max_hops"] = int(govr.get("max_hops"))
+            if govr.get("neighbor_cap_per_seed") is not None:
+                cfg_g["neighbor_cap_per_seed"] = int(govr.get("neighbor_cap_per_seed"))
+            if govr.get("restrict_to_user") is not None:
+                cfg_g["restrict_to_user"] = bool(govr.get("restrict_to_user"))
+            if govr.get("restrict_to_domain") is not None:
+                cfg_g["restrict_to_domain"] = bool(govr.get("restrict_to_domain"))
+            if govr.get("allow_cross_user") is not None:
+                cfg_g["allow_cross_user"] = bool(govr.get("allow_cross_user"))
+            if govr.get("allow_cross_domain") is not None:
+                cfg_g["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+        except Exception:
+            pass
+        # effective restrictions reflect allow_cross_* toggles
+        gsig = {
+            "expand": bool(expand_graph and cfg_g.get("expand", True)),
+            "max_hops": int(cfg_g.get("max_hops", 1)),
+            "cap": int(cfg_g.get("neighbor_cap_per_seed", 5)),
+            "rel_whitelist": list(cfg_g.get("rel_whitelist", []) or []),
+            "restrict_to_user": bool(cfg_g.get("restrict_to_user", True) and not cfg_g.get("allow_cross_user", False)),
+            "restrict_to_domain": bool(cfg_g.get("restrict_to_domain", True) and not cfg_g.get("allow_cross_domain", False)),
+        }
+
+        # try cache per attempt, then query backend
+        for sc, f in attempts:
+            if self._search_cache_enabled:
+                key_try = self._search_cache_key(q, topk, f, expand_graph, threshold, scope=sc, graph_sig=gsig, weight_sig=weight_sig)
+                res_cached = self._search_cache_get(key_try)
+                if res_cached is not None:
+                    try:
+                        inc(f"search_cache_hits_scope_{sc}_total", 1)
+                    except Exception:
+                        pass
+                    # enrich trace and return
+                    cached_trace = dict(res_cached.trace)
+                    cached_trace["from_cache"] = True
+                    cached_trace["scope_used"] = sc
+                    # keep previous attempts if present, append current
+                    prev_attempts = list(cached_trace.get("attempts") or [])
+                    prev_attempts.append({"scope": sc, "filters": f, "vec_hits": len(getattr(res_cached, 'hits', []) or [])})
+                    cached_trace["attempts"] = prev_attempts
+                    res_cached.trace = cached_trace
+                    return res_cached
+            try:
+                inc("search_cache_misses_total", 1)
+            except Exception:
+                pass
+            vec_results = await self.vectors.search_vectors(q, f, topk, threshold)
+            # record attempt with hit count
+            try:
+                trace_attempts.append({"scope": sc, "filters": f, "vec_hits": len(vec_results) if isinstance(vec_results, list) else 0})
+            except Exception:
+                trace_attempts.append({"scope": sc, "filters": f})
+            if vec_results:
+                applied_scope = sc
+                applied_filters = f
+                break
+        # if still empty, preserve last attempted filters (if any)
+        if applied_scope is None and attempts:
+            applied_scope = attempts[-1][0]
+            applied_filters = attempts[-1][1]
+
+        # downstream use fdict as applied filters
+        fdict: Dict[str, Any] = dict(applied_filters)
+        # metrics: scope + filter use
+        try:
+            if applied_scope:
+                inc(f"search_scope_used_{applied_scope}_total", 1)
+            if fdict.get("user_id"):
+                inc("search_filter_applied_user_total", 1)
+            if fdict.get("memory_domain") is not None:
+                inc("search_filter_applied_domain_total", 1)
+            if fdict.get("run_id") is not None:
+                inc("search_filter_applied_session_total", 1)
+        except Exception:
+            pass
+
+        # Prepare BM25 corpus from vector hits
+        def _tok(text: str) -> list[str]:
+            s = (text or "").strip()
+            if not s:
+                return []
+            if " " in s:
+                return s.split()
+            # char bigrams
+            if len(s) == 1:
+                return [s]
+            return [s[i : i + 2] for i in range(len(s) - 1)]
+
+        corpus: list[list[str]] = []
+        id_to_entry: Dict[str, MemoryEntry] = {}
+        for r in vec_results:
+            me: MemoryEntry = r.get("payload")
+            rid = r.get("id")
+            id_to_entry[str(rid)] = me
+            txt = " ".join(me.contents) if me.contents else ""
+            corpus.append(_tok(txt))
+        query_tokens = _tok(q)
+        if corpus:
+            if BM25Okapi is not None:
+                try:
+                    bm25 = BM25Okapi(corpus)
+                except Exception:
+                    if not self._bm25_warned:
+                        try:
+                            import logging
+
+                            logging.getLogger(__name__).warning(
+                                "rank_bm25 initialisation failed – using internal BM25 fallback",
+                                exc_info=True,
+                            )
+                        except Exception:
+                            pass
+                        self._bm25_warned = True
+                    bm25 = _SimpleBM25(corpus)
+            else:
+                if not self._bm25_warned:
+                    try:
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "rank_bm25 not available – falling back to internal BM25 implementation"
+                        )
+                    except Exception:
+                        pass
+                    self._bm25_warned = True
+                bm25 = _SimpleBM25(corpus)
+            try:
+                bm25_scores = bm25.get_scores(query_tokens)
+            except Exception:
+                bm25_scores = [0.0 for _ in corpus]
+        else:
+            bm25_scores = [0.0 for _ in corpus]
+
+        # Graph expansion (neighbors summary)
+        neighbors = {}
+        if id_to_entry:
+            # resolve graph expansion settings: config -> runtime overrides -> request flag
+            gcfg = get_graph_settings(cfg if 'cfg' in locals() else {})
+            govr = rtconf.get_graph_params_override()
+            if govr.get("rel_whitelist") is not None:
+                gcfg["rel_whitelist"] = list(govr.get("rel_whitelist") or [])
+            if govr.get("max_hops") is not None:
+                try:
+                    gcfg["max_hops"] = int(govr.get("max_hops"))
+                except Exception:
+                    pass
+            if govr.get("neighbor_cap_per_seed") is not None:
+                try:
+                    gcfg["neighbor_cap_per_seed"] = int(govr.get("neighbor_cap_per_seed"))
+                except Exception:
+                    pass
+            # allow runtime override for scope toggles
+            if govr.get("restrict_to_user") is not None:
+                gcfg["restrict_to_user"] = bool(govr.get("restrict_to_user"))
+            if govr.get("restrict_to_domain") is not None:
+                gcfg["restrict_to_domain"] = bool(govr.get("restrict_to_domain"))
+            if govr.get("allow_cross_user") is not None:
+                gcfg["allow_cross_user"] = bool(govr.get("allow_cross_user"))
+            if govr.get("allow_cross_domain") is not None:
+                gcfg["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+            do_expand = bool(expand_graph and gcfg.get("expand", True))
+            if do_expand:
+                seed_ids = list(id_to_entry.keys())
+                try:
+                    # request-level filters.rel_types 优先级最高
+                    rel_whitelist = fdict.get("rel_types") or gcfg.get("rel_whitelist")
+                    # graph scope restrictions
+                    user_ids_ctx = None
+                    if gcfg.get("restrict_to_user", True) and fdict.get("user_id"):
+                        try:
+                            user_ids_ctx = list(fdict.get("user_id") or [])
+                        except Exception:
+                            user_ids_ctx = None
+                    domain_ctx = None
+                    if gcfg.get("restrict_to_domain", True) and fdict.get("memory_domain") is not None:
+                        domain_ctx = fdict.get("memory_domain")
+                    neighbors = await self.graph.expand_neighbors(
+                        seed_ids,
+                        rel_whitelist=rel_whitelist,
+                        max_hops=int(gcfg.get("max_hops", 1)),
+                        neighbor_cap_per_seed=int(gcfg.get("neighbor_cap_per_seed", 5)),
+                        user_ids=user_ids_ctx,
+                        memory_domain=domain_ctx,
+                        restrict_to_user=bool(gcfg.get("restrict_to_user", True) and not gcfg.get("allow_cross_user", False)),
+                        restrict_to_domain=bool(gcfg.get("restrict_to_domain", True) and not gcfg.get("allow_cross_domain", False)),
+                    )
+                except Exception:
+                    neighbors = {"neighbors": {}}
+
+        # Combine scores
+        hits_combined = []
+        for idx, r in enumerate(vec_results):
+            rid = str(r.get("id"))
+            me: MemoryEntry = r.get("payload")
+            vscore = float(r.get("score", 0.0))
+            bscore = float(bm25_scores[idx]) if idx < len(bm25_scores) else 0.0
+            # graph contribution: sum of neighbor weights with path-aware boosts
+            gscore = 0.0
+            try:
+                # path-aware weighting: hop1_boost, hop2_boost from config
+                hop1_boost = float(gcfg.get("hop1_boost", 1.0)) if 'gcfg' in locals() else 1.0
+                hop2_boost = float(gcfg.get("hop2_boost", 0.5)) if 'gcfg' in locals() else 0.5
+                for nbr in (neighbors.get("neighbors", {}).get(rid, []) or []):
+                    w = float(nbr.get("weight", 0.0))
+                    hop = int(nbr.get("hop", 1))
+                    if hop <= 1:
+                        gscore += hop1_boost * w
+                    elif hop == 2:
+                        gscore += hop2_boost * w
+                    else:
+                        # generic decay for deeper hops
+                        gscore += (hop2_boost / max(2, hop)) * w
+            except Exception:
+                pass
+            # recency: convert timestamp to freshness in [0,1], then weight
+            rec_score = 0.0
+            ts_raw = me.metadata.get("timestamp") or me.metadata.get("created_at")
+            try:
+                from datetime import datetime, timezone
+                def _parse_ts(val):
+                    if isinstance(val, (int, float)):
+                        return datetime.fromtimestamp(float(val), tz=timezone.utc)
+                    if isinstance(val, str):
+                        try:
+                            return datetime.fromisoformat(val)
+                        except Exception:
+                            return None
+                    return None
+                dt = _parse_ts(ts_raw)
+                if dt is not None:
+                    now = datetime.now(timezone.utc)
+                    age_s = max(0.0, (now - dt).total_seconds())
+                    # half-life 1 day: recent items ~1, week-old ~0.09
+                    half_life = 24 * 3600.0
+                    rec_score = 0.5 ** (age_s / half_life)
+            except Exception:
+                rec_score = 0.0
+
+            score = (
+                float(self._w_alpha) * vscore
+                + float(self._w_beta) * bscore
+                + float(self._w_gamma) * gscore
+                + float(self._w_delta) * float(rec_score)
+            )
+            hits_combined.append({"id": rid, "score": score, "entry": me, "v": vscore, "b": bscore, "g": gscore, "rec": rec_score})
+
+        hits_combined.sort(key=lambda x: x["score"], reverse=True)
+        hits = hits_combined[:topk]
+
+        # Build hints: include top contents and brief relation summary
+        hint_parts = []
+        for h in hits[: min(3, len(hits))]:
+            entry: MemoryEntry = h["entry"]
+            c = entry.contents[0] if entry.contents else ""
+            nbrs = neighbors.get("neighbors", {}).get(h["id"], []) if neighbors else []
+            rels = ",".join(sorted({n.get("rel") for n in nbrs})) if nbrs else ""
+            hint_parts.append(f"命中:{c} 关系:{rels}")
+        hints = "\n".join(hint_parts)
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        inc("searches_total", 1)
+        add_latency_ms(latency_ms)
+        # domain distribution (topK sample)
+        try:
+            for h in hits:
+                dom = h["entry"].metadata.get("memory_domain") if hasattr(h["entry"], "metadata") else None
+                if dom is not None:
+                    inc(f"domain_distribution_{dom}_total", 1)
+        except Exception:
+            pass
+        trace = {
+            "query": query,
+            "topk": topk,
+            "returned": len(hits),
+            "threshold": threshold,
+            "filters": fdict,
+            "final_filters": fdict,
+            "scope_used": applied_scope,
+            "latency_ms": latency_ms,
+            "weights_used": {
+                "alpha_vector": self._w_alpha,
+                "beta_bm25": self._w_beta,
+                "gamma_graph": self._w_gamma,
+                "delta_recency": self._w_delta,
+            },
+            "attempts": trace_attempts,
+        }
+        result = SearchResult(hits=hits, neighbors=neighbors or {}, hints=hints, trace=trace)
+        # sampling log (structured)
+        try:
+            if getattr(self, "_sampling_enabled", False) and self._search_sampler is not None:
+                import random
+                if random.random() < float(getattr(self, "_sampling_rate", 0.05)):
+                    sample = {
+                        "query": query,
+                        "filters": fdict,
+                        "latency_ms": latency_ms,
+                        "scope": applied_scope,
+                        "user_ids": fdict.get("user_id"),
+                        "memory_domain": fdict.get("memory_domain"),
+                        "run_id": fdict.get("run_id"),
+                        "weights": {"alpha": self._w_alpha, "beta": self._w_beta, "gamma": self._w_gamma, "delta": self._w_delta},
+                        "top_hits": [
+                            {
+                                "id": h["id"],
+                                "score": h["score"],
+                                "v": h.get("v", 0.0),
+                                "b": h.get("b", 0.0),
+                                "g": h.get("g", 0.0),
+                                "rec": h.get("rec", 0.0),
+                                "text": (h["entry"].contents[0] if getattr(h["entry"], "contents", None) else ""),
+                            }
+                            for h in hits[: min(3, len(hits))]
+                        ],
+                    }
+                    self._search_sampler(sample)
+        except Exception:
+            pass
+        if self._search_cache_enabled:
+            try:
+                cache_key_final = self._search_cache_key(q, topk, fdict, expand_graph, threshold, scope=applied_scope, graph_sig=gsig, weight_sig=weight_sig)
+                self._search_cache_put(cache_key_final, result)
+            except Exception:
+                pass
+        return result
+
+    async def write(
+        self,
+        entries: List[MemoryEntry],
+        links: Optional[List[Edge]] = None,
+        *,
+        upsert: bool = True,
+    ) -> Version:
+        """Normalize → enrich governance → dedup/merge → upsert (vectors + graph) → audit."""
+        normalized: List[MemoryEntry] = []
+
+        # Enrich governance metadata and normalize IDs (replace temporary ids)
+        id_map: dict[str, str] = {}
+        # Enrich governance metadata
+        for e in entries:
+            # ensure id
+            # Replace placeholder ids like tmp-*, dev-*, loc-*, char-* with UUIDs for persistence
+            def _is_placeholder(s: str | None) -> bool:
+                if not s:
+                    return True
+                s2 = str(s)
+                return s2.startswith("tmp-") or s2.startswith("dev-") or s2.startswith("loc-") or s2.startswith("char-")
+
+            if _is_placeholder(e.id):
+                old = e.id or ""
+                new_id = str(uuid.uuid4())
+                e.id = new_id
+                if old:
+                    id_map[old] = new_id
+            md = dict(e.metadata)
+            if "created_at" not in md:
+                md["created_at"] = datetime.now(timezone.utc).isoformat()
+            # initial write: record content hash
+            md["hash"] = self._content_hash(e.contents)
+            if "importance" not in md:
+                md["importance"] = compute_importance({
+                    "modality": e.modality,
+                    "source": md.get("source"),
+                    "kind": e.kind,
+                })
+            if "stability" not in md:
+                md["stability"] = compute_stability({"kind": e.kind})
+            if "ttl" not in md:
+                ttl = default_ttl_seconds(md["importance"])  # 0 means keep long
+                md["ttl"] = ttl
+            # normalize scoping metadata (user_id list, memory_domain/run_id strings)
+            try:
+                if "user_id" in md:
+                    uid = md.get("user_id")
+                    if isinstance(uid, list):
+                        md["user_id"] = [str(x) for x in uid if x is not None]
+                    elif uid is not None:
+                        md["user_id"] = [str(uid)]
+                if "memory_domain" in md and md.get("memory_domain") is not None:
+                    md["memory_domain"] = str(md.get("memory_domain"))
+                if "run_id" in md and md.get("run_id") is not None:
+                    md["run_id"] = str(md.get("run_id"))
+            except Exception:
+                pass
+            # per-domain governance overrides: ttl / importance (unless pinned)
+            try:
+                cfg_gov = (load_memory_config().get("memory", {}) or {}).get("governance", {})
+                domain = md.get("memory_domain")
+                if domain is not None:
+                    # TTL override
+                    if not bool(md.get("ttl_pinned", False)):
+                        dom_ttl_cfg = (cfg_gov.get("per_domain_ttl") or {}) if isinstance(cfg_gov.get("per_domain_ttl"), dict) else {}
+                        if str(domain) in dom_ttl_cfg:
+                            raw = dom_ttl_cfg.get(str(domain))
+                            def _parse_dur(v: object) -> int:
+                                try:
+                                    s = str(v).strip()
+                                    if s.isdigit():
+                                        return int(s)
+                                    mult = 1
+                                    s2 = s
+                                    if s.endswith("s"):
+                                        mult = 1; s2 = s[:-1]
+                                    elif s.endswith("m"):
+                                        mult = 60; s2 = s[:-1]
+                                    elif s.endswith("h"):
+                                        mult = 3600; s2 = s[:-1]
+                                    elif s.endswith("d"):
+                                        mult = 86400; s2 = s[:-1]
+                                    return int(float(s2) * mult)
+                                except Exception:
+                                    return md.get("ttl", 0)
+                            md["ttl"] = max(0, _parse_dur(raw))
+                    # importance override (additive)
+                    if not bool(md.get("importance_pinned", False)):
+                        dom_imp_cfg = (cfg_gov.get("importance_overrides") or {}) if isinstance(cfg_gov.get("importance_overrides"), dict) else {}
+                        if str(domain) in dom_imp_cfg:
+                            try:
+                                delta = float(dom_imp_cfg.get(str(domain)) or 0.0)
+                                md["importance"] = max(0.0, min(1.0, float(md.get("importance", 0.5)) + delta))
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            e.metadata = md
+            normalized.append(e)
+
+        write_override = rtconf.get_write_override()
+        dedup_enabled = bool(write_override.get("dedup_enabled", True))
+
+        # Naive dedup/merge: if a near-duplicate exists, merge contents/metadata
+        if not dedup_enabled:
+            to_write: List[MemoryEntry] = list(normalized)
+        else:
+            to_write = []
+            for e in normalized:
+                # find neighbors for decision
+                query = e.contents[0] if e.contents else ""
+                try:
+                    neighbors = await self.vectors.search_vectors(query, {"modality": [e.modality]}, topk=5, threshold=None)
+                except Exception:
+                    neighbors = []
+                existing_list: list[MemoryEntry] = []
+                for n in neighbors:
+                    p = n.get("payload")
+                    if isinstance(p, MemoryEntry) and p.id:
+                        existing_list.append(p)
+
+                action = "ADD"
+                target_id = None
+                if self.update_decider is not None:
+                    try:
+                        decision = self.update_decider(existing_list, e)
+                        if isinstance(decision, tuple) and len(decision) == 2:
+                            action, target_id = decision
+                    except Exception:
+                        action, target_id = "ADD", None
+                else:
+                    # default heuristic
+                    if existing_list and should_merge(existing_list[0], e):
+                        action, target_id = "UPDATE", existing_list[0].id
+
+                if action == "ADD":
+                    to_write.append(e)
+                elif action == "UPDATE" and target_id:
+                    base = next((x for x in existing_list if x.id == target_id), existing_list[0] if existing_list else None)
+                    if base is not None:
+                        merged = merge_entries(base, e)
+                        merged.id = base.id
+                        # refresh hash
+                        mdm = dict(merged.metadata)
+                        mdm["hash"] = self._content_hash(merged.contents)
+                        merged.metadata = mdm
+                        to_write.append(merged)
+                    else:
+                        to_write.append(e)
+                elif action == "DELETE" and target_id:
+                    # prefer soft delete for safety
+                    await self.delete(target_id, soft=True, reason="LLM_DECIDER")
+                    # not adding the new one
+                elif action == "NONE":
+                    # skip writing
+                    continue
+                else:
+                    to_write.append(e)
+
+        # Vector validation & observation (P0.3): enforce dimension, prefer precomputed vectors, truncate if oversized
+        def _expected_dim(mod: str) -> int:
+            try:
+                cfg = load_memory_config()
+                emb = (cfg.get("memory", {}) or {}).get("vector_store", {}).get("embedding", {}) or {}
+                if mod == "text":
+                    return int(emb.get("dim") or 1536)
+                if mod == "image":
+                    return int(((emb.get("image") or {}).get("dim") or 512))
+                if mod == "audio":
+                    return int(((emb.get("audio") or {}).get("dim") or 256))
+            except Exception:
+                pass
+            return 0
+
+        # mutate a deep copy for write safety
+        safe_to_write: List[MemoryEntry] = []
+        for e in to_write:
+            mod = e.modality
+            # validate/truncate
+            try:
+                key = "text" if mod == "text" else ("image" if mod == "image" else ("audio" if mod == "audio" else None))
+                if key and e.vectors and isinstance(e.vectors.get(key), list):
+                    vec = list(e.vectors.get(key) or [])
+                    need = _expected_dim(mod)
+                    if need:
+                        if len(vec) > need:
+                            vec = vec[:need]
+                            # write back truncated vector
+                            ev = dict(e.vectors)
+                            ev[key] = vec
+                            e.vectors = ev
+                            try:
+                                inc("vector_truncations_total", 1)
+                            except Exception:
+                                pass
+                        elif 0 < len(vec) < need:
+                            # dimension too small: fail fast
+                            raise RuntimeError(f"vector_dim_too_small: modality={mod} expected={need} got={len(vec)} id={e.id}")
+            except Exception:
+                raise
+            # observe vector size (after validation/truncation)
+            try:
+                from modules.memory.application.metrics import observe_vector_size
+                key = "text" if mod == "text" else ("image" if mod == "image" else ("audio" if mod == "audio" else None))
+                if key and e.vectors and isinstance(e.vectors.get(key), list):
+                    observe_vector_size(mod, len(e.vectors.get(key) or []))
+            except Exception:
+                pass
+            safe_to_write.append(e)
+
+        # P2: append character index entries (structured) for any character_id present
+        try:
+            present_chars = set()
+            for e in safe_to_write:
+                cid = e.metadata.get("character_id") if isinstance(e.metadata, dict) else None
+                if cid:
+                    present_chars.add(str(cid))
+            for ch in sorted(present_chars):
+                ce = MemoryEntry(kind="semantic", modality="structured", contents=[ch], metadata={"entity_type": "character"})
+                if not ce.id:
+                    ce.id = f"char-{len(safe_to_write)}"
+                safe_to_write.append(ce)
+        except Exception:
+            pass
+
+        await self.vectors.upsert_vectors(safe_to_write)
+        # rewrite edge endpoints if ids were normalized
+        links2 = links
+        try:
+            if links and id_map:
+                links2 = []
+                for ed in links:
+                    src = id_map.get(ed.src_id, ed.src_id)
+                    dst = id_map.get(ed.dst_id, ed.dst_id)
+                    links2.append(Edge(src_id=src, dst_id=dst, rel_type=ed.rel_type, weight=ed.weight))
+        except Exception:
+            links2 = links
+        # ensure nodes are merged into graph even if no links provided (needed for scoped neighbor filters)
+        await self.graph.merge_nodes_edges(safe_to_write, links2)
+        if links:
+            try:
+                inc("graph_rel_merges_total", len(links))
+            except Exception:
+                pass
+        version = await self.audit.add_batch("ADD", safe_to_write)
+        try:
+            inc("writes_total", len(to_write))
+        except Exception:
+            pass
+        for e in safe_to_write:
+            if e.id:
+                self._cache[e.id] = e
+        # Optional event publish (memory_ready)
+        try:
+            cfg = load_memory_config()
+            ev_enabled = bool(cfg.get("memory", {}).get("events", {}).get("publish_memory_ready", True))
+        except Exception:
+            ev_enabled = True
+        if ev_enabled and self._event_publisher is not None:
+            try:
+                clip_ids = sorted({(e.metadata.get("clip_id") or e.metadata.get("timestamp")) for e in to_write if isinstance(e.metadata, dict)})
+                payload = {
+                    "version": version,
+                    "count": len(to_write),
+                    "clip_ids": [c for c in clip_ids if c is not None],
+                    "ids": [e.id for e in to_write if e.id],
+                    "source_stats": sorted(list({e.metadata.get("source", "?") for e in to_write})),
+                }
+                self._event_publisher("memory_ready", payload)
+            except Exception:
+                pass
+        return Version(value=version)
+
+    async def update(self, memory_id: str, patch: dict, *, reason: Optional[str] = None, confirm: Optional[bool] = None) -> Version:
+        existing: MemoryEntry | None = None
+        if hasattr(self.vectors, "get"):
+            existing = await self.vectors.get(memory_id)
+        if existing is None:
+            existing = self._cache.get(memory_id)
+        if existing is None:
+            # nothing to update
+            v = await self.audit.add_one("UPDATE", memory_id, {"skipped": True}, reason=reason)
+            return Version(value=v)
+        # snapshot before modification for rollback
+        prev_snapshot = existing.model_dump()
+        # apply patch (shallow for contents/metadata)
+        if "contents" in patch and isinstance(patch["contents"], list):
+            existing.contents = list(patch["contents"])  # type: ignore[assignment]
+        if "metadata" in patch and isinstance(patch["metadata"], dict):
+            md = dict(existing.metadata)
+            md.update(patch["metadata"])
+            existing.metadata = md
+        # re-enrich governance minimal
+        md = dict(existing.metadata)
+        # update metadata.updated_at and hash
+        md["updated_at"] = datetime.now(timezone.utc).isoformat()
+        md["hash"] = self._content_hash(existing.contents)
+        if "importance" not in md:
+            md["importance"] = compute_importance({
+                "modality": existing.modality,
+                "source": md.get("source"),
+                "kind": existing.kind,
+            })
+        if "stability" not in md:
+            md["stability"] = compute_stability({"kind": existing.kind})
+        existing.metadata = md
+        await self.vectors.upsert_vectors([existing])
+        await self.graph.merge_nodes_edges([existing], None)
+        # include previous snapshot for potential rollback
+        v = await self.audit.add_one("UPDATE", memory_id, {"patch": patch, "prev": prev_snapshot}, reason=reason)
+        return Version(value=v)
+
+    async def delete(self, memory_id: str, *, soft: bool = True, reason: Optional[str] = None, confirm: Optional[bool] = None) -> Version:
+        prev_snapshot = None
+        # safety checks
+        if self._safety_require_reason_delete and not soft and not reason:
+            raise SafetyError("hard delete requires reason")
+        if not soft and self._safety_require_confirm_hard_delete:
+            ok = bool(confirm)
+            if not ok and self._safety_confirmer is not None:
+                ctx = {"op": "delete", "id": memory_id, "soft": soft, "reason": reason}
+                try:
+                    ok = bool(self._safety_confirmer(ctx))
+                except Exception:
+                    ok = False
+            if not ok:
+                raise SafetyError("hard delete requires confirmation")
+        if soft:
+            # mark soft deleted
+            existing: MemoryEntry | None = None
+            if hasattr(self.vectors, "get"):
+                existing = await self.vectors.get(memory_id)
+            if existing is None:
+                existing = self._cache.get(memory_id)
+            if existing is not None:
+                prev_snapshot = existing.model_dump()
+                md = dict(existing.metadata)
+                md["is_deleted"] = True
+                md["deleted_at"] = datetime.now(timezone.utc).isoformat()
+                existing.metadata = md
+                await self.vectors.upsert_vectors([existing])
+                await self.graph.merge_nodes_edges([existing], None)
+        else:
+            if hasattr(self.vectors, "delete_ids"):
+                await self.vectors.delete_ids([memory_id])
+            if hasattr(self.graph, "delete_node"):
+                await self.graph.delete_node(memory_id)
+        v = await self.audit.add_one("DELETE", memory_id, {"soft": soft, "prev": prev_snapshot}, reason=reason)
+        return Version(value=v)
+
+    # Rollback minimal support for UPDATE/DELETE soft/hard using audit snapshots
+    async def rollback_version(self, version: str) -> bool:
+        if not hasattr(self.audit, "get_event"):
+            return False
+        evt = self.audit.get_event(version)  # type: ignore[attr-defined]
+        if not evt:
+            return False
+        event = evt.get("event")
+        obj_id = evt.get("obj_id")
+        payload = evt.get("payload") or {}
+        if event == "UPDATE":
+            prev = payload.get("prev")
+            if not prev or not obj_id:
+                return False
+            entry = MemoryEntry(**prev)
+            await self.vectors.upsert_vectors([entry])
+            await self.graph.merge_nodes_edges([entry], None)
+            await self.audit.add_one("ROLLBACK", obj_id, {"of": version})
+            try:
+                inc("rollbacks_total", 1)
+            except Exception:
+                pass
+            return True
+        if event == "DELETE":
+            prev = payload.get("prev")
+            if not obj_id:
+                return False
+            if prev:
+                entry = MemoryEntry(**prev)
+                md = dict(entry.metadata)
+                md.pop("is_deleted", None)
+                md.pop("deleted_at", None)
+                entry.metadata = md
+                await self.vectors.upsert_vectors([entry])
+                await self.graph.merge_nodes_edges([entry], None)
+                await self.audit.add_one("ROLLBACK", obj_id, {"of": version})
+                try:
+                    inc("rollbacks_total", 1)
+                except Exception:
+                    pass
+                return True
+        return False
+
+    # Backward-compatible synchronous helpers for legacy notebooks
+    @staticmethod
+    def _run_sync(coro):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        result: Dict[str, Any] = {"value": None, "error": None}
+
+        def _worker():
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            try:
+                result["value"] = new_loop.run_until_complete(coro)
+            except Exception as exc:  # pragma: no cover
+                result["error"] = exc
+            finally:
+                new_loop.close()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join()
+        if result["error"] is not None:
+            raise result["error"]
+        return result["value"]
+
+    def search_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        query = str(payload.get("query") or "")
+        limit = int(payload.get("limit", 10))
+        expand_graph = bool(payload.get("expand_graph", False))
+        scope = payload.get("scope")
+        threshold = payload.get("threshold")
+        filters = payload.get("filters") or {}
+        if isinstance(filters, SearchFilters):
+            search_filters = filters
+        else:
+            search_filters = SearchFilters.model_validate(filters)
+
+        async def _do():
+            res = await self.search(
+                query,
+                topk=limit,
+                filters=search_filters,
+                expand_graph=expand_graph,
+                scope=scope,
+                threshold=threshold,
+            )
+            hits = [
+                {
+                    "id": h.id,
+                    "score": h.score,
+                    "entry": h.entry.model_dump() if hasattr(h.entry, "model_dump") else h.entry,
+                    "neighbors": getattr(h, "neighbors", None),
+                }
+                for h in res.hits
+            ]
+            return {
+                "results": hits,
+                "trace": getattr(res, "trace", None),
+                "neighbors": getattr(res, "neighbors", None),
+            }
+
+        return self._run_sync(_do())
+
+    def search_graph(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Graph-first search: if `seeds` provided, expand neighbors directly without vector seed.
+
+        Payload:
+          - seeds: List[str] optional; if present, bypass vector search and call graph.expand_neighbors
+          - filters: SearchFilters or dict (user_id, memory_domain, etc.)
+          - rel_whitelist, max_hops, neighbor_cap_per_seed (optional tuning)
+        """
+        seeds = payload.get("seeds") or []
+        filters = payload.get("filters") or {}
+        if isinstance(filters, SearchFilters):
+            search_filters = filters
+        else:
+            search_filters = SearchFilters.model_validate(filters)
+        rel_whitelist = payload.get("rel_whitelist") or [
+            "APPEARS_IN",
+            "SAID_BY",
+            "DESCRIBES",
+            "TEMPORAL_NEXT",
+            "LOCATED_IN",
+            "EQUIVALENCE",
+            "EXECUTED",
+        ]
+        max_hops = int(payload.get("max_hops", 1))
+        cap = int(payload.get("neighbor_cap_per_seed", 5))
+
+        async def _do_graph():
+            # Expand directly in graph store if seeds provided
+            return await self.graph.expand_neighbors(
+                list(seeds),
+                rel_whitelist=rel_whitelist,
+                max_hops=max_hops,
+                neighbor_cap_per_seed=cap,
+                user_ids=search_filters.user_id,
+                memory_domain=search_filters.memory_domain,
+                restrict_to_user=bool(search_filters.user_id is not None),
+                restrict_to_domain=bool(search_filters.memory_domain is not None),
+            )
+
+        if seeds:
+            return self._run_sync(_do_graph())
+
+        # Fallback: no seeds provided → use vector search with expand_graph
+        query = str(payload.get("query") or "")
+        limit = int(payload.get("limit", 20))
+        scope = payload.get("scope")
+        threshold = payload.get("threshold")
+
+        async def _do():
+            res = await self.search(
+                query,
+                topk=limit,
+                filters=search_filters,
+                expand_graph=True,
+                scope=scope,
+                threshold=threshold,
+            )
+            return {
+                "neighbors": getattr(res, "neighbors", {}),
+                "trace": getattr(res, "trace", None),
+            }
+
+        return self._run_sync(_do())
+
+    async def link(self, src_id: str, dst_id: str, rel_type: str, *, weight: Optional[float] = None, confirm: Optional[bool] = None) -> bool:
+        # whitelist check
+        if rel_type not in self._allowed_rel_types:
+            raise SafetyError(f"relation '{rel_type}' not allowed")
+        # safety on sensitive relations
+        if rel_type in set(self._safety_sensitive_rels) and self._safety_require_confirm_sensitive_link:
+            ok = bool(confirm)
+            if not ok and self._safety_confirmer is not None:
+                ctx = {"op": "link", "src": src_id, "dst": dst_id, "rel": rel_type, "weight": weight}
+                try:
+                    ok = bool(self._safety_confirmer(ctx))
+                except Exception:
+                    ok = False
+            if not ok:
+                raise SafetyError(f"link '{rel_type}' requires confirmation")
+        # TODO: validate nodes exist, then merge relation
+        await self.graph.merge_rel(src_id, dst_id, rel_type, weight=weight)
+        await self.audit.add_one("LINK", f"{src_id}->{dst_id}:{rel_type}", {"weight": weight})
+        return True
+
+    # Optional health check hook
+    async def health_check(self) -> dict:
+        return {"vectors": await self.vectors.health(), "graph": await self.graph.health()}
+
+    # ---- Write batching ----
+    def enable_write_batching(self, *, enabled: bool = True, max_items: int | None = None) -> None:
+        self._batch_enabled = bool(enabled)
+        if max_items is not None:
+            self._batch_max_items = int(max_items)
+
+    async def enqueue_write(self, entries: List[MemoryEntry], links: Optional[List[Edge]] = None, *, upsert: bool = True) -> None:
+        if not entries and not links:
+            return
+        if not self._batch_enabled:
+            # fallback to immediate write
+            await self.write(entries, links, upsert=upsert)
+            return
+        self._batch_entries.extend(entries or [])
+        if links:
+            self._batch_links.extend(links)
+        if len(self._batch_entries) >= max(1, self._batch_max_items):
+            await self.flush_write_batch(upsert=upsert)
+
+    async def flush_write_batch(self, *, upsert: bool = True) -> None:
+        if not self._batch_entries and not self._batch_links:
+            return
+        entries = list(self._batch_entries)
+        links = list(self._batch_links)
+        self._batch_entries.clear()
+        self._batch_links.clear()
+        # single batched write
+        await self.write(entries, links, upsert=upsert)
+        try:
+            inc("write_batch_flush_total", 1)
+        except Exception:
+            pass
+
+    # ---- Maintenance jobs ----
+    async def run_ttl_cleanup_now(self) -> int:
+        """Trigger TTL cleanup if vector store supports in-memory dump.
+
+        Returns number of entries marked deleted (if available), else 0.
+        """
+        try:
+            # optional import to avoid circular
+            from modules.memory.application.ttl_jobs import run_ttl_cleanup
+            return await run_ttl_cleanup(self.vectors)
+        except Exception:
+            return 0
+
+    async def decay_graph_edges(self, *, factor: float = 0.9, rel_whitelist: Optional[list[str]] = None, min_weight: float = 0.0) -> bool:
+        try:
+            if hasattr(self.graph, "decay_edges"):
+                await self.graph.decay_edges(factor=factor, rel_whitelist=rel_whitelist, min_weight=min_weight)
+                return True
+        except Exception:
+            return False
+        return False
+
+class SafetyError(Exception):
+    pass

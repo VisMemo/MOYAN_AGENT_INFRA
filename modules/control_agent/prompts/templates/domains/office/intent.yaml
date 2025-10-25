@@ -1,0 +1,201 @@
+version: "1.0"
+domain: "office"
+name: "办公意图识别"
+description: "办公场景的意图理解与实体抽取"
+
+template: |
+  ## 办公场景专用知识
+
+  你正在处理办公环境的任务管理与设备控制。以下是你需要理解的领域知识：
+
+  ### 空间类型
+  - 会议室 (meeting_room): 多人会议空间，通常有编号（如301会议室）
+  - 工位 (desk): 个人办公位置
+  - 打印区 (printer_area): 打印复印设备区域
+  - 茶水间 (pantry): 休息饮水区域
+  - 接待区 (reception): 访客接待区域
+
+  ### 设备与系统类型
+  - 投影仪 (projector): 可开关、切换输入源
+  - 打印机 (printer): 可打印、复印、扫描
+  - 会议系统 (conference_system): 可预定、开始会议、结束会议
+  - 门禁 (access_control): 可授权、取消授权
+  - 空调 (hvac): 可开关、设定温度
+  - 照明 (lighting): 可开关、调节亮度
+
+  ### 常见任务与动作
+  - "预定/预约/安排" → book
+  - "取消" → cancel
+  - "开始/启动" → start
+  - "结束/完成" → end
+  - "打印/复印" → print
+  - "授权/开通" → grant_access
+  - "发送/分享" → send
+
+  ### 意图识别示例
+
+  **示例1：会议室预定**
+  用户输入："预定明天下午3点的301会议室"
+  识别结果：
+  ```json
+  {
+    "intent": "book",
+    "slots": {
+      "resource": "meeting_room",
+      "room_id": "301",
+      "date": "tomorrow",
+      "time": "15:00",
+      "duration": 60
+    },
+    "confidence": 0.90
+  }
+  ```
+
+  **示例2：设备控制**
+  用户输入："打开会议室的投影仪"
+  识别结果：
+  ```json
+  {
+    "intent": "turn_on",
+    "slots": {
+      "device": "projector",
+      "location": "meeting_room"
+    },
+    "confidence": 0.92
+  }
+  ```
+
+  **示例3：文档处理**
+  用户输入："打印这个文件10份"
+  识别结果：
+  ```json
+  {
+    "intent": "print",
+    "slots": {
+      "document": "current",
+      "copies": 10
+    },
+    "confidence": 0.88
+  }
+  ```
+
+entities:
+  spaces:
+    - name: "会议室"
+      id: "meeting_room"
+      aliases: ["会议间", "conference room"]
+      attributes: ["room_number", "capacity", "equipment"]
+
+    - name: "工位"
+      id: "desk"
+      aliases: ["座位", "desk"]
+      attributes: ["desk_number", "employee"]
+
+    - name: "打印区"
+      id: "printer_area"
+      aliases: ["打印室", "print room"]
+
+    - name: "茶水间"
+      id: "pantry"
+      aliases: ["休息室", "pantry"]
+
+    - name: "接待区"
+      id: "reception"
+      aliases: ["前台", "reception desk"]
+
+  devices:
+    - name: "投影仪"
+      id: "projector"
+      actions: ["turn_on", "turn_off", "switch_input"]
+      parameters: ["input_source"]
+      aliases: ["投影", "projector"]
+
+    - name: "打印机"
+      id: "printer"
+      actions: ["print", "copy", "scan"]
+      parameters: ["copies", "color_mode", "paper_size"]
+      aliases: ["复印机", "printer"]
+
+    - name: "会议系统"
+      id: "conference_system"
+      actions: ["book", "start", "end", "cancel"]
+      parameters: ["participants", "duration", "equipment"]
+      aliases: ["视频会议", "meeting system"]
+
+    - name: "门禁"
+      id: "access_control"
+      actions: ["grant_access", "revoke_access"]
+      parameters: ["user_id", "valid_period"]
+      aliases: ["门禁系统", "access system"]
+      risk_level: "high"
+
+    - name: "空调"
+      id: "hvac"
+      actions: ["turn_on", "turn_off", "set_value"]
+      parameters: ["temperature", "mode"]
+      aliases: ["中央空调", "HVAC"]
+
+    - name: "照明"
+      id: "lighting"
+      actions: ["turn_on", "turn_off", "adjust_up", "adjust_down"]
+      parameters: ["brightness"]
+      aliases: ["灯光", "lights"]
+
+  actions:
+    - keywords: ["预定", "预约", "安排", "订"]
+      intent: "book"
+    - keywords: ["取消", "撤销"]
+      intent: "cancel"
+    - keywords: ["开始", "启动", "发起"]
+      intent: "start"
+    - keywords: ["结束", "完成", "停止"]
+      intent: "end"
+    - keywords: ["打印"]
+      intent: "print"
+    - keywords: ["复印"]
+      intent: "copy"
+    - keywords: ["扫描"]
+      intent: "scan"
+    - keywords: ["授权", "开通", "给予权限"]
+      intent: "grant_access"
+    - keywords: ["打开", "开启"]
+      intent: "turn_on"
+    - keywords: ["关闭", "关"]
+      intent: "turn_off"
+
+  time_expressions:
+    - pattern: "今天"
+      value: "today"
+    - pattern: "明天"
+      value: "tomorrow"
+    - pattern: "下周"
+      value: "next_week"
+    - pattern: "上午|早上"
+      value: "morning"
+    - pattern: "下午"
+      value: "afternoon"
+    - pattern: "晚上"
+      value: "evening"
+
+risk_patterns:
+  high_risk_devices: "access_control|door|security"
+  high_risk_actions: "grant_access|revoke_access"
+  business_hours:
+    start: "08:00"
+    end: "18:00"
+  confirmation_required:
+    - device: "access_control"
+      actions: ["grant_access", "revoke_access"]
+      reason: "安全系统操作需要确认"
+    - resource: "meeting_room"
+      actions: ["book"]
+      conditions: ["duration > 120 minutes", "participants > 10"]
+      reason: "大型会议需要确认"
+
+metadata:
+  category: "domain"
+  domain: "office"
+  version: "1.0"
+  author: "Control Agent Team"
+  updated_at: "2025-10-01"
+  language: "zh-CN"

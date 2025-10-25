@@ -1,0 +1,71 @@
+session:
+  focus_task_id: "T-2025-09-18-0001"
+  focus_subtask_id: "ST-02"
+  intent: "梳理墨言分布式智能硬件代理系统的仓库架构并识别潜在风险"
+  timestamp: "2025-09-18T13:58:02Z"
+Task:
+  id: "T-2025-09-18-0001"
+  title: "仓库架构全景调研"
+  spec: "全面理解仓库的目录结构、核心模块与依赖关系，为后续评审奠定基础"
+  constraints:
+    - "Never break userspace"
+    - "模块边界清晰"
+    - "函数不超过两层缩进"
+  acceptance_criteria:
+    - "输出完整的架构综述"
+    - "列出关键模块及其职责"
+    - "识别至少三个潜在风险点"
+  status: active
+SubTasks:
+  - id: "ST-01"
+    title: "仓库顶层结构与模块清单"
+    owner: "Agent:Implementer"
+    depends_on: []
+    dod:
+      - "列出顶层目录与关键文件"
+      - "标注与用户交互相关的模块"
+    status: done
+  - id: "ST-02"
+    title: "核心模块深入分析"
+    owner: "Agent:Implementer"
+    depends_on:
+      - "ST-01"
+    dod:
+      - "梳理主入口调用链"
+      - "明确数据流与依赖"
+    status: doing
+  - id: "ST-03"
+    title: "风险与改进建议"
+    owner: "Agent:Reviewer"
+    depends_on:
+      - "ST-02"
+    dod:
+      - "列出风险点"
+      - "提出Linus式改进方向"
+    status: todo
+ToDoListCheck:
+  - id: "ST-01"
+    state: done
+    owner: Implementer
+    due: "2025-09-18"
+    depends_on: []
+    acceptance: "顶层结构清晰罗列并已验证"
+    blockers: []
+  - id: "ST-02"
+    state: doing
+    owner: Implementer
+    due: "2025-09-18"
+    depends_on:
+      - "ST-01"
+    acceptance: "核心模块分析文档成型"
+    blockers: []
+  - id: "ST-03"
+    state: todo
+    owner: Reviewer
+    due: "2025-09-18"
+    depends_on:
+      - "ST-02"
+    acceptance: "风险清单与建议经确认"
+    blockers: []
+Logs: []
+Errors: []

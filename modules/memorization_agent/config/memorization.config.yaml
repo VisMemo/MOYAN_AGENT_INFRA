@@ -1,0 +1,100 @@
+watcher:
+  # 监控本地下载目录与项目内样本目录，自动吸收新增视频
+  paths:
+    - "/Users/zhaoxiang/Downloads"
+    - "./Experiment/input_videos"
+  patterns: ["*.mp4", "*.mov", "*.mkv"]
+  ignore: ["*.partial", "*.tmp", ".*.swp"]
+  stability_window_sec: 5
+  dedup_cache_size: 1000
+  state_file: ".state/memorization_watcher.json"
+  state_save_interval_sec: 5
+
+routing:
+  # 默认将所有视频归属到性能验证用户，必要时可被规则追加
+  default_user: ["performance_test_user"]
+  rules:
+    - if_path_prefix: "/Users/zhaoxiang/Downloads"
+      memory_domain: "system_validation"
+      user_id_append: ["performance_test_user"]
+    - if_path_prefix: "./Experiment/input_videos/work"
+      memory_domain: "work"
+      user_id_append: ["alice"]
+    - if_path_prefix: "./Experiment/input_videos/home"
+      memory_domain: "home"
+
+pipeline:
+  concurrency: 2
+  parallel_videos: 1
+  max_retries: 2
+  backoff_base_ms: 200
+  backoff_max_ms: 1500
+  # backpressure & rate limit
+  queue_maxsize: 64
+  rate_limit_per_sec: 0     # 0 表示不限速；正数表示每秒最大视频调度数
+  step_timeout_ms: 60000
+  cache_dir: ".cache/memorization"
+  artifacts_dir: ".artifacts/memorization"
+  fps: 0.5
+  # co_occurs gating（防止关系爆炸，可热更新 via API）
+  co_occurs:
+    time_window_s: 12.0          # 同一 clip 内两事件的时间差阈值（秒）；<=0 表示不按时间限制
+    entity_overlap_only: false    # 仅当两事件文本共享相同实体标签（如 <face_1>）时才建立
+    max_pairs_per_clip: 20        # 每个 clip 的 co_occurs 边数上限
+  enable_ocr: true
+  enable_object: true
+  enable_scene: true
+  enable_diarization: true
+  objects:
+    model: yolov8n.pt
+    conf: 0.35
+    iou: 0.45
+    max_frames: 400
+    labels: ["person", "man", "woman", "couch", "sofa", "tv", "remote", "bottle", "cup"]
+  scene:
+    clip_model: ViT-B/32
+    pretrained: laion2b_s34b_b79k
+    labels: ["living room", "kitchen", "bedroom", "bathroom", "dining room", "office", "outdoor"]
+    max_frames: 200
+    top_k: 1
+  llm_semantic:
+    enable: true                  # 默认开启语义增强
+    provider: m3_style            # 使用 m3_style Provider 生成更自然的句子型事实（底层模型仍由 memory/config 决定）
+    max_samples_per_type: 3       # 每类注入样本文本条数上限（episodic/semantic）
+    max_text_len: 120             # 样本文本注入长度上限
+    attach_frames: 2              # 附件帧数（>=1 让模型看到画面）
+    include_tag_summaries: true   # 注入标签统计
+    include_samples: true         # 注入样本文本
+    include_allowed_tags: true    # 注入白名单标签约束
+    prompt_profile: rich_context  # 使用富上下文提示词，便于生成句子型事实
+    equivalence_min_conf: 0.0     # 等价对最小置信阈（若响应包含 score/conf 字段时生效）
+    fallback_from_tags: true      # 当 LLM 返回空时，从标签自动合成句子
+  # 语义写入附加控制（非LLM专属）
+  semantic:
+    bilingual_duplicate: true     # 为句子型文本（LLM/ASR）生成小规模双语变体，提升跨语种召回
+  merge_policy:
+    auto_apply_update: false     # 自动应用 UPDATE（写前折叠+写后最小补丁）
+    auto_apply_reinforce: false  # 自动应用 REINFORCE（写后 metadata 轻量标注）
+    mode: rule                   # rule | llm | hybrid
+  sampling_log:
+    enabled: false
+    path: ".logs/memorization_agent.jsonl"
+    sample_rate: 0.1
+    max_bytes: 5000000
+    masking:
+      mask_face_tags: true       # 将 <face_123> 替换为 <face_***>
+      mask_voice_tags: true      # 将 <voice_7> 替换为 <voice_***>
+      mask_text: false           # 是否对长文本截断
+      max_len: 64                # 截断长度
+
+memory:
+  mode: local   # local | http
+  base_url: "http://127.0.0.1:8000"
+  dedup_enabled: false
+  batch:
+    enabled: true
+    max_items: 100
+  validation:
+    queries: ["人物对话", "living room", "couch tv remote", "人物", "对话"]
+    vector_topk: 20
+    graph_topk: 20

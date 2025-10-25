@@ -1,0 +1,109 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moyan-agent-infra"
+version = "0.1.0"
+description = "MOYAN Agent Infrastructure (memory module and supporting libs)"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  # 基础依赖
+  "requests>=2.31.0",
+  "neo4j>=5.28.0",
+  "python-dotenv>=1.0.1",
+  "google-generativeai>=0.7.2",
+  "litellm>=1.45.0",
+  "PyYAML>=6.0.2",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.30.0",
+  "rank_bm25>=0.2.2",
+  # 数据处理 (缺失的核心依赖)
+  "pydantic>=2.0.0",
+  "numpy>=1.24.0",
+  "scikit-learn>=1.3.0",
+  # 计算机视觉
+  "insightface>=0.7.3",
+  "opencv-python>=4.8.0",
+  "ultralytics>=8.0.0",
+  "open_clip_torch>=2.24.0",
+  "torch>=2.2.0",
+  "torchvision>=0.17.0",
+  "Pillow>=10.4.0",
+  "openai>=1.30.0",
+  # 视频音频处理 
+  "moviepy>=1.0.3",
+  "pydub>=0.25.1",
+  # 聚类算法 
+  "hdbscan>=0.8.29",
+  # 异步支持
+  "aiofiles>=23.0.0",
+  "onnxruntime",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2.0",
+  "pytest-asyncio>=0.21.0",
+  "black>=23.0.0",
+  "ruff>=0.1.0",
+  "mypy>=1.10.0",
+  "import-linter>=2.0",
+  "types-PyYAML>=6.0.12.20240808",
+  "types-requests>=2.32.0.20240914",
+]
+
+# PyTorch生态系统 - 需要GPU支持
+torch = [
+  "torch>=2.2.0",
+  "torchaudio>=2.2.0",
+  "torchvision>=0.17.0",
+  "open_clip_torch>=2.24.0",
+]
+
+# 说话人识别 - 需要模型权重文件
+speakerlab = [
+  "speakerlab>=0.2.0",
+]
+
+# 性能分析工具
+benchmark = [
+  "matplotlib>=3.7.0",
+  "seaborn>=0.12.0",
+  "psutil>=5.9.0",
+]
+
+# 文档生成
+docs = [
+  "mkdocs>=1.5.0",
+  "mkdocs-material>=9.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["modules*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
+    "multimodal: tests requiring GPU/model files",
+    "slow: marks tests as slow (run with '--run-slow')",
+    "voice: tests requiring audio processing capabilities",
+]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+select = ["E", "F", "I", "N", "W", "UP"]
+ignore = ["E501", "W503"]
+
+[tool.black]
+line-length = 88
+target-version = ['py311']
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+check_untyped_defs = true
+ignore_missing_imports = true
+pretty = true

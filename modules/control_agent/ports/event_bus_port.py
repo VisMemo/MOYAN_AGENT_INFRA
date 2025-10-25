@@ -1,0 +1,14 @@
+from __future__ import annotations
+
+"""EventBusPort protocol (stable contract)."""
+
+from typing import Any, Awaitable, Callable, Protocol
+
+
+class EventBusPort(Protocol):
+    async def publish(self, topic: str, payload: dict[str, Any]) -> None:
+        ...
+
+    async def subscribe(self, topic: str, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+        ...
+

@@ -1,0 +1,29 @@
+{
+    "env": {
+      "ANTHROPIC_AUTH_TOKEN": "58f98e53e9e94328946cb4af148557aa.CANG2JXwMrXyXd0z",
+      "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-4.5-air",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-4.6",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-4.6"
+    },
+  "permissions": {
+    "allow": [
+      "Bash(python:*)",
+      "Bash(ls:*)",
+      "Bash(rm:*)",
+      "Bash(find:*)",
+      "Bash(conda activate:*)",
+      "Bash(source:*)",
+      "Bash(pytest:*)",
+      "mcp__zen__chat",
+      "Bash(jq length:*)"
+    ],
+    "deny": []
+  },
+  
+  "enableAllProjectMcpServers": true,
+  "enabledMcpjsonServers": [
+    "zen",
+    "deepwiki"
+  ]
+}

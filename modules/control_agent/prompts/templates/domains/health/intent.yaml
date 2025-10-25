@@ -1,0 +1,236 @@
+version: "1.0"
+domain: "health"
+name: "健康意图识别"
+description: "健康管理场景的意图理解与实体抽取"
+
+template: |
+  ## 健康管理场景专用知识
+
+  你正在处理个人健康管理与监测任务。以下是你需要理解的领域知识：
+
+  ### 健康数据类型
+  - 生命体征 (vital_signs): 心率、血压、体温、血氧
+  - 运动数据 (activity): 步数、运动时长、消耗热量
+  - 睡眠数据 (sleep): 睡眠时长、深度睡眠、浅度睡眠
+  - 营养数据 (nutrition): 饮食记录、热量摄入、营养成分
+  - 用药记录 (medication): 药物名称、剂量、频次
+
+  ### 设备类型
+  - 血压计 (blood_pressure_monitor): 可测量血压
+  - 血糖仪 (glucose_meter): 可测量血糖
+  - 体温计 (thermometer): 可测量体温
+  - 智能手环 (fitness_band): 可监测心率、步数、睡眠
+  - 体重秤 (scale): 可测量体重、BMI、体脂率
+
+  ### 常见任务与动作
+  - "测量/检测/监测" → measure
+  - "记录/登记" → record
+  - "提醒/通知" → remind
+  - "分析/评估" → analyze
+  - "查询/查看" → query
+  - "设定目标" → set_goal
+
+  ### 意图识别示例
+
+  **示例1：数据测量**
+  用户输入："测一下血压"
+  识别结果：
+  ```json
+  {
+    "intent": "measure",
+    "slots": {
+      "metric": "blood_pressure",
+      "device": "blood_pressure_monitor"
+    },
+    "confidence": 0.95
+  }
+  ```
+
+  **示例2：数据记录**
+  用户输入："记录今天吃了2片阿司匹林"
+  识别结果：
+  ```json
+  {
+    "intent": "record",
+    "slots": {
+      "data_type": "medication",
+      "medication_name": "阿司匹林",
+      "dosage": 2,
+      "unit": "片",
+      "time": "today"
+    },
+    "confidence": 0.90
+  }
+  ```
+
+  **示例3：提醒设置**
+  用户输入："每天早上8点提醒我吃药"
+  识别结果：
+  ```json
+  {
+    "intent": "remind",
+    "slots": {
+      "task": "medication",
+      "frequency": "daily",
+      "time": "08:00"
+    },
+    "confidence": 0.92
+  }
+  ```
+
+  **示例4：数据查询**
+  用户输入："我这周的平均睡眠时长是多少"
+  识别结果：
+  ```json
+  {
+    "intent": "query",
+    "slots": {
+      "metric": "sleep_duration",
+      "time_range": "this_week",
+      "aggregation": "average"
+    },
+    "confidence": 0.88
+  }
+  ```
+
+entities:
+  metrics:
+    - name: "血压"
+      id: "blood_pressure"
+      aliases: ["血压值", "BP"]
+      unit: "mmHg"
+      normal_range: "90/60 - 120/80"
+
+    - name: "心率"
+      id: "heart_rate"
+      aliases: ["心跳", "脉搏", "HR"]
+      unit: "bpm"
+      normal_range: "60-100"
+
+    - name: "血糖"
+      id: "blood_glucose"
+      aliases: ["血糖值", "glucose"]
+      unit: "mmol/L"
+      normal_range: "3.9-6.1"
+
+    - name: "体温"
+      id: "body_temperature"
+      aliases: ["体温值", "temperature"]
+      unit: "°C"
+      normal_range: "36.0-37.3"
+
+    - name: "体重"
+      id: "weight"
+      aliases: ["体重值", "重量"]
+      unit: "kg"
+
+    - name: "步数"
+      id: "steps"
+      aliases: ["步行数", "走路步数"]
+      unit: "步"
+
+    - name: "睡眠时长"
+      id: "sleep_duration"
+      aliases: ["睡眠", "睡觉时间"]
+      unit: "小时"
+      normal_range: "7-9"
+
+  devices:
+    - name: "血压计"
+      id: "blood_pressure_monitor"
+      actions: ["measure"]
+      metrics: ["blood_pressure", "heart_rate"]
+      aliases: ["血压仪", "BP monitor"]
+
+    - name: "血糖仪"
+      id: "glucose_meter"
+      actions: ["measure"]
+      metrics: ["blood_glucose"]
+      aliases: ["血糖测试仪", "glucose meter"]
+
+    - name: "体温计"
+      id: "thermometer"
+      actions: ["measure"]
+      metrics: ["body_temperature"]
+      aliases: ["温度计", "thermometer"]
+
+    - name: "智能手环"
+      id: "fitness_band"
+      actions: ["measure", "monitor"]
+      metrics: ["heart_rate", "steps", "sleep_duration"]
+      aliases: ["手环", "智能手表", "fitness tracker"]
+
+    - name: "体重秤"
+      id: "scale"
+      actions: ["measure"]
+      metrics: ["weight", "bmi", "body_fat"]
+      aliases: ["秤", "体脂秤", "scale"]
+
+  actions:
+    - keywords: ["测量", "检测", "监测", "测一下", "量一下"]
+      intent: "measure"
+    - keywords: ["记录", "登记", "保存", "写下"]
+      intent: "record"
+    - keywords: ["提醒", "通知", "提示", "叫我"]
+      intent: "remind"
+    - keywords: ["分析", "评估", "看看"]
+      intent: "analyze"
+    - keywords: ["查询", "查看", "看一下", "多少"]
+      intent: "query"
+    - keywords: ["设定目标", "设置目标", "定个目标"]
+      intent: "set_goal"
+
+  time_ranges:
+    - pattern: "今天|当天"
+      value: "today"
+    - pattern: "昨天"
+      value: "yesterday"
+    - pattern: "这周|本周"
+      value: "this_week"
+    - pattern: "上周"
+      value: "last_week"
+    - pattern: "这个月|本月"
+      value: "this_month"
+
+  medications:
+    common_drugs:
+      - "阿司匹林"
+      - "降压药"
+      - "降糖药"
+      - "维生素"
+      - "钙片"
+
+risk_patterns:
+  abnormal_values:
+    - metric: "blood_pressure"
+      condition: "systolic > 140 OR diastolic > 90"
+      severity: "high"
+      action: "建议就医"
+
+    - metric: "blood_glucose"
+      condition: "value > 7.0 OR value < 3.9"
+      severity: "medium"
+      action: "建议监测"
+
+    - metric: "body_temperature"
+      condition: "value > 37.5 OR value < 36.0"
+      severity: "medium"
+      action: "建议休息或就医"
+
+  confirmation_required:
+    - intent: "set_goal"
+      conditions: ["goal_type == 'weight_loss'", "target_change > 10kg"]
+      reason: "大幅减重目标需要确认"
+
+    - intent: "remind"
+      conditions: ["medication_critical == true"]
+      reason: "关键药物提醒需要确认"
+
+metadata:
+  category: "domain"
+  domain: "health"
+  version: "1.0"
+  author: "Control Agent Team"
+  updated_at: "2025-10-01"
+  language: "zh-CN"
+  compliance: "HIPAA-aware"

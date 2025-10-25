@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "deepwiki": {
+      "url": "https://mcp.deepwiki.com/mcp",
+      "transport": {
+        "type": "http"
+      },
+      "description": "DeepWiki MCP Server - Query documentation from GitHub repositories"
+    }
+  }
+}

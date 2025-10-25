@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory_search",
+  "type": "object",
+  "properties": {
+    "query": {"type": "string"},
+    "topk": {"type": "integer", "minimum": 1, "maximum": 50},
+    "filters": {
+      "type": "object",
+      "properties": {
+        "user_id": {"type": "array", "items": {"type": "string"}},
+        "memory_domain": {"type": "string"},
+        "run_id": {"type": "string"}
+      },
+      "required": ["user_id"],
+      "additionalProperties": false
+    },
+    "expand_graph": {"type": "boolean"},
+    "threshold": {"type": "number", "minimum": 0, "maximum": 1}
+  },
+  "required": ["query"],
+  "additionalProperties": false
+}
+

@@ -1,0 +1,74 @@
+# MOYAN Agent Infrastructure - Notebook性能验证专用依赖
+# ================================================================
+# 版本：v1.0
+# 用途：为 02_System_Performance_Validation.ipynb 提供完整依赖
+# 更新：2025-01-15
+# ================================================================
+
+# === Jupyter核心依赖 ===
+jupyter>=1.0.0
+ipykernel>=6.0.0
+ipywidgets>=8.0.0
+notebook>=7.0.0
+
+# === 数据处理和可视化 ===
+numpy>=2.2.6
+pandas>=2.3.1
+scipy>=1.16.1
+scikit-learn>=1.7.0
+plotly>=6.3.0
+matplotlib>=3.10.5
+seaborn>=0.13.2
+
+# === 系统监控 ===
+psutil>=7.0.0
+
+# === 多媒体处理 ===
+moviepy>=1.0.3
+pydub>=0.25.1
+
+# === 计算机视觉 ===
+opencv-python>=4.8.0
+opencv-contrib-python>=4.10.0
+insightface>=0.7.3
+Pillow>=10.4.0
+
+# === 聚类算法 ===
+hdbscan>=0.8.29
+
+# === 深度学习 ===
+torch>=2.2.0
+torchaudio>=2.2.0
+torchvision>=0.17.0
+open_clip_torch>=2.24.0
+
+# === 数据库连接 ===
+neo4j>=5.28.0
+qdrant-client>=1.14.3
+
+# === 异步和Web ===
+aiofiles>=23.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+
+# === 配置和工具 ===
+python-dotenv>=1.0.1
+PyYAML>=6.0.2
+requests>=2.31.0
+
+# === LLM和AI ===
+litellm>=1.45.0
+google-generativeai>=0.7.2
+anthropic>=0.59.0
+
+# === 搜索算法 ===
+rank-bm25>=0.2.2
+
+# === 项目本身 ===
+-e ./MOYAN_Agent_Infra
+
+# === 开发工具（可选） ===
+black>=23.0.0
+ruff>=0.1.0
+pytest>=8.2.0
+pytest-asyncio>=0.21.0

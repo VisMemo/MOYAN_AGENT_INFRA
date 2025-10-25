@@ -1,0 +1,62 @@
+watcher:
+  paths: ["/data/videos"]
+  patterns: ["*.mp4", "*.mov", "*.mkv"]
+  ignore: ["*.partial", "*.tmp"]
+  stability_window_sec: 5
+  dedup_cache_size: 2000
+  state_file: ".state/memorization_watcher.prod.json"
+  state_save_interval_sec: 5
+
+routing:
+  default_user: []
+  rules:
+    - if_path_prefix: "/data/videos/work"
+      memory_domain: "work"
+      user_id_append: ["service"]
+
+pipeline:
+  concurrency: 2
+  parallel_videos: 1
+  max_retries: 2
+  backoff_base_ms: 200
+  backoff_max_ms: 1500
+  queue_maxsize: 64
+  rate_limit_per_sec: 0
+  step_timeout_ms: 60000
+  cache_dir: ".cache/mema_prod"
+  artifacts_dir: ".artifacts/mema_prod"
+  fps: 0.5
+  co_occurs:
+    time_window_s: 12.0
+    entity_overlap_only: false
+    max_pairs_per_clip: 20
+  enable_ocr: true
+  enable_object: true
+  enable_scene: true
+  enable_diarization: false
+  llm_semantic:
+    enable: true
+    provider: m3_style
+    max_samples_per_type: 3
+    max_text_len: 120
+  merge_policy:
+    auto_apply_update: false
+    auto_apply_reinforce: false
+  sampling_log:
+    enabled: true
+    path: ".logs/mema_prod.jsonl"
+    sample_rate: 0.05
+    max_bytes: 5000000
+    masking:
+      mask_face_tags: true
+      mask_voice_tags: true
+      mask_text: true
+      max_len: 64
+
+memory:
+  mode: http
+  base_url: "http://127.0.0.1:8000"
+  dedup_enabled: true
+  batch:
+    enabled: true
+    max_items: 100

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "device_execute",
+  "type": "object",
+  "properties": {
+    "action_id": {"type": "string"},
+    "name": {"type": "string", "enum": ["turn_on", "turn_off", "set_value", "lock", "unlock"]},
+    "target": {"type": "string", "pattern": "^[a-z]+\\.[a-z0-9_]+$"},
+    "params": {"type": "object"},
+    "timeout_ms": {"type": "integer", "minimum": 1000}
+  },
+  "required": ["action_id", "name", "target"],
+  "additionalProperties": false
+}
+

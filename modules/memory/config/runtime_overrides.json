@@ -1,0 +1,25 @@
+{
+  "rerank": {
+    "alpha_vector": 1.0,
+    "beta_bm25": 0.0,
+    "gamma_graph": 0.0
+  },
+  "graph": {},
+  "scoping": {
+    "default_scope": "domain",
+    "user_match_mode": "any",
+    "fallback_order": [
+      "session",
+      "domain",
+      "user"
+    ],
+    "require_user": false
+  },
+  "ann": {
+    "default_modalities": [
+      "text"
+    ],
+    "default_all_modalities": false
+  },
+  "write": {}
+}

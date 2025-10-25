@@ -1,0 +1,41 @@
+# Example configuration for Control Agent (skeleton)
+memory:
+  service_url: "http://localhost:9000"
+  default_topk: 8
+  cache_enabled: true
+
+cal_gateway:
+  service_url: "http://localhost:9010"
+  timeout_seconds: 5
+  retry_max_attempts: 2
+
+risk_policy:
+  security_devices_pattern: "lock|door|alarm"
+  unusual_time_start: "23:00"
+  unusual_time_end: "06:00"
+  critical_always_confirm: true
+
+execution:
+  max_parallel_per_layer: 4
+  idempotency:
+    window_seconds: 300
+  dedup:
+    enabled: true
+
+llm:
+  enabled: false
+  provider: "openai"
+  model: "gpt-4o-mini"
+  budget:
+    prompt_tokens: 8192
+
+observability:
+  metrics_enabled: true
+  tracing:
+    enabled: false
+
+security:
+  api_token_required: false
+  rbac:
+    enabled: false
+

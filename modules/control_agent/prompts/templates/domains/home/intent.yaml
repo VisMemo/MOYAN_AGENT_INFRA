@@ -1,0 +1,219 @@
+version: "1.0"
+domain: "home"
+name: "家居意图识别"
+description: "智能家居场景的意图理解与实体抽取"
+
+template: |
+  ## 家居场景专用知识
+
+  你正在处理智能家居控制任务。以下是你需要理解的领域知识：
+
+  ### 空间类型
+  - 客厅 (living_room): 家庭公共活动区域
+  - 卧室 (bedroom): 休息睡眠区域
+  - 厨房 (kitchen): 烹饪与就餐区域
+  - 书房 (study): 工作学习区域
+  - 卫生间 (bathroom): 洗浴卫生区域
+  - 阳台 (balcony): 户外休闲区域
+
+  ### 设备类型与能力
+  - 灯 (light): 可开关、调节亮度、调节色温
+  - 空调 (ac): 可开关、设定温度、调节模式（制冷/制热/除湿）
+  - 窗帘 (curtain): 可开启、关闭、调节开度
+  - 门锁 (lock): 可上锁、解锁（高风险设备）
+  - 电视 (tv): 可开关、调节音量、切换频道
+  - 音响 (speaker): 可开关、播放音乐、调节音量
+  - 加湿器 (humidifier): 可开关、调节湿度
+  - 扫地机器人 (vacuum): 可启动清扫、回充
+
+  ### 常见动作与映射
+  - "打开/开/开启/启动" → turn_on
+  - "关闭/关/关掉/停止" → turn_off
+  - "锁门/上锁" → lock
+  - "解锁/开锁" → unlock
+  - "调亮/调高/增加" → adjust_up
+  - "调暗/调低/减少" → adjust_down
+  - "设定/设置" → set_value
+
+  ### 意图识别示例
+
+  **示例1：简单控制**
+  用户输入："把客厅的灯打开"
+  识别结果：
+  ```json
+  {
+    "intent": "turn_on",
+    "slots": {
+      "room": "living_room",
+      "device": "light"
+    },
+    "confidence": 0.95
+  }
+  ```
+
+  **示例2：带参数控制**
+  用户输入："把空调温度设为26度"
+  识别结果：
+  ```json
+  {
+    "intent": "set_value",
+    "slots": {
+      "device": "ac",
+      "parameter": "temperature",
+      "value": 26,
+      "unit": "celsius"
+    },
+    "confidence": 0.90
+  }
+  ```
+
+  **示例3：场景模式**
+  用户输入："回家模式"
+  识别结果：
+  ```json
+  {
+    "intent": "activate_scene",
+    "slots": {
+      "scene": "arrive_home"
+    },
+    "confidence": 0.85
+  }
+  ```
+
+# 结构化实体定义（供规则引擎使用）
+entities:
+  rooms:
+    - name: "客厅"
+      id: "living_room"
+      aliases: ["大厅", "沙发区"]
+    - name: "卧室"
+      id: "bedroom"
+      aliases: ["卧房", "睡房", "主卧", "次卧"]
+    - name: "厨房"
+      id: "kitchen"
+      aliases: ["厨卫"]
+    - name: "书房"
+      id: "study"
+      aliases: ["工作室", "办公室"]
+    - name: "卫生间"
+      id: "bathroom"
+      aliases: ["洗手间", "厕所", "浴室"]
+    - name: "阳台"
+      id: "balcony"
+      aliases: []
+
+  devices:
+    - name: "灯"
+      id: "light"
+      actions: ["turn_on", "turn_off", "adjust_up", "adjust_down", "set_value"]
+      parameters: ["brightness", "color_temperature"]
+      aliases: ["灯光", "照明", "光"]
+
+    - name: "空调"
+      id: "ac"
+      actions: ["turn_on", "turn_off", "set_value"]
+      parameters: ["temperature", "mode", "fan_speed"]
+      aliases: ["空调器", "冷气", "暖气"]
+
+    - name: "窗帘"
+      id: "curtain"
+      actions: ["turn_on", "turn_off", "adjust_up", "adjust_down"]
+      parameters: ["position"]
+      aliases: ["帘子", "遮光帘"]
+
+    - name: "门锁"
+      id: "lock"
+      actions: ["lock", "unlock"]
+      parameters: []
+      aliases: ["锁", "电子锁", "智能锁"]
+      risk_level: "high"
+
+    - name: "电视"
+      id: "tv"
+      actions: ["turn_on", "turn_off", "set_value"]
+      parameters: ["volume", "channel"]
+      aliases: ["电视机", "TV"]
+
+    - name: "音响"
+      id: "speaker"
+      actions: ["turn_on", "turn_off", "set_value"]
+      parameters: ["volume"]
+      aliases: ["扬声器", "音箱", "喇叭"]
+
+    - name: "加湿器"
+      id: "humidifier"
+      actions: ["turn_on", "turn_off", "set_value"]
+      parameters: ["humidity"]
+      aliases: []
+
+    - name: "扫地机器人"
+      id: "vacuum"
+      actions: ["turn_on", "turn_off"]
+      parameters: []
+      aliases: ["扫地机", "吸尘器", "清洁机器人"]
+
+    - name: "摄像头"
+      id: "camera"
+      actions: ["turn_on", "turn_off"]
+      parameters: []
+      aliases: ["监控", "相机"]
+
+  actions:
+    - keywords: ["打开", "开", "开启", "启动", "开始"]
+      intent: "turn_on"
+    - keywords: ["关闭", "关", "关掉", "停止", "结束"]
+      intent: "turn_off"
+    - keywords: ["锁门", "上锁", "锁上"]
+      intent: "lock"
+    - keywords: ["解锁", "开锁", "打开门锁"]
+      intent: "unlock"
+    - keywords: ["调亮", "调高", "增加", "提高", "升高"]
+      intent: "adjust_up"
+    - keywords: ["调暗", "调低", "减少", "降低", "下降"]
+      intent: "adjust_down"
+    - keywords: ["设定", "设置", "调到", "调成"]
+      intent: "set_value"
+
+  scenes:
+    - name: "回家模式"
+      id: "arrive_home"
+      keywords: ["回家", "到家", "进门"]
+      description: "开灯、开空调、播放音乐"
+
+    - name: "离家模式"
+      id: "leave_home"
+      keywords: ["离家", "出门", "外出"]
+      description: "关闭所有设备、锁门、启动安防"
+
+    - name: "睡眠模式"
+      id: "sleep"
+      keywords: ["睡觉", "晚安", "睡眠"]
+      description: "关灯、关空调、锁门"
+
+    - name: "观影模式"
+      id: "movie"
+      keywords: ["看电影", "观影", "影院模式"]
+      description: "关灯、开电视、拉窗帘"
+
+# 风险评估规则（供risk模块使用）
+risk_patterns:
+  high_risk_devices: "lock|door|alarm|camera"
+  high_risk_actions: "unlock|disarm"
+  unusual_time_range:
+    start: "22:00"
+    end: "06:00"
+  confirmation_required:
+    - device: "lock"
+      actions: ["unlock", "lock"]
+      reason: "安防设备操作需要确认"
+    - time_range: ["22:00", "06:00"]
+      actions: ["unlock"]
+      reason: "深夜解锁高风险操作"
+
+metadata:
+  category: "domain"
+  domain: "home"
+  version: "1.0"
+  author: "Control Agent Team"
+  updated_at: "2025-10-01"
+  language: "zh-CN"
