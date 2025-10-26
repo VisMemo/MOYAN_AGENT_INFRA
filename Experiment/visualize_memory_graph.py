@@ -248,13 +248,13 @@ def _try_draw_graph(nodes: List[Tuple[str, Dict[str, Any]]], edges: List[Tuple[s
         return None
 
 
-def _try_draw_graphviz(nodes: List[Tuple[str, Dict[str, Any]]], edges: List[Tuple[str, str, str]], out_png: str, layout: str = "dot") -> Optional[str]:
-    """Professional graph rendering with Graphviz (Linus-approved).
-    
+def _try_draw_graphviz(nodes: List[Tuple[str, Dict[str, Any]]], edges: List[Tuple[str, str, str]], out_png: str, layout: str = "neato") -> Optional[str]:
+    """Optimized graph rendering with Graphviz for better VG visualization.
+
     Layout options:
-    - "dot": Hierarchical/layered (best for temporal sequences)
-    - "neato": Force-directed (good for general graphs)
-    - "fdp": Force-directed spring model (better for large graphs)
+    - "neato": Force-directed (BEST for VG - natural clustering)
+    - "fdp": Force-directed spring model (good for large graphs)
+    - "dot": Hierarchical/layered (only for clear temporal sequences)
     - "circo": Circular layout (good for cyclic structures)
     - "twopi": Radial layout (good for tree-like structures)
     """
@@ -262,100 +262,134 @@ def _try_draw_graphviz(nodes: List[Tuple[str, Dict[str, Any]]], edges: List[Tupl
         import pygraphviz as pgv  # type: ignore
     except ImportError:
         return None
-    
+
     try:
         G = pgv.AGraph(directed=True, strict=False)
-        
-        # Graph attributes for professional appearance
+
+        # Optimized graph attributes for cleaner appearance
         G.graph_attr.update(
-            dpi="200",
-            bgcolor="white",
-            rankdir="TB",  # Top to Bottom for dot layout
-            splines="curved",  # Smooth edges
-            overlap="false",
-            sep="+20",  # Node separation
-            fontname="Arial",
-            fontsize="11"
+            dpi="300",  # Higher DPI for better quality
+            bgcolor="#fafafa",  # Light gray background
+            splines="spline",  # Very smooth curved edges
+            overlap="scale",  # Better overlap handling
+            sep="+12",  # Tighter node separation
+            nodesep="0.8",
+            ranksep="1.2",
+            fontname="Helvetica, Arial, sans-serif",
+            fontsize="10",
+            pad="1.0"  # Add padding around the graph
         )
-        
+
+        # Enhanced node attributes
         G.node_attr.update(
             shape="ellipse",
-            style="filled",
-            fontsize="10",
-            fontname="Arial",
-            height="0.5",
-            width="1.2"
+            style="filled,setlinewidth(1)",
+            fontsize="9",
+            fontname="Helvetica, Arial, sans-serif",
+            height="0.6",
+            width="1.0",
+            margin="0.1"
         )
-        
+
+        # Enhanced edge attributes
         G.edge_attr.update(
-            arrowsize="0.7",
-            fontsize="8",
-            fontname="Arial"
+            arrowsize="0.6",
+            fontsize="7",
+            fontname="Helvetica, Arial, sans-serif",
+            penwidth="1.0"
         )
-        
-        # Color mapping (Tableau colors for clarity)
+
+        # Modern color palette with better contrast
         node_colors = {
-            "episodic": "#4e79a7",
-            "semantic": "#59a14f",
-            "img": "#e15759",
-            "voice": "#f28e2b",
-            "other": "#9c755f"
+            "episodic": "#2E86AB",    # Blue - calm, primary
+            "semantic": "#A23B72",    # Purple - knowledge
+            "img": "#F18F01",         # Orange - faces/images
+            "voice": "#C73E1D",       # Red - audio/voice
+            "other": "#6C757D"        # Gray - neutral
         }
-        
+
+        # Font colors optimized for contrast
+        node_font_colors = {
+            "episodic": "white",
+            "semantic": "white",
+            "img": "black",
+            "voice": "white",
+            "other": "white"
+        }
+
         edge_colors = {
-            "appears_in": "#4e79a7",
-            "temporal_next": "#7f7f7f",
-            "said_by": "#f28e2b",
-            "located_in": "#59a14f",
-            "describes": "#b07aa1",
-            "co_occurs": "#76b7b2",
-            "": "#999999"
+            "appears_in": "#2E86AB",
+            "temporal_next": "#95A99C",  # Muted green for time flow
+            "said_by": "#C73E1D",
+            "located_in": "#A23B72",
+            "describes": "#5A8F7B",    # Teal for descriptions
+            "co_occurs": "#F4A261",    # Light orange for co-occurrence
+            "": "#CCCCCC"              # Light gray for unlabeled
         }
-        
-        # Add nodes with type-specific styling
+
+        # Node shapes by type for better visual distinction
+        node_shapes = {
+            "episodic": "ellipse",
+            "semantic": "box",         # Rectangle for knowledge
+            "img": "circle",           # Circle for faces
+            "voice": "diamond",        # Diamond for audio
+            "other": "ellipse"
+        }
+
+        # Add nodes with enhanced styling
         for nid, attrs in nodes:
             node_type = (attrs.get("type") or "other").lower()
-            label = attrs.get("label", nid)
-            
+            label = attrs.get("label", str(nid))
+
+            # Truncate very long labels for better readability
+            if len(label) > 20:
+                label = label[:17] + "..."
+
             G.add_node(
                 nid,
                 label=label,
-                fillcolor=node_colors.get(node_type, "#9c755f"),
-                fontcolor="white",
-                penwidth="0"  # No border for cleaner look
+                fillcolor=node_colors.get(node_type, "#6C757D"),
+                fontcolor=node_font_colors.get(node_type, "white"),
+                shape=node_shapes.get(node_type, "ellipse"),
+                penwidth="1.5"  # Add border for definition
             )
-        
-        # Add edges with relationship-specific styling
+
+        # Add edges with enhanced styling
         for src, dst, rel in edges:
-            edge_color = edge_colors.get(rel, "#999999")
+            edge_color = edge_colors.get(rel, "#CCCCCC")
+            # Only show edge labels for important relationships
+            show_label = rel and rel not in ["temporal_next", "appears_in"]
+
             G.add_edge(
                 src, dst,
-                label=rel if rel else "",
+                label=rel if show_label else "",
                 color=edge_color,
-                fontcolor=edge_color
+                fontcolor=edge_color,
+                penwidth="1.5" if rel == "temporal_next" else "1.0"
             )
-        
-        # Apply layout and render
+
+        # Apply layout and render with higher quality
         _ensure_dir(os.path.dirname(out_png))
         G.layout(prog=layout)
-        G.draw(out_png)
-        
+        G.draw(out_png, format='png')
+
         return out_png
-        
+
     except Exception as e:
         # Silent fallback - will try matplotlib next
         return None
 
 
-def visualize_vg_graph(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", renderer: str = "graphviz", layout: str = "dot") -> Tuple[Optional[str], Dict[str, Any]]:
+def visualize_vg_graph(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", renderer: str = "graphviz", layout: str = "neato") -> Tuple[Optional[str], Dict[str, Any]]:
     """Render VG（VideoGraph）层图。返回 (png_path|None, stats)。
-    
+
     Args:
         ctx: 上下文字典（包含 vg）
         out_dir: 输出目录
         renderer: 渲染引擎 ("graphviz"|"matplotlib"|"pil")
-        layout: 布局算法 ("dot"|"neato"|"fdp"|"circo"|"twopi") - 仅 graphviz 支持
-    
+        layout: 布局算法 ("neato"|"fdp"|"dot"|"circo"|"twopi") - 仅 graphviz 支持
+                neato 是 VG 的最佳选择，提供自然的聚类布局
+
     VG 层不包含关系类型,边类型仅用于可视化标签（appears_in?/temporal_next）。
     """
     _ensure_dir(out_dir)
@@ -372,37 +406,26 @@ def visualize_vg_graph(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", 
         t = (info.get("type") or "other").lower()
         stats["by_type"][t] = 1 + int(stats["by_type"].get(t, 0))
 
-    # Build compact graph for drawing（最多取前 N 节点以保证布局稳定）
-    N = min(120, len(nodes_info))
-    chosen_nodes = list(nodes_info.items())[:N]
+    # 智能采样：优先保留重要节点
+    chosen_nodes = _smart_node_sampling(nodes_info, edges_info, max_nodes=60)  # 减少到60个节点
     nid_set = set([nid for nid, _ in chosen_nodes])
     chosen_edges = [(a, b, rel) for (a, b, rel) in edges_info if a in nid_set and b in nid_set]
 
+    # 优化的节点标签生成 - 使用新的有意义标签
     nodes_for_draw = []
     for nid, info in chosen_nodes:
         ntype = (info.get('type') or '').lower()
         contents = info.get('contents') or []
         ts = info.get('timestamp')
-        if ntype == 'semantic' and isinstance(contents, list) and contents:
-            lbl = str(contents[0])[:24]
-            label = f"semantic\n{lbl}"
-        elif ntype == 'episodic':
-            try:
-                tstr = f"{float(ts):.1f}s" if ts is not None else str(nid)
-            except Exception:
-                tstr = str(nid)
-            label = f"episodic\n{tstr}"
-        elif ntype == 'img':
-            label = f"face\n{nid}"
-        elif ntype == 'voice':
-            label = f"voice\n{nid}"
-        else:
-            label = f"{info.get('type','other')}\n{nid}"
-        nodes_for_draw.append((str(nid), {"label": label, "type": info.get("type", "other")}))
+
+        label = _generate_meaningful_label(ntype, nid, contents, ts)
+        nodes_for_draw.append((str(nid), {"label": label, "type": ntype}))
+
     edges_for_draw = [(str(a), str(b), rel) for (a, b, rel) in chosen_edges]
 
     out_png = os.path.join(out_dir, "vg_graph.png")
     png = _try_draw_graph(nodes_for_draw, edges_for_draw, out_png, renderer=renderer, layout=layout)
+
     # Always write stats JSON
     with open(os.path.join(out_dir, "vg_stats.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f, ensure_ascii=False, indent=2)
@@ -412,6 +435,94 @@ def visualize_vg_graph(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", 
     except Exception:
         pass
     return png, stats
+
+
+def _smart_node_sampling(nodes_info: Dict[int, Dict[str, Any]], edges_info: List[Tuple[int, int, str]], max_nodes: int = 60) -> List[Tuple[int, Dict[str, Any]]]:
+    """智能节点采样，优先保留重要和连通的节点"""
+    if len(nodes_info) <= max_nodes:
+        return list(nodes_info.items())
+
+    # 按节点类型分组
+    by_type = {
+        'img': [],      # 人脸节点 - 高优先级
+        'semantic': [], # 语义节点 - 高优先级
+        'episodic': [], # 事件节点 - 中优先级
+        'voice': [],    # 语音节点 - 低优先级
+        'other': []     # 其他节点 - 最低优先级
+    }
+
+    for nid, info in nodes_info.items():
+        ntype = (info.get('type') or 'other').lower()
+        if ntype not in by_type:
+            ntype = 'other'
+        by_type[ntype].append((nid, info))
+
+    # 计算每个节点的连通度
+    connectivity = {nid: 0 for nid, _ in nodes_info.items()}
+    for a, b, _ in edges_info:
+        connectivity[a] = connectivity.get(a, 0) + 1
+        connectivity[b] = connectivity.get(b, 0) + 1
+
+    # 在每个类型内按连通度排序
+    for ntype in by_type:
+        by_type[ntype].sort(key=lambda x: connectivity.get(x[0], 0), reverse=True)
+
+    # 分配节点数量
+    total_nodes = len(nodes_info)
+    caps = {
+        'img': min(len(by_type['img']), max(6, max_nodes // 10)),      # 最多6个人脸
+        'semantic': min(len(by_type['semantic']), max(8, max_nodes // 8)), # 最多8个语义
+        'episodic': min(len(by_type['episodic']), max_nodes // 2),     # 一半给事件
+        'voice': min(len(by_type['voice']), max(3, max_nodes // 20)),   # 少量语音
+        'other': 0  # 不包含其他节点
+    }
+
+    # 采样节点
+    chosen = []
+    remaining = max_nodes - sum(caps.values())
+
+    for ntype in ['img', 'semantic', 'episodic', 'voice']:
+        if ntype in by_type:
+            to_take = min(caps[ntype], len(by_type[ntype]))
+            chosen.extend(by_type[ntype][:to_take])
+
+    # 如果还有剩余，从episodic中补充
+    if remaining > 0 and len(by_type['episodic']) > caps['episodic']:
+        extra = min(remaining, len(by_type['episodic']) - caps['episodic'])
+        chosen.extend(by_type['episodic'][caps['episodic']:caps['episodic']+extra])
+
+    return chosen
+
+
+def _generate_clean_label(ntype: str, nid: int, contents: List, timestamp: Optional[float]) -> str:
+    """生成清晰简洁的节点标签"""
+    if ntype == 'semantic':
+        if contents:
+            # 取第一个词，截断到合理长度
+            text = str(contents[0]).strip()
+            words = text.split()[:3]  # 最多3个词
+            label = ' '.join(words)
+            return f"{label[:15]}" if len(label) > 15 else label
+        return "semantic"
+
+    elif ntype == 'episodic':
+        try:
+            if timestamp is not None:
+                tstr = f"{float(timestamp):.1f}s"
+                return f"E{tstr}"
+            else:
+                return f"E{nid}"
+        except Exception:
+            return f"E{nid}"
+
+    elif ntype == 'img':
+        return f"Face{nid}"
+
+    elif ntype == 'voice':
+        return f"Voice{nid}"
+
+    else:
+        return f"{ntype}{nid}"
 
 
 def visualize_memory_graph(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", renderer: str = "graphviz", layout: str = "dot") -> Tuple[Optional[str], Dict[str, Any]]:
@@ -602,6 +713,479 @@ def export_memory_graph_json(
         return out_path
     except Exception:
         return None
+
+
+# ========================== VG Timeline Visualizations ==========================
+
+def _generate_meaningful_label(ntype: str, nid: int, contents: List, timestamp: Optional[float]) -> str:
+    """生成有意义的节点标签，强调时间信息和语义内容"""
+    if ntype == 'episodic':
+        # 显示易读的时间格式，而不是冷冰冰的数字
+        if timestamp is not None:
+            try:
+                minutes = int(float(timestamp) // 60)
+                seconds = int(float(timestamp) % 60)
+                return f"{minutes:02d}:{seconds:02d}"
+            except (ValueError, TypeError):
+                pass
+        return f"Event{nid}"
+
+    elif ntype == 'semantic':
+        # 提取关键词，而不是简单截断
+        if contents:
+            text = str(contents[0]).strip()
+            # 简单的关键词提取
+            words = text.split()
+            # 过滤停用词并取重要词汇
+            important_words = [w for w in words if len(w) > 2 and w.lower() not in ['the', 'and', 'for', 'are', 'with', 'this', 'that', 'have']]
+            if important_words:
+                keywords = important_words[:2]  # 最多2个关键词
+                return " | ".join(keywords).upper()  # 大写以示区分
+        return "SEMANTIC"
+
+    elif ntype == 'img':
+        return f"👤{nid}"  # 用emoji让人脸更直观
+
+    elif ntype == 'voice':
+        return f"🎵{nid}"  # 用emoji区分语音
+
+    else:
+        return f"{ntype[:3]}{nid}"  # 缩写类型名
+
+
+def visualize_vg_timeline(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual", *,
+                          max_duration: float = 300.0) -> Tuple[Optional[str], Dict[str, Any]]:
+    """专门的VG时间轴可视化：按时间展示多模态事件
+
+    Args:
+        ctx: 包含vg的上下文
+        out_dir: 输出目录
+        max_duration: 最大显示时长（秒），超过会被压缩
+
+    Returns:
+        (png_path, stats): 图片路径和统计信息
+    """
+    _ensure_dir(out_dir)
+    vg, nodes_info, edges_info = _collect_vg(ctx)
+
+    if vg is None or not nodes_info:
+        return None, {"error": "No VG data found"}
+
+    # 按时间排序所有有时间戳的节点
+    time_nodes = []
+    for nid, info in nodes_info.items():
+        ts = info.get('timestamp')
+        if ts is not None:
+            try:
+                time_nodes.append((int(nid), info, float(ts)))
+            except (ValueError, TypeError):
+                continue
+
+    if not time_nodes:
+        return None, {"error": "No timestamped nodes found"}
+
+    # 按时间排序
+    time_nodes.sort(key=lambda x: x[2])
+
+    stats = {
+        "total_nodes": len(nodes_info),
+        "time_nodes": len(time_nodes),
+        "time_range": [time_nodes[0][2], time_nodes[-1][2]] if time_nodes else [0, 0],
+        "by_type": {},
+        "visualization_type": "timeline"
+    }
+
+    # 统计各类型节点
+    for _, info, _ in time_nodes:
+        ntype = (info.get('type') or 'other').lower()
+        stats["by_type"][ntype] = stats["by_type"].get(ntype, 0) + 1
+
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as patches
+        from datetime import timedelta
+
+        fig, ax = plt.subplots(figsize=(16, 8))
+
+        # 定义颜色和Y轴分层
+        type_configs = {
+            'episodic': {'color': '#2E86AB', 'y': 3.0, 'label': 'Events', 'marker': 'o'},
+            'semantic': {'color': '#A23B72', 'y': 2.0, 'label': 'Semantic', 'marker': 's'},
+            'img': {'color': '#F18F01', 'y': 1.0, 'label': 'Faces', 'marker': 'D'},
+            'voice': {'color': '#C73E1D', 'y': 0.0, 'label': 'Voice', 'marker': '^'}
+        }
+
+        # 绘制时间轴基线
+        ax.axhline(y=-0.5, color='#CCCCCC', linewidth=2, alpha=0.7)
+
+        # 按类型分组绘制节点
+        for ntype, config in type_configs.items():
+            # 筛选该类型的节点
+            type_nodes = [(nid, info, ts) for nid, info, ts in time_nodes
+                         if (info.get('type') or '').lower() == ntype]
+
+            if not type_nodes:
+                continue
+
+            times = [ts for _, _, ts in type_nodes]
+            y_positions = [config['y']] * len(times)
+
+            # 绘制节点
+            ax.scatter(times, y_positions,
+                      color=config['color'],
+                      marker=config['marker'],
+                      s=120, alpha=0.8,
+                      label=config['label'],
+                      edgecolors='white', linewidth=1,
+                      zorder=3)
+
+            # 为重要节点添加标签
+            for nid, info, ts in type_nodes:
+                # 只为前几个重要节点添加标签，避免拥挤
+                if len(type_nodes) <= 10 or type_nodes.index((nid, info, ts)) < 5:
+                    label = _generate_meaningful_label(ntype, nid, info.get('contents', []), ts)
+                    ax.annotate(label, (ts, config['y']),
+                              xytext=(5, 10), textcoords='offset points',
+                              fontsize=8, alpha=0.8,
+                              bbox=dict(boxstyle='round,pad=0.3',
+                                       facecolor='white', alpha=0.7))
+
+        # 绘制时间关系连线
+        temporal_edges = [(a, b, rel) for a, b, rel in edges_info if rel == 'temporal_next']
+        for src, dst, _ in temporal_edges:
+            src_info = nodes_info.get(src)
+            dst_info = nodes_info.get(dst)
+            if src_info and dst_info:
+                src_ts = src_info.get('timestamp')
+                dst_ts = dst_info.get('timestamp')
+                if src_ts is not None and dst_ts is not None:
+                    try:
+                        ax.arrow(float(src_ts), 1.5,
+                               float(dst_ts) - float(src_ts), 0,
+                               head_width=0.2, head_length=0.5,
+                               fc='gray', ec='gray', alpha=0.5, zorder=1)
+                    except (ValueError, TypeError):
+                        continue
+
+        # 设置坐标轴
+        ax.set_xlabel('Time (seconds)', fontsize=12, fontweight='bold')
+        ax.set_ylabel('Modalities', fontsize=12, fontweight='bold')
+        ax.set_title('VideoGraph Timeline: Multi-modal Events Over Time',
+                    fontsize=14, fontweight='bold', pad=20)
+
+        # 设置Y轴标签
+        ax.set_yticks([config['y'] for config in type_configs.values()])
+        ax.set_yticklabels([config['label'] for config in type_configs.values()])
+
+        # 设置X轴范围
+        if time_nodes:
+            min_time, max_time = time_nodes[0][2], time_nodes[-1][2]
+            duration = max_time - min_time
+            margin = max(duration * 0.05, 5.0)
+            ax.set_xlim(max(0, min_time - margin), min_time + duration + margin)
+
+        # 添加网格
+        ax.grid(True, alpha=0.3, axis='x')
+        ax.set_axisbelow(True)
+
+        # 添加图例
+        ax.legend(loc='upper right', framealpha=0.9)
+
+        # 设置背景
+        ax.set_facecolor('#FAFAFA')
+        fig.patch.set_facecolor('white')
+
+        plt.tight_layout()
+
+        # 保存图片
+        out_png = os.path.join(out_dir, "vg_timeline.png")
+        plt.savefig(out_png, dpi=200, bbox_inches='tight', facecolor='white')
+        plt.close()
+
+        return out_png, stats
+
+    except ImportError:
+        # matplotlib不可用时的fallback
+        out_png = os.path.join(out_dir, "vg_timeline_fallback.txt")
+        with open(out_png, "w", encoding="utf-8") as f:
+            f.write("VG Timeline Visualization\n")
+            f.write("=" * 40 + "\n")
+            for nid, info, ts in time_nodes:
+                ntype = info.get('type', 'unknown')
+                label = _generate_meaningful_label(ntype, nid, info.get('contents', []), ts)
+                f.write(f"{ts:6.1f}s [{ntype:8}] {label}\n")
+        return out_png, stats
+
+
+def visualize_vg_modality_matrix(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual") -> Tuple[Optional[str], Dict[str, Any]]:
+    """VG多模态关联矩阵：显示不同模态节点之间的关联强度
+
+    这种可视化回答：哪些模态经常同时出现？关联强度如何？
+    """
+    _ensure_dir(out_dir)
+    vg, nodes_info, edges_info = _collect_vg(ctx)
+
+    if vg is None:
+        return None, {"error": "No VG data found"}
+
+    # 定义模态类型
+    modalities = ['episodic', 'semantic', 'img', 'voice']
+
+    # 统计模态间关联
+    connection_matrix = {}
+    for src_type in modalities:
+        connection_matrix[src_type] = {}
+        for dst_type in modalities:
+            connection_matrix[src_type][dst_type] = 0
+
+    # 统计连接
+    for src, dst, rel in edges_info:
+        src_info = nodes_info.get(src)
+        dst_info = nodes_info.get(dst)
+
+        if src_info and dst_info:
+            src_type = (src_info.get('type') or 'other').lower()
+            dst_type = (dst_info.get('type') or 'other').lower()
+
+            if src_type in modalities and dst_type in modalities:
+                connection_matrix[src_type][dst_type] += 1
+
+    stats = {
+        "connection_matrix": connection_matrix,
+        "total_connections": len(edges_info),
+        "visualization_type": "modality_matrix"
+    }
+
+    try:
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        # 创建矩阵数据
+        matrix_data = np.array([[connection_matrix[src][dst] for dst in modalities]
+                               for src in modalities])
+
+        fig, ax = plt.subplots(figsize=(10, 8))
+
+        # 热力图
+        im = ax.imshow(matrix_data, cmap='YlOrRd', aspect='auto')
+
+        # 设置坐标轴
+        ax.set_xticks(range(len(modalities)))
+        ax.set_yticks(range(len(modalities)))
+        ax.set_xticklabels(modalities, rotation=45, ha='right')
+        ax.set_yticklabels(modalities)
+
+        # 添加数值标签
+        for i in range(len(modalities)):
+            for j in range(len(modalities)):
+                text = ax.text(j, i, matrix_data[i, j],
+                             ha="center", va="center", color="black",
+                             fontweight='bold' if matrix_data[i, j] > 0 else 'normal')
+
+        ax.set_title('VG Modality Connection Matrix\n(Which modalities appear together?)',
+                    fontsize=14, fontweight='bold', pad=20)
+
+        # 添加颜色条
+        cbar = plt.colorbar(im, ax=ax)
+        cbar.set_label('Number of Connections', rotation=270, labelpad=20)
+
+        plt.tight_layout()
+
+        # 保存图片
+        out_png = os.path.join(out_dir, "vg_modality_matrix.png")
+        plt.savefig(out_png, dpi=150, bbox_inches='tight')
+        plt.close()
+
+        return out_png, stats
+
+    except ImportError:
+        # matplotlib不可用时的fallback
+        out_png = os.path.join(out_dir, "vg_modality_matrix.txt")
+        with open(out_png, "w", encoding="utf-8") as f:
+            f.write("VG Modality Connection Matrix\n")
+            f.write("=" * 30 + "\n")
+            f.write("         " + "  ".join(f"{m:>8}" for m in modalities) + "\n")
+            for src_type in modalities:
+                f.write(f"{src_type:>8}: " + "  ".join(f"{connection_matrix[src_type][dst]:>8}"
+                                                        for dst in modalities) + "\n")
+        return out_png, stats
+
+
+def analyze_vg_quality(ctx: Dict[str, Any], out_dir: str = ".artifacts/visual") -> Dict[str, Any]:
+    """分析VG构建质量，提供可解释的质量指标
+
+    这个函数回答：我们的记忆系统构建得好吗？有什么问题？
+
+    Returns:
+        quality_report: 包含各种质量指标的字典
+    """
+    _ensure_dir(out_dir)
+    vg, nodes_info, edges_info = _collect_vg(ctx)
+
+    if vg is None:
+        return {"error": "No VG data found"}
+
+    # 1. 时间覆盖率分析
+    time_nodes = [(nid, info) for nid, info in nodes_info.items()
+                 if info.get('timestamp') is not None]
+
+    temporal_coverage = {"total_nodes": len(nodes_info), "time_nodes": len(time_nodes)}
+
+    if time_nodes:
+        timestamps = [float(info['timestamp']) for _, info in time_nodes]
+        min_time, max_time = min(timestamps), max(timestamps)
+        duration = max_time - min_time
+
+        temporal_coverage.update({
+            "time_range": [min_time, max_time],
+            "duration": duration,
+            "time_density": len(time_nodes) / max(duration, 1.0),  # 节点/秒
+            "temporal_gaps": _find_temporal_gaps(timestamps)
+        })
+
+    # 2. 多模态平衡分析
+    modality_stats = {}
+    for nid, info in nodes_info.items():
+        ntype = info.get('type', 'other').lower()
+        modality_stats[ntype] = modality_stats.get(ntype, 0) + 1
+
+    # 计算模态平衡度（越接近1越平衡）
+    if len(modality_stats) > 1:
+        modal_counts = list(modality_stats.values())
+        expected_per_modality = len(nodes_info) / len(modality_stats)
+        balance_score = min(modal_counts) / max(expected_per_modality, 1)
+    else:
+        balance_score = 0.0
+
+    # 3. 连接密度分析
+    total_possible_edges = len(nodes_info) * (len(nodes_info) - 1) / 2
+    connection_density = len(edges_info) / max(total_possible_edges, 1)
+
+    # 按关系类型分析连接
+    edge_type_stats = {}
+    for _, _, rel in edges_info:
+        edge_type_stats[rel] = edge_type_stats.get(rel, 0) + 1
+
+    # 4. 语义丰富度分析
+    semantic_nodes = [(nid, info) for nid, info in nodes_info.items()
+                      if info.get('type') == 'semantic']
+
+    semantic_richness = {
+        "semantic_nodes": len(semantic_nodes),
+        "avg_content_length": 0,
+        "keyword_diversity": set()
+    }
+
+    if semantic_nodes:
+        total_length = 0
+        for _, info in semantic_nodes:
+            contents = info.get('contents') or []
+            if contents:
+                text = str(contents[0])
+                total_length += len(text)
+                # 简单的关键词提取
+                words = set(w.lower() for w in text.split() if len(w) > 3)
+                semantic_richness["keyword_diversity"].update(words)
+
+        semantic_richness["avg_content_length"] = total_length / len(semantic_nodes)
+        semantic_richness["keyword_diversity"] = len(semantic_richness["keyword_diversity"])
+
+    # 5. 整体质量评分
+    quality_scores = {
+        "temporal_coverage": min(temporal_coverage.get("time_density", 0) / 2.0, 1.0),  # 假设理想密度是2节点/秒
+        "modality_balance": balance_score,
+        "connection_quality": min(connection_density * 10, 1.0),  # 假设理想密度是0.1
+        "semantic_richness": min(semantic_richness["keyword_diversity"] / 50, 1.0)
+    }
+
+    overall_quality = sum(quality_scores.values()) / len(quality_scores)
+
+    # 质量等级评估
+    if overall_quality >= 0.8:
+        quality_grade = "Excellent"
+    elif overall_quality >= 0.6:
+        quality_grade = "Good"
+    elif overall_quality >= 0.4:
+        quality_grade = "Fair"
+    else:
+        quality_grade = "Poor"
+
+    quality_report = {
+        "overall_quality": overall_quality,
+        "quality_grade": quality_grade,
+        "quality_scores": quality_scores,
+        "temporal_coverage": temporal_coverage,
+        "modality_balance": {
+            "stats": modality_stats,
+            "balance_score": balance_score
+        },
+        "connection_analysis": {
+            "density": connection_density,
+            "total_edges": len(edges_info),
+            "edge_types": edge_type_stats
+        },
+        "semantic_analysis": semantic_richness,
+        "recommendations": _generate_quality_recommendations(quality_report)
+    }
+
+    # 保存质量报告
+    report_path = os.path.join(out_dir, "vg_quality_report.json")
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(quality_report, f, ensure_ascii=False, indent=2)
+
+    return quality_report
+
+
+def _find_temporal_gaps(timestamps: List[float], gap_threshold: float = 5.0) -> List[Dict[str, float]]:
+    """发现时间轴上的空白间隙"""
+    if len(timestamps) < 2:
+        return []
+
+    sorted_ts = sorted(timestamps)
+    gaps = []
+
+    for i in range(len(sorted_ts) - 1):
+        gap = sorted_ts[i + 1] - sorted_ts[i]
+        if gap > gap_threshold:
+            gaps.append({
+                "start": sorted_ts[i],
+                "end": sorted_ts[i + 1],
+                "duration": gap
+            })
+
+    return gaps
+
+
+def _generate_quality_recommendations(quality_report: Dict[str, Any]) -> List[str]:
+    """基于质量分析生成改进建议"""
+    recommendations = []
+
+    # 时间覆盖率建议
+    time_density = quality_report["quality_scores"]["temporal_coverage"]
+    if time_density < 0.5:
+        recommendations.append("⏰ 时间密度过低：考虑增加更多时间戳节点或调整采样频率")
+
+    # 模态平衡建议
+    balance_score = quality_report["modality_balance"]["balance_score"]
+    if balance_score < 0.3:
+        recommendations.append("⚖️ 模态不平衡：某些模态（如人脸、语音）可能被过度或不足采样")
+
+    # 连接质量建议
+    connection_density = quality_report["connection_analysis"]["density"]
+    if connection_density < 0.05:
+        recommendations.append("🔗 连接稀疏：考虑增强节点间的关系检测")
+    elif connection_density > 0.2:
+        recommendations.append("🕸️ 连接过密：可能存在噪声连接，考虑提高连接阈值")
+
+    # 语义丰富度建议
+    keyword_diversity = quality_report["semantic_analysis"]["keyword_diversity"]
+    if keyword_diversity < 10:
+        recommendations.append("📝 语义多样性不足：考虑改进语义提取算法")
+
+    if not recommendations:
+        recommendations.append("✅ VG质量良好：各项指标都在合理范围内")
+
+    return recommendations
 
 
 # ------------------------------ Timeline View ------------------------------

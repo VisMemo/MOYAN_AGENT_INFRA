@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>4D Memory Visualization - Extended Time Flow</title>
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1800px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            padding: 30px;
+        }
+
+        h1 {
+            text-align: center;
+            color: #2c3e50;
+            margin-bottom: 10px;
+            font-size: 2.5em;
+            font-weight: 700;
+        }
+
+        .subtitle {
+            text-align: center;
+            color: #e74c3c;
+            font-size: 1.3em;
+            margin-bottom: 20px;
+            font-weight: 600;
+        }
+
+        .info-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin-bottom: 20px;
+        }
+
+        .info-box {
+            background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%);
+            padding: 20px;
+            border-radius: 12px;
+            border-left: 5px solid #667eea;
+        }
+
+        .info-box.time {
+            border-left-color: #e74c3c;
+        }
+
+        .info-box h3 {
+            color: #2c3e50;
+            margin-bottom: 12px;
+            font-size: 1.3em;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .info-box ul {
+            list-style: none;
+            padding-left: 0;
+        }
+
+        .info-box li {
+            padding: 8px 0;
+            color: #34495e;
+            font-size: 1.05em;
+            line-height: 1.6;
+        }
+
+        .info-box li::before {
+            content: "✓";
+            color: #27ae60;
+            font-weight: bold;
+            margin-right: 10px;
+        }
+
+        #plot {
+            width: 100%;
+            height: 900px;
+            border-radius: 12px;
+            background: white;
+        }
+
+        .legend-container {
+            margin-top: 20px;
+            padding: 20px;
+            background: #f8f9fa;
+            border-radius: 12px;
+        }
+
+        .legend-title {
+            font-size: 1.4em;
+            font-weight: 600;
+            color: #2c3e50;
+            margin-bottom: 15px;
+        }
+
+        .legend-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 1.05em;
+        }
+
+        .legend-marker {
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            border: 2px solid #2c3e50;
+        }
+
+        .legend-line {
+            width: 40px;
+            height: 4px;
+            border-radius: 2px;
+        }
+
+        .emoji {
+            font-size: 1.2em;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🧠 4D Memory Visualization</h1>
+        <p class="subtitle">Extended Time Flow | 3D Space + Relations = 4D Structure</p>
+
+        <div class="info-grid">
+            <div class="info-box time">
+                <h3>⏰ Time Flow Features</h3>
+                <ul>
+                    <li><strong>Color Gradient:</strong> Blue (8:00 Early) → Red (13:00 Recent)</li>
+                    <li><strong>Node Size:</strong> Grows with time (200→500px)</li>
+                    <li><strong>Green Lines:</strong> Show temporal sequence direction</li>
+                    <li><strong>Extended Y-Axis:</strong> 14 units to emphasize time</li>
+                    <li><strong>Time Markers:</strong> Hour labels clearly visible</li>
+                </ul>
+            </div>
+
+            <div class="info-box">
+                <h3>🎯 4D Structure Explained</h3>
+                <ul>
+                    <li><strong>X-Axis (8.5 units):</strong> Entities (People & Objects)</li>
+                    <li><strong>Y-Axis (14 units):</strong> TIME - Event sequence flow</li>
+                    <li><strong>Z-Axis (6.5 units):</strong> Space (Locations & Scenes)</li>
+                    <li><strong>Lines (4th Dim):</strong> Relationships between nodes</li>
+                    <li><strong>Time Dominance:</strong> Y-axis 2.15× longer than Z-axis</li>
+                </ul>
+            </div>
+        </div>
+
+        <div id="plot"></div>
+
+        <div class="legend-container">
+            <div class="legend-title">📖 Legend & Node Types</div>
+            <div class="legend-grid">
+                <div class="legend-item">
+                    <div class="legend-marker" style="background: #FF6B6B;"></div>
+                    <span>Person (Entity)</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-marker" style="background: #4ECDC4; border-radius: 0;"></div>
+                    <span>Object (Entity)</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-marker" style="background: linear-gradient(90deg, #5B9BD5, #E74C3C); clip-path: polygon(50% 0%, 100% 100%, 0% 100%);"></div>
+                    <span>Event (Time-coded)</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-marker" style="background: #96CEB4; transform: rotate(45deg);"></div>
+                    <span>Location (Space)</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-line" style="background: #2ECC71;"></div>
+                    <span>temporal_next</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-line" style="background: #FF9F43;"></div>
+                    <span>appears_in</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-line" style="background: #E74C3C;"></div>
+                    <span>said_by</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-line" style="background: #9B59B6;"></div>
+                    <span>describes</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Define nodes with positions and properties
+        const nodes = {
+            // Entities (X-axis)
+            zhangsan: { id: 'zhangsan', type: 'person', label: 'Zhang San', pos: [2, 10, 3], color: '#FF6B6B' },
+            lisi: { id: 'lisi', type: 'person', label: 'Li Si', pos: [-2, 12, 2], color: '#FF6B6B' },
+            projector: { id: 'projector', type: 'object', label: 'Projector', pos: [0, 11, 3], color: '#4ECDC4' },
+            computer: { id: 'computer', type: 'object', label: 'Computer', pos: [-2, 14, 2], color: '#4ECDC4' },
+
+            // Events (Y-axis - TIME, with timestamps)
+            event1: { id: 'event1', type: 'event', label: 'Enter Meeting', pos: [0, 8, 4], timestamp: 8.0 },
+            event2: { id: 'event2', type: 'event', label: 'Start Discussion', pos: [0.5, 10, 4], timestamp: 9.0 },
+            event3: { id: 'event3', type: 'event', label: 'Present Solution', pos: [1, 12, 4], timestamp: 10.0 },
+            event4: { id: 'event4', type: 'event', label: 'Q&A Session', pos: [1.5, 14, 4], timestamp: 11.0 },
+            event5: { id: 'event5', type: 'event', label: 'Work Session', pos: [-1, 16, 3], timestamp: 12.0 },
+            event6: { id: 'event6', type: 'event', label: 'Meeting End', pos: [0, 18, 4], timestamp: 13.0 },
+
+            // Locations (Z-axis - SPACE)
+            meeting_room: { id: 'meeting_room', type: 'location', label: 'Meeting Room', pos: [0, 11, 5.5], color: '#96CEB4' },
+            office: { id: 'office', type: 'location', label: 'Office', pos: [-1, 14, 5], color: '#96CEB4' },
+            corridor: { id: 'corridor', type: 'location', label: 'Corridor', pos: [0.5, 9, 3.5], color: '#96CEB4' }
+        };
+
+        // Define edges (relationships - 4th dimension)
+        const edges = [
+            // appears_in: entity-space
+            { src: 'zhangsan', dst: 'meeting_room', type: 'appears_in', color: '#FF9F43' },
+            { src: 'lisi', dst: 'office', type: 'appears_in', color: '#FF9F43' },
+            { src: 'projector', dst: 'meeting_room', type: 'appears_in', color: '#FF9F43' },
+            { src: 'computer', dst: 'office', type: 'appears_in', color: '#FF9F43' },
+
+            // temporal_next: time sequence (MOST IMPORTANT!)
+            { src: 'event1', dst: 'event2', type: 'temporal_next', color: '#2ECC71', width: 6 },
+            { src: 'event2', dst: 'event3', type: 'temporal_next', color: '#2ECC71', width: 6 },
+            { src: 'event3', dst: 'event4', type: 'temporal_next', color: '#2ECC71', width: 6 },
+            { src: 'event4', dst: 'event5', type: 'temporal_next', color: '#2ECC71', width: 6 },
+            { src: 'event5', dst: 'event6', type: 'temporal_next', color: '#2ECC71', width: 6 },
+
+            // said_by: entity-voice
+            { src: 'zhangsan', dst: 'event2', type: 'said_by', color: '#E74C3C' },
+            { src: 'zhangsan', dst: 'event3', type: 'said_by', color: '#E74C3C' },
+
+            // describes: semantic-event
+            { src: 'event2', dst: 'projector', type: 'describes', color: '#9B59B6' },
+            { src: 'event3', dst: 'projector', type: 'describes', color: '#9B59B6' },
+            { src: 'event5', dst: 'computer', type: 'describes', color: '#9B59B6' },
+
+            // located_in: event-location
+            { src: 'event1', dst: 'meeting_room', type: 'located_in', color: '#3498DB' },
+            { src: 'event2', dst: 'meeting_room', type: 'located_in', color: '#3498DB' },
+            { src: 'event3', dst: 'meeting_room', type: 'located_in', color: '#3498DB' },
+            { src: 'event6', dst: 'office', type: 'located_in', color: '#3498DB' }
+        ];
+
+        // Color interpolation for time gradient
+        function interpolateColor(t) {
+            // t from 0 to 1: blue to red
+            const blue = [91, 155, 213];  // #5B9BD5
+            const red = [231, 76, 60];    // #E74C3C
+
+            const r = Math.round(blue[0] + (red[0] - blue[0]) * t);
+            const g = Math.round(blue[1] + (red[1] - blue[1]) * t);
+            const b = Math.round(blue[2] + (red[2] - blue[2]) * t);
+
+            return `rgb(${r},${g},${b})`;
+        }
+
+        // Get event nodes and calculate time range
+        const eventNodes = Object.values(nodes).filter(n => n.type === 'event');
+        const timeMin = Math.min(...eventNodes.map(n => n.timestamp));
+        const timeMax = Math.max(...eventNodes.map(n => n.timestamp));
+        const timeRange = timeMax - timeMin;
+
+        // Assign colors and sizes to event nodes based on time
+        eventNodes.forEach(node => {
+            const timeNorm = (node.timestamp - timeMin) / timeRange;
+            node.color = interpolateColor(timeNorm);
+            node.size = 15 + timeNorm * 20; // Size from 15 to 35
+        });
+
+        // Prepare traces for Plotly
+        const traces = [];
+
+        // Group nodes by type for better legend
+        const nodesByType = {
+            person: [],
+            object: [],
+            event: [],
+            location: []
+        };
+
+        Object.values(nodes).forEach(node => {
+            nodesByType[node.type].push(node);
+        });
+
+        // Create traces for each node type
+        Object.entries(nodesByType).forEach(([type, nodeList]) => {
+            if (nodeList.length === 0) return;
+
+            const x = nodeList.map(n => n.pos[0]);
+            const y = nodeList.map(n => n.pos[1]);
+            const z = nodeList.map(n => n.pos[2]);
+            const labels = nodeList.map(n => {
+                if (n.timestamp !== undefined) {
+                    return `${n.label}<br>Time: ${n.timestamp}:00`;
+                }
+                return n.label;
+            });
+
+            let marker = {
+                size: nodeList.map(n => n.size || 12),
+                color: nodeList.map(n => n.color),
+                line: { color: '#2c3e50', width: 2 }
+            };
+
+            // Set marker symbols
+            if (type === 'person') {
+                marker.symbol = 'circle';
+            } else if (type === 'object') {
+                marker.symbol = 'square';
+            } else if (type === 'event') {
+                marker.symbol = 'diamond';
+            } else if (type === 'location') {
+                marker.symbol = 'diamond';
+            }
+
+            traces.push({
+                type: 'scatter3d',
+                mode: 'markers+text',
+                x: x,
+                y: y,
+                z: z,
+                text: nodeList.map(n => n.label),
+                textposition: 'top center',
+                textfont: {
+                    size: 11,
+                    color: '#2c3e50',
+                    family: 'Arial Black, sans-serif'
+                },
+                hovertext: labels,
+                hoverinfo: 'text',
+                marker: marker,
+                name: type.charAt(0).toUpperCase() + type.slice(1),
+                showlegend: true
+            });
+        });
+
+        // Add edges (relationships)
+        edges.forEach((edge, idx) => {
+            const src = nodes[edge.src];
+            const dst = nodes[edge.dst];
+
+            if (!src || !dst) return;
+
+            traces.push({
+                type: 'scatter3d',
+                mode: 'lines',
+                x: [src.pos[0], dst.pos[0]],
+                y: [src.pos[1], dst.pos[1]],
+                z: [src.pos[2], dst.pos[2]],
+                line: {
+                    color: edge.color,
+                    width: edge.width || 4
+                },
+                hoverinfo: 'skip',
+                showlegend: idx === 0, // Only show one edge in legend
+                name: edge.type,
+                legendgroup: edge.type
+            });
+        });
+
+        // Add time scale markers on the left
+        const timeScaleX = [];
+        const timeScaleY = [];
+        const timeScaleZ = [];
+        const timeLabels = [];
+
+        eventNodes.forEach(node => {
+            timeScaleX.push(-4.5, -3.5, null);
+            timeScaleY.push(node.pos[1], node.pos[1], null);
+            timeScaleZ.push(1, 1, null);
+            timeLabels.push(`${node.timestamp}:00`);
+        });
+
+        traces.push({
+            type: 'scatter3d',
+            mode: 'lines+text',
+            x: timeScaleX,
+            y: timeScaleY,
+            z: timeScaleZ,
+            text: timeLabels.flatMap(t => [t, '', '']),
+            textposition: 'middle left',
+            textfont: {
+                size: 12,
+                color: '#e74c3c',
+                family: 'Arial Black, sans-serif'
+            },
+            line: {
+                color: '#e74c3c',
+                width: 6
+            },
+            hoverinfo: 'skip',
+            showlegend: false,
+            name: 'Time Scale'
+        });
+
+        // Layout configuration
+        const layout = {
+            title: {
+                text: '<b>4D Memory Graph: Extended Time Flow</b><br>' +
+                      '<span style="font-size: 14px; color: #7f8c8d;">Rotate & Zoom to explore | Time axis extended to show temporal dominance</span>',
+                font: { size: 22, color: '#2c3e50' }
+            },
+            scene: {
+                xaxis: {
+                    title: '<b>X-Axis: ENTITY</b><br>(People, Objects)',
+                    titlefont: { size: 14, color: '#2c3e50' },
+                    range: [-5, 3.5],
+                    gridcolor: '#ecf0f1',
+                    showbackground: true,
+                    backgroundcolor: '#fafafa'
+                },
+                yaxis: {
+                    title: '<b>⏰ Y-Axis: TIME ⏰</b><br>(Event Flow: 8h→13h)<br><span style="color: #e74c3c;">EXTENDED TIMELINE</span>',
+                    titlefont: { size: 14, color: '#e74c3c' },
+                    range: [6, 20],
+                    gridcolor: '#ffe6e6',
+                    showbackground: true,
+                    backgroundcolor: '#fff5f5'
+                },
+                zaxis: {
+                    title: '<b>Z-Axis: SPACE</b><br>(Locations, Scenes)',
+                    titlefont: { size: 14, color: '#2c3e50' },
+                    range: [0.5, 7],
+                    gridcolor: '#ecf0f1',
+                    showbackground: true,
+                    backgroundcolor: '#fafafa'
+                },
+                camera: {
+                    eye: { x: 1.5, y: -1.8, z: 0.8 },
+                    center: { x: 0, y: 0, z: 0 }
+                },
+                aspectmode: 'manual',
+                aspectratio: {
+                    x: 0.6,   // X shorter
+                    y: 1.0,   // Y longest (TIME!)
+                    z: 0.5    // Z shortest
+                }
+            },
+            margin: { l: 0, r: 0, t: 80, b: 0 },
+            hovermode: 'closest',
+            paper_bgcolor: 'white',
+            plot_bgcolor: 'white',
+            legend: {
+                x: 0.02,
+                y: 0.98,
+                bgcolor: 'rgba(255,255,255,0.9)',
+                bordercolor: '#2c3e50',
+                borderwidth: 2,
+                font: { size: 11 }
+            }
+        };
+
+        // Render the plot
+        Plotly.newPlot('plot', traces, layout, {
+            responsive: true,
+            displayModeBar: true,
+            modeBarButtonsToRemove: ['toImage'],
+            displaylogo: false
+        });
+    </script>
+</body>
+</html>

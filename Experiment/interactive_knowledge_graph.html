@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>交互式知识图谱</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sigma.js/1.2.1/sigma.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sigma.js/1.2.1/plugins/sigma.plugins.animate.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gif.js/0.2.0/gif.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+            background: #fafafa;
+            overflow: hidden;
+        }
+
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 100;
+            background: white;
+            padding: 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        button {
+            background: #2E86AB;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+        }
+
+        button:hover {
+            background: #1c5e8f;
+        }
+
+        #graph-container {
+            width: 100vw;
+            height: 100vh;
+        }
+
+  
+        #stats {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 100;
+            background: white;
+            padding: 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            font-size: 14px;
+        }
+
+        #progress-container {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 1000;
+            background: white;
+            padding: 20px;
+            border-radius: 10px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.2);
+            text-align: center;
+            min-width: 300px;
+        }
+
+        #progress-bar {
+            width: 100%;
+            height: 20px;
+            background: #e9ecef;
+            border-radius: 10px;
+            overflow: hidden;
+            margin: 10px 0;
+        }
+
+        #progress-fill {
+            height: 100%;
+            background: #2E86AB;
+            width: 0%;
+            transition: width 0.3s ease;
+        }
+
+        .status-message {
+            margin-top: 10px;
+            padding: 10px;
+            border-radius: 5px;
+            font-size: 14px;
+        }
+
+        .status-success {
+            background: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
+        }
+
+        .status-error {
+            background: #f8d7da;
+            color: #721c24;
+            border: 1px solid #f5c6cb;
+        }
+
+        .status-info {
+            background: #d1ecf1;
+            color: #0c5460;
+            border: 1px solid #bee5eb;
+        }
+
+        .legend {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            z-index: 100;
+            background: white;
+            padding: 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            font-size: 12px;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            margin: 5px 0;
+        }
+
+        .legend-color {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 8px;
+        }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <input type="file" id="file-input" accept=".json" style="display: none;" onchange="loadFile(event)">
+        <button onclick="document.getElementById('file-input').click()">选择JSON文件</button>
+        <button onclick="loadDefaultData()">加载默认数据</button>
+        <button onclick="startAnimation()">开始动画</button>
+        <button onclick="pauseAnimation()">暂停</button>
+        <button onclick="resetAnimation()">重置</button>
+        <button onclick="exportGIF()">导出GIF</button>
+    </div>
+
+    <div id="stats">
+        <div>节点: <span id="node-count">0</span></div>
+        <div>边: <span id="edge-count">0</span></div>
+        <div>帧: <span id="frame-count">0</span></div>
+    </div>
+
+    <div class="legend">
+        <div class="legend-item">
+            <div class="legend-color" style="background: #2E86AB;"></div>
+            <span>事件</span>
+        </div>
+        <div class="legend-item">
+            <div class="legend-color" style="background: #A23B72;"></div>
+            <span>语义</span>
+        </div>
+        <div class="legend-item">
+            <div class="legend-color" style="background: #F18F01;"></div>
+            <span>人脸</span>
+        </div>
+        <div class="legend-item">
+            <div class="legend-color" style="background: #C73E1D;"></div>
+            <span>语音</span>
+        </div>
+    </div>
+
+    <div id="graph-container"></div>
+
+    <!-- GIF导出进度容器 -->
+    <div id="progress-container">
+        <h3>正在生成GIF...</h3>
+        <div id="progress-bar">
+            <div id="progress-fill"></div>
+        </div>
+        <div id="progress-text">准备中...</div>
+        <div id="status-message" class="status-message status-info">请勿关闭页面</div>
+    </div>
+
+    <script>
+        let sigmaInstance = null;
+        let graphData = { nodes: [], edges: [] };
+        let originalData = { nodes: [], edges: [] };
+        let animationTimer = null;
+        let currentFrame = 0;
+        let isPaused = false;
+        let gif = null;
+        let isRecordingGif = false;
+
+        // 颜色配置
+        const nodeColors = {
+            episodic: "#2E86AB",
+            semantic: "#A23B72",
+            img: "#F18F01",
+            voice: "#C73E1D",
+            other: "#6C757D"
+        };
+
+        // 初始化Sigma
+        function initSigma() {
+            sigmaInstance = new sigma({
+                renderer: {
+                    container: 'graph-container',
+                    type: 'canvas'
+                },
+                settings: {
+                    minNodeSize: 8,
+                    maxNodeSize: 25,
+                    minEdgeSize: 1,
+                    maxEdgeSize: 5,
+                    labelColor: '#333',
+                    labelSize: 'fixed',
+                    labelSizeRatio: 1.2,
+                    defaultEdgeType: 'curve',
+                    drawLabels: true,
+                    enableEdgeHovering: true,
+                    enableNodeHovering: true
+                }
+            });
+
+            // 添加交互事件
+            sigmaInstance.bind('clickNode', function(event) {
+                const node = event.data.node;
+                alert(`节点信息:\nID: ${node.id}\n标签: ${node.label}\n类型: ${node.type}`);
+            });
+        }
+
+        // 加载文件
+        function loadFile(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                try {
+                    const data = JSON.parse(e.target.result);
+                    processData(data);
+                    console.log(`成功加载文件: ${file.name}`);
+                } catch (error) {
+                    console.error('文件解析失败:', error);
+                    alert(`文件解析失败: ${error.message}`);
+                }
+            };
+            reader.readAsText(file);
+        }
+
+        // 加载默认数据
+        async function loadDefaultData() {
+            try {
+                // 固定路径加载JSON数据
+                const pathsToTry = [
+                    '../memory_graph_full.json',
+                    './memory_graph_full.json',
+                    '.artifacts/visual/memory_graph_full.json',
+                    '../.artifacts/visual/memory_graph_full.json'
+                ];
+
+                let data;
+                let successPath = '';
+
+                for (const path of pathsToTry) {
+                    try {
+                        const response = await fetch(path);
+                        if (response.ok) {
+                            data = await response.json();
+                            successPath = path;
+                            console.log(`成功加载数据: ${path}`);
+                            break;
+                        }
+                    } catch (e) {
+                        console.log(`尝试路径失败: ${path}`);
+                    }
+                }
+
+                if (!data) {
+                    throw new Error('无法找到默认JSON文件，请使用"选择JSON文件"按钮手动选择文件');
+                }
+
+                processData(data);
+                console.log(`成功加载默认数据: ${successPath}`);
+
+            } catch (error) {
+                console.error('加载默认数据失败:', error);
+                alert(`加载默认数据失败: ${error.message}\n\n请使用"选择JSON文件"按钮手动选择文件。`);
+            }
+        }
+
+        // 处理数据
+        function processData(data) {
+            try {
+                // 处理节点数据
+                const nodes = (data.entries || []).map((entry, index) => {
+                    let nodeType = 'other';
+                    const rawType = entry.kind || 'semantic';
+                    const modality = entry.modality || '';
+
+                    if (rawType === 'semantic' && ['text', 'structured'].includes(modality)) {
+                        nodeType = 'semantic';
+                    } else if (rawType === 'episodic') {
+                        nodeType = 'episodic';
+                    } else if (modality === 'image') {
+                        nodeType = 'img';
+                    } else if (modality === 'audio') {
+                        nodeType = 'voice';
+                    }
+
+                    let label = entry.id || `node-${index}`;
+                    if (nodeType === 'semantic' && entry.contents && entry.contents[0]) {
+                        const text = String(entry.contents[0]).trim();
+                        label = text.length > 30 ? text.substring(0, 27) + '...' : text;
+                    } else if (nodeType === 'episodic') {
+                        label = `事件 ${index + 1}`;
+                    } else if (nodeType === 'img') {
+                        label = `人脸 ${index + 1}`;
+                    } else if (nodeType === 'voice') {
+                        label = `语音 ${index + 1}`;
+                    }
+
+                    return {
+                        id: entry.id || `node-${index}`,
+                        label: label,
+                        type: nodeType,
+                        size: 15,
+                        color: nodeColors[nodeType],
+                        x: Math.random() * 800,
+                        y: Math.random() * 600
+                    };
+                });
+
+                // 处理边数据
+                const edges = (data.edges || []).map(edge => ({
+                    id: `edge-${edge.src_id}-${edge.dst_id}`,
+                    source: edge.src_id,
+                    target: edge.dst_id,
+                    color: '#CCCCCC',
+                    size: 2
+                }));
+
+                originalData = { nodes, edges };
+                graphData = { nodes: [], edges: edges };
+
+                updateStats();
+                alert(`成功加载数据！\n节点数: ${nodes.length}\n边数: ${edges.length}`);
+
+            } catch (error) {
+                console.error('数据处理失败:', error);
+                alert(`数据处理失败: ${error.message}`);
+            }
+        }
+
+        // 开始动画
+        function startAnimation() {
+            if (animationTimer) {
+                clearInterval(animationTimer);
+            }
+
+            if (originalData.nodes.length === 0) {
+                alert('请先加载数据');
+                return;
+            }
+
+            isPaused = false;
+            currentFrame = 0;
+            graphData.nodes = [];
+
+            animationTimer = setInterval(() => {
+                if (!isPaused && currentFrame < originalData.nodes.length) {
+                    const newNode = originalData.nodes[currentFrame];
+
+                    // 动态调整节点大小
+                    const visibleCount = graphData.nodes.length + 1;
+                    const sizeFactor = Math.max(0.6, 1 - (visibleCount - 1) * 0.01);
+                    newNode.size = newNode.size * sizeFactor;
+
+                    graphData.nodes.push(newNode);
+
+                    // 只显示当前可见节点相关的边
+                    graphData.edges = originalData.edges.filter(edge => {
+                        return graphData.nodes.some(n => n.id === edge.source) &&
+                               graphData.nodes.some(n => n.id === edge.target);
+                    });
+
+                    updateGraph();
+                    currentFrame++;
+                    updateStats();
+                } else if (currentFrame >= originalData.nodes.length) {
+                    clearInterval(animationTimer);
+                    alert('动画完成！');
+                }
+            }, 500);
+        }
+
+        // 暂停动画
+        function pauseAnimation() {
+            isPaused = !isPaused;
+        }
+
+        // 重置动画
+        function resetAnimation() {
+            if (animationTimer) {
+                clearInterval(animationTimer);
+            }
+            currentFrame = 0;
+            graphData.nodes = [];
+            updateGraph();
+            updateStats();
+        }
+
+        // 更新图形
+        function updateGraph() {
+            if (!sigmaInstance) return;
+
+            sigmaInstance.graph.clear();
+
+            graphData.nodes.forEach(node => {
+                sigmaInstance.graph.addNode({
+                    id: node.id,
+                    label: node.label,
+                    x: node.x,
+                    y: node.y,
+                    size: node.size,
+                    color: node.color
+                });
+            });
+
+            graphData.edges.forEach(edge => {
+                sigmaInstance.graph.addEdge({
+                    id: edge.id,
+                    source: edge.source,
+                    target: edge.target,
+                    color: edge.color,
+                    size: edge.size
+                });
+            });
+
+            sigmaInstance.refresh();
+        }
+
+        // 更新统计
+        function updateStats() {
+            document.getElementById('node-count').textContent = graphData.nodes.length;
+            document.getElementById('edge-count').textContent = graphData.edges.length;
+            document.getElementById('frame-count').textContent = `${currentFrame}/${originalData.nodes.length}`;
+        }
+
+        // 导出GIF
+        function exportGIF() {
+            if (originalData.nodes.length === 0) {
+                showStatus('请先加载数据', 'error');
+                return;
+            }
+
+            if (isRecordingGif) {
+                showStatus('正在录制中，请稍候...', 'info');
+                return;
+            }
+
+            showProgressContainer();
+            startGifRecording();
+        }
+
+        // 显示进度容器
+        function showProgressContainer() {
+            document.getElementById('progress-container').style.display = 'block';
+            document.getElementById('progress-fill').style.width = '0%';
+            document.getElementById('progress-text').textContent = '准备中...';
+            document.getElementById('status-message').className = 'status-message status-info';
+            document.getElementById('status-message').textContent = '请勿关闭页面';
+        }
+
+        // 隐藏进度容器
+        function hideProgressContainer() {
+            setTimeout(() => {
+                document.getElementById('progress-container').style.display = 'none';
+            }, 2000);
+        }
+
+        // 更新进度
+        function updateProgress(current, total, message) {
+            const percentage = Math.round((current / total) * 100);
+            document.getElementById('progress-fill').style.width = percentage + '%';
+            document.getElementById('progress-text').textContent = `${percentage}% - ${message}`;
+        }
+
+        // 显示状态消息
+        function showStatus(message, type) {
+            const statusDiv = document.getElementById('status-message');
+            statusDiv.textContent = message;
+            statusDiv.className = `status-message status-${type}`;
+        }
+
+        // 开始GIF录制
+        function startGifRecording() {
+            isRecordingGif = true;
+            showStatus('初始化GIF录制器...', 'info');
+
+            // 创建GIF实例
+            gif = new GIF({
+                workers: 2,
+                quality: 10,
+                width: window.innerWidth,
+                height: window.innerHeight,
+                workerScript: 'https://cdn.jsdelivr.net/npm/gif.js@0.2.0/dist/gif.worker.js'
+            });
+
+            // 设置GIF完成回调
+            gif.on('finished', function(blob) {
+                isRecordingGif = false;
+
+                // 创建下载链接
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `knowledge_graph_${new Date().getTime()}.gif`;
+                a.click();
+
+                showStatus(`GIF生成成功！大小: ${(blob.size / 1024 / 1024).toFixed(2)}MB`, 'success');
+                hideProgressContainer();
+
+                // 清理URL对象
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+            });
+
+            // 开始录制动画
+            recordAnimationFrames();
+        }
+
+        // 录制动画帧
+        function recordAnimationFrames() {
+            // 停止当前动画
+            if (animationTimer) {
+                clearInterval(animationTimer);
+            }
+
+            // 重置动画状态
+            currentFrame = 0;
+            graphData.nodes = [];
+
+            showStatus('正在录制动画帧...', 'info');
+
+            // 立即开始录制
+            setTimeout(() => {
+                recordNextFrame();
+            }, 500);
+        }
+
+        // 录制下一帧
+        function recordNextFrame() {
+            if (currentFrame >= originalData.nodes.length) {
+                // 所有帧录制完成
+                showStatus('正在生成GIF文件...', 'info');
+                updateProgress(originalData.nodes.length, originalData.nodes.length, '渲染中...');
+                gif.render();
+                return;
+            }
+
+            const newNode = originalData.nodes[currentFrame];
+
+            // 动态调整节点大小
+            const visibleCount = graphData.nodes.length + 1;
+            const sizeFactor = Math.max(0.6, 1 - (visibleCount - 1) * 0.01);
+            newNode.size = newNode.size * sizeFactor;
+
+            graphData.nodes.push(newNode);
+
+            // 只显示当前可见节点相关的边
+            graphData.edges = originalData.edges.filter(edge => {
+                return graphData.nodes.some(n => n.id === edge.source) &&
+                       graphData.nodes.some(n => n.id === edge.target);
+            });
+
+            // 更新图形
+            updateGraph();
+
+            // 等待渲染完成后捕获帧
+            setTimeout(() => {
+                captureCurrentFrame();
+            }, 100);
+        }
+
+        // 捕获当前帧到GIF
+        function captureCurrentFrame() {
+            const canvas = document.querySelector('#graph-container canvas');
+            if (!canvas) {
+                showStatus('无法找到画布元素', 'error');
+                hideProgressContainer();
+                isRecordingGif = false;
+                return;
+            }
+
+            try {
+                // 添加当前帧到GIF
+                gif.addFrame(canvas, { delay: 300 });
+
+                currentFrame++;
+                updateProgress(currentFrame, originalData.nodes.length, `录制帧 ${currentFrame}/${originalData.nodes.length}`);
+
+                // 继录下一帧
+                setTimeout(() => {
+                    recordNextFrame();
+                }, 50);
+
+            } catch (error) {
+                console.error('捕获帧失败:', error);
+                showStatus('帧捕获失败: ' + error.message, 'error');
+                hideProgressContainer();
+                isRecordingGif = false;
+            }
+        }
+
+        // 页面加载完成后初始化
+        document.addEventListener('DOMContentLoaded', function() {
+            initSigma();
+
+            // 页面加载完成后尝试加载默认数据
+            setTimeout(() => {
+                loadDefaultData();
+            }, 500);
+        });
+
+        // 键盘快捷键
+        document.addEventListener('keydown', function(e) {
+            switch(e.key) {
+                case ' ':
+                    pauseAnimation();
+                    e.preventDefault();
+                    break;
+                case 'Enter':
+                    startAnimation();
+                    e.preventDefault();
+                    break;
+                case 'r':
+                case 'R':
+                    resetAnimation();
+                    e.preventDefault();
+                    break;
+            }
+        });
+    </script>
+</body>
+</html>

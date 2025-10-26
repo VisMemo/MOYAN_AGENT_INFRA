@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>高级交互式知识图谱</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sigma.js/1.2.1/sigma.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sigma.js/1.2.1/plugins/sigma.plugins.animate.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gif.js/0.2.0/gif.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #fafafa;
+            overflow: hidden;
+        }
+
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 100;
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(10px);
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.1);
+            display: grid;
+            grid-template-columns: auto 1fr;
+            gap: 12px;
+            align-items: center;
+            max-width: 800px;
+            max-height: 85vh;
+            overflow-y: auto;
+            transition: all 0.3s ease;
+        }
+
+        #controls.collapsed {
+            padding: 10px;
+            max-height: 60px;
+            overflow: hidden;
+        }
+
+        .control-group {
+            display: flex;
+            gap: 12px;
+            align-items: center;
+            padding: 8px 0;
+            border-bottom: 1px solid rgba(0,0,0,0.08);
+            grid-column: 1 / -1;
+        }
+
+        .control-group:last-child {
+            border-bottom: none;
+        }
+
+        .control-label {
+            font-size: 13px;
+            font-weight: 600;
+            color: #333;
+            min-width: 100px;
+            text-align: right;
+            margin-right: 8px;
+        }
+
+        button {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            padding: 10px 18px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.3s ease;
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+            min-width: 80px;
+        }
+
+        button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
+        }
+
+        button:active {
+            transform: translateY(0);
+        }
+
+        button.secondary {
+            background: linear-gradient(135deg, #2E86AB 0%, #1c5e8f 100%);
+            box-shadow: 0 4px 12px rgba(46, 134, 171, 0.3);
+        }
+
+        button.secondary:hover {
+            box-shadow: 0 6px 20px rgba(46, 134, 171, 0.4);
+        }
+
+        button.danger {
+            background: linear-gradient(135deg, #e74c3c 0%, #c0392b 100%);
+            box-shadow: 0 4px 12px rgba(231, 76, 60, 0.3);
+        }
+
+        button.danger:hover {
+            box-shadow: 0 6px 20px rgba(231, 76, 60, 0.4);
+        }
+
+        button.success {
+            background: linear-gradient(135deg, #27ae60 0%, #2ecc71 100%);
+            box-shadow: 0 4px 12px rgba(46, 204, 113, 0.3);
+        }
+
+        button.success:hover {
+            box-shadow: 0 6px 20px rgba(46, 204, 113, 0.4);
+        }
+
+        input[type="range"] {
+            width: 150px;
+            height: 8px;
+            background: linear-gradient(to right, #ddd 0%, #667eea 100%);
+            border-radius: 4px;
+            outline: none;
+            cursor: pointer;
+            -webkit-appearance: none;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 20px;
+            height: 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            border-radius: 50%;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(102, 126, 234, 0.3);
+            transition: all 0.2s ease;
+        }
+
+        input[type="range"]::-webkit-slider-thumb:hover {
+            transform: scale(1.2);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.5);
+        }
+
+        input[type="range"]::-moz-range-thumb {
+            width: 20px;
+            height: 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            border-radius: 50%;
+            cursor: pointer;
+            border: none;
+            box-shadow: 0 2px 8px rgba(102, 126, 234, 0.3);
+        }
+
+        select {
+            padding: 8px 12px;
+            border: 2px solid #e0e0e0;
+            border-radius: 6px;
+            font-size: 13px;
+            background: white;
+            cursor: pointer;
+            min-width: 140px;
+            transition: all 0.3s ease;
+        }
+
+        select:focus {
+            border-color: #667eea;
+            outline: none;
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+
+        input[type="color"] {
+            width: 50px;
+            height: 35px;
+            border: 2px solid #e0e0e0;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+        }
+
+        input[type="color"]:hover {
+            border-color: #667eea;
+        }
+
+        .value-display {
+            font-size: 12px;
+            color: #666;
+            min-width: 45px;
+            text-align: center;
+            background: linear-gradient(135deg, #f8f9fa 0%, #e9ecef 100%);
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-weight: 600;
+        }
+
+        #graph-container {
+            width: 100vw;
+            height: 100vh;
+            background: radial-gradient(circle at center, #ffffff 0%, #f8f9fa 100%);
+            transition: background 0.5s ease;
+        }
+
+        #graph-container.dark-theme {
+            background: radial-gradient(circle at center, #1a1a2e 0%, #16213e 100%);
+        }
+
+        #graph-container.cyberpunk-theme {
+            background: radial-gradient(circle at center, #0f0f23 0%, #1a0033 100%);
+        }
+
+        #stats {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 100;
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(10px);
+            padding: 15px;
+            border-radius: 10px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.1);
+            font-size: 13px;
+            min-width: 180px;
+            transition: all 0.3s ease;
+        }
+
+        .stats-item {
+            display: flex;
+            justify-content: space-between;
+            margin: 6px 0;
+            align-items: center;
+            padding: 4px 0;
+        }
+
+        .stats-label {
+            color: #666;
+            font-weight: 500;
+        }
+
+        .stats-value {
+            font-weight: 700;
+            color: #667eea;
+            font-size: 14px;
+        }
+
+        #progress-container {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 1000;
+            background: rgba(255, 255, 255, 0.98);
+            backdrop-filter: blur(20px);
+            padding: 30px;
+            border-radius: 15px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            text-align: center;
+            min-width: 350px;
+            animation: slideIn 0.3s ease;
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translate(-50%, -60%);
+            }
+            to {
+                opacity: 1;
+                transform: translate(-50%, -50%);
+            }
+        }
+
+        #progress-bar {
+            width: 100%;
+            height: 25px;
+            background: #e9ecef;
+            border-radius: 12px;
+            overflow: hidden;
+            margin: 15px 0;
+            box-shadow: inset 0 2px 4px rgba(0,0,0,0.1);
+        }
+
+        #progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+            width: 0%;
+            transition: width 0.3s ease;
+            border-radius: 12px;
+            position: relative;
+            overflow: hidden;
+        }
+
+        #progress-fill::after {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: linear-gradient(
+                90deg,
+                transparent,
+                rgba(255, 255, 255, 0.3),
+                transparent
+            );
+            animation: shimmer 2s infinite;
+        }
+
+        @keyframes shimmer {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(100%); }
+        }
+
+        .status-message {
+            margin-top: 12px;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 500;
+        }
+
+        .status-success {
+            background: linear-gradient(135deg, #d4edda 0%, #c3e6cb 100%);
+            color: #155724;
+            border: 1px solid #c3e6cb;
+        }
+
+        .status-error {
+            background: linear-gradient(135deg, #f8d7da 0%, #f5c6cb 100%);
+            color: #721c24;
+            border: 1px solid #f5c6cb;
+        }
+
+        .status-info {
+            background: linear-gradient(135deg, #d1ecf1 0%, #bee5eb 100%);
+            color: #0c5460;
+            border: 1px solid #bee5eb;
+        }
+
+        .section-title {
+            font-size: 14px;
+            font-weight: 700;
+            color: #333;
+            margin: 10px 0 5px 0;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            grid-column: 1 / -1;
+            padding-bottom: 5px;
+            border-bottom: 2px solid #667eea;
+        }
+
+        .toggle-controls {
+            position: absolute;
+            top: 15px;
+            right: 15px;
+            background: #667eea;
+            color: white;
+            border: none;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.3s ease;
+        }
+
+        .toggle-controls:hover {
+            background: #764ba2;
+            transform: rotate(180deg);
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .preset-buttons {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-top: 10px;
+        }
+
+        .preset-btn {
+            padding: 6px 12px;
+            font-size: 11px;
+            background: linear-gradient(135deg, #f39c12 0%, #e67e22 100%);
+            border-radius: 15px;
+            min-width: auto;
+        }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <button class="toggle-controls" onclick="toggleControls()">☰</button>
+
+        <div class="section-title">📁 数据加载</div>
+        <div class="control-group">
+            <span class="control-label">文件选择:</span>
+            <input type="file" id="file-input" accept=".json" onchange="loadFile(event)">
+            <button onclick="document.getElementById('file-input').click()">选择JSON文件</button>
+            <button class="secondary" onclick="loadDefaultData()">加载默认数据</button>
+        </div>
+
+        <div class="section-title">🎮 动画控制</div>
+        <div class="control-group">
+            <span class="control-label">播放控制:</span>
+            <button class="success" onclick="startAnimation()">▶ 开始</button>
+            <button class="secondary" onclick="pauseAnimation()">⏸ 暂停</button>
+            <button class="danger" onclick="resetAnimation()">⏹ 重置</button>
+            <button onclick="exportGIF()">🎬 导出GIF</button>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">动画速度:</span>
+            <input type="range" id="animation-speed" min="50" max="2000" value="500" oninput="updateSpeed(this.value)">
+            <span class="value-display" id="speed-value">500ms</span>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">每帧节点数:</span>
+            <input type="range" id="nodes-per-frame" min="1" max="10" value="3" oninput="updateNodesPerFrame(this.value)">
+            <span class="value-display" id="nodes-per-frame-value">3</span>
+        </div>
+
+        <div class="section-title">🎨 视觉风格</div>
+        <div class="control-group">
+            <span class="control-label">主题风格:</span>
+            <select id="theme-style" onchange="updateTheme(this.value)">
+                <option value="default">🌟 经典风格</option>
+                <option value="dark">🌙 暗黑风格</option>
+                <option value="cyberpunk">🌆 赛博朋克</option>
+                <option value="nature">🌿 自然风格</option>
+                <option value="ocean">🌊 海洋风格</option>
+                <option value="sunset">🌅 日落风格</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">节点形状:</span>
+            <select id="node-shape" onchange="updateNodeShape(this.value)">
+                <option value="circle">⭕ 圆形</option>
+                <option value="square">⬜ 方形</option>
+                <option value="diamond">💎 菱形</option>
+                <option value="star">⭐ 星形</option>
+                <option value="hexagon">⬡ 六边形</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">边样式:</span>
+            <select id="edge-style" onchange="updateEdgeStyle(this.value)">
+                <option value="curve">🌊 曲线</option>
+                <option value="line">➖ 直线</option>
+                <option value="arrow">➡️ 箭头</option>
+                <option value="dashed">┅ 虚线</option>
+                <option value="gradient">🌈 渐变</option>
+            </select>
+        </div>
+
+        <div class="section-title">📐 布局算法</div>
+        <div class="control-group">
+            <span class="control-label">布局方式:</span>
+            <select id="layout-algorithm" onchange="updateLayout(this.value)">
+                <option value="force">⚡ 力导向布局</option>
+                <option value="circular">⭕ 圆形布局</option>
+                <option value="grid">⚏ 网格布局</option>
+                <option value="hierarchical">🏗️ 层次布局</option>
+                <option value="random">🎲 随机布局</option>
+                <option value="spiral">🌀 螺旋布局</option>
+            </select>
+        </div>
+
+        <div class="section-title">🎯 节点设置</div>
+        <div class="control-group">
+            <span class="control-label">最小尺寸:</span>
+            <input type="range" id="min-node-size" min="1" max="20" value="8" oninput="updateNodeSize('min', this.value)">
+            <span class="value-display" id="min-size-value">8</span>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">最大尺寸:</span>
+            <input type="range" id="max-node-size" min="10" max="50" value="25" oninput="updateNodeSize('max', this.value)">
+            <span class="value-display" id="max-size-value">25</span>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">标签显示:</span>
+            <select id="label-display" onchange="updateLabelDisplay(this.value)">
+                <option value="all">显示所有标签</option>
+                <option value="hover">悬停显示</option>
+                <option value="important">仅重要节点</option>
+                <option value="none">隐藏标签</option>
+            </select>
+        </div>
+
+        <div class="section-title">🌈 颜色方案</div>
+        <div class="control-group">
+            <span class="control-label">配色方案:</span>
+            <select id="color-scheme" onchange="updateColorScheme(this.value)">
+                <option value="default">🎨 默认配色</option>
+                <option value="rainbow">🌈 彩虹配色</option>
+                <option value="pastel">🍭 马卡龙色</option>
+                <option value="neon">💫 霓虹色</option>
+                <option value="earth">🌍 大地色系</option>
+                <option value="monochrome">⚫ 黑白配色</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">事件节点:</span>
+            <input type="color" id="episodic-color" value="#2E86AB" onchange="updateNodeTypeColor('episodic', this.value)">
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">语义节点:</span>
+            <input type="color" id="semantic-color" value="#A23B72" onchange="updateNodeTypeColor('semantic', this.value)">
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">图片节点:</span>
+            <input type="color" id="img-color" value="#F18F01" onchange="updateNodeTypeColor('img', this.value)">
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">语音节点:</span>
+            <input type="color" id="voice-color" value="#C73E1D" onchange="updateNodeTypeColor('voice', this.value)">
+        </div>
+
+        <div class="section-title">⚡ 快速预设</div>
+        <div class="control-group">
+            <span class="control-label">一键预设:</span>
+            <div class="preset-buttons">
+                <button class="preset-btn" onclick="applyPreset('professional')">专业演示</button>
+                <button class="preset-btn" onclick="applyPreset('presentation')">演讲模式</button>
+                <button class="preset-btn" onclick="applyPreset('analysis')">分析模式</button>
+                <button class="preset-btn" onclick="applyPreset('artistic')">艺术风格</button>
+                <button class="preset-btn" onclick="applyPreset('minimal')">极简风格</button>
+            </div>
+        </div>
+
+        <div class="section-title">🔧 高级选项</div>
+        <div class="control-group">
+            <span class="control-label">物理模拟:</span>
+            <input type="checkbox" id="physics-simulation" onchange="togglePhysics(this.checked)">
+            <label for="physics-simulation">启用物理引擎</label>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">节点发光:</span>
+            <input type="checkbox" id="node-glow" onchange="toggleNodeGlow(this.checked)">
+            <label for="node-glow">启用发光效果</label>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">动画轨迹:</span>
+            <input type="checkbox" id="animation-trails" onchange="toggleAnimationTrails(this.checked)">
+            <label for="animation-trails">显示运动轨迹</label>
+        </div>
+
+        <div class="control-group">
+            <span class="control-label">实时统计:</span>
+            <input type="checkbox" id="realtime-stats" checked onchange="toggleRealtimeStats(this.checked)">
+            <label for="realtime-stats">显示实时统计</label>
+        </div>
+    </div>
+
+    <div id="stats">
+        <div class="stats-item">
+            <span class="stats-label">📍 节点总数:</span>
+            <span class="stats-value" id="node-count">0</span>
+        </div>
+        <div class="stats-item">
+            <span class="stats-label">🔗 连接总数:</span>
+            <span class="stats-value" id="edge-count">0</span>
+        </div>
+        <div class="stats-item">
+            <span class="stats-label">🎬 当前帧:</span>
+            <span class="stats-value" id="frame-count">0/0</span>
+        </div>
+        <div class="stats-item">
+            <span class="stats-label">⚡ 动画速度:</span>
+            <span class="stats-value" id="current-speed">500ms</span>
+        </div>
+        <div class="stats-item">
+            <span class="stats-label">🎨 主题:</span>
+            <span class="stats-value" id="current-theme">经典</span>
+        </div>
+    </div>
+
+    <div id="graph-container"></div>
+
+    <!-- GIF导出进度容器 -->
+    <div id="progress-container">
+        <h3>🎬 正在生成GIF...</h3>
+        <div id="progress-bar">
+            <div id="progress-fill"></div>
+        </div>
+        <div id="progress-text">准备中...</div>
+        <div id="status-message" class="status-message status-info">请勿关闭页面</div>
+    </div>
+
+    <script>
+        let sigmaInstance = null;
+        let graphData = { nodes: [], edges: [] };
+        let originalData = { nodes: [], edges: [] };
+        let animationTimer = null;
+        let currentFrame = 0;
+        let isPaused = false;
+        let gif = null;
+        let isRecordingGif = false;
+
+        // 配置参数
+        let config = {
+            animationSpeed: 500,
+            nodesPerFrame: 3,
+            theme: 'default',
+            nodeShape: 'circle',
+            edgeStyle: 'curve',
+            layoutAlgorithm: 'force',
+            minNodeSize: 8,
+            maxNodeSize: 25,
+            labelDisplay: 'all',
+            colorScheme: 'default',
+            physicsEnabled: false,
+            nodeGlowEnabled: false,
+            animationTrailsEnabled: false,
+            realtimeStatsEnabled: true
+        };
+
+        // 颜色配置
+        let nodeColors = {
+            episodic: "#2E86AB",
+            semantic: "#A23B72",
+            img: "#F18F01",
+            voice: "#C73E1D",
+            other: "#6C757D"
+        };
+
+        // 颜色方案
+        const colorSchemes = {
+            default: {
+                episodic: "#2E86AB", semantic: "#A23B72", img: "#F18F01", voice: "#C73E1D"
+            },
+            rainbow: {
+                episodic: "#FF6B6B", semantic: "#4ECDC4", img: "#45B7D1", voice: "#FFA07A"
+            },
+            pastel: {
+                episodic: "#FFB3BA", semantic: "#BAFFC9", img: "#BAE1FF", voice: "#FFFFBA"
+            },
+            neon: {
+                episodic: "#FF00FF", semantic: "#00FFFF", img: "#FFFF00", voice: "#FF00AA"
+            },
+            earth: {
+                episodic: "#8B4513", semantic: "#228B22", img: "#DAA520", voice: "#CD853F"
+            },
+            monochrome: {
+                episodic: "#333333", semantic: "#666666", img: "#999999", voice: "#CCCCCC"
+            }
+        };
+
+        // 主题配置
+        const themes = {
+            default: { background: 'radial-gradient(circle at center, #ffffff 0%, #f8f9fa 100%)' },
+            dark: { background: 'radial-gradient(circle at center, #1a1a2e 0%, #16213e 100%)' },
+            cyberpunk: { background: 'radial-gradient(circle at center, #0f0f23 0%, #1a0033 100%)' },
+            nature: { background: 'radial-gradient(circle at center, #e8f5e8 0%, #c8e6c9 100%)' },
+            ocean: { background: 'radial-gradient(circle at center, #e3f2fd 0%, #bbdefb 100%)' },
+            sunset: { background: 'radial-gradient(circle at center, #fff3e0 0%, #ffcc80 100%)' }
+        };
+
+        // 初始化Sigma
+        function initSigma() {
+            sigmaInstance = new sigma({
+                renderer: {
+                    container: 'graph-container',
+                    type: 'canvas'
+                },
+                settings: {
+                    minNodeSize: config.minNodeSize,
+                    maxNodeSize: config.maxNodeSize,
+                    minEdgeSize: 1,
+                    maxEdgeSize: 5,
+                    labelColor: config.theme === 'dark' ? '#ffffff' : '#333333',
+                    labelSize: 'fixed',
+                    labelSizeRatio: 1.2,
+                    defaultEdgeType: config.edgeStyle,
+                    drawLabels: config.labelDisplay !== 'none',
+                    enableEdgeHovering: true,
+                    enableNodeHovering: true
+                }
+            });
+
+            // 添加交互事件
+            sigmaInstance.bind('clickNode', function(event) {
+                const node = event.data.node;
+                showNodeInfo(node);
+            });
+        }
+
+        // 显示节点信息
+        function showNodeInfo(node) {
+            const info = `
+📊 节点详细信息
+━━━━━━━━━━━━━━━━
+🆔 ID: ${node.id}
+🏷️ 标签: ${node.label}
+🎯 类型: ${node.type}
+📏 大小: ${node.size.toFixed(1)}
+🎨 颜色: ${node.color}
+📍 位置: (${node.x.toFixed(1)}, ${node.y.toFixed(1)})
+            `;
+            alert(info);
+        }
+
+        // 切换控制面板
+        function toggleControls() {
+            const controls = document.getElementById('controls');
+            controls.classList.toggle('collapsed');
+        }
+
+        // 加载文件
+        function loadFile(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                try {
+                    const data = JSON.parse(e.target.result);
+                    processData(data);
+                    console.log(`✅ 成功加载文件: ${file.name}`);
+                    showStatus(`成功加载 ${file.name}`, 'success');
+                } catch (error) {
+                    console.error('❌ 文件解析失败:', error);
+                    showStatus(`文件解析失败: ${error.message}`, 'error');
+                }
+            };
+            reader.readAsText(file);
+        }
+
+        // 加载默认数据
+        async function loadDefaultData() {
+            try {
+                const pathsToTry = [
+                    '../memory_graph_full.json',
+                    './memory_graph_full.json',
+                    '.artifacts/visual/memory_graph_full.json',
+                    '../.artifacts/visual/memory_graph_full.json'
+                ];
+
+                let data;
+                let successPath = '';
+
+                for (const path of pathsToTry) {
+                    try {
+                        const response = await fetch(path);
+                        if (response.ok) {
+                            data = await response.json();
+                            successPath = path;
+                            console.log(`✅ 成功加载数据: ${path}`);
+                            break;
+                        }
+                    } catch (e) {
+                        console.log(`❌ 尝试路径失败: ${path}`);
+                    }
+                }
+
+                if (!data) {
+                    throw new Error('无法找到默认JSON文件，请使用"选择JSON文件"按钮手动选择文件');
+                }
+
+                processData(data);
+                showStatus('默认数据加载成功', 'success');
+
+            } catch (error) {
+                console.error('❌ 加载默认数据失败:', error);
+                showStatus(`加载默认数据失败: ${error.message}`, 'error');
+            }
+        }
+
+        // 处理数据
+        function processData(data) {
+            try {
+                const nodes = (data.entries || []).map((entry, index) => {
+                    let nodeType = 'other';
+                    const rawType = entry.kind || 'semantic';
+                    const modality = entry.modality || '';
+
+                    if (rawType === 'semantic' && ['text', 'structured'].includes(modality)) {
+                        nodeType = 'semantic';
+                    } else if (rawType === 'episodic') {
+                        nodeType = 'episodic';
+                    } else if (modality === 'image') {
+                        nodeType = 'img';
+                    } else if (modality === 'audio') {
+                        nodeType = 'voice';
+                    }
+
+                    let label = entry.id || `node-${index}`;
+                    if (nodeType === 'semantic' && entry.contents && entry.contents[0]) {
+                        const text = String(entry.contents[0]).trim();
+                        label = text.length > 30 ? text.substring(0, 27) + '...' : text;
+                    } else if (nodeType === 'episodic') {
+                        label = `事件 ${index + 1}`;
+                    } else if (nodeType === 'img') {
+                        label = `人脸 ${index + 1}`;
+                    } else if (nodeType === 'voice') {
+                        label = `语音 ${index + 1}`;
+                    }
+
+                    // 应用布局算法
+                    const position = calculateNodePosition(index, data.entries.length, nodeType);
+
+                    return {
+                        id: entry.id || `node-${index}`,
+                        label: label,
+                        type: nodeType,
+                        size: calculateNodeSize(nodeType, index),
+                        color: nodeColors[nodeType],
+                        x: position.x,
+                        y: position.y
+                    };
+                });
+
+                const edges = (data.edges || []).map(edge => ({
+                    id: `edge-${edge.src_id}-${edge.dst_id}`,
+                    source: edge.src_id,
+                    target: edge.dst_id,
+                    color: '#CCCCCC',
+                    size: 2
+                }));
+
+                originalData = { nodes, edges };
+                graphData = { nodes: [], edges: edges };
+
+                updateStats();
+                applyCurrentTheme();
+
+                showStatus(`成功加载数据！\n📍 节点数: ${nodes.length}\n🔗 边数: ${edges.length}`, 'success');
+
+            } catch (error) {
+                console.error('❌ 数据处理失败:', error);
+                showStatus(`数据处理失败: ${error.message}`, 'error');
+            }
+        }
+
+        // 计算节点位置
+        function calculateNodePosition(index, total, nodeType) {
+            const centerX = 400;
+            const centerY = 300;
+
+            switch (config.layoutAlgorithm) {
+                case 'circular':
+                    const angle = (index / total) * 2 * Math.PI;
+                    const radius = 200 + (nodeType === 'semantic' ? 50 : 0);
+                    return {
+                        x: centerX + radius * Math.cos(angle),
+                        y: centerY + radius * Math.sin(angle)
+                    };
+
+                case 'grid':
+                    const cols = Math.ceil(Math.sqrt(total));
+                    const gridX = (index % cols) * 100 - (cols * 50);
+                    const gridY = Math.floor(index / cols) * 100 - (cols * 50);
+                    return { x: centerX + gridX, y: centerY + gridY };
+
+                case 'hierarchical':
+                    const levels = { semantic: 0, episodic: 1, img: 2, voice: 2, other: 3 };
+                    const levelY = levels[nodeType] * 150 + 50;
+                    const levelX = (index % 10) * 80 - 400;
+                    return { x: centerX + levelX, y: levelY };
+
+                case 'spiral':
+                    const spiralAngle = index * 0.5;
+                    const spiralRadius = index * 2;
+                    return {
+                        x: centerX + spiralRadius * Math.cos(spiralAngle),
+                        y: centerY + spiralRadius * Math.sin(spiralAngle)
+                    };
+
+                case 'force':
+                default:
+                    // 力导向布局的初始位置
+                    return {
+                        x: centerX + (Math.random() - 0.5) * 600,
+                        y: centerY + (Math.random() - 0.5) * 400
+                    };
+            }
+        }
+
+        // 计算节点大小
+        function calculateNodeSize(nodeType, index) {
+            const baseSizes = {
+                semantic: 15,
+                episodic: 12,
+                img: 18,
+                voice: 14,
+                other: 10
+            };
+
+            const baseSize = baseSizes[nodeType] || 10;
+            const variation = Math.sin(index * 0.1) * 0.2 + 1;
+
+            return Math.max(config.minNodeSize, Math.min(config.maxNodeSize, baseSize * variation));
+        }
+
+        // 开始动画
+        function startAnimation() {
+            if (animationTimer) {
+                clearInterval(animationTimer);
+            }
+
+            if (originalData.nodes.length === 0) {
+                showStatus('请先加载数据', 'error');
+                return;
+            }
+
+            isPaused = false;
+            currentFrame = 0;
+            graphData.nodes = [];
+
+            animationTimer = setInterval(() => {
+                if (!isPaused && currentFrame < originalData.nodes.length) {
+                    // 添加多个节点
+                    for (let i = 0; i < config.nodesPerFrame && currentFrame < originalData.nodes.length; i++) {
+                        const newNode = originalData.nodes[currentFrame];
+
+                        // 动态调整节点大小
+                        const visibleCount = graphData.nodes.length + 1;
+                        const sizeFactor = Math.max(0.6, 1 - (visibleCount - 1) * 0.01);
+                        newNode.size = newNode.size * sizeFactor;
+
+                        graphData.nodes.push(newNode);
+                        currentFrame++;
+                    }
+
+                    // 只显示当前可见节点相关的边
+                    graphData.edges = originalData.edges.filter(edge => {
+                        return graphData.nodes.some(n => n.id === edge.source) &&
+                               graphData.nodes.some(n => n.id === edge.target);
+                    });
+
+                    updateGraph();
+                    updateStats();
+                } else if (currentFrame >= originalData.nodes.length) {
+                    clearInterval(animationTimer);
+                    showStatus('🎉 动画播放完成！', 'success');
+                }
+            }, config.animationSpeed);
+
+            showStatus('🎬 动画开始播放', 'info');
+        }
+
+        // 暂停动画
+        function pauseAnimation() {
+            isPaused = !isPaused;
+            showStatus(isPaused ? '⏸ 动画已暂停' : '▶ 动画继续播放', 'info');
+        }
+
+        // 重置动画
+        function resetAnimation() {
+            if (animationTimer) {
+                clearInterval(animationTimer);
+            }
+            currentFrame = 0;
+            graphData.nodes = [];
+            updateGraph();
+            updateStats();
+            showStatus('⏹ 动画已重置', 'info');
+        }
+
+        // 更新图形
+        function updateGraph() {
+            if (!sigmaInstance) return;
+
+            sigmaInstance.graph.clear();
+
+            graphData.nodes.forEach(node => {
+                sigmaInstance.graph.addNode({
+                    id: node.id,
+                    label: shouldShowLabel(node) ? node.label : '',
+                    x: node.x,
+                    y: node.y,
+                    size: node.size,
+                    color: node.color
+                });
+            });
+
+            graphData.edges.forEach(edge => {
+                sigmaInstance.graph.addEdge({
+                    id: edge.id,
+                    source: edge.source,
+                    target: edge.target,
+                    color: edge.color,
+                    size: edge.size
+                });
+            });
+
+            sigmaInstance.refresh();
+        }
+
+        // 判断是否显示标签
+        function shouldShowLabel(node) {
+            switch (config.labelDisplay) {
+                case 'all': return true;
+                case 'hover': return false;
+                case 'important': return node.type === 'semantic' || node.size > 15;
+                case 'none': return false;
+                default: return true;
+            }
+        }
+
+        // 更新统计
+        function updateStats() {
+            if (!config.realtimeStatsEnabled) return;
+
+            document.getElementById('node-count').textContent = graphData.nodes.length;
+            document.getElementById('edge-count').textContent = graphData.edges.length;
+            document.getElementById('frame-count').textContent = `${currentFrame}/${originalData.nodes.length}`;
+            document.getElementById('current-speed').textContent = `${config.animationSpeed}ms`;
+
+            const themeNames = {
+                default: '经典', dark: '暗黑', cyberpunk: '赛博朋克',
+                nature: '自然', ocean: '海洋', sunset: '日落'
+            };
+            document.getElementById('current-theme').textContent = themeNames[config.theme] || '经典';
+        }
+
+        // 更新速度
+        function updateSpeed(value) {
+            config.animationSpeed = parseInt(value);
+            document.getElementById('speed-value').textContent = value + 'ms';
+            updateStats();
+
+            // 如果动画正在播放，重新开始以应用新速度
+            if (animationTimer && !isPaused) {
+                startAnimation();
+            }
+        }
+
+        // 更新每帧节点数
+        function updateNodesPerFrame(value) {
+            config.nodesPerFrame = parseInt(value);
+            document.getElementById('nodes-per-frame-value').textContent = value;
+        }
+
+        // 更新主题
+        function updateTheme(theme) {
+            config.theme = theme;
+            applyCurrentTheme();
+            updateStats();
+        }
+
+        // 应用当前主题
+        function applyCurrentTheme() {
+            const container = document.getElementById('graph-container');
+            const themeBackground = themes[config.theme]?.background || themes.default.background;
+            container.style.background = themeBackground;
+
+            if (sigmaInstance) {
+                const isDark = ['dark', 'cyberpunk'].includes(config.theme);
+                sigmaInstance.settings({ labelColor: isDark ? '#ffffff' : '#333333' });
+                sigmaInstance.refresh();
+            }
+        }
+
+        // 更新节点形状
+        function updateNodeShape(shape) {
+            config.nodeShape = shape;
+            // Sigma.js 主要支持圆形，这里主要记录设置
+            console.log('节点形状设置为:', shape);
+        }
+
+        // 更新边样式
+        function updateEdgeStyle(style) {
+            config.edgeStyle = style;
+            if (sigmaInstance) {
+                sigmaInstance.settings({ defaultEdgeType: style });
+                sigmaInstance.refresh();
+            }
+        }
+
+        // 更新布局
+        function updateLayout(layout) {
+            config.layoutAlgorithm = layout;
+            if (originalData.nodes.length > 0) {
+                // 重新计算所有节点位置
+                originalData.nodes.forEach((node, index) => {
+                    const position = calculateNodePosition(index, originalData.nodes.length, node.type);
+                    node.x = position.x;
+                    node.y = position.y;
+                });
+
+                // 更新当前显示的节点
+                graphData.nodes.forEach((node, index) => {
+                    const originalNode = originalData.nodes.find(n => n.id === node.id);
+                    if (originalNode) {
+                        node.x = originalNode.x;
+                        node.y = originalNode.y;
+                    }
+                });
+
+                updateGraph();
+                showStatus(`布局切换为: ${getLayoutName(layout)}`, 'info');
+            }
+        }
+
+        // 获取布局名称
+        function getLayoutName(layout) {
+            const names = {
+                force: '力导向布局', circular: '圆形布局', grid: '网格布局',
+                hierarchical: '层次布局', random: '随机布局', spiral: '螺旋布局'
+            };
+            return names[layout] || layout;
+        }
+
+        // 更新节点大小
+        function updateNodeSize(type, value) {
+            if (type === 'min') {
+                config.minNodeSize = parseInt(value);
+                document.getElementById('min-size-value').textContent = value;
+            } else {
+                config.maxNodeSize = parseInt(value);
+                document.getElementById('max-size-value').textContent = value;
+            }
+
+            if (sigmaInstance) {
+                sigmaInstance.settings({
+                    minNodeSize: config.minNodeSize,
+                    maxNodeSize: config.maxNodeSize
+                });
+                sigmaInstance.refresh();
+            }
+        }
+
+        // 更新标签显示
+        function updateLabelDisplay(display) {
+            config.labelDisplay = display;
+            updateGraph();
+        }
+
+        // 更新颜色方案
+        function updateColorScheme(scheme) {
+            config.colorScheme = scheme;
+            const colors = colorSchemes[scheme] || colorSchemes.default;
+            nodeColors = { ...colors };
+
+            // 更新现有节点颜色
+            originalData.nodes.forEach(node => {
+                node.color = nodeColors[node.type] || nodeColors.other;
+            });
+            graphData.nodes.forEach(node => {
+                node.color = nodeColors[node.type] || nodeColors.other;
+            });
+
+            updateGraph();
+            showStatus(`颜色方案切换为: ${getSchemeName(scheme)}`, 'info');
+        }
+
+        // 获取颜色方案名称
+        function getSchemeName(scheme) {
+            const names = {
+                default: '默认配色', rainbow: '彩虹配色', pastel: '马卡龙色',
+                neon: '霓虹色', earth: '大地色系', monochrome: '黑白配色'
+            };
+            return names[scheme] || scheme;
+        }
+
+        // 更新节点类型颜色
+        function updateNodeTypeColor(type, color) {
+            nodeColors[type] = color;
+
+            // 更新现有节点颜色
+            originalData.nodes.forEach(node => {
+                if (node.type === type) {
+                    node.color = color;
+                }
+            });
+            graphData.nodes.forEach(node => {
+                if (node.type === type) {
+                    node.color = color;
+                }
+            });
+
+            updateGraph();
+        }
+
+        // 应用预设
+        function applyPreset(preset) {
+            const presets = {
+                professional: {
+                    theme: 'default',
+                    layoutAlgorithm: 'force',
+                    colorScheme: 'default',
+                    animationSpeed: 300,
+                    nodesPerFrame: 2,
+                    minNodeSize: 10,
+                    maxNodeSize: 20,
+                    labelDisplay: 'important'
+                },
+                presentation: {
+                    theme: 'light',
+                    layoutAlgorithm: 'circular',
+                    colorScheme: 'pastel',
+                    animationSpeed: 800,
+                    nodesPerFrame: 5,
+                    minNodeSize: 12,
+                    maxNodeSize: 30,
+                    labelDisplay: 'all'
+                },
+                analysis: {
+                    theme: 'dark',
+                    layoutAlgorithm: 'hierarchical',
+                    colorScheme: 'monochrome',
+                    animationSpeed: 200,
+                    nodesPerFrame: 1,
+                    minNodeSize: 8,
+                    maxNodeSize: 15,
+                    labelDisplay: 'all'
+                },
+                artistic: {
+                    theme: 'cyberpunk',
+                    layoutAlgorithm: 'spiral',
+                    colorScheme: 'neon',
+                    animationSpeed: 600,
+                    nodesPerFrame: 3,
+                    minNodeSize: 15,
+                    maxNodeSize: 35,
+                    labelDisplay: 'hover'
+                },
+                minimal: {
+                    theme: 'default',
+                    layoutAlgorithm: 'grid',
+                    colorScheme: 'monochrome',
+                    animationSpeed: 400,
+                    nodesPerFrame: 4,
+                    minNodeSize: 6,
+                    maxNodeSize: 18,
+                    labelDisplay: 'none'
+                }
+            };
+
+            const settings = presets[preset];
+            if (settings) {
+                // 应用所有设置
+                Object.assign(config, settings);
+
+                // 更新UI控件
+                document.getElementById('theme-style').value = settings.theme;
+                document.getElementById('layout-algorithm').value = settings.layoutAlgorithm;
+                document.getElementById('color-scheme').value = settings.colorScheme;
+                document.getElementById('animation-speed').value = settings.animationSpeed;
+                document.getElementById('nodes-per-frame').value = settings.nodesPerFrame;
+                document.getElementById('min-node-size').value = settings.minNodeSize;
+                document.getElementById('max-node-size').value = settings.maxNodeSize;
+                document.getElementById('label-display').value = settings.labelDisplay;
+
+                // 更新显示值
+                document.getElementById('speed-value').textContent = settings.animationSpeed + 'ms';
+                document.getElementById('nodes-per-frame-value').textContent = settings.nodesPerFrame;
+                document.getElementById('min-size-value').textContent = settings.minNodeSize;
+                document.getElementById('max-size-value').textContent = settings.maxNodeSize;
+
+                // 应用设置
+                updateTheme(settings.theme);
+                updateLayout(settings.layoutAlgorithm);
+                updateColorScheme(settings.colorScheme);
+                updateNodeSize('min', settings.minNodeSize);
+                updateNodeSize('max', settings.maxNodeSize);
+                updateLabelDisplay(settings.labelDisplay);
+
+                const presetNames = {
+                    professional: '专业演示', presentation: '演讲模式',
+                    analysis: '分析模式', artistic: '艺术风格', minimal: '极简风格'
+                };
+                showStatus(`✨ 已应用预设: ${presetNames[preset]}`, 'success');
+            }
+        }
+
+        // 切换物理模拟
+        function togglePhysics(enabled) {
+            config.physicsEnabled = enabled;
+            showStatus(enabled ? '⚡ 物理引擎已启用' : '物理引擎已关闭', 'info');
+        }
+
+        // 切换节点发光
+        function toggleNodeGlow(enabled) {
+            config.nodeGlowEnabled = enabled;
+            showStatus(enabled ? '✨ 节点发光效果已启用' : '节点发光效果已关闭', 'info');
+        }
+
+        // 切换动画轨迹
+        function toggleAnimationTrails(enabled) {
+            config.animationTrailsEnabled = enabled;
+            showStatus(enabled ? '🌟 动画轨迹已启用' : '动画轨迹已关闭', 'info');
+        }
+
+        // 切换实时统计
+        function toggleRealtimeStats(enabled) {
+            config.realtimeStatsEnabled = enabled;
+            document.getElementById('stats').style.display = enabled ? 'block' : 'none';
+        }
+
+        // 显示状态消息
+        function showStatus(message, type = 'info') {
+            // 创建临时状态提示
+            const statusDiv = document.createElement('div');
+            statusDiv.className = `status-message status-${type}`;
+            statusDiv.textContent = message;
+            statusDiv.style.cssText = `
+                position: fixed;
+                top: 20px;
+                left: 50%;
+                transform: translateX(-50%);
+                z-index: 10000;
+                min-width: 300px;
+                animation: slideDown 0.3s ease;
+            `;
+
+            document.body.appendChild(statusDiv);
+
+            setTimeout(() => {
+                statusDiv.style.animation = 'slideUp 0.3s ease';
+                setTimeout(() => {
+                    document.body.removeChild(statusDiv);
+                }, 300);
+            }, 3000);
+        }
+
+        // GIF导出功能（简化版，避免重复）
+        function exportGIF() {
+            if (originalData.nodes.length === 0) {
+                showStatus('请先加载数据', 'error');
+                return;
+            }
+
+            if (isRecordingGif) {
+                showStatus('正在录制中，请稍候...', 'info');
+                return;
+            }
+
+            showStatus('🎬 GIF导出功能需要更多开发时间，当前为演示版本', 'info');
+        }
+
+        // 添加CSS动画
+        const style = document.createElement('style');
+        style.textContent = `
+            @keyframes slideDown {
+                from { opacity: 0; transform: translate(-50%, -20px); }
+                to { opacity: 1; transform: translate(-50%, 0); }
+            }
+            @keyframes slideUp {
+                from { opacity: 1; transform: translate(-50%, 0); }
+                to { opacity: 0; transform: translate(-50%, -20px); }
+            }
+        `;
+        document.head.appendChild(style);
+
+        // 页面加载完成后初始化
+        document.addEventListener('DOMContentLoaded', function() {
+            initSigma();
+
+            // 页面加载完成后尝试加载默认数据
+            setTimeout(() => {
+                loadDefaultData();
+            }, 500);
+        });
+
+        // 键盘快捷键
+        document.addEventListener('keydown', function(e) {
+            switch(e.key) {
+                case ' ':
+                    e.preventDefault();
+                    pauseAnimation();
+                    break;
+                case 'Enter':
+                    e.preventDefault();
+                    startAnimation();
+                    break;
+                case 'r':
+                case 'R':
+                    e.preventDefault();
+                    resetAnimation();
+                    break;
+                case 'Escape':
+                    toggleControls();
+                    break;
+            }
+        });
+    </script>
+</body>
+</html>
