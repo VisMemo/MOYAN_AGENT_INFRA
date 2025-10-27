@@ -1,5 +1,17 @@
 # PROCESS
 
+## 2025-10-27 Memory Context Batch + Coverage Evaluation
+
+- 目标：将“场景综合查询测试”整合为单单元批量执行；聚合所有关键词检索的上下文；输出覆盖度评估，判断是否充分体现视频时空细节。
+- 代码实现：新增 `Experiment/context_batch_tools.py`，提供
+  - `collect_contexts_for_queries()` 异步批量收集；
+  - `aggregate_contexts()` 合并与去重记忆条目、合并图邻居；
+  - `evaluate_spatiotemporal_coverage()` 基于人物/物品/交互与时空信号的启发式评估；
+  - `print_aggregate_report()` 与 `export_aggregated_json()` 单元输出与导出。
+- 测试验证：在 `Experiment/tests/test_context_batch_tools.py` 构造最小假数据，验证聚合条数、类型统计、时间跨度与基础覆盖度判定逻辑。
+- 文档记录：本条目记录新增工具与用途；Notebook 中建议新增单元：调用 `collect_* → aggregate_* → evaluate_* → print_*` 并导出 JSON，便于后续复核。
+- 评估：批量执行与覆盖评估实现“单单元输出全套查询与结论”。后续可在 `DEFAULT_SPEC` 中扩展更细粒度的实体与事件词表，或接入实体识别字段替代纯关键词匹配。
+
 ## 2025-10-24 Memory Parameter Optimization Notebook Fix
 
 - **目标**：确保参数优化实验在本地 `MemoryService` 实例上真正应用重排权重。  
