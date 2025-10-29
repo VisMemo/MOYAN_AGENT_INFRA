@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MOYAN 记忆演示</title>
+    <style>
+      :root {
+        --bg:#f7f8fc; --fg:#1f2937; --muted:#6b7280; --accent:#2563eb; --ok:#16a34a; --err:#dc2626;
+        --card:#ffffff; --border:#e5e7eb; --shadow:0 8px 20px rgba(17,24,39,.08);
+      }
+      *{box-sizing:border-box}
+      body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+      header{padding:20px;border-bottom:1px solid var(--border);background:#fff;box-shadow:var(--shadow);display:flex;gap:16px;align-items:center}
+      h1{margin:0;font-size:20px;font-weight:600}
+      main{display:flex;flex-direction:column;gap:16px;padding:16px;max-width:1080px;margin:0 auto}
+      .card{background:var(--card);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);padding:16px;display:flex;flex-direction:column;gap:16px}
+      .card h2{margin:0;font-size:15px;color:#1f2937}
+      .section{display:flex;flex-direction:column;gap:12px}
+      input,button{background:#fff;color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 12px;font-size:14px}
+      button{cursor:pointer;background:var(--accent);color:#fff;transition:.2s;min-width:96px}
+      button:hover{filter:brightness(1.05)}
+      button.secondary{background:#fff;color:var(--fg)}
+      .muted{color:var(--muted)}
+      .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+      .summary{display:flex;gap:12px;flex-wrap:wrap}
+      #thumbWrap{flex:0 0 220px;display:flex;flex-direction:column;gap:6px}
+      #thumb{width:100%;max-width:220px;border:1px solid var(--border);border-radius:12px}
+      .log-box{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#0f172a;color:#e2e8f0;border-radius:10px;padding:12px;height:220px;overflow:auto}
+      .progress{height:10px;border-radius:999px;background:#edf2f7;border:1px solid var(--border);overflow:hidden}
+      .bar{height:100%;background:linear-gradient(90deg,var(--accent),#60a5fa)}
+      #timelineList{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:10px}
+      .timeline-item{border-left:3px solid #d1d5db;padding-left:12px;position:relative}
+      .timeline-item::before{content:'';position:absolute;left:-7px;top:4px;width:12px;height:12px;border-radius:50%;background:#d1d5db}
+      .timeline-item.running::before{background:#facc15}
+      .timeline-item.done::before{background:#16a34a}
+      .timeline-item .title{font-weight:600;color:#1f2937}
+      .timeline-item .meta{font-size:12px;color:#64748b}
+      .timeline-details{margin:6px 0 0;padding-left:16px;color:#475569}
+      .timeline-details li{margin:0 0 4px}
+      #graphInteractive{display:none;height:420px;border:1px solid var(--border);border-radius:12px}
+      #graphImage{width:100%;border:1px solid var(--border);border-radius:12px;background:#f8fafc}
+      #graphStats{margin:0;padding-left:18px;color:#374151;font-size:13px}
+      #faceList{display:flex;gap:8px;flex-wrap:wrap}
+      #faceList img{width:80px;height:80px;object-fit:cover;border-radius:10px;border:1px solid var(--border)}
+      .segment{display:inline-flex;border-radius:999px;border:1px solid var(--border);overflow:hidden}
+      .segment button{border:none;border-radius:0;background:#fff;color:#1f2937;padding:6px 14px;min-width:80px}
+      .segment button.active{background:var(--accent);color:#fff}
+      #chatLog{display:flex;flex-direction:column;gap:10px;height:320px;overflow:auto;background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:12px}
+      .bubble{max-width:80%;padding:10px 14px;border-radius:14px;box-shadow:0 3px 8px rgba(15,23,42,.08);line-height:1.45;white-space:pre-wrap}
+      .bubble.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+      .bubble.assistant{align-self:flex-start;background:#fff;border:1px solid var(--border);border-bottom-left-radius:4px}
+      .bubble.thinking{align-self:flex-start;background:#eef2ff;border:1px dashed #6366f1;color:#312e81}
+      .bubble .meta{font-size:12px;color:#64748b;margin-bottom:6px}
+      .split{display:flex;flex-direction:column;gap:10px}
+      .split input{flex:1}
+      @media (max-width:900px){
+        main{padding:12px}
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>MOYAN 记忆演示</h1>
+      <span class="muted">上传/处理 → 进度 → 图谱 → Agent 对话</span>
+    </header>
+    <main>
+      <div class="card" id="card-progress">
+        <h2>1. 任务与进度</h2>
+        <div class="section">
+          <div class="row">
+            <input id="videoUrl" placeholder="视频 URL" style="flex:1" />
+            <input type="file" id="videoFile" accept="video/*" />
+            <button id="startBtn">开始处理</button>
+          </div>
+          <div class="muted" id="jobId"></div>
+          <div class="summary">
+            <div id="thumbWrap" style="display:none">
+              <div class="muted">视频首帧预览</div>
+              <img id="thumb" alt="首帧预览" />
+            </div>
+            <div style="flex:1;min-width:240px">
+              <div class="muted" style="margin-bottom:6px">📝 实时日志</div>
+              <div id="logs" class="log-box"></div>
+            </div>
+          </div>
+          <div>
+            <div class="progress"><div id="bar" class="bar" style="width:0%"></div></div>
+            <div id="step" class="muted" style="margin-top:6px">等待开始…</div>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:6px">📈 步骤时间线</div>
+            <ul id="timelineList"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="card-graph">
+        <h2>2. 知识图谱</h2>
+        <div class="section">
+          <div class="row">
+            <div class="segment">
+              <button id="modeInteractive" class="active">交互图</button>
+              <button id="modeStatic">静态图</button>
+            </div>
+            <button class="secondary" id="refreshGraph">刷新图谱</button>
+          </div>
+          <div id="graphInteractive"></div>
+          <img id="graphImage" alt="知识图谱预览" style="display:none" />
+          <div id="graphStatsWrap">
+            <div class="muted" style="margin-bottom:4px">统计信息</div>
+            <ul id="graphStats"></ul>
+          </div>
+          <div id="faceWrap" style="display:none">
+            <div class="muted" style="margin-bottom:4px">关键人物</div>
+            <div id="faceList"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="card-agent">
+        <h2>3. 记忆 Agent 对话</h2>
+        <div class="section">
+          <div id="chatLog"></div>
+          <div class="row">
+            <input id="question" placeholder="请输入要查询的视频记忆..." style="flex:1" />
+            <button id="ask">发送</button>
+          </div>
+        </div>
+      </div>
+    </main>
+    <script defer>
+      window.addEventListener('DOMContentLoaded', () => {
+        const api = (path) => location.origin.replace(/\/$/, '') + '/api' + path;
+        let currentJob = null;
+        let es = null;
+        let sigmaRenderer = null;
+        let currentGraphMode = 'interactive';
+        let currentGraphData = null;
+        let interactiveRendered = false;
+
+        const timeline = {};
+        const executedSteps = [];
+        const stepOrder = ["probe","slice","vision","audio","fusion","build_graph","semantic_enhance","merge_and_map","write_memory"];
+        const stepTitles = {
+          probe: "Step 1 视频探测",
+          slice: "Step 2 视频切片",
+          vision: "Step 3 视觉处理",
+          audio: "Step 4 音频处理",
+          fusion: "Step 5 多模态融合",
+          build_graph: "Step 6 图谱构建",
+          semantic_enhance: "Step 7 语义增强",
+          merge_and_map: "Step 8 记忆映射",
+          write_memory: "Step 8 记忆写入",
+        };
+        const chatLog = [];
+        const traceQueue = [];
+        let traceProcessing = false;
+        const STREAM_DELAY = 400;
+
+        const el = (id) => document.getElementById(id);
+
+        const log = (message) => {
+          const box = el('logs');
+          const timestamp = new Date().toLocaleTimeString();
+          box.textContent += `[${timestamp}] ${message}\n`;
+          box.scrollTop = box.scrollHeight;
+        };
+
+        const ensureGraphLibs = (() => {
+          let promise = null;
+          const libs = [
+            { global: 'graphology', src: 'https://unpkg.com/graphology@0.25.3/dist/graphology.min.js' },
+            { global: 'graphologyLayoutForceAtlas2', src: 'https://unpkg.com/graphology-layout-forceatlas2@0.6.1/build/forceatlas2.min.js' },
+            { global: 'sigma', src: 'https://unpkg.com/sigma@2.4.0/build/sigma.min.js' },
+          ];
+          const normalizeGlobals = () => {
+            if (window.graphology && window.graphology.Graph) {
+              if (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default && !window.forceAtlas2) {
+                window.forceAtlas2 = window.graphologyLayoutForceAtlas2.default;
+              }
+              if (window.sigma) {
+                if (window.sigma.Sigma) {
+                  window.Sigma = window.sigma.Sigma;
+                } else if (window.sigma.default) {
+                  window.Sigma = window.sigma.default;
+                } else if (!window.Sigma) {
+                  window.Sigma = window.sigma;
+                }
+              }
+            }
+          };
+          return () => {
+            normalizeGlobals();
+            if (window.graphology && window.graphology.Graph && window.Sigma && (window.forceAtlas2 || (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default))) {
+              return Promise.resolve();
+            }
+            if (promise) return promise;
+            promise = new Promise((resolve, reject) => {
+              let index = 0;
+              const loadNext = () => {
+                if (index >= libs.length) {
+                  normalizeGlobals();
+                  if (window.graphology && window.graphology.Graph && window.Sigma && (window.forceAtlas2 || (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default))) {
+                    resolve();
+                  } else {
+                    reject(new Error("graph libs unavailable"));
+                  }
+                  return;
+                }
+                const { global, src } = libs[index++];
+                if (window[global]) {
+                  loadNext();
+                  return;
+                }
+                const script = document.createElement('script');
+                script.src = src;
+                script.async = true;
+                script.onload = loadNext;
+                script.onerror = () => reject(new Error(`无法加载 ${src}`));
+                document.head.appendChild(script);
+              };
+              loadNext();
+            });
+            return promise;
+          };
+        })();
+
+        const renderTimeline = () => {
+          const list = el('timelineList');
+          list.innerHTML = '';
+          executedSteps.forEach((name, idx) => {
+            const entry = timeline[name];
+            if (!entry) return;
+            const li = document.createElement('li');
+            li.className = 'timeline-item ' + (entry.status || 'pending');
+            const title = stepTitles[name] || name;
+            const header = document.createElement('div');
+            header.className = 'title';
+            let text = `${idx + 1}. ${title}`;
+            if (entry && entry.duration != null) {
+              text += `  ⏱ ${(entry.duration / 1000).toFixed(2)}s`;
+            }
+            if (entry && entry.memoryDelta != null) {
+              const delta = Number(entry.memoryDelta).toFixed(2);
+              text += `  🧠 ${delta}MB`;
+            }
+            header.textContent = text;
+            li.appendChild(header);
+            if (entry && entry.summary) {
+              const details = document.createElement('ul');
+              details.className = 'timeline-details';
+              for (const [key, value] of Object.entries(entry.summary)) {
+                const item = document.createElement('li');
+                if (Array.isArray(value)) {
+                  item.textContent = `${key}: ${value.join(', ')}`;
+                } else {
+                  item.textContent = `${key}: ${value}`;
+                }
+                details.appendChild(item);
+              }
+              if (details.children.length) {
+                li.appendChild(details);
+              }
+            }
+            list.appendChild(li);
+          });
+        };
+
+        const processTraceQueue = () => {
+          if (!traceQueue.length) {
+            traceProcessing = false;
+            return;
+          }
+          traceProcessing = true;
+          const entry = traceQueue.shift();
+          chatLog.push(entry);
+          renderChat();
+          setTimeout(processTraceQueue, STREAM_DELAY);
+        };
+
+        const handleTrace = (trace = []) => {
+          const stageLabels = {
+            initial_analysis: "初始分析",
+            search_plan: "搜索规划",
+            result_analysis: "结果分析",
+          };
+          trace.forEach(item => {
+            const stageName = stageLabels[item.stage] || item.stage;
+            const data = item.data || {};
+            const parts = [];
+            if (data.search_query) parts.push(`🔍 查询: ${data.search_query}`);
+            if (data.search_type) parts.push(`📋 类型: ${data.search_type}`);
+            if (data.search_purpose) parts.push(`🎯 目的: ${data.search_purpose}`);
+            if (data.next_search_focus) parts.push(`🎯 下轮重点: ${data.next_search_focus}`);
+            if (data.key_insights) parts.push(`💡 洞察: ${data.key_insights}`);
+            if (data.reasoning) parts.push(`🧠 推理: ${data.reasoning}`);
+            if (parts.length === 0 && data.raw_response) {
+              parts.push(data.raw_response);
+            }
+            traceQueue.push({ role: 'thinking', stage: stageName, text: parts.join('\n') || '[无思考]' });
+          });
+          if (!traceProcessing && traceQueue.length) {
+            processTraceQueue();
+          }
+        };
+
+        const renderChat = () => {
+          const box = el('chatLog');
+          box.innerHTML = '';
+          chatLog.forEach(msg => {
+            const bubble = document.createElement('div');
+            bubble.className = 'bubble ' + msg.role;
+            if (msg.role === 'thinking') {
+              const meta = document.createElement('div');
+              meta.className = 'meta';
+              meta.textContent = `🤖 React · ${msg.stage}`;
+              const body = document.createElement('div');
+              body.innerHTML = (msg.text || '').replace(/\n/g, '<br/>');
+              bubble.appendChild(meta);
+              bubble.appendChild(body);
+            } else {
+              bubble.innerHTML = (msg.text || '').replace(/\n/g, '<br/>');
+            }
+            box.appendChild(bubble);
+          });
+          box.scrollTop = box.scrollHeight;
+        };
+
+        const handleStepStart = (name) => {
+          if (!executedSteps.includes(name)) {
+            executedSteps.push(name);
+          }
+          timeline[name] = timeline[name] || {};
+          timeline[name].status = 'running';
+          timeline[name].startedAt = Date.now();
+          renderTimeline();
+        };
+
+        const handleStepEnd = (name, payload) => {
+          timeline[name] = timeline[name] || {};
+          timeline[name].status = 'done';
+          timeline[name].duration = payload.duration_ms;
+          const meta = payload.meta || {};
+          if (meta.memory_delta_mb != null) {
+            timeline[name].memoryDelta = meta.memory_delta_mb;
+          }
+          if (meta.summary) {
+            timeline[name].summary = meta.summary;
+          }
+          renderTimeline();
+        };
+
+        const setGraphMode = (mode) => {
+          currentGraphMode = mode;
+          const btnInteractive = el('modeInteractive');
+          const btnStatic = el('modeStatic');
+          btnInteractive.classList.toggle('active', mode === 'interactive');
+          btnStatic.classList.toggle('active', mode === 'static');
+          const interactive = el('graphInteractive');
+          const staticImg = el('graphImage');
+          if (mode === 'interactive') {
+            staticImg.style.display = 'none';
+            interactive.style.display = 'block';
+            if (currentGraphData) {
+              renderInteractiveGraph(currentGraphData);
+            }
+          } else {
+            if (sigmaRenderer) {
+              sigmaRenderer.kill();
+              sigmaRenderer = null;
+            }
+            interactive.style.display = 'none';
+            staticImg.style.display = 'block';
+          }
+        };
+
+        const renderInteractiveGraph = async (data) => {
+          try {
+            await ensureGraphLibs();
+          } catch (err) {
+            log('交互式图谱依赖未加载，已自动切换为静态模式');
+            setGraphMode('static');
+            return;
+          }
+          const Graph = window.graphology.Graph;
+          const graph = new Graph();
+          const typeColors = {
+            semantic: '#2563eb',
+            episodic: '#0ea5e9',
+            img: '#f97316',
+            voice: '#facc15',
+            default: '#4c1d95',
+          };
+          (data.nodes || []).forEach((node) => {
+            const id = String(node.id);
+            if (!graph.hasNode(id)) {
+              graph.addNode(id, {
+                x: Math.random(),
+                y: Math.random(),
+                size: Math.max(1.5, Math.sqrt((node.degree || 1))),
+                label: node.label || `${node.type}#${node.id}`,
+                color: typeColors[node.type] || typeColors.default,
+              });
+            }
+          });
+          (data.edges || []).forEach((edge, idx) => {
+            const source = String(edge.src);
+            const target = String(edge.dst);
+            if (!graph.hasNode(source) || !graph.hasNode(target)) return;
+            const key = `e${idx}`;
+            try {
+              graph.addEdgeWithKey(key, source, target);
+            } catch (_) {
+              /* 忽略重复边 */
+            }
+          });
+          try {
+            window.forceAtlas2.assign(graph, {
+              iterations: 200,
+              settings: {
+                scalingRatio: 15,
+                slowDown: 1.2,
+                barnesHutOptimize: true,
+                gravity: 1,
+              },
+            });
+          } catch (err) {
+            console.warn('forceAtlas2 布局失败，使用默认布局', err);
+          }
+          if (sigmaRenderer) {
+            sigmaRenderer.kill();
+          }
+          const SigmaCtor = window.Sigma || (window.sigma && (window.sigma.Sigma || window.sigma.default));
+          sigmaRenderer = new SigmaCtor(graph, el('graphInteractive'), { renderLabels: true });
+          interactiveRendered = true;
+        };
+
+        const loadGraphAssets = async () => {
+          if (!currentJob) {
+            log('请先创建任务再刷新图谱');
+            return;
+          }
+          try{
+            const res = await fetch(api(`/video_jobs/${currentJob}/graph`));
+            if (res.status === 404){
+              log('图谱尚未生成或任务已丢失');
+              return;
+            }
+            if (!res.ok){
+              log('图谱数据获取失败: ' + res.statusText);
+              return;
+            }
+            const data = await res.json();
+            currentGraphData = data;
+            const viz = data.visualization || {};
+            const statsUl = el('graphStats');
+            statsUl.innerHTML = '';
+            const stats = viz.stats || {};
+            if (Object.keys(stats).length === 0){
+              const li = document.createElement('li');
+              li.textContent = '暂无统计数据';
+              statsUl.appendChild(li);
+            } else {
+              Object.entries(stats).forEach(([k,v])=>{
+                const li = document.createElement('li');
+                li.textContent = `${k}: ${v}`;
+                statsUl.appendChild(li);
+              });
+            }
+            const faces = viz.face_thumbs || [];
+            const faceWrap = el('faceWrap');
+            const faceList = el('faceList');
+            faceList.innerHTML = '';
+            if (faces.length){
+              faces.forEach((_, idx)=>{
+                const img = document.createElement('img');
+                img.src = api(`/video_jobs/${currentJob}/face_thumb/${idx}?ts=${Date.now()}`);
+                faceList.appendChild(img);
+              });
+              faceWrap.style.display = 'block';
+            } else {
+              faceWrap.style.display = 'none';
+            }
+            const staticImg = el('graphImage');
+            staticImg.src = api(`/video_jobs/${currentJob}/graph_image?ts=${Date.now()}`);
+            interactiveRendered = false;
+            setGraphMode(currentGraphMode);
+          }catch(e){
+            log('图谱生成失败: '+e);
+          }
+        };
+
+        const subscribe = () => {
+          if (!currentJob) return;
+          if (es) es.close();
+          es = new EventSource(`/api/video_jobs/${currentJob}/events`);
+          es.onerror = () => {
+            log('事件流连接异常，已停止更新');
+            es.close();
+          };
+          es.addEventListener('started', () => {
+            log('任务开始');
+            el('step').textContent = '开始';
+          });
+          es.addEventListener('step_start', (event) => {
+            const data = JSON.parse(event.data);
+            handleStepStart(data.name);
+            el('step').textContent = `执行: ${data.name}`;
+          });
+          es.addEventListener('step_tick', (event) => {
+            const data = JSON.parse(event.data);
+            const sec = ((data.elapsed_ms || 0) / 1000).toFixed(1);
+            el('step').textContent = `执行: ${data.name} · ${sec}s`;
+          });
+          es.addEventListener('step_end', (event) => {
+            const data = JSON.parse(event.data);
+            handleStepEnd(data.name, data);
+            const delta = data.meta && data.meta.memory_delta_mb!=null ? `, Δmem=${data.meta.memory_delta_mb.toFixed(2)}MB` : '';
+            log(`✅ 步骤 ${data.name} 执行完成 (${(data.duration_ms || 0).toFixed(1)}ms${delta})`);
+          });
+          es.addEventListener('progress', (event) => {
+            const data = JSON.parse(event.data);
+            el('bar').style.width = Math.max(0, Math.min(100, data.value)) + '%';
+          });
+          es.addEventListener('log', (event) => {
+            const data = JSON.parse(event.data);
+            if (data.message) log(data.message);
+          });
+          es.addEventListener('finished', () => {
+            log('🎉 流水线执行完成');
+            loadGraphAssets();
+          });
+          es.addEventListener('failed', (event) => {
+            const data = JSON.parse(event.data);
+            log('❌ 任务失败: ' + (data.error || '未知错误'));
+            el('step').textContent = '失败';
+            el('bar').style.width = '0%';
+          });
+        };
+
+        el('startBtn').onclick = async () => {
+          const url = el('videoUrl').value.trim();
+          const file = el('videoFile').files[0];
+          let resp;
+          if (file) {
+            const fd = new FormData(); fd.append('file', file);
+            resp = await fetch(api('/video_jobs/upload'), { method:'POST', body: fd });
+          } else {
+            if (!url){ log('请先选择视频或填写 URL'); return; }
+            resp = await fetch(api('/video_jobs'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({video_url:url}) });
+          }
+          if (!resp.ok){
+            log('创建任务失败: ' + await resp.text());
+            return;
+          }
+          const data = await resp.json();
+          currentJob = data.job_id;
+          el('jobId').textContent = '任务 ID: ' + currentJob;
+          el('logs').textContent = '';
+          el('step').textContent = '任务初始化中…';
+          el('bar').style.width = '0%';
+          Object.keys(timeline).forEach(k => delete timeline[k]);
+          executedSteps.length = 0;
+          renderTimeline();
+          chatLog.length = 0;
+          renderChat();
+          el('faceList').innerHTML = '';
+          el('faceWrap').style.display = 'none';
+          const staticImg = el('graphImage');
+          staticImg.src = '';
+          currentGraphData = null;
+          interactiveRendered = false;
+          setGraphMode('interactive');
+          try{
+            const r = await fetch(api(`/video_jobs/${currentJob}/thumbnail`));
+            if (r.ok){
+              const blob = await r.blob();
+              el('thumb').src = URL.createObjectURL(blob);
+              el('thumbWrap').style.display='block';
+            } else {
+              el('thumbWrap').style.display='none';
+            }
+          }catch(e){
+            el('thumbWrap').style.display='none';
+            log('缩略图加载失败: '+e);
+          }
+          subscribe();
+        };
+
+        el('refreshGraph').onclick = () => loadGraphAssets();
+        el('modeInteractive').onclick = () => setGraphMode('interactive');
+        el('modeStatic').onclick = () => setGraphMode('static');
+
+        el('ask').onclick = async () => {
+          const q = el('question').value.trim();
+          if (!q){ return; }
+          chatLog.push({role:'user', text:q});
+          const placeholder = {role:'thinking', stage:'LLM 请求', text:'等待大模型响应…', placeholder:true};
+          chatLog.push(placeholder);
+          renderChat();
+          const replacePlaceholder = (payload) => {
+            const idx = chatLog.findIndex(item => item.placeholder);
+            if (idx !== -1) {
+              chatLog.splice(idx, 1, payload);
+            } else {
+              chatLog.push(payload);
+            }
+          };
+          try{
+            const resp = await fetch(api('/chat'), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({job_id: currentJob, message:q})});
+            if (!resp.ok){
+              replacePlaceholder({role:'assistant', text:`[error] ${await resp.text()}`});
+            } else {
+              const data = await resp.json();
+              handleTrace(data.trace || []);
+              const answer = data.answer || '[无回应]';
+              replacePlaceholder({role:'assistant', text:answer});
+            }
+          }catch(e){
+            replacePlaceholder({role:'assistant', text:`[网络错误] ${e}`});
+          }
+          renderChat();
+        };
+
+        renderTimeline();
+        setGraphMode('interactive');
+      });
+    </script>
+  </body>
+</html>

@@ -18,7 +18,10 @@ import tempfile
 import math
 import cv2
 import numpy as np
-from moviepy import VideoFileClip
+try:
+    from moviepy.editor import VideoFileClip  # moviepy 1.x 风格
+except ImportError:  # pragma: no cover
+    from moviepy import VideoFileClip  # moviepy 2.x 直接暴露类
 import subprocess
 
 # Disable moviepy logging

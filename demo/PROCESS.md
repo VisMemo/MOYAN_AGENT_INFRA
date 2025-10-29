@@ -1,0 +1,103 @@
+# PROCESS
+
+目标
+- 在不改变算法实现的前提下，将 Experiment/02 与 Experiment/04 的 Notebook 代码封装为最薄 API 与前端演示。
+
+循环方法（钱学森式）
+1) 代码实现：先搭骨架，预留算法粘贴点；不修改算法，仅封装；
+2) 测试验证：添加 smoke 测试，验证路由与作业生命周期；
+3) 文档记录：本文件记录每次循环产出与下一步计划。
+
+本周期完成（Cycle 1）
+- 新增 demo/ 目录，分层：backend(api/services/types) + frontend（最小页）。
+- 后端路由：/api/video_jobs（创建）、/status、/events（SSE）、/graph（图谱快照占位）；/chat（占位）。
+- 作业编排：Orchestrator 封装 run_pipeline_minimal（调用 pipeline_steps），事件发布（step_start/step_end/progress/finished/failed）。
+- NB02 Runner：提供 setup_env 占位、SystemPerformanceMonitorLite 占位、build_graph_snapshot。
+- 测试：demo/backend/tests/test_smoke.py（基础连通）。
+
+测试验证（已在 .venv 下运行并通过）
+- 环境：使用 uv 管理的 .venv 解释器运行测试。
+  - 命令：`uv pip install -p .venv fastapi pytest python-multipart`
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+- 结果：全部通过（3/3）。
+  - 用例：
+    - test_create_job_without_payload（400 校验）
+    - test_create_job_with_url（200，返回 job_id；状态查询 200）
+    - test_process_uses_repo_venv_interpreter（断言 sys.prefix 指向仓库 .venv）
+
+验证结果
+- 路由可被加载，创建 URL 作业返回 job_id；状态查询 200（后台协程启动）。
+- 前端页面具备输入/进度/简易图谱/问答 UI 占位（尚未连通真实数据）。
+
+是否符合阶段目标
+- 是。此阶段仅搭外壳与对接点，未触碰算法，满足“先封装后粘贴”的策略。
+
+下一周期计划（Cycle 2）
+- 从 Experiment/02 粘贴：
+  - 环境 Path/ENV 设置 cell → setup_env_from_nb02。
+  - SystemPerformanceMonitor → 替换 Lite 版本，并将指标映射到事件/状态。
+  - 可选：配置展示函数 display_memory_configuration 作为 /diagnose 路由。
+- 图谱快照：补充从 ctx["build_graph"] 与 VG 提取 node_types/edge_types 映射，前端增强渲染。
+- 前端：SSE 对接、进度时间线视觉优化；图谱端点联通并渲染真实数据。
+
+Cycle 2（完成）
+- 代码实现：
+  - 粘贴并接入 SystemPerformanceMonitor（计时与内存 delta），纳入 SSE 事件 `step_end.meta.memory_delta_mb`。
+  - Runner 将每个步骤的字典输出写入 ctx[name]，`build_graph` 汇总可通过 `/graph` 返回。
+  - 修复 SSE JSON 序列化。
+- 测试验证（.venv 下）：
+  - 安装：`uv pip install -p .venv fastapi pytest python-multipart psutil pandas`
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+  - 结果：通过（4/4）。
+- 结论：监控与事件管道工作正常；下一轮进入前端对接与图谱可视化增强。
+ 
+Cycle 3（完成）
+- 代码实现：
+  - 前端切换上传接口至 `/api/video_jobs/upload`；继续支持 URL 模式。
+  - SSE 后端数据序列化修正，确保前端能解析 JSON。
+- 测试验证（.venv 下）：
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+  - 结果：通过（5/5）。新增 `test_create_job_with_upload` 校验上传流程可用。
+- 说明：/graph 仍返回占位布局的数据结构（真实 VG 汇总已在 ctx["build_graph"]，待前端联通增强）。
+
+下一轮计划（Cycle 4）
+- Agent 接入：
+  - 在 `demo/backend/services/agent_bridge.py` 建立桥接，占位实现 `AgentBridge.chat()`，保持接口稳定。
+  - 下一步粘贴 Experiment/04 中的 OpenEndedAgent/PureLLMDrivenAgent 原样实现并注入到 bridge。
+- 图谱联通：
+  - 将 `/api/video_jobs/{id}/graph` 前端联通，优化画布布局（先简单力导向，后续可替 Cytoscape/Sigma）。
+
+Cycle 4（进行中）
+- 代码实现：
+  - 集成 04 笔记本 Agent 逻辑（精简粘贴）至 `demo/backend/services/agent_bridge.py`；默认离线（DEMO_AGENT_OFFLINE=1）。
+  - `/api/chat` 连接 bridge；离线返回占位前缀，在线调用 GLM 与记忆服务。
+  - 前端进度日志显示内存变动（Δmem）。
+- 测试验证（.venv 下）：
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+  - 结果：通过（6/6），覆盖 chat 占位、URL/上传、环境注入、venv 断言。
+- 待办：前端图谱使用真实数据布局与过滤；在线模式联调 GLM 与 memory_service。
+
+Cycle 5（完成）
+- 代码实现：
+  - 前端：图谱面板新增类型过滤与“刷新图谱”，简易力导向布局，显示内存变化 Δmem。
+  - 后端：`build_graph_snapshot` 单元测试覆盖最小 VG 结构。
+- 测试验证（.venv 下）：
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+  - 结果：通过（7/7），包含 `test_graph_snapshot_minimal`。
+- 结论：前端联通与后端快照结构稳定；可继续进行在线 Agent 联调（可选）。
+
+Hotfix（step_merge_and_map 缺失兼容）
+- 现象：运行时报 `pipeline_steps` 无 `step_merge_and_map`。
+- 处理：runner 使用 `getattr(steps, "step_merge_and_map", None)` 兼容缺失情形；其余步骤照常执行。
+- 测试：`.venv/bin/python -m pytest -q demo/backend/tests -q` 通过（7/7）。
+
+Cycle 6（完成）
+- 代码实现：
+  - 将 04 笔记本的 Agent 逻辑完整补全进 `demo/backend/services/agent_bridge.py`：
+    - PureLLMDrivenAgent：chat_completion + 标签化响应支持（保持与笔记本一致）。
+    - OpenEndedAgent：初始分析 → 规划 → 搜索（memory_service.search）→ 结果分析 → 最终回答，含上下文累积。
+  - /api/chat 返回 `answer + trace`（trace 为阶段+数据字典，便于前端展示）。
+- 测试验证（.venv 下）：
+  - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
+  - 结果：通过（7/7）。
+- 说明：默认 DEMO_AGENT_OFFLINE=1（离线占位）；在线需设置 GLM_API_KEY 与外部服务后再验证。
