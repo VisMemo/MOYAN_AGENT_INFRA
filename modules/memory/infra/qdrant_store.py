@@ -29,20 +29,27 @@ class QdrantStore:
         port = int(self.settings.get("port", 6333))
         self.base = f"http://{host}:{port}"
         self.api_key = self.settings.get("api_key")
+        # Allow arbitrary modality→collection mapping; keep legacy defaults
         self.collections = self.settings.get(
-            "collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}
+            "collections",
+            {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"},
         )
         self.session = requests.Session()
         if self.api_key:
             self.session.headers.update({"api-key": self.api_key})
         # Build embedding functions (text + multi-modal slots)
         emb_cfg = self.settings.get("embedding", {}) or {}
+        # Validate embedding/collections coherence (fail-fast for explicit dims)
+        self._validate_embedding_config(emb_cfg)
         # text
         self.embed_text = build_embedding_from_settings(emb_cfg if isinstance(emb_cfg, dict) else {})
-        # image/audio 子配置可用 embedding.image / embedding.audio
+        # image/audio/clip_image 子配置可用 embedding.image / embedding.audio / embedding.clip_image
         img_cfg = emb_cfg.get("image") if isinstance(emb_cfg, dict) else None
         aud_cfg = emb_cfg.get("audio") if isinstance(emb_cfg, dict) else None
+        clip_img_cfg = emb_cfg.get("clip_image") if isinstance(emb_cfg, dict) else None
         self.embed_image = build_image_embedding_from_settings(img_cfg)
+        # clip_image 复用 OpenCLIP 文本对齐编码；单独配置维度
+        self.embed_clip_image = build_image_embedding_from_settings(clip_img_cfg)
         self.embed_audio = build_audio_embedding_from_settings(aud_cfg)
         # Reliability settings
         rel = (self.settings.get("reliability") or {}) if isinstance(self.settings.get("reliability"), dict) else {}
@@ -53,6 +60,24 @@ class QdrantStore:
         self._cb_cooldown_s = int(rel.get("circuit_breaker", {}).get("cooldown_seconds", 30))
         self._cb_fail_count = 0
         self._cb_open_until = 0.0
+        # modality score weights (optional), e.g., {"text":1.0,"clip_image":0.8,"image":0.5}
+        try:
+            self._mod_weights = dict(((self.settings.get("search") or {}).get("modality_weights") or {}))
+        except Exception:
+            self._mod_weights = {}
+
+    # allow runtime override of modality weights (e.g., via API)
+    def set_modality_weights(self, weights: Dict[str, float] | None) -> None:
+        if not isinstance(weights, dict):
+            self._mod_weights = {}
+            return
+        neww: Dict[str, float] = {}
+        for k, v in weights.items():
+            try:
+                neww[str(k)] = float(v)
+            except Exception:
+                continue
+        self._mod_weights = neww
 
     def _build_filter(self, filters: Dict[str, Any]) -> Dict[str, Any] | None:
         def _or(key: str, values: list) -> Dict[str, Any]:
@@ -86,6 +111,9 @@ class QdrantStore:
                 must.append({"key": "metadata.source", "match": {"value": srcs[0]}})
             else:
                 should.extend([{"key": "metadata.source", "match": {"value": s}} for s in srcs])
+        elif isinstance(srcs, str) and srcs.strip():
+            # be tolerant to single string and coerce to list semantics
+            must.append({"key": "metadata.source", "match": {"value": srcs}})
 
         # user_id (array) with match mode any/all; we store in metadata.user_id
         user_ids = filters.get("user_id")
@@ -162,13 +190,16 @@ class QdrantStore:
 
 
     async def upsert_vectors(self, entries: List[MemoryEntry]) -> None:
-        buckets: Dict[str, List[Dict[str, Any]]] = {"text": [], "image": [], "audio": []}
+        # Buckets accept multiple modality-target collections, including extended ones
+        buckets: Dict[str, List[Dict[str, Any]]] = {"text": [], "image": [], "audio": [], "clip_image": [], "face": []}
         # helper: expected dims per modality
         emb_cfg = self.settings.get("embedding", {}) or {}
         exp_dims = {
             "text": int(emb_cfg.get("dim") or 1536),
             "image": int(((emb_cfg.get("image") or {}).get("dim") or 512)),
+            "clip_image": int(((emb_cfg.get("clip_image") or {}).get("dim") or ((emb_cfg.get("image") or {}).get("dim") or 512))),
             "audio": int(((emb_cfg.get("audio") or {}).get("dim") or 256)),
+            "face": int(((emb_cfg.get("face") or {}).get("dim") or 512)),
         }
 
         def _assert_dim(mod: str, vec: List[float], entry: MemoryEntry) -> None:
@@ -184,7 +215,40 @@ class QdrantStore:
                 # re-raise to fail fast
                 raise
 
-        for e in entries:
+        # Pre-batch embedding for text modality (throughput boost with local models)
+        text_need_idx: list[int] = []
+        text_inputs: list[str] = []
+        for idx, e in enumerate(entries):
+            if e.modality == "text":
+                vec = None
+                if e.vectors and isinstance(e.vectors.get("text"), list):
+                    vec = e.vectors.get("text")  # type: ignore[assignment]
+                if vec is None and (e.contents and isinstance(e.contents[0], str)):
+                    text_need_idx.append(idx)
+                    text_inputs.append(e.contents[0])
+        text_vecs: list[list[float]] = []
+        if text_need_idx:
+            # try batch encode if available
+            batch_fn = getattr(self.embed_text, "encode_batch", None)
+            if callable(batch_fn):
+                try:
+                    # optional batch size from settings
+                    bsz = None
+                    emb_cfg = self.settings.get("embedding", {}) or {}
+                    try:
+                        bsz = int(emb_cfg.get("batch_size", 0) or 0) or None
+                    except Exception:
+                        bsz = None
+                    text_vecs = list(batch_fn(text_inputs, bsz=bsz))  # type: ignore[misc]
+                except Exception:
+                    text_vecs = []
+        # Index for mapped vectors
+        text_idx_to_vec: dict[int, List[float]] = {}
+        if text_need_idx and text_vecs and len(text_vecs) == len(text_need_idx):
+            for i, idx in enumerate(text_need_idx):
+                text_idx_to_vec[idx] = list(text_vecs[i])
+
+        for i, e in enumerate(entries):
             if not e.contents:
                 continue
             # Observe payload size per entry (helps monitor large contents like base64 images)
@@ -199,7 +263,10 @@ class QdrantStore:
                 if e.vectors and isinstance(e.vectors.get("text"), list):
                     vec = e.vectors.get("text")  # type: ignore[assignment]
                 if vec is None:
-                    vec = self.embed_text(e.contents[0])
+                    if i in text_idx_to_vec:
+                        vec = text_idx_to_vec[i]
+                    else:
+                        vec = self.embed_text(e.contents[0])
                 try:
                     observe_vector_size("text", len(vec or []))
                 except Exception:
@@ -207,18 +274,45 @@ class QdrantStore:
                 _assert_dim("text", vec, e)
                 buckets["text"].append({"id": pid, "vector": vec, "payload": payload})
             elif e.modality == "image":
-                # Prefer precomputed image vector if provided; else embed
-                vec = None
+                # Support multiple vector spaces from a single image entry:
+                # - face: identity vector (insightface)
+                # - clip_image: OpenCLIP-aligned vector for cross-modal text->image
+                # - image: legacy fallback
+                # 1) face vector
+                if e.vectors and isinstance(e.vectors.get("face"), list):
+                    vec_face = e.vectors.get("face")  # type: ignore[assignment]
+                    try:
+                        observe_vector_size("face", len(vec_face or []))
+                    except Exception:
+                        pass
+                    _assert_dim("face", vec_face, e)
+                    buckets["face"].append({"id": pid, "vector": vec_face, "payload": payload})
+                # 2) clip_image vector
+                vec_ci = None
+                if e.vectors and isinstance(e.vectors.get("clip_image"), list):
+                    vec_ci = e.vectors.get("clip_image")  # type: ignore[assignment]
+                if vec_ci is None:
+                    # embed from contents if available
+                    try:
+                        vec_ci = self.embed_clip_image(e.contents[0])
+                    except Exception:
+                        vec_ci = None
+                if vec_ci is not None:
+                    try:
+                        observe_vector_size("clip_image", len(vec_ci or []))
+                    except Exception:
+                        pass
+                    _assert_dim("clip_image", vec_ci, e)
+                    buckets["clip_image"].append({"id": pid, "vector": vec_ci, "payload": payload})
+                # 3) legacy image vector
                 if e.vectors and isinstance(e.vectors.get("image"), list):
-                    vec = e.vectors.get("image")  # type: ignore[assignment]
-                if vec is None:
-                    vec = self.embed_image(e.contents[0])
-                try:
-                    observe_vector_size("image", len(vec or []))
-                except Exception:
-                    pass
-                _assert_dim("image", vec, e)
-                buckets["image"].append({"id": pid, "vector": vec, "payload": payload})
+                    vec_img = e.vectors.get("image")  # type: ignore[assignment]
+                    try:
+                        observe_vector_size("image", len(vec_img or []))
+                    except Exception:
+                        pass
+                    _assert_dim("image", vec_img, e)
+                    buckets["image"].append({"id": pid, "vector": vec_img, "payload": payload})
             elif e.modality == "audio":
                 vec = None
                 if e.vectors and isinstance(e.vectors.get("audio"), list):
@@ -246,7 +340,12 @@ class QdrantStore:
             for i in range(0, len(pts), chunk_size):
                 chunk = pts[i : i + chunk_size]
                 resp = self.session.put(url, json={"points": chunk}, timeout=60)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    # Surface clear diagnostic with backend response body to aid callers
+                    body = resp.text[:500] if resp.text else ""
+                    raise RuntimeError(
+                        f"qdrant_upsert_failed: modality={kind} collection={coll} status={resp.status_code} body={body}"
+                    )
         return None
 
     async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:
@@ -272,6 +371,8 @@ class QdrantStore:
                     return self.embed_text(query)
                 if mod == "image":
                     return self.embed_image(query)
+                if mod == "clip_image":
+                    return self.embed_clip_image(query)
                 if mod == "audio":
                     return self.embed_audio(query)
             except Exception:
@@ -395,7 +496,12 @@ class QdrantStore:
                     pass
             for pt in res_list:
                 pid = pt.get("id")
-                score = pt.get("score", 0.0)
+                score = float(pt.get("score", 0.0))
+                try:
+                    w = float(self._mod_weights.get(mod, 1.0))
+                    score = score * w
+                except Exception:
+                    pass
                 pl = pt.get("payload") or {}
                 try:
                     entry = MemoryEntry.model_validate(pl)
@@ -403,9 +509,16 @@ class QdrantStore:
                 except Exception:
                     continue
 
-        # Merge & topk overall
-        merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
-        return merged[: max(1, topk)]
+        # Merge duplicates by id (take max score among modalities)
+        best_by_id: Dict[str, Dict[str, Any]] = {}
+        for item in merged:
+            pid = str(item.get("id"))
+            cur = best_by_id.get(pid)
+            if cur is None or float(item.get("score", 0.0)) > float(cur.get("score", 0.0)):
+                best_by_id[pid] = item
+        deduped = list(best_by_id.values())
+        deduped.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+        return deduped[: max(1, topk)]
 
     async def fetch_text_corpus(self, filters: Dict[str, Any], *, limit: int = 500) -> List[Dict[str, Any]]:
         """Best-effort scroll to fetch a text payload corpus for BM25 fallback.
@@ -481,7 +594,7 @@ class QdrantStore:
             return {"status": "unknown", "endpoint": self.base}
 
     async def ensure_collections(self) -> None:
-        """Ensure required collections (text/image/audio) exist with configured dims."""
+        """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
         # build spec per modality
         def _create(coll: str, size: int, distance: str) -> None:
             url = f"{self.base}/collections/{coll}"
@@ -503,6 +616,31 @@ class QdrantStore:
         img_dim = int(((emb.get("image") or {}).get("dim") or 512))
         if self.collections.get("image"):
             _create(self.collections["image"], img_dim, dist)
+        # clip_image (OpenCLIP) optional
+        clip_dim = int(((emb.get("clip_image") or {}).get("dim") or img_dim))
+        if self.collections.get("clip_image"):
+            _create(self.collections["clip_image"], clip_dim, dist)
         aud_dim = int(((emb.get("audio") or {}).get("dim") or 256))
         if self.collections.get("audio"):
             _create(self.collections["audio"], aud_dim, dist)
+        # face (identity space) optional
+        face_dim = int(((emb.get("face") or {}).get("dim") or 512))
+        if self.collections.get("face"):
+            _create(self.collections["face"], face_dim, dist)
+
+    # ---- Config validation ----
+    def _validate_embedding_config(self, emb: Dict[str, Any]) -> None:
+        """Ensure required dims exist for enabled collections to avoid silent mismatches.
+
+        Rules:
+        - text.dim must exist (defaults to 1536 if missing)
+        - if 'clip_image' collection is configured, embedding.clip_image.dim must be provided explicitly
+        - if 'face' collection is configured, embedding.face.dim must be provided explicitly
+        """
+        cols = self.settings.get("collections", {}) or {}
+        # clip_image
+        if cols.get("clip_image") and not ((emb.get("clip_image") or {}).get("dim")):
+            raise RuntimeError("embedding_config_missing: clip_image.dim is required when collections.clip_image is set")
+        # face
+        if cols.get("face") and not ((emb.get("face") or {}).get("dim")):
+            raise RuntimeError("embedding_config_missing: face.dim is required when collections.face is set")

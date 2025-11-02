@@ -61,6 +61,15 @@ def _hash_embed(text: str, dim: int = 1536) -> List[float]:
     return [v / norm for v in buckets]
 
 
+def _l2_normalize(vec: List[float]) -> List[float]:
+    try:
+        import math as _m
+        n = _m.sqrt(sum((float(x) * float(x)) for x in vec)) or 1.0
+        return [float(x) / n for x in vec]
+    except Exception:
+        return vec
+
+
 def _build_openai_sdk_embedder(
     model: str,
     *,
@@ -248,6 +257,154 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
         if fn is not None:
             return fn
 
+    # Local provider: sentence-transformers or transformers from local path
+    if provider in {"local", "offline", "native"}:
+        local_path = _sanitize_placeholder((cfg.get("local_path") if cfg else None) or (cfg.get("model") if cfg else None))
+        batch_size = int((cfg.get("batch_size") if cfg else 0) or os.getenv("EMBEDDING_LOCAL_BATCH", 32))
+        normalize = bool((cfg.get("normalize") if cfg else True))
+
+        st_model = None
+        hf_tokenizer = None
+        hf_model = None
+        device = "cpu"
+        try:
+            # Prefer sentence-transformers when available
+            from sentence_transformers import SentenceTransformer  # type: ignore
+            # Jina 等需要 trust_remote_code=True 才能正确加载自定义实现
+            # 使用本地路径，避免意外拉取远端权重；若需要完全离线，可设置 HF_HUB_OFFLINE=1
+            st_model = SentenceTransformer(local_path or "", device=None, trust_remote_code=True)
+            try:
+                # Determine device string from model (optional)
+                device = str(getattr(st_model, "device", "cpu"))
+            except Exception:
+                device = "cpu"
+        except Exception:
+            st_model = None
+
+        if st_model is None:
+            # Fallback: raw transformers with mean pooling
+            try:
+                from transformers import AutoTokenizer, AutoModel  # type: ignore
+                import torch  # type: ignore
+
+                hf_tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True)
+                hf_model = AutoModel.from_pretrained(local_path, local_files_only=True)
+                hf_model.eval()
+                if torch.cuda.is_available():
+                    device = "cuda"
+                    hf_model.to(device)
+                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    device = "mps"
+                    hf_model.to(device)
+                else:
+                    device = "cpu"
+            except Exception:
+                hf_tokenizer = None
+                hf_model = None
+
+        # Single encode
+        def _encode_one(text: str) -> List[float]:
+            try:
+                if st_model is not None:
+                    import numpy as _np  # type: ignore
+                    v = st_model.encode([text], batch_size=1, normalize_embeddings=False, show_progress_bar=False)
+                    vec = v[0].tolist()
+                elif hf_model is not None and hf_tokenizer is not None:
+                    import torch  # type: ignore
+                    with torch.no_grad():
+                        toks = hf_tokenizer(text, return_tensors="pt", truncation=True, padding=True)
+                        if device != "cpu":
+                            toks = {k: v.to(device) for k, v in toks.items()}
+                        out = hf_model(**toks)
+                        last_hidden = out.last_hidden_state  # [1, seq, hidden]
+                        attn = toks["attention_mask"].unsqueeze(-1)  # [1, seq, 1]
+                        sum_emb = (last_hidden * attn).sum(dim=1)
+                        denom = attn.sum(dim=1).clamp(min=1e-6)
+                        pooled = (sum_emb / denom).squeeze(0)
+                        vec = pooled.detach().cpu().float().numpy().tolist()
+                else:
+                    vec = _hash_embed(text, dim)
+                if normalize:
+                    vec = _l2_normalize(vec)
+                # defensive pad/trim
+                if len(vec) > dim:
+                    return vec[:dim]
+                if len(vec) < dim:
+                    return vec + [0.0] * (dim - len(vec))
+                return vec
+            except Exception:
+                return _hash_embed(text, dim)
+
+        # Batch encode
+        def _encode_batch(texts: List[str], *, bsz: Optional[int] = None) -> List[List[float]]:
+            if not texts:
+                return []
+            b = int(bsz or batch_size or 32)
+            out: List[List[float]] = []
+            try:
+                if st_model is not None:
+                    import numpy as _np  # type: ignore
+                    for i in range(0, len(texts), b):
+                        chunk = texts[i:i + b]
+                        arr = st_model.encode(chunk, batch_size=b, normalize_embeddings=False, show_progress_bar=False)
+                        for row in arr:
+                            vec = row.tolist()
+                            if normalize:
+                                vec = _l2_normalize(vec)
+                            if len(vec) > dim:
+                                vec = vec[:dim]
+                            elif len(vec) < dim:
+                                vec = vec + [0.0] * (dim - len(vec))
+                            out.append(vec)
+                    return out
+                elif hf_model is not None and hf_tokenizer is not None:
+                    import torch  # type: ignore
+                    for i in range(0, len(texts), b):
+                        chunk = texts[i:i + b]
+                        toks = hf_tokenizer(chunk, return_tensors="pt", truncation=True, padding=True)
+                        if device != "cpu":
+                            toks = {k: v.to(device) for k, v in toks.items()}
+                        with torch.no_grad():
+                            out_h = hf_model(**toks).last_hidden_state  # [B, seq, hidden]
+                            attn = toks["attention_mask"].unsqueeze(-1)  # [B, seq, 1]
+                            sum_emb = (out_h * attn).sum(dim=1)
+                            denom = attn.sum(dim=1).clamp(min=1e-6)
+                            pooled = (sum_emb / denom).detach().cpu().float().numpy()
+                        for row in pooled:
+                            vec = row.tolist()
+                            if normalize:
+                                vec = _l2_normalize(vec)
+                            if len(vec) > dim:
+                                vec = vec[:dim]
+                            elif len(vec) < dim:
+                                vec = vec + [0.0] * (dim - len(vec))
+                            out.append(vec)
+                    return out
+            except Exception:
+                pass
+            # fallback: loop single
+            return [_encode_one(t) for t in texts]
+
+        # LRU cache for single encodes
+        try:
+            from functools import lru_cache
+
+            @lru_cache(maxsize=4096)
+            def _cached_one(s: str) -> tuple:
+                return tuple(_encode_one(s))
+
+            def _embed_cached(s: str) -> List[float]:
+                return list(_cached_one(s))
+
+            # Attach batch encoder for callers that can utilize it
+            setattr(_embed_cached, "encode_batch", _encode_batch)
+            return _embed_cached
+        except Exception:
+            def _embed_plain(s: str) -> List[float]:
+                return _encode_one(s)
+            setattr(_embed_plain, "encode_batch", _encode_batch)
+            return _embed_plain
+
     # fallback
     # fallback
     fn_fallback = lambda text: _hash_embed(text, dim)
@@ -433,6 +590,90 @@ def build_image_embedding_from_settings(settings: Optional[Dict[str, Any]] = Non
                 return _norm(vec)
             except Exception:
                 return _hash_embed(content, dim)
+
+        def _encode_many(contents: List[str]) -> List[List[float]]:
+            if not _lazy_init():
+                return [_hash_embed(c, dim) for c in contents]
+            mdl = _state["model"]
+            preprocess = _state["preprocess"]
+            tokenizer = _state["tokenizer"]
+            torch = _state["torch"]
+            device = _state["device"]
+            # split inputs as images vs texts
+            imgs = []  # tuples (pos, PIL)
+            txts = []  # tuples (pos, str)
+            from PIL import Image as _Image  # type: ignore
+            import base64 as _b64, io as _io
+            for i, s in enumerate(contents or []):
+                im = None
+                # try data URL
+                try:
+                    if isinstance(s, str) and s.startswith("data:image/") and ";base64," in s:
+                        b64 = s.split(",", 1)[1]
+                        raw = _b64.b64decode(b64)
+                        im = _Image.open(_io.BytesIO(raw)).convert("RGB")
+                except Exception:
+                    im = None
+                if im is None:
+                    # try plain base64
+                    try:
+                        if isinstance(s, str) and len(s) > 256 and all(c.isalnum() or c in "+/=\n\r" for c in s.strip()):
+                            raw = _b64.b64decode(s)
+                            im = _Image.open(_io.BytesIO(raw)).convert("RGB")
+                    except Exception:
+                        im = None
+                if im is not None:
+                    imgs.append((i, im))
+                else:
+                    txts.append((i, str(s)))
+            out: List[List[float]] = [[0.0] * dim for _ in range(len(contents or []))]
+            # batch images
+            if imgs:
+                try:
+                    batch = torch.stack([preprocess(im) for _, im in imgs], dim=0).to(device)
+                    with torch.no_grad():
+                        feats = mdl.encode_image(batch)  # type: ignore
+                        arr = feats.detach().cpu().numpy()
+                    for (pos, _), vec in zip(imgs, arr):
+                        out[pos] = _norm(vec)
+                except Exception:
+                    for pos, im in imgs:
+                        try:
+                            t = preprocess(im).unsqueeze(0).to(device)
+                            with torch.no_grad():
+                                f = mdl.encode_image(t)  # type: ignore
+                                vec = f[0].detach().cpu().numpy()
+                            out[pos] = _norm(vec)
+                        except Exception:
+                            out[pos] = _hash_embed("", dim)
+            # batch texts
+            if txts:
+                try:
+                    toks = tokenizer([s for _, s in txts])
+                    with torch.no_grad():
+                        t = toks.to(device)
+                        feats = mdl.encode_text(t)  # type: ignore
+                        arr = feats.detach().cpu().numpy()
+                    for (pos, _), vec in zip(txts, arr):
+                        out[pos] = _norm(vec)
+                except Exception:
+                    for pos, s in txts:
+                        try:
+                            toks = tokenizer([s])
+                            with torch.no_grad():
+                                t = toks.to(device)
+                                f = mdl.encode_text(t)  # type: ignore
+                                vec = f[0].detach().cpu().numpy()
+                            out[pos] = _norm(vec)
+                        except Exception:
+                            out[pos] = _hash_embed(s, dim)
+            return out
+
+        # attach batch method for callers that can leverage it
+        try:
+            setattr(_embed, "encode_many", _encode_many)
+        except Exception:
+            pass
 
         return _embed
 

@@ -47,6 +47,63 @@
       .segment button{border:none;border-radius:0;background:#fff;color:#1f2937;padding:6px 14px;min-width:80px}
       .segment button.active{background:var(--accent);color:#fff}
       #chatLog{display:flex;flex-direction:column;gap:10px;height:320px;overflow:auto;background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:12px}
+
+      /* 流式响应动画效果 */
+      .bubble.streaming::after {
+        content: '▊';
+        animation: pulse 1s infinite;
+        color: var(--accent);
+        margin-left: 2px;
+      }
+
+      @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.3; }
+      }
+
+      /* 改进的输入框样式 */
+      #question {
+        transition: all 0.2s ease;
+      }
+
+      #question:focus {
+        box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+        border-color: var(--accent);
+      }
+
+      /* 按钮状态改进 */
+      #ask:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+
+      #ask:not(:disabled):hover {
+        transform: translateY(-1px);
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
+      }
+
+      /* vis-network 样式覆盖 */
+      #graphInteractive {
+        width: 100%;
+        height: 420px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: #f8fafc;
+      }
+
+      #graphInteractive .vis-network {
+        background: #f8fafc;
+        border-radius: 12px;
+      }
+
+      #graphInteractive .vis-tooltip {
+        background: rgba(31, 41, 55, 0.9);
+        color: #fff;
+        border: none;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 12px;
+      }
       .bubble{max-width:80%;padding:10px 14px;border-radius:14px;box-shadow:0 3px 8px rgba(15,23,42,.08);line-height:1.45;white-space:pre-wrap}
       .bubble.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
       .bubble.assistant{align-self:flex-start;background:#fff;border:1px solid var(--border);border-bottom-left-radius:4px}
@@ -170,29 +227,14 @@
         const ensureGraphLibs = (() => {
           let promise = null;
           const libs = [
-            { global: 'graphology', src: 'https://unpkg.com/graphology@0.25.3/dist/graphology.min.js' },
-            { global: 'graphologyLayoutForceAtlas2', src: 'https://unpkg.com/graphology-layout-forceatlas2@0.6.1/build/forceatlas2.min.js' },
-            { global: 'sigma', src: 'https://unpkg.com/sigma@2.4.0/build/sigma.min.js' },
+            { global: 'vis', src: 'https://cdn.jsdelivr.net/npm/vis-network@9.1.6/dist/vis-network.min.js' },
           ];
           const normalizeGlobals = () => {
-            if (window.graphology && window.graphology.Graph) {
-              if (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default && !window.forceAtlas2) {
-                window.forceAtlas2 = window.graphologyLayoutForceAtlas2.default;
-              }
-              if (window.sigma) {
-                if (window.sigma.Sigma) {
-                  window.Sigma = window.sigma.Sigma;
-                } else if (window.sigma.default) {
-                  window.Sigma = window.sigma.default;
-                } else if (!window.Sigma) {
-                  window.Sigma = window.sigma;
-                }
-              }
-            }
+            // vis-network 自动挂载到 window.vis
           };
           return () => {
             normalizeGlobals();
-            if (window.graphology && window.graphology.Graph && window.Sigma && (window.forceAtlas2 || (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default))) {
+            if (window.vis && window.vis.Network) {
               return Promise.resolve();
             }
             if (promise) return promise;
@@ -201,7 +243,7 @@
               const loadNext = () => {
                 if (index >= libs.length) {
                   normalizeGlobals();
-                  if (window.graphology && window.graphology.Graph && window.Sigma && (window.forceAtlas2 || (window.graphologyLayoutForceAtlas2 && window.graphologyLayoutForceAtlas2.default))) {
+                  if (window.vis && window.vis.Network) {
                     resolve();
                   } else {
                     reject(new Error("graph libs unavailable"));
@@ -311,6 +353,12 @@
           chatLog.forEach(msg => {
             const bubble = document.createElement('div');
             bubble.className = 'bubble ' + msg.role;
+
+            // 添加流式响应样式
+            if (msg.streaming) {
+              bubble.classList.add('streaming');
+            }
+
             if (msg.role === 'thinking') {
               const meta = document.createElement('div');
               meta.className = 'meta';
@@ -320,11 +368,108 @@
               bubble.appendChild(meta);
               bubble.appendChild(body);
             } else {
-              bubble.innerHTML = (msg.text || '').replace(/\n/g, '<br/>');
+              // 使用textContent而不是innerHTML，防止XSS
+              bubble.textContent = msg.text || '';
+
+              // 处理换行
+              if (msg.text && msg.text.includes('\n')) {
+                bubble.innerHTML = msg.text.replace(/\n/g, '<br/>');
+              }
             }
             box.appendChild(bubble);
           });
-          box.scrollTop = box.scrollHeight;
+
+          // 平滑滚动到底部
+          box.scrollTo({
+            top: box.scrollHeight,
+            behavior: 'smooth'
+          });
+        };
+
+        // 改进的发送消息函数
+        const sendMessage = async () => {
+          const q = el('question').value.trim();
+          if (!q){ return; }
+
+          // 禁用输入和按钮，防止重复发送
+          el('question').disabled = true;
+          el('ask').disabled = true;
+
+          // 立即添加用户消息
+          chatLog.push({role:'user', text:q});
+
+          // 创建流式响应消息
+          const streamingMessage = {role:'assistant', text:'', streaming:true};
+          chatLog.push(streamingMessage);
+          renderChat();
+
+          // 清空输入框
+          el('question').value = '';
+
+          try{
+            // 使用流式接口
+            const response = await fetch(api('/chat/stream'), {
+              method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body: JSON.stringify({job_id: currentJob, message:q})
+            });
+
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+
+            // 处理流式响应
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+
+              // 保留最后一个不完整的行
+              buffer = lines.pop() || '';
+
+              for (const line of lines) {
+                if (line.startsWith('data: ')) {
+                  try {
+                    const data = JSON.parse(line.slice(6));
+
+                    if (data.type === 'start') {
+                      streamingMessage.streaming = true;
+                      streamingMessage.text = '';
+                    } else if (data.type === 'content') {
+                      streamingMessage.text += data.content;
+                      renderChat(); // 实时更新
+                    } else if (data.type === 'end') {
+                      streamingMessage.streaming = false;
+                    } else if (data.type === 'error') {
+                      streamingMessage.text = data.content;
+                      streamingMessage.streaming = false;
+                    }
+                  } catch (e) {
+                    console.warn('解析流式数据失败:', e, line);
+                  }
+                }
+              }
+            }
+          } catch (e) {
+            console.error('流式请求失败:', e);
+            streamingMessage.text = `[连接错误] ${e.message}`;
+            streamingMessage.streaming = false;
+          } finally {
+            // 重新启用输入和按钮
+            el('question').disabled = false;
+            el('ask').disabled = false;
+            el('question').focus();
+
+            // 确保最终状态正确
+            streamingMessage.streaming = false;
+            renderChat();
+          }
         };
 
         const handleStepStart = (name) => {
@@ -372,68 +517,140 @@
             }
             interactive.style.display = 'none';
             staticImg.style.display = 'block';
+            // 确保图片src存在，如果不存在则重新加载
+            if (!staticImg.src || staticImg.src.endsWith('undefined')) {
+              staticImg.src = api(`/video_jobs/${currentJob}/graph_image?ts=${Date.now()}`);
+            }
           }
         };
 
         const renderInteractiveGraph = async (data) => {
           try {
+            log('🔄 正在加载交互式图谱依赖...');
             await ensureGraphLibs();
+            log('✅ 图谱依赖加载成功');
           } catch (err) {
-            log('交互式图谱依赖未加载，已自动切换为静态模式');
+            console.error('图谱依赖加载失败:', err);
+            log(`❌ 交互式图谱依赖加载失败: ${err.message}，已自动切换为静态模式`);
             setGraphMode('static');
             return;
           }
-          const Graph = window.graphology.Graph;
-          const graph = new Graph();
+
+          if (!window.vis || !window.vis.Network) {
+            log('❌ vis-network 库未正确加载，已自动切换为静态模式');
+            setGraphMode('static');
+            return;
+          }
+
+          // 验证数据完整性
+          if (!data || (!data.nodes && !data.edges)) {
+            log('⚠️ 图谱数据为空，已自动切换为静态模式');
+            setGraphMode('static');
+            return;
+          }
+
+          log(`📊 开始渲染交互式图谱: ${data.nodes?.length || 0} 个节点, ${data.edges?.length || 0} 条边`);
+
           const typeColors = {
             semantic: '#2563eb',
             episodic: '#0ea5e9',
             img: '#f97316',
             voice: '#facc15',
-            default: '#4c1d95',
+            person: '#ef4444',
+            location: '#10b981',
+            action: '#8b5cf6',
+            time: '#f59e0b',
+            default: '#475569',
           };
-          (data.nodes || []).forEach((node) => {
-            const id = String(node.id);
-            if (!graph.hasNode(id)) {
-              graph.addNode(id, {
-                x: Math.random(),
-                y: Math.random(),
-                size: Math.max(1.5, Math.sqrt((node.degree || 1))),
-                label: node.label || `${node.type}#${node.id}`,
-                color: typeColors[node.type] || typeColors.default,
-              });
+
+          // 创建节点数据
+          const nodes = (data.nodes || []).map((node) => ({
+            id: String(node.id),
+            label: node.label || `${node.type}#${node.id}`,
+            color: {
+              background: typeColors[node.type] || typeColors.default,
+              border: typeColors[node.type] || typeColors.default,
+            },
+            size: Math.max(15, Math.sqrt((node.degree || 1)) * 10),
+            font: {
+              color: '#1f2937', // 深色文字确保可读性
+              size: 12,
+              face: 'system-ui'
             }
-          });
-          (data.edges || []).forEach((edge, idx) => {
-            const source = String(edge.src);
-            const target = String(edge.dst);
-            if (!graph.hasNode(source) || !graph.hasNode(target)) return;
-            const key = `e${idx}`;
-            try {
-              graph.addEdgeWithKey(key, source, target);
-            } catch (_) {
-              /* 忽略重复边 */
-            }
-          });
-          try {
-            window.forceAtlas2.assign(graph, {
-              iterations: 200,
-              settings: {
-                scalingRatio: 15,
-                slowDown: 1.2,
-                barnesHutOptimize: true,
-                gravity: 1,
-              },
-            });
-          } catch (err) {
-            console.warn('forceAtlas2 布局失败，使用默认布局', err);
-          }
+          }));
+
+          // 创建边数据
+          const edges = (data.edges || []).map((edge, idx) => ({
+            id: `e${idx}`,
+            from: String(edge.src),
+            to: String(edge.dst),
+            color: {
+              color: '#94a3b8',
+              highlight: '#64748b'
+            },
+            width: 1
+          }));
+
+          // 清理现有的渲染器
           if (sigmaRenderer) {
-            sigmaRenderer.kill();
+            sigmaRenderer.destroy();
+            sigmaRenderer = null;
           }
-          const SigmaCtor = window.Sigma || (window.sigma && (window.sigma.Sigma || window.sigma.default));
-          sigmaRenderer = new SigmaCtor(graph, el('graphInteractive'), { renderLabels: true });
-          interactiveRendered = true;
+
+          const container = el('graphInteractive');
+
+          // 创建网络图
+          const networkData = {
+            nodes: new vis.DataSet(nodes),
+            edges: new vis.DataSet(edges)
+          };
+
+          const networkOptions = {
+            nodes: {
+              shape: 'dot',
+              scaling: {
+                min: 15,
+                max: 30
+              },
+              font: {
+                size: 12,
+                color: '#ffffff'
+              }
+            },
+            edges: {
+              width: 1,
+              smooth: {
+                type: 'continuous'
+              }
+            },
+            physics: {
+              enabled: true,
+              barnesHut: {
+                gravitationalConstant: -3000, // 增强引力，减少散乱
+                centralGravity: 0.4,
+                springLength: 80, // 缩短弹簧长度，增强聚集
+                springConstant: 0.08,
+                damping: 0.15,
+                avoidOverlap: 0.5 // 避免节点重叠
+              }
+            },
+            interaction: {
+              hover: true,
+              dragNodes: true,
+              dragView: true,
+              zoomView: true
+            }
+          };
+
+          try {
+            sigmaRenderer = new vis.Network(container, networkData, networkOptions);
+            interactiveRendered = true;
+            log('✅ 交互式图谱渲染成功');
+          } catch (err) {
+            console.error('vis-network 渲染失败:', err);
+            log('交互式图谱渲染失败，已切换为静态模式');
+            setGraphMode('static');
+          }
         };
 
         const loadGraphAssets = async () => {
@@ -592,36 +809,15 @@
         el('modeInteractive').onclick = () => setGraphMode('interactive');
         el('modeStatic').onclick = () => setGraphMode('static');
 
-        el('ask').onclick = async () => {
-          const q = el('question').value.trim();
-          if (!q){ return; }
-          chatLog.push({role:'user', text:q});
-          const placeholder = {role:'thinking', stage:'LLM 请求', text:'等待大模型响应…', placeholder:true};
-          chatLog.push(placeholder);
-          renderChat();
-          const replacePlaceholder = (payload) => {
-            const idx = chatLog.findIndex(item => item.placeholder);
-            if (idx !== -1) {
-              chatLog.splice(idx, 1, payload);
-            } else {
-              chatLog.push(payload);
-            }
-          };
-          try{
-            const resp = await fetch(api('/chat'), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({job_id: currentJob, message:q})});
-            if (!resp.ok){
-              replacePlaceholder({role:'assistant', text:`[error] ${await resp.text()}`});
-            } else {
-              const data = await resp.json();
-              handleTrace(data.trace || []);
-              const answer = data.answer || '[无回应]';
-              replacePlaceholder({role:'assistant', text:answer});
-            }
-          }catch(e){
-            replacePlaceholder({role:'assistant', text:`[网络错误] ${e}`});
+        el('ask').onclick = sendMessage;
+
+        // 添加回车键支持
+        el('question').addEventListener('keypress', (e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage();
           }
-          renderChat();
-        };
+        });
 
         renderTimeline();
         setGraphMode('interactive');

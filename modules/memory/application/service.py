@@ -311,6 +311,16 @@ class MemoryService:
             self._w_delta = w.get("delta_recency", self._w_delta)
         except Exception:
             pass
+        # Default threshold from config if not provided by caller
+        try:
+            if threshold is None:
+                ann_cfg = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("ann", {}) or {})
+                thr = ann_cfg.get("threshold")
+                if thr is not None and str(thr).strip() != "" and not str(thr).strip().startswith("${"):
+                    threshold = float(thr)
+        except Exception:
+            # keep threshold as None on any error
+            pass
         # Build a stable weight signature for cache key differentiation
         weight_sig = f"{self._w_alpha:.4f}_{self._w_beta:.4f}_{self._w_gamma:.4f}_{self._w_delta:.4f}"
 
@@ -1377,6 +1387,55 @@ class MemoryService:
         except Exception:
             return False
         return False
+
+    # ---- Equivalence pending workflow ----
+    async def add_pending_equivalence(self, pairs: list[tuple[str, str]], *, scores: Optional[list[float]] = None, reasons: Optional[list[str]] = None) -> int:
+        """Add or mark equivalence relations as pending.
+
+        Returns number of pairs accepted.
+        """
+        if not pairs:
+            return 0
+        n = 0
+        if hasattr(self.graph, "add_pending_equivalence"):
+            for idx, (src, dst) in enumerate(pairs):
+                try:
+                    sc = scores[idx] if scores and idx < len(scores) else None  # type: ignore[index]
+                    rs = reasons[idx] if reasons and idx < len(reasons) else None  # type: ignore[index]
+                    await self.graph.add_pending_equivalence(src, dst, score=sc, reason=rs)
+                    n += 1
+                except Exception:
+                    continue
+        return n
+
+    async def list_pending_equivalence(self, *, limit: int = 50) -> dict:
+        if hasattr(self.graph, "list_pending_equivalence"):
+            return await self.graph.list_pending_equivalence(limit=limit)
+        return {"pending": []}
+
+    async def confirm_pending_equivalence(self, pairs: list[tuple[str, str]], *, weight: float | None = None) -> int:
+        if hasattr(self.graph, "confirm_equivalence"):
+            try:
+                cnt = await self.graph.confirm_equivalence(pairs, weight=weight)
+            except TypeError:
+                # older signature without weight
+                cnt = await self.graph.confirm_equivalence(pairs)  # type: ignore[misc]
+            try:
+                from modules.memory.application.metrics import inc as _inc
+                _inc("equivalence_confirmed_total", int(cnt))
+            except Exception:
+                pass
+            return int(cnt)
+        return 0
+
+    async def remove_pending_equivalence(self, pairs: list[tuple[str, str]]) -> int:
+        if hasattr(self.graph, "delete_equivalence"):
+            try:
+                cnt = await self.graph.delete_equivalence(pairs)
+                return int(cnt)
+            except Exception:
+                return 0
+        return 0
 
 class SafetyError(Exception):
     pass

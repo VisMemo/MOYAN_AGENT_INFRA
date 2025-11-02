@@ -214,6 +214,55 @@ async def chat(body: ChatBody):
             }
     res = await agent.chat(job_id=body.job_id, message=body.message, scope=scope)
     return {"answer": res.answer, "trace": res.trace}
+
+@app.post("/api/chat/stream")
+async def chat_stream(body: ChatBody):
+    """流式Agent对话接口 - 快速响应版本"""
+    if not body.message:
+        raise HTTPException(status_code=400, detail="message required")
+
+    scope: Dict[str, Any] | None = None
+    if body.job_id:
+        job = job_store.get(body.job_id)
+        if job:
+            scope = {
+                "run_id": body.job_id,
+                "memory_domain": job.domain or "demo_domain",
+                "user_id": job.user_id or "demo_user",
+            }
+
+    async def event_stream():
+        import json
+        from fastapi.encoders import jsonable_encoder
+
+        try:
+            # 获取流式响应生成器
+            async for chunk in agent.chat_stream(
+                job_id=body.job_id,
+                message=body.message,
+                scope=scope
+            ):
+                # 简化事件类型，只关注核心内容
+                if chunk.get("type") in ["start", "content", "end", "error"]:
+                    yield f"event: {chunk['type']}\n"
+                    yield f"data: {json.dumps(jsonable_encoder(chunk), ensure_ascii=False)}\n\n"
+
+        except Exception as e:
+            error_chunk = {
+                "type": "error",
+                "content": f"❌ 处理失败: {str(e)}"
+            }
+            yield f"event: error\n"
+            yield f"data: {json.dumps(jsonable_encoder(error_chunk), ensure_ascii=False)}\n\n"
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Content-Type": "text/event-stream",
+        "Connection": "keep-alive",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "*"
+    }
+    return StreamingResponse(event_stream(), headers=headers)
 @app.get("/")
 async def serve_index():
     # 同源提供前端页面，避免 CORS/Origin 问题

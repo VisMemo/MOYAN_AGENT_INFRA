@@ -36,7 +36,7 @@ pipeline:
     provider: m3_style
     max_samples_per_type: 3
     max_text_len: 120
-    attach_frames: 2
+    attach_frames: 3
     include_tag_summaries: true
     include_samples: true
     include_allowed_tags: true

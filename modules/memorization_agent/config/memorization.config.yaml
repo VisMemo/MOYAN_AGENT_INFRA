@@ -36,6 +36,19 @@ pipeline:
   cache_dir: ".cache/memorization"
   artifacts_dir: ".artifacts/memorization"
   fps: 0.5
+  # streaming controls: reduce peak memory by dedup/cap and avoid keeping full video b64
+  streaming:
+    enable_frame_dedup: true          # 使用平均哈希做近似重复帧去重
+    similarity_threshold: 5           # 哈希海明距离阈值（越小越严格）
+    max_frames_in_memory: 1200        # 内存中最多保留帧数（>0 生效）
+    drop_video_b64: true              # 不在 slice 中保留整段 video 的 base64
+    frames_dir: .artifacts/memorization/frames  # 帧文件落盘目录
+    clip_resize_px: 256               # clip_image 通路使用的帧宽（像素）
+    face_resize_px: 640               # 人脸通路使用的帧宽（像素）
+  # vision tuning（不降 FPS 前提下的轻量优化开关）
+  vision:
+    face_stride: 1                    # 人脸检测帧间隔（1 表示逐帧；>=2 表示跳帧）
+    face_max_frames_per_segment: 0    # 每段最多用于人脸检测的帧数（0 表示不限制）
   # co_occurs gating（防止关系爆炸，可热更新 via API）
   co_occurs:
     time_window_s: 12.0          # 同一 clip 内两事件的时间差阈值（秒）；<=0 表示不按时间限制
@@ -45,6 +58,25 @@ pipeline:
   enable_object: true
   enable_scene: true
   enable_diarization: true
+  # 本地 ASR 配置（local 严格 / hybrid 回退 / off 关闭）
+  asr:
+    mode: local       # 已配置本地模型，使用严格本地 ASR
+    model_size: modules/memorization_agent/ops/models/faster-whisper-base  # 本地模型路径（Systran/faster-whisper-base）
+    device: auto       # auto|cpu|cuda|mps（Apple Silicon: mps）
+    max_segment_s: 15  # 片段最大长度，过长会影响延迟
+    rtf_threshold: 0.9  # 若 hybrid 且 RTF>该阈值，则自动切到 fallback_model
+    fallback_model: tiny  # 仅 hybrid 模式下生效；可用 tiny/base/small 或本地路径
+  # 缩略图生成后的本地保留策略（避免磁盘膨胀）
+  thumbnails:
+    ttl_seconds: 2592000   # 30 天
+    max_files: 20000       # 最多 2 万张
+    max_bytes: 2147483648  # 2GB 容量上限
+    # 存储适配：默认本地 FS（无需额外配置）；如需 S3/MinIO 可在此处改为 kind: s3 并补充参数
+    storage:
+      kind: fs
+      fs:
+        # 可选：不填则使用 artifacts_dir/thumbnails 作为根目录
+        root_dir: ".artifacts/memorization/thumbnails"
   objects:
     model: yolov8n.pt
     conf: 0.35
@@ -57,6 +89,28 @@ pipeline:
     labels: ["living room", "kitchen", "bedroom", "bathroom", "dining room", "office", "outdoor"]
     max_frames: 200
     top_k: 1
+  # Zero-shot 语义打标（基于 CLIP 文本-图像同空间相似度；快速且本地）
+  zero_shot:
+    enabled: true
+    top_k: 1
+    min_score: 0.25
+    # 若不提供 labels，则自动使用 scene.labels ∪ objects.labels
+    labels: [
+      # scene/indoor
+      "indoor", "living room", "kitchen", "bedroom", "office",
+      # person/dialogue
+      "person", "dialogue", "conversation", "speaking", "speech",
+      # face/close-up
+      "face", "portrait", "close-up", "closeup",
+      # action/movement
+      "action", "movement", "running", "walking",
+      # long shot / wide shot
+      "long shot", "wide shot", "long_shot", "wide",
+      # 中文常见同义词（便于文本匹配）
+      "室内", "客厅", "厨房", "卧室", "办公室", "对话", "交谈", "讲话", "演讲",
+      "人脸", "肖像", "近景", "特写", "动作", "移动", "奔跑", "走路", "行走", "远景", "全景", "长镜头"
+    ]
+    prompt_template: "a photo of a {label}"
   llm_semantic:
     enable: true                  # 默认开启语义增强
     provider: m3_style            # 使用 m3_style Provider 生成更自然的句子型事实（底层模型仍由 memory/config 决定）
@@ -69,6 +123,11 @@ pipeline:
     prompt_profile: rich_context  # 使用富上下文提示词，便于生成句子型事实
     equivalence_min_conf: 0.0     # 等价对最小置信阈（若响应包含 score/conf 字段时生效）
     fallback_from_tags: true      # 当 LLM 返回空时，从标签自动合成句子
+    batch:                        # 分段批处理配置
+      mode: multi                  # 启用批处理模式 (single | multi)
+      batches: 10                 # 分段数量
+      images_per_batch: 12        # 每批图片数量
+      overlap_ratio: 0.0          # 批次间重叠比例
   # 语义写入附加控制（非LLM专属）
   semantic:
     bilingual_duplicate: true     # 为句子型文本（LLM/ASR）生成小规模双语变体，提升跨语种召回

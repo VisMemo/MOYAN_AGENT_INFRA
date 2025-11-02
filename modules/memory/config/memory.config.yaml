@@ -10,14 +10,21 @@ memory:
       text: memory_text
       image: memory_image
       audio: memory_audio
+      clip_image: memory_clip_image
+      face: memory_face
     embedding:              # 嵌入提供商（上游未给向量时兜底）
-      provider: qwen      # 文本嵌入提供商：gemini/deepseek/openai_compat/qwen/glm/...
-      model: text-embedding-v2   # 嵌入模型名
-      dim: 1536             # 嵌入维度（需与集合配置一致）
+      provider: local       # 改为本地模型（离线可用）
+      model: jina-embeddings-v2-base-zh   # 模型名称（用于日志）
+      local_path: modules/memorization_agent/ops/models/jina-embeddings-v2-base-zh  # 本地模型路径
+      dim: 768              # 向量维度（与本地模型一致）
+      normalize: true       # L2 归一化
+      batch_size: 32        # 本地批处理大小（用于批量嵌入）
       distance: cosine      # 相似度度量：cosine/dot/euclid
-      api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
-      api_key: ${DASHSCOPE_API_KEY}
       image:                # 图像嵌入（占位，后续可替换为真实）
+        provider: clip
+        model: ViT-B/32
+        dim: 512
+      clip_image:          # 文本可对齐的图像嵌入（OpenCLIP），默认启用
         provider: clip
         model: ViT-B/32
         dim: 512
@@ -25,6 +32,12 @@ memory:
         provider: eres2net
         model: eres2netv2
         dim: 192
+      face:                 # 人脸身份空间维度（与 insightface 输出对齐）
+        dim: 512
+    search:
+      modality_weights:
+        text: 1.0
+        clip_image: 0.85
 
   # ---- Graph store (Neo4j) ----
   # 说明：图数据库配置，用于实体/事件/关系查询与邻域展开。
@@ -50,10 +63,10 @@ memory:
       provider: glm         # 直接填写Provider名称，例如 openai / openrouter / gemini / qwen / glm / openai_compat
       model: glm-4.6       # 直接填写模型名称，配合上面的Provider使用
     multimodal:
-      provider: glm         # 必须为多模态Provider（支持图像+文本）
-      model: glm-4.5v             # 直接填写多模态模型名称（litellm 识别小写）
-      required: true                        # 必须为多模态模型（图像+文本）
-      mapping_strategy: generic_image_url   # generic_image_url | none（消息映射策略）
+      provider: gemini         # 使用 Google 官方 genai SDK
+      model: "gemini-2.5-flash-lite"       # 由环境变量 GEMINI_MODEL 覆盖时优先生效
+      required: true
+      mapping_strategy: none   # 由专用 gemini 适配器处理图片映射
 
   # ---- Governance (importance/ttl/pinned) ----
   # 说明：记忆治理参数。ttl控制过期；importance为重要性；pinned为固定不回收规则。
@@ -85,12 +98,12 @@ memory:
       aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
     ann:
       default_topk: 10                  # 默认召回数量
-      threshold: null                   # 召回阈值（可空）
+      threshold: 0.35                  # 召回阈值（默认 0.45；查询未指定时生效）
       # 默认模态（未在 filters.modality 指定时生效）：
       # - 设置 default_modalities: [text, image, audio] 显式指定
       # - 或设置 default_all_modalities: true 使用全部模态
       # 二者同时存在时，以 default_modalities 优先
-      default_modalities: [text]        # 默认仅 text（向后兼容）
+      default_modalities: [text, clip_image]        # 默认文本+跨模态图像检索
       default_all_modalities: false
     scoping:
       default_scope: global            # 默认作用域：session|domain|user（优化后改为全局搜索）
@@ -117,13 +130,20 @@ memory:
       enabled: false                    # 是否启用搜索采样日志（默认关闭）
       rate: 0.05                        # 采样比例（0..1），建议 1%-10%
     rerank:
-      alpha_vector: 0.9                 # 向量分权重（最新优化结果）
-      beta_bm25: 0.15                   # 文本匹配分权重（最新优化结果）
-      gamma_graph: 0.1                   # 图支持分权重（最新优化结果）
-      delta_recency: 0.08                 # 近期加权（最新优化结果）
-      user_boost: 0.0                    # 同 user_id 交集加分（最新优化结果）
-      domain_boost: 0.15                  # 同 memory_domain 加分（最新优化结果）
-      session_boost: 0.0                  # 同 run_id 加分（最新优化结果）
+      # 🚀 推荐A配置：BM25主导型（基于实验结果优化）
+      # 实验结果：bm25-only达到P@1=0.8, MRR=0.829（vs vec-only的P@1=0.6, MRR=0.729）
+      # 优化日期：2025-11-02
+      # 预期提升：P@1从0.6→0.75-0.80 (+25-33%), MRR从0.729→0.80+ (+10%)
+      alpha_vector: 0.35                 # ⬇️ 向量分权重（从0.9降至0.35）
+      beta_bm25: 0.50                    # ⬆️ 文本匹配分权重（从0.15升至0.50，主导）
+      gamma_graph: 0.15                  # ⬆️ 图支持分权重（从0.1升至0.15）
+      delta_recency: 0.05                # ⬇️ 近期加权（从0.08降至0.05）
+      user_boost: 0.0                    # 同 user_id 交集加分（保持）
+      domain_boost: 0.15                 # 同 memory_domain 加分（保持）
+      session_boost: 0.0                 # 同 run_id 加分（保持）
+      # 说明：关键词型查询（如"dialogue scene"）更依赖精确匹配，BM25优势明显
+      # 向量在语义泛化场景仍发挥作用，但权重需降低避免引入噪音
+      # 详细分析见：modules/memory/config/optimized_search_weights.yaml
 
   # ---- Events ----
   # 说明：是否在写入后发布 memory_ready 事件。

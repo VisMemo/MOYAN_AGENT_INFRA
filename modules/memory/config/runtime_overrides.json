@@ -1,12 +1,13 @@
 {
   "rerank": {
-    "alpha_vector": 1.0,
-    "beta_bm25": 0.0,
-    "gamma_graph": 0.0
+    "alpha_vector": 0.35,
+    "beta_bm25": 0.5,
+    "gamma_graph": 0.15,
+    "delta_recency": 0.05
   },
   "graph": {},
   "scoping": {
-    "default_scope": "domain",
+    "default_scope": "global",
     "user_match_mode": "any",
     "fallback_order": [
       "session",

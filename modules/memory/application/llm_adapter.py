@@ -35,10 +35,19 @@ try:
 except Exception:
     pass
 
+# Normalize Gemini keys: accept GOOGLE_API_KEY as GEMINI_API_KEY equivalent
+try:
+    if not os.getenv("GEMINI_API_KEY") and os.getenv("GOOGLE_API_KEY"):
+        os.environ["GEMINI_API_KEY"] = os.getenv("GOOGLE_API_KEY") or ""
+except Exception:
+    pass
+
 
 class LLMAdapter:
-    def __init__(self, fn: Callable[[List[Dict[str, Any]], Optional[Dict[str, Any]]], str]) -> None:
+    def __init__(self, fn: Callable[[List[Dict[str, Any]], Optional[Dict[str, Any]]], str], *, kind: str = "unknown") -> None:
         self._fn = fn
+        # debug marker for upstream to introspect which path is used
+        self.kind = kind
 
     def generate(self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
         return self._fn(messages, response_format)
@@ -127,7 +136,7 @@ def _litellm_adapter(
                 content = getattr(resp, "choices", [{}])[0].get("text", "{}")  # type: ignore
             return content or "{}"
 
-        return LLMAdapter(_fn)
+        return LLMAdapter(_fn, kind="litellm")
     except Exception:
         return None
 
@@ -201,7 +210,166 @@ def _glm_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) 
         except Exception as e:
             raise RuntimeError(f"glm_http_error: {e}")
 
-    return LLMAdapter(_fn)
+    return LLMAdapter(_fn, kind="glm_http")
+
+
+def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) -> Optional[LLMAdapter]:
+    """Direct HTTP adapter for OpenRouter chat completions (Google Gemini via OpenRouter).
+
+    - Accepts OpenAI-style messages with optional image_url parts.
+    - Adds optional Referer/X-Title headers from env (`OPENROUTER_SITE_URL`, `OPENROUTER_SITE_NAME`).
+    """
+    try:
+        import requests  # type: ignore
+    except Exception:
+        return None
+
+    base = (api_base or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+    url = f"{base}/chat/completions"
+
+    referer = os.getenv("OPENROUTER_SITE_URL")
+    site_title = os.getenv("OPENROUTER_SITE_NAME")
+
+    def _fn(messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if referer:
+            headers["HTTP-Referer"] = referer
+        if site_title:
+            headers["X-Title"] = site_title
+
+        try:
+            mapped_msgs = _map_messages_for_multimodal(messages)
+        except Exception:
+            mapped_msgs = messages
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": mapped_msgs,
+            "stream": False,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            # Follow OpenAI-compatible structure
+            choice = (data.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            content = message.get("content")
+            if isinstance(content, list):
+                # Concatenate text segments
+                texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+                content = "\n".join([t for t in texts if t])
+            if not content:
+                content = choice.get("text") or data.get("output_text") or ""
+            return content or json.dumps(data, ensure_ascii=False)
+        except Exception as exc:
+            raise RuntimeError(f"openrouter_http_error: {exc}")
+
+    return LLMAdapter(_fn, kind="openrouter_http")
+
+
+def _gemini_genai_adapter(model: str, api_key: str) -> Optional[LLMAdapter]:
+    """Adapter for Google official genai SDK with multi-image support.
+
+    Maps our generic messages (OpenAI-style content parts) into Google GenAI contents:
+    - Text parts → strings
+    - image_url parts:
+        * Local file path → upload via client.files.upload
+        * Data URL (base64) → types.Part.from_bytes
+        * HTTP(S) URL → try types.Part.from_uri; fallback to include URL as text
+    """
+    try:
+        from google import genai  # type: ignore
+        from google.genai import types  # type: ignore
+    except Exception:
+        return None
+
+    client = genai.Client(api_key=api_key)
+
+    def _is_data_url(url: str) -> bool:
+        return isinstance(url, str) and url.startswith("data:image")
+
+    def _from_data_url(url: str):
+        try:
+            import base64
+            head, b64 = url.split(",", 1)
+            mime = "image/jpeg"
+            if ";" in head and head.startswith("data:"):
+                mime = head[5:].split(";")[0] or mime
+            raw = base64.b64decode(b64)
+            return types.Part.from_bytes(data=raw, mime_type=mime)
+        except Exception:
+            return None
+
+    def _messages_to_contents(messages: List[Dict[str, Any]]):
+        contents: List[Any] = []
+        # flatten all messages into a single prompt
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, str):
+                if content.strip():
+                    contents.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    try:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            t = str(part.get("text") or "").strip()
+                            if t:
+                                contents.append(t)
+                        elif isinstance(part, dict) and part.get("type") == "image_url":
+                            url = (part.get("image_url") or {}).get("url")
+                            if not isinstance(url, str):
+                                continue
+                            if _is_data_url(url):
+                                p = _from_data_url(url)
+                                if p is not None:
+                                    contents.append(p)
+                                    continue
+                            # local file path
+                            if os.path.exists(url):
+                                try:
+                                    uploaded = client.files.upload(file=url)
+                                    contents.append(uploaded)
+                                    continue
+                                except Exception:
+                                    pass
+                            # http(s) url
+                            try:
+                                p2 = types.Part.from_uri(url=url)
+                                contents.append(p2)
+                            except Exception:
+                                # fallback: keep url as text (last resort)
+                                contents.append(url)
+                    except Exception:
+                        continue
+            elif content is not None:
+                contents.append(str(content))
+        return contents
+
+    def _fn(messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
+        try:
+            mdl = os.getenv("GEMINI_MODEL", model) or model
+            contents = _messages_to_contents(messages)
+            resp = client.models.generate_content(model=mdl, contents=contents)
+            # google genai SDK: resp.text contains concatenated text
+            out = getattr(resp, "text", None)
+            if isinstance(out, str) and out.strip():
+                return out
+            # fallback to raw JSON
+            try:
+                return json.dumps(resp, ensure_ascii=False)  # type: ignore[arg-type]
+            except Exception:
+                return "{}"
+        except Exception as exc:
+            raise RuntimeError(f"gemini_genai_error: {exc}")
+
+    return LLMAdapter(_fn, kind="google_genai")
 
 
 def build_llm_from_env() -> Optional[LLMAdapter]:
@@ -289,6 +457,11 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
     # Map provider to LiteLLM model string
     m_final = model
     if provider == "openrouter":
+        key = os.getenv("OPENROUTER_API_KEY")
+        if key:
+            ad = _openrouter_http_adapter(model=model, api_key=key, api_base=os.getenv("OPENROUTER_BASE_URL"))
+            if ad is not None:
+                return ad
         if not model.startswith("openrouter/"):
             m_final = f"openrouter/{model}"
     # For openai/ gemini/ qwen/ glm, LiteLLM recognizes by model string and env; keep as-is
@@ -318,6 +491,18 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
         if not m_final.lower().startswith("zhipuai/"):
             m_final = f"zhipuai/{m_final}"
         base = None
+
+    if provider == "gemini":
+        key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        mdl = os.getenv("GEMINI_MODEL", model) or model
+        if key:
+            ad = _gemini_genai_adapter(model=mdl, api_key=key)
+            if ad is not None:
+                return ad
+        # fallback to litellm if SDK not available
+        m_final = mdl
+        if not m_final.startswith("gemini/"):
+            m_final = f"gemini/{m_final}"
 
     adapter = _litellm_adapter(model=m_final, api_base=base, api_key=key)
     if adapter is None:

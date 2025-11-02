@@ -100,3 +100,149 @@ memory:
 ```bash
 python -m modules.memorization_agent.scripts.mema_validate_config --config <your_config.yaml>
 ```
+## 四、跨模态检索与图像缩略图
+
+- 向量空间（Memory → vector_store.collections）：
+  - text（1536）：语义文本主索引
+  - clip_image（512）：OpenCLIP 对齐的图像语义向量（默认启用；支持“文本→图像”直达）
+  - face（insightface 维度）：人脸身份空间（“找谁”）
+  - image（兼容通道）：历史占位，逐步迁移到 face/clip_image
+
+- 嵌入配置（vector_store.embedding）：
+  - dim/distance 按集合维度设置；clip_image/face 需显式 dim
+  - 默认 ANN 模态：`search.ann.default_modalities: [text, clip_image]`
+
+- 缩略图与段级聚合（由 pipeline 生成）：
+  - 每段采样 ≤12 帧做 OpenCLIP 向量均值池化生成“段级 clip_image 向量”
+  - 每段选最多 3 张代表帧写入 `.artifacts/memorization/thumbnails`（256px JPEG），Memory 仅保存 URL
+  - 后续可在 `memory` 配置中加入 TTL/配额清理（建议：30d，超限降级为仅向量）
+
+示例（memory/config/memory.config.yaml）：
+
+```yaml
+memory:
+  vector_store:
+    collections:
+      text: memory_text
+      clip_image: memory_clip_image
+      face: memory_face
+    embedding:
+      provider: qwen
+      model: text-embedding-v2
+      dim: 1536
+      clip_image:
+        provider: clip
+        model: ViT-B/32
+        dim: 512
+      face:
+        dim: 512  # 与 insightface 输出一致
+  search:
+    ann:
+      default_modalities: [text, clip_image]
+```
+
+## 五、本地 ASR（Whisper）
+
+- 路由配置（memorization.config.yaml → pipeline.asr）：
+
+```yaml
+pipeline:
+  asr:
+    mode: local   # local | hybrid | off
+    model_size: small   # tiny|base|small|medium|large 或本地模型路径（如 modules/memorization_agent/ops/models/faster-whisper-base）
+    device: auto        # auto|cpu|cuda|mps
+    max_segment_s: 15
+    rtf_threshold: 0.9  # hybrid 模式下，当 RTF>阈值将自动降级到 fallback_model
+    fallback_model: tiny  # hybrid 模式的降级模型（可用官方名或本地路径）
+```
+
+- 行为：
+  - local：强制本地 ASR（依赖缺失抛错）
+  - hybrid：优先本地，失败回退占位分段（不中断流水线）
+  - off：禁用音频处理
+
+- 指标：`mema_asr_rtf`（实时因子 RTF=处理时长/音频时长），建议按 p50/p95 观测与调参
+
+## 六、缩略图保留策略（TTL/配额）
+
+- 建议在 `memorization.config.yaml` 增加：
+
+```yaml
+pipeline:
+  thumbnails:
+    ttl_seconds: 2592000   # 30d，清理过期缩略图
+    max_files: 20000       # 文件数上限，超限按最老优先删除
+    max_bytes: 2147483648  # 容量上限 2GB，超限按最老优先删除
+    # 默认不配置或配置 kind: fs 即使用本地文件系统；如下为可选的 S3/MinIO 示例（非默认）
+    # storage:
+    #   kind: s3
+    #   s3:
+    #     bucket: moyan-mem
+    #     prefix: memorization/thumbnails
+    #     endpoint_url: http://127.0.0.1:9000
+    #     access_key: minioadmin
+    #     secret_key: minioadmin
+    #     public_base_url: http://127.0.0.1:9000/moyan-mem  # 如配置则优先直链，否则使用签名URL
+    #     sign_expire_seconds: 900
+```
+
+- 作用：
+  - 在 `step_vision` 生成缩略图后执行一次保留策略，避免本地磁盘膨胀；
+  - 支持本地 FS 与对象存储（S3/MinIO）两种适配；对象存储可配 CDN/base_url；
+
+## 七、检索模态权重
+
+- 可在 Memory 向量搜索中为模态设置权重（用于融合排序），例如：
+
+```yaml
+memory:
+  vector_store:
+    search:
+      modality_weights:
+        text: 1.0
+        clip_image: 0.8
+        image: 0.5
+```
+
+- 说明：权重只影响排序；search 阶段仍会对多模态并行召回结果基于 id 去重，保留得分更高的结果。
+
+### 运行时热更新（无需重启）
+
+- 通过 Memory API 动态覆盖权重（仅影响当前进程，适合实验/调参）：
+
+```
+GET  /config/search/modality_weights
+POST /config/search/modality_weights {"weights": {"text":1.0, "clip_image":0.85}}
+```
+
+## 八、流式切片与帧治理（内存控制）
+
+- `pipeline.streaming`（默认开启）
+
+```yaml
+pipeline:
+  streaming:
+    enable_frame_dedup: true          # 使用平均哈希做近似重复帧去重
+    similarity_threshold: 5           # 哈希海明距离阈值（越小越严格）
+    max_frames_in_memory: 1200        # 内存中最多保留帧数（>0 生效）
+    drop_video_b64: true              # 不在 slice 中保留整段 video 的 base64
+```
+
+- 影响：显著降低长视频处理时的峰值内存；对检索与缩略图能力无影响（frames 仍可用）。
+
+## 九、评测与权重扫描
+
+- 数据集格式（JSONL，每行包含 `query` 与 `gold_ids`）：
+
+```
+{"query": "客厅 电视 遥控器", "gold_ids": ["<uuid-1>"]}
+{"query": "人物对话", "gold_ids": ["<uuid-2>"]}
+```
+
+- 运行评测（默认 base_url=http://127.0.0.1:8000）：
+
+```
+scripts/eval/evaluate_search.py dataset.jsonl --scan --grid default --out .artifacts/eval_report.json
+```
+
+- 输出包含 acc@k 与 p50/p95 延迟，以及最优权重建议。

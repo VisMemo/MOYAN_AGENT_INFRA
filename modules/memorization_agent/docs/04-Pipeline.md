@@ -31,7 +31,7 @@ graph TD
 
     E1 & E2 & E3 & F1 & F2 --> G[融合<br>Time Alignment];
     G --> H[VideoGraph 生成];
-    H --> I[Memory 写入<br>映射为 Entry/Edge];
+    H --> I[Memory 写入<br>映射为 Entry/Edge<br>(含多向量/缩略图)];
     I --> J[校验与报告];
 ```
 
@@ -47,6 +47,8 @@ graph TD
 | **2. Probe** | `video_path` | `media_meta` (duration, fps, etc.) | `probe.json` | Probe 用时, 失败率 |
 | **3. 切片** | `media_meta` | `shots`, `keyframes` | `shots.json`, `keyframes/*.jpg` | 镜头数, 平均时长, 切片用时 |
 | **4. 视觉子流程** | `keyframes` | `faces`, `objects`, `scenes`, `ocr` | `vision.json` | 各类检测计数, 均值置信度, 用时 |
+| **4.1 段级聚合** | 采样帧 | `clip_image_vec` | `segment_vectors.json` | 采样帧数, 聚合用时 |
+| **4.2 代表帧** | 关键帧 | `thumbnail_urls (≤3/段)` | `.artifacts/memorization/thumbnails/` | 生成数, JPEG大小 |
 | **5. 音频子流程** | 音频流 | `asr`, `diarization`, `speaker_vec` | `audio.json` | ASR 词错误率, 片段数, 用时 |
 | **6. 融合** | `vision.json`, `audio.json` | `utterances`, `subjects`, `events` | `fusion.json` | 对齐覆盖率, 主体识别率, 用时 |
 | **7. VideoGraph 生成**| `fusion.json` | `nodes`, `edges` | `videograph.pkl` | 节点/边计数与分布, 写盘用时 |
@@ -70,3 +72,51 @@ graph TD
   - `describes` (semantic → episodic)
   - `temporal_next` (episodic → episodic)
   - `equivalence` (face|voice → person) (候选关系，默认需确认)
+
+### 五. 多向量与检索
+
+- image 条目可同时拥有多个向量空间（索引时并行写入；检索时去重融合）：
+  - `vectors.face` → collections.face（人脸身份空间，“找谁”）
+  - `vectors.clip_image` → collections.clip_image（OpenCLIP 空间，“看什么/文本→图像”）
+  - `vectors.image`（历史通道，逐步迁移）
+- 默认 ANN 模态：[text, clip_image]；召回后按分数融合与去重，图扩展补全语义上下文。
+
+### 六. 声脸共现与等价候选
+
+- 在 `fusion` 步骤，按段统计 voice 与 face 的共现矩阵；为每个 voice 选取最高共现 face，
+  将 `voice_<id>` 与 `face_<id>` 放入 `vg.character_mappings` 的同一“自动角色”下（如 `auto_char_face_<id>`）。
+- 写入阶段 `mapper.extract_equivalence_candidates()` 将生成 `face/voice → character` 的候选等价关系；
+  用 `adapter.link(confirm=False)` 写入 pending 记录，供人工确认或系统策略确认。
+
+### 七. 等价确认工作流（API/CLI）
+
+- API 端点（Memory Service）：
+  - `GET  /equiv/pending`（列出）
+  - `POST /equiv/pending/add`（新增 pending）
+  - `POST /equiv/pending/confirm`（批量确认）
+  - `POST /equiv/pending/remove`（移除）
+
+- 简易 CLI：`scripts/equiv_cli.py`
+
+```
+# 列出待确认
+scripts/equiv_cli.py list --base-url http://127.0.0.1:8000 --limit 50
+
+# 批量确认
+scripts/equiv_cli.py confirm --pairs '[["uuidA","uuidB"],["uuidC","uuidD"]]' --weight 0.1
+
+# 批量移除
+scripts/equiv_cli.py remove --pairs '[["uuidA","uuidB"]]'
+```
+
+### 八. 流式切片与缩略图对象存储
+
+- `step_slice` 在切片阶段引入帧去重与最大帧数上限；默认不保留整段 `video_b64`；配置 `pipeline.streaming.*`
+- `step_vision` 在代表帧生成后，通过 `shared/infra/blob_store` 将缩略图写入本地FS或 S3/MinIO，并执行 TTL/配额保留策略；
+  返回 URL（若配置 `public_base_url`）或签名 URL（`sign_expire_seconds`）供上层展示/多模态模型二次理解。
+
+### 九. 评测与权重调参
+
+- 数据集：JSONL，包含 `query` 与 `gold_ids`
+- 评测 CLI：`scripts/eval/evaluate_search.py dataset.jsonl --scan --grid default --out .artifacts/eval_report.json`
+  - 生成 acc@k 与延迟报告，并给出最优的 `modality_weights` 候选；可用 `/config/search/modality_weights` 热更

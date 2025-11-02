@@ -9,7 +9,7 @@ Responsibilities:
 - Apply governance overrides (ttl/importance) when writing
 """
 
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple, Optional, Callable
 import struct
 
 
@@ -17,6 +17,12 @@ from modules.memory import MemoryEntry, Edge
 from modules.memorization_agent.application.runtime_config import get_cooccurs
 from modules.memorization_agent.application.metrics import inc
 from modules.memorization_agent.application.vg_access import iter_nodes, iter_edges
+from modules.memory.application.config import load_memory_config
+from modules.memory.application.embedding_adapter import (
+    build_embedding_from_settings,
+    build_image_embedding_from_settings,
+    build_audio_embedding_from_settings,
+)
 
 
 class VideoGraphMapper:
@@ -34,6 +40,10 @@ class VideoGraphMapper:
           - episodic 序列（同 clip_id 的相邻事件）→ rel='temporal_next'
         - 三键：在 defaults 中传入 {user_id: list[str], memory_domain: str, run_id: str}
         """
+        # Lazy embedders constructed from memory.config.yaml
+        self._text_embed: Optional[Callable[[str], List[float]]] = None
+        self._img_embed: Optional[Callable[[str], List[float]]] = None
+        self._audio_embed: Optional[Callable[[str], List[float]]] = None
 
     def _apply_three_keys(self, md: Dict[str, Any], defaults: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         md2 = dict(md)
@@ -100,6 +110,34 @@ class VideoGraphMapper:
                 return []
             return []
 
+        # prepare embedders lazily using memory.config.yaml
+        if any(x is None for x in (self._text_embed, self._img_embed, self._audio_embed)):
+            try:
+                cfg = load_memory_config()
+            except Exception:
+                cfg = {}
+            emb_root = (
+                cfg.get("memory", {})
+                .get("vector_store", {})
+                .get("embedding", {})
+                or {}
+            )
+            if self._text_embed is None:
+                try:
+                    self._text_embed = build_embedding_from_settings(emb_root)
+                except Exception:
+                    self._text_embed = build_embedding_from_settings({})
+            if self._img_embed is None:
+                try:
+                    self._img_embed = build_image_embedding_from_settings(emb_root.get("image") or {})
+                except Exception:
+                    self._img_embed = build_image_embedding_from_settings({})
+            if self._audio_embed is None:
+                try:
+                    self._audio_embed = build_audio_embedding_from_settings(emb_root.get("audio") or {})
+                except Exception:
+                    self._audio_embed = build_audio_embedding_from_settings({})
+
         for nid, node in iter_nodes(videograph):
             ntype = getattr(node, "type", None)
             md = dict(getattr(node, "metadata", {}) or {})
@@ -107,16 +145,45 @@ class VideoGraphMapper:
             ts = md.get("timestamp")
             # do not fallback to timestamp here; missing clip_id should remain None
             clip_id = md.get("clip_id")
+            # Preserve rich metadata from VG node and then apply three-key scoping.
+            # Keep commonly used fields to avoid losing source/score/time-range semantics.
             mmd = {}
-            if ts is not None:
-                mmd["timestamp"] = ts
-            if clip_id is not None:
-                mmd["clip_id"] = clip_id
+            try:
+                _preserve_keys = (
+                    "timestamp",
+                    "clip_id",
+                    "source",
+                    "score",
+                    "start",
+                    "end",
+                    "frame_id",
+                    "time_source",
+                    "room",
+                    "scene",
+                    "device",
+                    "speaker_id",
+                )
+                for k in _preserve_keys:
+                    v = md.get(k)
+                    if v is not None:
+                        mmd[k] = v
+            except Exception:
+                # fallback minimal
+                if ts is not None:
+                    mmd["timestamp"] = ts
+                if clip_id is not None:
+                    mmd["clip_id"] = clip_id
             node_id_to_clip[int(nid)] = clip_id
 
             if ntype in ("episodic", "semantic"):
                 kind = ntype
                 modality = "text"
+                # default source for episodic text when not provided
+                try:
+                    if ntype == "episodic" and ("source" not in mmd or not str(mmd.get("source") or "").strip()):
+                        mmd["source"] = "episodic"
+                except Exception:
+                    pass
             elif ntype == "img":
                 kind = "semantic"
                 modality = "image"
@@ -154,44 +221,90 @@ class VideoGraphMapper:
                             continue
             except Exception:
                 pass
-            # Attach vectors from node.embeddings when available (image/voice)
+            # Attach vectors
             try:
-                embs = getattr(node, "embeddings", None)
-                if embs:
-                    vec = _to_float_list(embs)
-                    if not vec and isinstance(embs, (list, tuple)) and len(embs) > 0:
-                        # take first item if nested
-                        vec = _to_float_list(embs[0])
+                if modality == "image":
+                    # Face identity vector (from node.embeddings)
+                    face_vec: List[float] = []
+                    embs = getattr(node, "embeddings", None)
+                    if embs:
+                        face_vec = _to_float_list(embs)
+                        if not face_vec and isinstance(embs, (list, tuple)) and len(embs) > 0:
+                            face_vec = _to_float_list(embs[0])
+                    if face_vec:
+                        me.vectors = me.vectors or {}
+                        me.vectors["face"] = face_vec
+                    # CLIP-aligned image vector for cross-modal search (from first non-empty content)
+                    content0 = None
+                    for c in contents:
+                        try:
+                            s = str(c).strip()
+                            if s:
+                                content0 = s
+                                break
+                        except Exception:
+                            continue
+                    if content0:
+                        try:
+                            ci_vec = (self._img_embed or (lambda t: []))(content0)
+                            if isinstance(ci_vec, list) and ci_vec:
+                                me.vectors = me.vectors or {}
+                                me.vectors["clip_image"] = [float(v) for v in ci_vec]
+                        except Exception:
+                            pass
+                elif modality == "audio":
+                    # Prefer node.embeddings; else embed ASR text contents via audio embedder
+                    embs = getattr(node, "embeddings", None)
+                    vec: List[float] = []
+                    if embs:
+                        vec = _to_float_list(embs)
+                        if not vec and isinstance(embs, (list, tuple)) and len(embs) > 0:
+                            vec = _to_float_list(embs[0])
+                    if not vec and contents:
+                        txt0 = None
+                        for c in contents:
+                            try:
+                                s = str(c).strip()
+                                if s:
+                                    txt0 = s
+                                    break
+                            except Exception:
+                                continue
+                        if txt0:
+                            try:
+                                avec = (self._audio_embed or (lambda t: []))(txt0)
+                                if isinstance(avec, list) and avec:
+                                    vec = [float(v) for v in avec]
+                            except Exception:
+                                vec = []
                     if vec:
-                        if modality == "image":
-                            me.vectors = {"image": vec}
-                        elif modality == "audio":
-                            me.vectors = {"audio": vec}
-                        # 为文本模态生成向量以支持语义搜索
-                        if modality == "text":
-                            # 尝试获取现有的文本向量
-                            existing_vec = embs.get("text") if embs else None
-                            if existing_vec and len(existing_vec) > 0:
-                                # 使用现有向量
-                                vec = existing_vec[0] if isinstance(existing_vec, list) else existing_vec
-                                me.vectors = {"text": vec}
-                                print(f"    使用现有文本向量: {len(vec)}维")
-                            else:
-                                # 生成新的文本向量
-                                try:
-                                    # 这里应该调用embedding服务，但为避免复杂性，暂时使用占位符向量
-                                    # TODO: 应该调用 text_embedder() 来生成真实的文本向量
-                                    me.vectors = {"text": [0.1] * 1536}  # 占位符向量，标记需要后处理
-                                    print(f"    生成占位符文本向量，需要后续处理")
-                                except Exception as e:
-                                    print(f"    文本向量生成失败: {e}")
-                                    me.vectors = {"text": [0.1] * 1536}  # 占位符向量
-                                    print(f"    生成占位符向量作为备选")
-                        elif modality == "image":
-                            me.vectors = {"image": vec}
-                        elif modality == "audio":
-                            me.vectors = {"audio": vec}
-                        # text/structured: 现在为文本模态也生成向量
+                        me.vectors = {"audio": vec}
+                elif modality == "text":
+                    # Prefer existing embedded text vector if present on node.embeddings; else embed from contents
+                    embs = getattr(node, "embeddings", None)
+                    used_existing = False
+                    if isinstance(embs, dict):
+                        existing_vec = embs.get("text")
+                        if isinstance(existing_vec, list) and existing_vec:
+                            me.vectors = {"text": existing_vec if not isinstance(existing_vec[0], list) else existing_vec[0]}
+                            used_existing = True
+                    if not used_existing and contents:
+                        txt = None
+                        for c in contents:
+                            try:
+                                s = str(c).strip()
+                                if s:
+                                    txt = s
+                                    break
+                            except Exception:
+                                continue
+                        if txt:
+                            try:
+                                tvec = (self._text_embed or (lambda t: []))(txt)
+                                if isinstance(tvec, list) and tvec:
+                                    me.vectors = {"text": [float(v) for v in tvec]}
+                            except Exception:
+                                pass
             except Exception:
                 pass
             entries.append(me)
@@ -428,11 +541,13 @@ class VideoGraphMapper:
                 ukey = (str(uids),) if uids is not None else tuple()
             dom = md.get("memory_domain")
             run = md.get("run_id")
+            src = (md.get("source") or "").strip().lower()
             if e.modality == "text" and e.contents:
                 norm = str(e.contents[0]).strip().lower()
-                return (e.kind, e.modality, norm, dom, run, ukey)
-            # 对非文本：以 contents 散列 + 三键 近似判重
-            return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey)
+                # include source in key to prevent cross-source collapsing
+                return (e.kind, e.modality, norm, dom, run, ukey, src)
+            # 对非文本：以 contents 散列 + 三键 近似判重；也加入 source 以隔离不同来源
+            return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey, src)
 
         keep: Dict[tuple, MemoryEntry] = {}
         id_map: Dict[str, str] = {}
@@ -475,10 +590,11 @@ class VideoGraphMapper:
             ukey = (str(uids),) if uids is not None else tuple()
         dom = md.get("memory_domain")
         run = md.get("run_id")
+        src = (md.get("source") or "").strip().lower()
         if e.modality == "text" and e.contents:
             norm = str(e.contents[0]).strip().lower()
-            return (e.kind, e.modality, norm, dom, run, ukey)
-        return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey)
+            return (e.kind, e.modality, norm, dom, run, ukey, src)
+        return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey, src)
 
     @classmethod
     def merge_with_existing(
@@ -511,6 +627,90 @@ class VideoGraphMapper:
             new_edges.append(Edge(src_id=src, dst_id=dst, rel_type=ed.rel_type, weight=ed.weight))
 
         return kept, new_edges, id_fold
+
+    @classmethod
+    def merge_with_existing_collect_updates(
+        cls,
+        entries: List[MemoryEntry],
+        edges: List[Edge],
+        existing_index: Dict[tuple, str],
+    ) -> Tuple[List[MemoryEntry], List[Edge], Dict[str, str], Dict[str, Dict[str, Any]]]:
+        """跨批去重/合并（与历史对齐），并收集元数据补写建议：
+
+        - existing_index: 历史键→id（键规则同 _dedup_key）。
+        - 行为：若新条目键命中历史，则丢弃新条目并将其 id 折叠到历史 id；边指向历史 id。
+        - 额外：从新条目提取安全元数据（白名单）生成补写补丁，形如 {target_id: {"metadata": {...}}}
+        - 返回：(new_entries, new_edges, id_fold_map, metadata_patches)
+        """
+        id_fold: Dict[str, str] = {}
+        kept: List[MemoryEntry] = []
+        patches: Dict[str, Dict[str, Any]] = {}
+
+        safe_keys = {
+            "source",
+            "score",
+            "start",
+            "end",
+            "timestamp",
+            "clip_id",
+            "time_source",
+            "character_id",
+        }
+        # 三键与内容不在补写范围内，避免破坏兼容
+
+        for e in entries:
+            k = cls._dedup_key(e)
+            hist_id = existing_index.get(k)
+            # Fallbacks for compatibility:
+            # - If no match, try replacing source with empty string (older indexes or entries missing source)
+            # - If still no match, try legacy key without source element (older key shape)
+            if not hist_id:
+                try:
+                    k_list = list(k)
+                    # replace last element (source) with empty
+                    if k_list:
+                        k_list[-1] = ""
+                        hist_id = existing_index.get(tuple(k_list))
+                except Exception:
+                    pass
+            if not hist_id:
+                try:
+                    # legacy without source element
+                    k_legacy = tuple(list(k)[:-1]) if isinstance(k, tuple) and len(k) >= 1 else k
+                    hist_id = existing_index.get(k_legacy)
+                except Exception:
+                    pass
+            if hist_id:
+                if e.id:
+                    id_fold[e.id] = hist_id
+                # 收集补写
+                try:
+                    md = dict(e.metadata or {})
+                    patch_md: Dict[str, Any] = {}
+                    for sk in safe_keys:
+                        if md.get(sk) is not None:
+                            patch_md[sk] = md.get(sk)
+                    if patch_md:
+                        patch_md["updated_by"] = "auto_metadata_backfill"
+                        # 合并同一 target 的补丁（后者覆盖前者）
+                        prev = patches.get(hist_id, {})
+                        merged = dict(prev)
+                        mprev = dict(prev.get("metadata", {})) if isinstance(prev.get("metadata"), dict) else {}
+                        mprev.update(patch_md)
+                        merged["metadata"] = mprev
+                        patches[hist_id] = merged
+                except Exception:
+                    pass
+                continue
+            kept.append(e)
+
+        new_edges: List[Edge] = []
+        for ed in edges:
+            src = id_fold.get(ed.src_id, ed.src_id)
+            dst = id_fold.get(ed.dst_id, ed.dst_id)
+            new_edges.append(Edge(src_id=src, dst_id=dst, rel_type=ed.rel_type, weight=ed.weight))
+
+        return kept, new_edges, id_fold, patches
 
     def extract_equivalence_candidates(self, videograph: Any) -> List[Tuple[str, str]]:
         """从 VideoGraph.character_mappings 提取 equivalence 候选（不直接创建边）。

@@ -1,0 +1,59 @@
+{
+  "seed_run": null,
+  "labels_map": {
+    "Face Close-up Scene": [
+      "bedroom",
+      "close-up",
+      "closeup",
+      "face",
+      "living_room",
+      "living_room_sofa",
+      "office",
+      "portrait",
+      "tv_remote"
+    ],
+    "Indoor Environment": [
+      "indoor",
+      "living room",
+      "kitchen",
+      "bedroom",
+      "office"
+    ],
+    "Person Dialogue": [
+      "conversation",
+      "dialogue",
+      "living_room",
+      "office",
+      "person",
+      "speaking",
+      "speech"
+    ],
+    "Action & Movement": [
+      "action",
+      "bedroom",
+      "indoor",
+      "kitchen",
+      "kitchen_microwave",
+      "living",
+      "living_room_sofa",
+      "long",
+      "movement",
+      "office",
+      "room",
+      "running",
+      "segment",
+      "shot",
+      "tv_remote",
+      "walking",
+      "室内"
+    ],
+    "Long Shot Scene": [
+      "long shot",
+      "wide shot",
+      "wide",
+      "long_shot",
+      "outdoor"
+    ]
+  },
+  "ids_map": {}
+}

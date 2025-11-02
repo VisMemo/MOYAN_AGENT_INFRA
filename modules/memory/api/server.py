@@ -264,10 +264,14 @@ async def search(body: SearchBody):
 @app.post("/write")
 async def write(body: WriteBody, request: Request):
     _require_auth(request)
-    entries = [MemoryEntry.model_validate(e) for e in body.entries]
-    links = [Edge.model_validate(l) for l in body.links] if body.links else None
-    ver = await svc.write(entries, links, upsert=body.upsert)
-    return ver.model_dump()
+    try:
+        entries = [MemoryEntry.model_validate(e) for e in body.entries]
+        links = [Edge.model_validate(l) for l in body.links] if body.links else None
+        ver = await svc.write(entries, links, upsert=body.upsert)
+        return ver.model_dump()
+    except Exception as e:
+        # Expose underlying error to client to simplify diagnostics during experiments
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/update")
@@ -354,6 +358,52 @@ async def batch_link(body: BatchLinkBody):
     if results["errors"]:
         raise HTTPException(status_code=409, detail=results)
     return {"ok": True, **results}
+
+
+# ---- Equivalence pending workflow endpoints ----
+class EqPair(BaseModel):
+    src_id: str
+    dst_id: str
+    score: Optional[float] = None
+    reason: Optional[str] = None
+
+
+class EqPairsBody(BaseModel):
+    pairs: List[EqPair]
+    weight: Optional[float] = None  # for confirm
+    limit: Optional[int] = None     # for list
+
+
+@app.get("/equiv/pending")
+async def equiv_pending_list(limit: Optional[int] = 50):
+    lim = int(limit or 50)
+    return await svc.list_pending_equivalence(limit=lim)
+
+
+@app.post("/equiv/pending/add")
+async def equiv_pending_add(body: EqPairsBody, request: Request):
+    _require_auth(request)
+    pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
+    scores = [p.score for p in (body.pairs or [])]
+    reasons = [p.reason for p in (body.pairs or [])]
+    n = await svc.add_pending_equivalence(pairs, scores=scores, reasons=reasons)
+    return {"ok": True, "added": int(n)}
+
+
+@app.post("/equiv/pending/confirm")
+async def equiv_pending_confirm(body: EqPairsBody, request: Request):
+    _require_auth(request)
+    pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
+    n = await svc.confirm_pending_equivalence(pairs, weight=body.weight)
+    return {"ok": True, "confirmed": int(n)}
+
+
+@app.post("/equiv/pending/remove")
+async def equiv_pending_remove(body: EqPairsBody, request: Request):
+    _require_auth(request)
+    pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
+    n = await svc.remove_pending_equivalence(pairs)
+    return {"ok": True, "removed": int(n)}
 
 
 # ---- Runtime hot-config endpoints ----
@@ -452,6 +502,34 @@ async def set_ann_params(body: AnnParamsBody):
     rtconf.set_ann_params(default_modalities=body.default_modalities, default_all_modalities=body.default_all_modalities)
     rtconf.save_overrides()
     return {"ok": True, "override": rtconf.get_ann_override()}
+
+
+# ---- Qdrant modality weights hot-config ----
+class ModalityWeightsBody(BaseModel):
+    weights: Optional[Dict[str, float]] = None
+
+
+@app.get("/config/search/modality_weights")
+async def get_modality_weights():
+    try:
+        if hasattr(svc, "vectors") and hasattr(svc.vectors, "_mod_weights"):
+            return {"weights": getattr(svc.vectors, "_mod_weights", {})}
+    except Exception:
+        pass
+    return {"weights": {}}
+
+
+@app.post("/config/search/modality_weights")
+async def set_modality_weights(body: ModalityWeightsBody):
+    try:
+        if hasattr(svc, "vectors"):
+            setter = getattr(svc.vectors, "set_modality_weights", None)
+            if callable(setter):
+                setter(body.weights)
+                return {"ok": True, "weights": getattr(svc.vectors, "_mod_weights", {})}
+    except Exception:
+        pass
+    return {"ok": False}
 
 
 @app.post("/admin/ensure_collections")

@@ -33,12 +33,21 @@ pipeline:
   enable_ocr: true
   enable_object: true
   enable_scene: true
-  enable_diarization: false
+  enable_diarization: true
+  semantic:
+    bilingual_duplicate: true
+    fallback_from_tags: true
   llm_semantic:
     enable: true
     provider: m3_style
     max_samples_per_type: 3
     max_text_len: 120
+    attach_frames: 3
+    include_tag_summaries: true
+    include_samples: true
+    include_allowed_tags: true
+    prompt_profile: rich_context
+    fallback_from_tags: true
   merge_policy:
     auto_apply_update: false
     auto_apply_reinforce: false

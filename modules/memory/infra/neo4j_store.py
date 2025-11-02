@@ -150,6 +150,85 @@ class Neo4jStore:
                 self._cb_open_until = _t.time() + max(1, self._cb_cooldown_s)
         return None
 
+    # ---- Equivalence pending workflow helpers ----
+    async def add_pending_equivalence(self, src_id: str, dst_id: str, *, score: Optional[float] = None, reason: Optional[str] = None) -> None:
+        """Create or mark an equivalence relation as pending between two nodes.
+
+        Implementation: MERGE (s)-[r:EQUIVALENCE]->(d) SET r.pending=true, r.score=?, r.reason=?, r.updated_at=timestamp()
+        """
+        if not self._driver:
+            return None
+        try:
+            with self._driver.session() as sess:
+                sess.run(
+                    "MERGE (s:Entity {id:$src}) MERGE (d:Entity {id:$dst}) "
+                    "MERGE (s)-[r:EQUIVALENCE]->(d) SET r.pending=true, r.score = $score, r.reason = $reason, r.updated_at = timestamp()",
+                    src=src_id,
+                    dst=dst_id,
+                    score=(float(score) if score is not None else None),
+                    reason=(str(reason) if reason is not None else None),
+                )
+        except Exception:
+            pass
+
+    async def list_pending_equivalence(self, *, limit: int = 50) -> dict:
+        if not self._driver:
+            return {"pending": []}
+        try:
+            with self._driver.session() as sess:
+                q = (
+                    "MATCH (s:Entity)-[r:EQUIVALENCE]->(d:Entity) "
+                    "WHERE coalesce(r.pending,false) = true "
+                    "RETURN s.id AS src, d.id AS dst, coalesce(r.score,0.0) AS score, r.reason AS reason "
+                    "LIMIT $lim"
+                )
+                rows = sess.run(q, lim=int(max(1, limit)))
+                out = [{"src_id": rec["src"], "dst_id": rec["dst"], "score": float(rec.get("score", 0.0) or 0.0), "reason": rec.get("reason")} for rec in rows]
+                return {"pending": out}
+        except Exception:
+            return {"pending": []}
+
+    async def confirm_equivalence(self, pairs: list[tuple[str, str]], *, weight: float | None = None) -> int:
+        """Confirm pending equivalence edges by clearing pending and setting confirmed_at.
+
+        Returns number of edges affected.
+        """
+        if not self._driver or not pairs:
+            return 0
+        updated = 0
+        try:
+            with self._driver.session() as sess:
+                for (src, dst) in pairs:
+                    w = float(weight) if weight is not None else None
+                    # Ensure relation exists, then clear pending and set timestamps/weights
+                    sess.run(
+                        "MERGE (s:Entity {id:$src}) MERGE (d:Entity {id:$dst}) "
+                        "MERGE (s)-[r:EQUIVALENCE]->(d) "
+                        "SET r.pending = false, r.confirmed_at = timestamp(), r.weight = coalesce(r.weight, 0.0) + coalesce($w, 0.0)",
+                        src=src, dst=dst, w=w,
+                    )
+                    updated += 1
+        except Exception:
+            pass
+        return updated
+
+    async def delete_equivalence(self, pairs: list[tuple[str, str]]) -> int:
+        """Delete equivalence relations for the given pairs (pending or confirmed)."""
+        if not self._driver or not pairs:
+            return 0
+        deleted = 0
+        try:
+            with self._driver.session() as sess:
+                for (src, dst) in pairs:
+                    sess.run(
+                        "MATCH (s:Entity {id:$src})-[r:EQUIVALENCE]->(d:Entity {id:$dst}) DELETE r",
+                        src=src, dst=dst,
+                    )
+                    deleted += 1
+        except Exception:
+            pass
+        return deleted
+
     async def health(self) -> Dict[str, Any]:
         if not self._driver:
             return {"status": "unconfigured"}

@@ -139,7 +139,16 @@ def cluster_face(faces):
     ]
     return faces
 
-def process_faces(video_graph, base64_frames, save_path, preprocessing=[]):
+def process_faces(
+    video_graph,
+    base64_frames,
+    save_path,
+    preprocessing=[],
+    *,
+    segments=None,
+    stride: int = 1,
+    max_frames_per_segment: int = 0,
+):
     """
     Process video frames to detect, cluster and track faces.
 
@@ -163,7 +172,7 @@ def process_faces(video_graph, base64_frames, save_path, preprocessing=[]):
     4. Updates video graph with face embeddings and relationships
     5. Returns mapping of face IDs to face detections
     """
-    batch_size = max(len(base64_frames) // cluster_size, 4)
+    batch_size = max(len(base64_frames) // cluster_size, 4) if len(base64_frames) > 0 else 4
     
     def _process_batch(params):
         """
@@ -208,6 +217,25 @@ def process_faces(video_graph, base64_frames, save_path, preprocessing=[]):
 
         faces = cluster_face(faces)
         return faces
+
+    def _select_indices_by_segments(all_len: int, segments_list, stride_val: int, max_per_seg: int):
+        sel: list[int] = []
+        for seg in (segments_list or []):
+            fs = int(seg.get("frame_start", 0)); fe = int(seg.get("frame_end", -1))
+            if fe < fs:
+                continue
+            idxs = list(range(fs, fe + 1, max(1, int(stride_val or 1))))
+            if max_per_seg and max_per_seg > 0 and len(idxs) > max_per_seg:
+                step = max(1, int(len(idxs) / max_per_seg))
+                idxs = idxs[::step][:max_per_seg]
+            sel.extend(idxs)
+        # ensure bounds and uniqueness while preserving order
+        seen = set()
+        out = []
+        for i in sel:
+            if 0 <= i < all_len and i not in seen:
+                out.append(i); seen.add(i)
+        return out
 
     def establish_mapping(faces, key="cluster_id", filter=None):
         mapping = {}
@@ -278,7 +306,16 @@ def process_faces(video_graph, base64_frames, save_path, preprocessing=[]):
         with open(save_path, "r") as f:
             faces_json = json.load(f)
     except Exception as e:
-        faces = get_embeddings(base64_frames, batch_size)
+        # Optional stride/segment-limited path to reduce compute while keeping frame_id aligned
+        faces = []
+        if segments or (stride and stride > 1) or (max_frames_per_segment and max_frames_per_segment > 0):
+            idxs = _select_indices_by_segments(len(base64_frames), segments or [], stride, max_frames_per_segment)
+            # Build (frame_idx, frame_input) pairs so downstream preserves original indices
+            pairs = [(i, base64_frames[i]) for i in idxs]
+            faces = get_face(pairs)
+            faces = cluster_face(faces)
+        else:
+            faces = get_embeddings(base64_frames, batch_size)
 
         faces_json = [
             {

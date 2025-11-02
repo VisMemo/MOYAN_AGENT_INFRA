@@ -9,7 +9,9 @@ LLM 语义增强的注入式接口。
 - 在测试中可注入一个 FakeProvider，便于稳定验证。
 """
 
-from typing import List, Dict, Any, Optional, Protocol
+from typing import List, Dict, Any, Optional, Protocol, Tuple
+import base64
+import os
 import re
 
 
@@ -90,6 +92,7 @@ class M3StyleLLMProvider:
                 self._adapter = build_llm_from_config("multimodal")
             except Exception:
                 self._adapter = None
+        self._cache: Dict[Tuple[str, int, int], List[str]] = {}
 
     def _summarize_vg(self, vg: Any, limit: int = 5) -> str:
         try:
@@ -156,6 +159,72 @@ class M3StyleLLMProvider:
             out.append(s)
         return out
 
+    @staticmethod
+    def _to_data_url(val: Any) -> Optional[str]:
+        """转换图片为data URL（优先使用HTTP URL或Gemini file upload）
+        
+        性能优化策略：
+        1. 检查是否为HTTP URL（直接返回）
+        2. 尝试Gemini Files API上传（返回file引用）
+        3. Fallback: Base64 data URL（兼容性）
+        """
+        if not isinstance(val, str) or not val:
+            return None
+        
+        # 策略1: 已经是HTTP URL，直接使用
+        if val.startswith("http://") or val.startswith("https://"):
+            return val
+        
+        # 策略2: 已经是data URL，直接返回
+        if val.startswith("data:image"):
+            return val
+        
+        # 策略3: 尝试使用Gemini Files API上传（性能最优）
+        if os.path.exists(val):
+            try:
+                # 检查adapter是否支持file upload（google_genai专有）
+                adapter_kind = getattr(getattr(M3StyleLLMProvider, '_adapter', None), 'kind', None)
+                if adapter_kind == 'google_genai':
+                    try:
+                        from google import genai
+                        client = genai.Client()
+                        
+                        # 上传文件并获取引用（异步，Gemini缓存7天）
+                        uploaded_file = client.files.upload(file=val)
+                        # 返回特殊标记，让下游识别为file引用而非URL
+                        return f"gemini-file://{uploaded_file.name}"
+                    except Exception as upload_err:
+                        # Upload失败，fallback到bytes方式
+                        try:
+                            print(f"[Perf] Gemini file upload failed: {upload_err}, using from_bytes")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            
+            # 策略4: Fallback - 读取字节但避免Base64编码（保留原始bytes）
+            # 这需要adapter支持types.Part.from_bytes()
+            try:
+                with open(val, "rb") as fh:
+                    raw = fh.read()
+                if raw:
+                    # 返回特殊标记，让下游构造Part.from_bytes
+                    # 格式: "bytes://<base64_for_transport>"
+                    encoded = base64.b64encode(raw).decode("ascii")
+                    return f"bytes://{encoded}"
+            except Exception:
+                pass
+        
+        # 策略5: 最后fallback - 传统Base64 data URL
+        try:
+            base64.b64decode(val, validate=True)
+            if len(val) > 32:
+                return f"data:image/jpeg;base64,{val}"
+        except Exception:
+            pass
+        
+        return None
+
     def generate_semantic_memories(self, ctx: Dict[str, Any]) -> List[str]:
         if self._adapter is None:
             return []
@@ -171,6 +240,10 @@ class M3StyleLLMProvider:
             pass
 
         vg_summary = self._summarize_vg(vg) if vg is not None else ""
+        cache_key = (vg_summary, len(frames), asr_count)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
         prompt = (
             "You are a video understanding assistant. Given the following condensed context, "
             "extract 1-5 high-level facts about the video. Facts should be short, unambiguous, and useful for memory. "
@@ -181,15 +254,74 @@ class M3StyleLLMProvider:
             "content": f"frames={len(frames)}; asr_segments≈{asr_count}; vg_summary: {vg_summary}",
         }
         try:
-            raw = self._adapter.generate([{"role": "system", "content": prompt}, user], response_format={"type": "json_object"})
-            import json
-
-            data = json.loads(raw)
-            facts = data.get("facts")
-            if isinstance(facts, list):
-                return [str(x) for x in facts if str(x).strip()]
+            raw = self._adapter.generate(
+                [{"role": "system", "content": prompt}, user],
+                response_format={"type": "json_object"},
+            )
+            facts = self._extract_facts(raw)
+            if facts:
+                self._cache[cache_key] = facts
+                return facts
         except Exception:
+            pass
+        return []
+
+    def _extract_facts(self, raw: str) -> List[str]:
+        if not raw:
             return []
+        raw_str = str(raw).strip()
+        import json
+        # Attempt direct JSON parse
+        data_candidates = []
+        try:
+            data_candidates.append(json.loads(raw_str))
+        except Exception:
+            pass
+        if not data_candidates:
+            start = raw_str.find('{')
+            end = raw_str.rfind('}')
+            if start != -1 and end != -1 and end > start:
+                try:
+                    data_candidates.append(json.loads(raw_str[start:end+1]))
+                except Exception:
+                    pass
+        facts: List[str] = []
+        for data in data_candidates:
+            facts = self._facts_from_json(data)
+            if facts:
+                return facts
+        # If we cannot parse JSON, treat content as plain text
+        if not raw_str:
+            return []
+        cleaned_lines: List[str] = []
+        for line in raw_str.splitlines():
+            line = line.strip().strip('•*-').strip()
+            if not line:
+                continue
+            cleaned_lines.append(line)
+        return cleaned_lines[:5]
+
+    def _facts_from_json(self, data: Any) -> List[str]:
+        def _norm(xs: Any) -> List[str]:
+            return [str(x).strip() for x in xs if str(x).strip()] if isinstance(xs, list) else []
+
+        if isinstance(data, dict):
+            if isinstance(data.get('facts'), list):
+                facts = _norm(data.get('facts'))
+                if facts:
+                    return facts
+            choices = data.get('choices')
+            if isinstance(choices, list):
+                for choice in choices:
+                    message = choice.get('message') or {}
+                    text = message.get('content') or message.get('reasoning_content') or ''
+                    facts = self._extract_facts(text)
+                    if facts:
+                        return facts
+            if 'output_text' in data:
+                return self._extract_facts(str(data.get('output_text')))
+        if isinstance(data, list):
+            return _norm(data)
         return []
 
     def _validate_structured(self, data: Dict[str, Any], allowed_tags: Optional[List[str]] = None, *, min_conf: float = 0.0) -> Dict[str, Any]:
@@ -287,7 +419,7 @@ class M3StyleLLMProvider:
             return []
 
     def _collect_allowed_tags_and_stats(self, vg: Any, limit: int = 50) -> tuple[List[str], Dict[str, int]]:
-        """返回 (tags, stats)；stats[tag] = count（基于节点 embeddings 长度的粗略出现次数）。"""
+        """返��� (tags, stats)；stats[tag] = count（基于节点 embeddings 长度的粗略出现次数）。"""
         try:
             nodes = getattr(vg, "nodes", {}) or {}
             stats: Dict[str, int] = {}
@@ -358,7 +490,16 @@ class M3StyleLLMProvider:
 
     def generate_structured(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
         """返回结构化输出：{"episodic": [], "semantic": [], "equivalence": [["face_1","character_A"], ...]}"""
+        # 最早诊断点：确认方法被调用
+        try:
+            print(f"[LLM semantic] generate_structured() CALLED, adapter={self._adapter is not None}")
+        except Exception:
+            pass
         if self._adapter is None:
+            try:
+                print(f"[LLM semantic] adapter is None, returning empty")
+            except Exception:
+                pass
             return {"episodic": [], "semantic": [], "equivalence": []}
         vg = ctx.get("vg")
         frames = ctx.get("slice", {}).get("frames") or []
@@ -385,8 +526,19 @@ class M3StyleLLMProvider:
             sem_samples = self._sample_texts(vg, "semantic", limit=5, max_len=max_text_len)
             epi_out = epi_samples[: max(0, max_per_type)]
             sem_out = sem_samples[: max(0, max_per_type)]
-        # 读取提示配置档
+        # 读取提示配置档与批处理配置
         profile = str(llm_opts.get("prompt_profile", "strict_json")).lower()
+        batch_cfg = (llm_opts.get("batch") or {}) if isinstance(llm_opts.get("batch"), dict) else {}
+        batch_mode = str(batch_cfg.get("mode", "multi")).lower()  # single | multi
+        images_per_batch = int(batch_cfg.get("images_per_batch", 12))
+        batches = int(batch_cfg.get("batches", 10))
+        overlap_ratio = float(batch_cfg.get("overlap_ratio", 0.0))
+        min_equiv_conf = 0.0
+        try:
+            if isinstance(llm_opts.get("equivalence_min_conf"), (int, float)):
+                min_equiv_conf = float(llm_opts.get("equivalence_min_conf"))
+        except Exception:
+            min_equiv_conf = 0.0
         if profile == "equivalence_focus":
             prompt = (
                 "Profile: equivalence_focus. You are a video understanding assistant. Focus on high-precision equivalence mapping.\n"
@@ -396,26 +548,26 @@ class M3StyleLLMProvider:
             )
         elif profile == "rich_context":
             prompt = (
-                "Profile: rich_context. You are a video understanding assistant. Given condensed context, "
-                "produce strict JSON with keys: episodic, semantic, equivalence.\n"
-                "Provide richer contextualization when forming semantic facts, but keep outputs concise.\n"
-                "- episodic (<= 8): ordered atomic captions.\n"
-                "- semantic (<= 12): lasting facts.\n"
-                "- equivalence (<= 16): pairs linking 'face_<id>' or 'voice_<id>' to a character.\n"
-                "Write fluent Chinese sentences; avoid template phrases like 'contains ...'. Prefer subject–verb–object with scene/time hints.\n"
-                "Use allowed_tags (if any) only; do not invent. Output MUST be a single JSON object."
+                "Profile: rich_context. You are a video understanding assistant. Given condensed context and attached frames, "
+                "produce strict JSON with keys: episodic, semantic, equivalence, semantic_timeline.\n"
+                "- 仅描述画面/事件本身，禁止复述帧数、ASR 段数、ID 列表等元信息。\n"
+                "- episodic (<= 8): 按时间排序的简短片段描述。\n"
+                "- semantic (<= 12): 可复用的��实，需描述场景/人物/动作/物体组合。\n"
+                "- semantic_timeline (<= 8): 每项为 {text: 句子, images: ['img1','img2']}，images 对应附图顺序（img1 为第一张）。\n"
+                "- equivalence (<= 16): ['face_<id>', '角色名'] 或 ['voice_<id>', '角色名']。\n"
+                "必须用中文完整句子表达，避免模板句（如“包含 …”），优先使用主谓宾结构并结合场景/时间线索。\n"
+                "仅可使用 allowed_tags（如提供）；不要杜撰。输出必须是单个 JSON 对象。"
             )
         else:
             prompt = (
-                "Profile: strict_json. You are a video understanding assistant. Given condensed context, produce strict JSON with keys: "
-                "episodic, semantic, equivalence.\n"
-                "- episodic: ordered short captions describing what happens in the clip (<= 8 items).\n"
-                "- semantic: lasting facts useful for future reasoning (<= 12 items).\n"
-                "- equivalence: pairs linking a tag to a character, where tag is 'face_<id>' or 'voice_<id>', e.g., ['face_3','Alice'] (<= 16 pairs).\n"
-                "Write fluent Chinese sentences; avoid template phrases like 'contains ...'. Prefer subject–verb–object with scene/time hints.\n"
-                "Use only the allowed tags listed (if any); do not invent new tags. Use tag_summaries to ground equivalence choices.\n"
-                "Rules: Do not invent new tags or characters. Prefer precision over recall for equivalence (skip if unsure).\n"
-                "Output MUST be a single JSON object with only the specified keys."
+                "Profile: strict_json. You are a video understanding assistant. Given condensed context和图片，生成严格 JSON，键：episodic, semantic, equivalence, semantic_timeline。\n"
+                "- episodic ≤8：按时间顺序的事件描述。\n"
+                "- semantic ≤12：面向记忆的事实，必须描述视觉场景/人物/动作，禁止仅讨论帧数、ASR 数量、ID 列表。\n"
+                "- semantic_timeline ≤8：[{text, images:['img1','img2']}], images 引用附图顺序（img1 为第一张图）。\n"
+                "- equivalence ≤16：['face_<id>', '角色'] / ['voice_<id>', '角色']。\n"
+                "输出中文完整句子，优先主谓宾结构并引用画面细节。禁止模板化“contains …”。\n"
+                "仅可使用 allowed_tags；不要杜撰新标签或人物。若不确定等价关系可跳过。\n"
+                "最终输出必须是单个 JSON 对象。"
             )
         # 组装用户内容为 content parts：
         # - 首个文本分片：明确指令（原 system 提示词）
@@ -424,48 +576,512 @@ class M3StyleLLMProvider:
         def _build_user_with_prompt(prompt_text: str, attach_frames_override: Optional[int] = None) -> Dict[str, Any]:
             parts: List[Dict[str, Any]] = []
             parts.append({"type": "text", "text": prompt_text})
+            # Context reduction: 若附带图片，则尽量减少元信息，避免模型被帧数/ID牵着走
             ctx_text_segs: List[str] = []
-            ctx_text_segs.append(f"frames={len(frames)}; vg_summary: {vg_summary}")
-            if include_allowed_tags:
-                ctx_text_segs.append(f"allowed_tags={allowed_tags_opt or []}; tag_stats={tag_stats}")
-            if include_samples:
-                ctx_text_segs.append(f"episodic_samples={epi_out}; semantic_samples={sem_out}")
-            if include_tag_summaries:
-                ctx_text_segs.append(f"tag_summaries={tag_summaries}")
-            parts.append({"type": "text", "text": "; ".join(ctx_text_segs)})
-            # 附件帧（作为 image_url 分片）
             try:
                 import os as _os
                 _attach = attach_frames_override
                 if _attach is None:
                     _attach = int(llm_opts.get("attach_frames")) if isinstance(llm_opts.get("attach_frames"), int) else int(_os.getenv("MEMA_ATTACH_FRAMES", "2"))
-                if _attach < 0:
-                    _attach = 2
-                if isinstance(frames, list) and int(_attach) > 0:
-                    for b64 in frames[: int(_attach)]:
-                        parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+            except Exception:
+                _attach = 2
+
+            attach_n = max(0, int(_attach or 0))
+
+            if attach_n <= 0:
+                # 无图时提供最小但必要的上下文
+                ctx_text_segs.append(f"vg_summary: {vg_summary}")
+                if include_allowed_tags:
+                    ctx_text_segs.append(f"allowed_tags={allowed_tags_opt or []}; tag_stats={tag_stats}")
+                if include_samples:
+                    ctx_text_segs.append(f"episodic_samples={epi_out}; semantic_samples={sem_out}")
+                if include_tag_summaries:
+                    ctx_text_segs.append(f"tag_summaries={tag_summaries}")
+            else:
+                # 有图时：不再注入 frames=数量 / vg_summary / tag_summaries，避免输出元信息
+                if include_allowed_tags:
+                    ctx_text_segs.append(f"allowed_tags={allowed_tags_opt or []}")
+            if ctx_text_segs:
+                parts.append({"type": "text", "text": "; ".join(ctx_text_segs)})
+
+            # 附件图片：优先使用帧（便于时间映射）；不足再补缩略图 URL
+            try:
+                added = 0
+                attach_indices: List[int] = []
+                if attach_n > 0 and isinstance(frames, list) and len(frames) > 0:
+                    # 均匀采样 attach_n 张帧，覆盖段内/全局时间上下文
+                    n = len(frames)
+                    step = n / float(attach_n)
+                    attach_indices = [min(n - 1, int(i * step + step / 2.0)) for i in range(attach_n)]
+                    for idx in attach_indices:
+                        img_val = frames[idx]
+                        url = img_val if isinstance(img_val, str) else None
+                        if not url:
+                            url = self._to_data_url(img_val) or None
+                        if url:
+                            # 支持多种图片格式
+                            if url.startswith("gemini-file://"):
+                                # Gemini Files API引用（性能最优）
+                                file_name = url.replace("gemini-file://", "")
+                                try:
+                                    from google import genai
+                                    client = genai.Client()
+                                    file_ref = client.files.get(name=file_name)
+                                    parts.append(file_ref)  # 直接添加file对象
+                                    added += 1
+                                except Exception as e:
+                                    try:
+                                        print(f"[Perf] Failed to get Gemini file: {e}")
+                                    except Exception:
+                                        pass
+                            elif url.startswith("bytes://"):
+                                # 原始字节（避免Base64膨胀）
+                                b64_data = url.replace("bytes://", "")
+                                try:
+                                    raw_bytes = base64.b64decode(b64_data)
+                                    # 使用types.Part.from_bytes（需要google.genai）
+                                    from google.genai import types
+                                    parts.append(types.Part.from_bytes(
+                                        data=raw_bytes,
+                                        mime_type='image/jpeg'
+                                    ))
+                                    added += 1
+                                except Exception as e:
+                                    # Fallback: 使用传统data URL
+                                    try:
+                                        print(f"[Perf] from_bytes failed: {e}, using data URL")
+                                    except Exception:
+                                        pass
+                                    parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                    added += 1
+                            else:
+                                # 传统HTTP URL或data URL
+                                parts.append({"type": "image_url", "image_url": {"url": url}})
+                                added += 1
+                # 保存附图索引供时间映射使用
+                try:
+                    ctx["semantic_attach_indices"] = attach_indices
+                except Exception:
+                    pass
+                if added < attach_n:
+                    thumbs: List[str] = []
+                    try:
+                        seg_thumbs = (ctx.get("segment_thumbnails") or {})
+                        for _, urls in (seg_thumbs.items() if isinstance(seg_thumbs, dict) else []):
+                            for u in (urls or []):
+                                if isinstance(u, str) and u.startswith("http"):
+                                    thumbs.append(u)
+                    except Exception:
+                        thumbs = []
+                    for u in thumbs[: (attach_n - added)]:
+                        parts.append({"type": "image_url", "image_url": {"url": u}})
+                        added += 1
             except Exception:
                 pass
             return {"role": "user", "content": parts}
 
-        user = _build_user_with_prompt(prompt)
-        def _strip_box_and_extract_json(text: str) -> Dict[str, Any] | None:
+        def _build_mapping_text(idx_list: List[int]) -> str:
+            fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
+            segs = getattr(ctx.get("vg"), "segments", None)
+            # 映射以 img1..imgN 顺序输出
+            parts = []
+            for k, fid in enumerate(idx_list, start=1):
+                ts = (fid / fps) if fps > 0 else None
+                # 计算 clip_id（优先用 ctx.slice.segments）
+                clip_id = None
+                for s in ((ctx.get("slice") or {}).get("segments") or []):
+                    try:
+                        fs = int(s.get("frame_start", -1)); fe = int(s.get("frame_end", -1))
+                        if fs >= 0 and fe >= 0 and fs <= fid <= fe:
+                            clip_id = int(s.get("index", 0)); break
+                    except Exception:
+                        continue
+                parts.append(f"img{k}=(fid={fid}, ts={ts if ts is not None else 'null'}s, clip={clip_id if clip_id is not None else 'null'})")
+            return "; ".join(parts)
+
+        def _parse_time_anchors(timeline_events: List[Dict[str, Any]], idx_list: List[int]) -> List[Dict[str, Any]]:
+            """从LLM返回的timeline事件中解析时间锚点信息
+
+            Args:
+                timeline_events: LLM返回的semantic_timeline列表
+                idx_list: 本批次对应的帧索引列表
+
+            Returns:
+                增强时间锚点信息的事件列表
+            """
+            fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
+
+            for event in timeline_events:
+                if not isinstance(event, dict):
+                    continue
+
+                images = event.get("images", [])
+                if not isinstance(images, list):
+                    continue
+
+                # 计算时间锚点：基于images引用的帧索引
+                anchor_times = []
+                anchor_frame_ids = []
+
+                for img_ref in images:
+                    if not isinstance(img_ref, str):
+                        continue
+
+                    # 解析img1, img2等引用
+                    try:
+                        if img_ref.startswith("img") and img_ref[3:].isdigit():
+                            img_idx = int(img_ref[3:]) - 1  # 转换为0-based索引
+                            if 0 <= img_idx < len(idx_list):
+                                frame_id = idx_list[img_idx]
+                                anchor_frame_ids.append(frame_id)
+
+                                # 计算时间戳
+                                if fps > 0:
+                                    timestamp = frame_id / fps
+                                    anchor_times.append(timestamp)
+                    except (ValueError, IndexError):
+                        continue
+
+                # 添加时间锚点信息到事件中
+                if anchor_times:
+                    event["anchor_times"] = anchor_times
+                    event["anchor_frame_ids"] = anchor_frame_ids
+                    # 使用第一个锚点作为主时间锚点
+                    event["primary_time"] = min(anchor_times)
+                    event["primary_frame_id"] = anchor_frame_ids[anchor_times.index(min(anchor_times))]
+
+            return timeline_events
+
+        # 增强的解析函数，支持多种响应格式
+        def _enhanced_parse_llm_response(raw_text: str) -> Dict[str, Any]:
+            """增强的LLM响应解析，支持多种格式和错误处理"""
+            # 1. 先尝试JSON解析（带多种格式支持）
+            import re as _re, json as _json
             try:
-                s = text
-                if isinstance(s, str):
-                    if "<|begin_of_box|>" in s and "<|end_of_box|>" in s:
-                        s = s.split("<|begin_of_box|>", 1)[-1].split("<|end_of_box|>", 1)[0]
-                import json as _json
-                return _json.loads(s)
+                # 移除可能的markdown代码块
+                if "```json" in raw_text and "```" in raw_text:
+                    match = _re.search(r"```(?:json)?\s*?\n?([\s\S]*?)\n?```", raw_text)
+                    if match:
+                        raw_text = match.group(1).strip()
+
+                # 提取JSON对象
+                if '{' in raw_text and '}' in raw_text:
+                    match = _re.search(r"\{[\s\S]*\}", raw_text)
+                    if match:
+                        parsed = _json.loads(match.group(0))
+                        return parsed
+
+                # 尝试直接解析
+                return _json.loads(raw_text)
             except Exception:
+                pass
+
+            # 2. 尝试OpenAI兼容格式解析
+            try:
+                import json as _json
+                # 假设是OpenAI格式
+                if not raw_text.strip():
+                    return {}
+                data = _json.loads(raw_text)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+
+            # 3. 如果都失败，返回空字典
+            return {}
+
+        # 解析器：增强版，支持 fenced JSON / 原文 JSON / Markdown 表 / 标签行
+        def _enhanced_parse_llm_response(text: str) -> Dict[str, Any] | None:
+            if not isinstance(text, str) or not text.strip():
+                return None
+            s = str(text).strip()
+            import re as _re, json as _json
+            
+            try:
+                # 策略1: 处理Markdown fenced code block (```json\n{...}\n```)
+                # Gemini经常用这种格式包裹JSON
+                if "```" in s:
+                    # 提取```json 或 ``` 包裹的内容
+                    fenced_match = _re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", s)
+                    if fenced_match:
+                        inner = fenced_match.group(1).strip()
+                        try:
+                            return _json.loads(inner)
+                        except Exception:
+                            # 如果fenced内容不是有效JSON，尝试从中提取JSON对象
+                            json_match = _re.search(r"\{[\s\S]*\}", inner)
+                            if json_match:
+                                try:
+                                    return _json.loads(json_match.group(0))
+                                except Exception:
+                                    pass
+                
+                # 策略2: 处理特殊包裹标记 (<|begin_of_box|>...<|end_of_box|>)
+                if "<|begin_of_box|>" in s and "<|end_of_box|>" in s:
+                    boxed = s.split("<|begin_of_box|>", 1)[-1].split("<|end_of_box|>", 1)[0].strip()
+                    try:
+                        return _json.loads(boxed)
+                    except Exception:
+                        pass
+                
+                # 策略3: 直接尝试解析整个文本为JSON
                 try:
-                    import re as _re, json as _json
-                    m = _re.search(r"\{[\s\S]*\}", str(text))
-                    if m:
-                        return _json.loads(m.group(0))
+                    return _json.loads(s)
                 except Exception:
-                    return None
+                    pass
+                
+                # 策略4: 正则提取第一个完整的JSON对象 {...}
+                json_match = _re.search(r"\{[\s\S]*\}", s)
+                if json_match:
+                    try:
+                        return _json.loads(json_match.group(0))
+                    except Exception:
+                        pass
+                # Markdown 表格解析为 timeline
+                lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+                if any(l.startswith("|") and l.endswith("|") for l in lines):
+                    # 取第一条表头
+                    hdr_idx = next((i for i,l in enumerate(lines) if l.startswith("|") and l.endswith("|")), -1)
+                    if hdr_idx >= 0 and hdr_idx + 2 < len(lines):
+                        header = [c.strip().lower() for c in lines[hdr_idx].strip("|").split("|")]
+                        body = []
+                        for l in lines[hdr_idx+2:]:
+                            if not (l.startswith("|") and l.endswith("|")):
+                                break
+                            cells = [c.strip() for c in l.strip("|").split("|")]
+                            row = {header[i] if i < len(header) else f"col{i}": cells[i] for i in range(min(len(header), len(cells)))}
+                            body.append(row)
+                        tl = []
+                        for r in body:
+                            txt = r.get("text") or r.get("事件") or r.get("描述")
+                            if not txt:
+                                continue
+                            item: Dict[str, Any] = {"text": str(txt)}
+                            imgs = r.get("images") or r.get("imgs")
+                            if imgs:
+                                item["images"] = [t.strip() for t in str(imgs).split(",") if t.strip()]
+                            # 时间字段
+                            ts_start = r.get("ts_start") or r.get("start")
+                            ts_end = r.get("ts_end") or r.get("end")
+                            ts_point = r.get("timestamp") or r.get("ts")
+                            try:
+                                if ts_start is not None and ts_end is not None:
+                                    item["start"] = float(str(ts_start).replace("s",""))
+                                    item["end"] = float(str(ts_end).replace("s",""))
+                                elif ts_point is not None:
+                                    item["timestamp"] = float(str(ts_point).replace("s",""))
+                            except Exception:
+                                pass
+                            tl.append(item)
+                        if tl:
+                            return {"semantic_timeline": tl}
+                # 标签行解析：EVENT | key=val | key=val
+                evs = []
+                for l in lines:
+                    if (l.startswith("EVENT") or l.startswith("E:")) and ("text=" in l or "t=" in l or "images=" in l):
+                        parts = [p.strip() for p in l.split("|")]
+                        kv = {}
+                        for p in parts[1:]:
+                            if "=" in p:
+                                k,v = p.split("=",1)
+                                kv[k.strip().lower()] = v.strip()
+                        if kv.get("text"):
+                            item: Dict[str, Any] = {"text": kv["text"]}
+                            if "images" in kv:
+                                item["images"] = [t.strip() for t in kv["images"].split(",") if t.strip()]
+                            if "t" in kv:
+                                t = kv["t"].lower()
+                                if "-" in t:
+                                    a,b = t.split("-",1)
+                                    try:
+                                        item["start"] = float(a); item["end"] = float(b)
+                                    except Exception:
+                                        pass
+                                else:
+                                    try:
+                                        item["timestamp"] = float(t)
+                                    except Exception:
+                                        pass
+                            evs.append(item)
+                if evs:
+                    return {"semantic_timeline": evs}
+            except Exception:
+                return None
             return None
+
+        # 批处理路径
+        import math as _math
+        total = len(frames)
+        # 关键诊断：记录批处理决策依据
+        try:
+            print(f"[LLM semantic] Batch decision: mode={batch_mode}, total_frames={total}, images_per_batch={images_per_batch}")
+            print(f"[LLM semantic] Will use {'BATCH' if (batch_mode == 'multi' and total > images_per_batch) else 'SINGLE'} path")
+        except Exception:
+            pass
+        if batch_mode == "multi" and total > images_per_batch:
+            win_count = max(1, int(batches))
+            win_size = max(1, int(_math.ceil(total / float(win_count))))
+            results: List[Dict[str, Any]] = []
+            attach_indices_batches: List[List[int]] = []
+            for bi in range(win_count):
+                start = bi * win_size
+                end = min(total, (bi + 1) * win_size)
+                if start >= end:
+                    continue
+                # 均匀采样本窗内的若干帧
+                n = end - start
+                k = max(1, min(images_per_batch, n))
+                step = n / float(k)
+                idx_list = [start + min(n - 1, int(i * step + step / 2.0)) for i in range(k)]
+                attach_indices_batches.append(idx_list)
+                # 构造 per-batch 用户消息
+                user_mapping = _build_mapping_text(idx_list)
+                u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list))
+                # 将 u 的图片按 idx_list 替换正确的帧
+                # 我们在 _build_user_with_prompt 中默认从 frames 列表采样 attach_n 张；
+                # 这里为了确保一致性，将 ctx['slice']['frames'] 临时替换为 batch 子序列再调用一遍。
+                try:
+                    # 复制 ctx，避免污染上层
+                    _ctx_saved_frames = (ctx.get("slice") or {}).get("frames")
+                    (ctx.get("slice") or {})["frames"] = [frames[i] for i in idx_list]
+                    u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list))
+                finally:
+                    (ctx.get("slice") or {})["frames"] = _ctx_saved_frames
+                # 注入映射文本到消息
+                u2 = {"role": "user", "content": list(u.get("content") or []) + [{"type": "text", "text": f"images_map: {user_mapping}"}]}
+                # 错误计数和观测性变量
+                batch_parse_fails = 0
+                batch_success = False
+
+                try:
+                    # 第一阶段：无response_format调用（兼容性更好）
+                    raw = self._adapter.generate([u2], response_format=None)
+                    data = _enhanced_parse_llm_response(raw) if isinstance(raw, str) else None
+
+                    # 记录第一阶段结果
+                    phase1_success = isinstance(data, dict) and data.get("semantic_timeline")
+
+                    # 如果第一阶段失败，第二阶段：使用JSON格式约束
+                    if not phase1_success:
+                        try:
+                            raw2 = self._adapter.generate([u2], response_format={"type": "json_object"})
+                            data = _enhanced_parse_llm_response(raw2) if isinstance(raw2, str) else None
+                            batch_parse_fails += 1  # 记录第二阶段调用
+                        except Exception as e2:
+                            # 记录第二阶段调用失败
+                            batch_parse_fails += 1
+                            try:
+                                print(f"[LLM semantic] batch {bi} phase2 error: {e2}")
+                            except Exception:
+                                pass
+
+                    # 最终数据校验
+                    if not isinstance(data, dict):
+                        data = {}
+                        batch_parse_fails += 1
+                    elif not data.get("semantic_timeline"):
+                        batch_parse_fails += 1
+                    else:
+                        batch_success = True
+
+                except Exception as batch_error:
+                    batch_parse_fails += 1
+                    data = {}
+                    try:
+                        print(f"[LLM semantic] batch {bi} complete error: {batch_error}")
+                    except Exception:
+                        pass
+
+                # 保存批次的详细结果（包含观测性数据）
+                timeline_events = data.get("semantic_timeline") or data.get("events") or []
+                raw_equivalence = data.get("equivalence") or []
+                normalized_equivalence: List[List[str]] = []
+                try:
+                    normalized_equivalence = self._validate_structured(
+                        {"equivalence": raw_equivalence},
+                        allowed_tags=allowed_tags_opt,
+                        min_conf=min_equiv_conf,
+                    ).get("equivalence", [])
+                except Exception:
+                    normalized_equivalence = []
+                result_entry = {
+                    "batch_index": bi,
+                    "batch_size": len(idx_list),
+                    "semantic_timeline": timeline_events,
+                    "equivalence": normalized_equivalence,
+                    "equivalence_raw": raw_equivalence,
+                    "raw": data,
+                    "success": batch_success,
+                    "parse_attempts": 1 if batch_success else (2 if batch_parse_fails > 0 else 0),
+                    "error_count": batch_parse_fails
+                }
+                results.append(result_entry)
+                
+                # 调试输出：记录每批次的解析结果
+                try:
+                    print(f"[LLM semantic] batch {bi}/{win_count}: parsed {len(timeline_events)} events, success={batch_success}, errors={batch_parse_fails}")
+                    if timeline_events and len(timeline_events) <= 3:
+                        # 输出前几个事件样本
+                        for idx, evt in enumerate(timeline_events[:3]):
+                            evt_text = evt.get("text", "") if isinstance(evt, dict) else str(evt)
+                            print(f"  - event{idx}: {evt_text[:60]}")
+                except Exception:
+                    pass
+            # 保存调试信息和统计数据
+            dbg = ctx.get("semantic_llm_debug") or {}
+            if isinstance(dbg, dict):
+                # 计算统计数据
+                successful_batches = sum(1 for r in results if r.get("success", False))
+                total_parse_attempts = sum(r.get("parse_attempts", 0) for r in results)
+                total_errors = sum(r.get("error_count", 0) for r in results)
+                total_events = sum(len(r.get("semantic_timeline", [])) for r in results)
+                total_equivalences = sum(len(r.get("equivalence", [])) for r in results)
+
+                dbg.update({
+                    "mode_detail": "batched_multi",
+                    "raw_batches": results,
+                    # 统计数据
+                    "batch_stats": {
+                        "total_batches": len(results),
+                        "successful_batches": successful_batches,
+                        "success_rate": successful_batches / len(results) if results else 0.0,
+                        "total_parse_attempts": total_parse_attempts,
+                        "total_errors": total_errors,
+                        "total_events_generated": total_events,
+                        "total_equivalences_generated": total_equivalences,
+                        "avg_events_per_batch": total_events / len(results) if results else 0.0,
+                        "avg_equivalences_per_batch": total_equivalences / len(results) if results else 0.0
+                    },
+                    # 配置信息
+                    "batch_config": {
+                        "mode": batch_mode,
+                        "images_per_batch": images_per_batch,
+                        "batches": batches,
+                        "total_frames": total,
+                        "overlap_ratio": overlap_ratio
+                    }
+                })
+                ctx["semantic_llm_debug"] = dbg
+            # 保存 attach 索引供下游映射
+            ctx["semantic_attach_indices_batches"] = attach_indices_batches
+            # 汇总输出（统一结构）
+            eq_sum: List[Any] = []
+            events_sum: List[Any] = []
+            for ri, r in enumerate(results):
+                eq_sum.extend(r.get("equivalence") or [])
+
+                # 聚合时间线事件（时间锚点在 step_semantic_enhance 中统一恢复）
+                batch_events = r.get("semantic_timeline") or r.get("events") or []
+                events_sum.extend(batch_events)
+            return {"episodic": [], "semantic": [], "equivalence": eq_sum, "semantic_timeline": events_sum}
+
+        # 单次路径（原有）
+        try:
+            print(f"[LLM semantic] Using SINGLE path (non-batch mode)")
+        except Exception:
+            pass
+        user = _build_user_with_prompt(prompt)
 
         def _coerce_structured(data: Dict[str, Any]) -> Dict[str, Any]:
             """容错：将多种返回结构归一到 {episodic, semantic, equivalence}。
@@ -483,8 +1099,9 @@ class M3StyleLLMProvider:
                 sem = data.get("semantic")
                 eq = data.get("equivalence")
                 # 兼容 "facts" / "caption(s)"
-                if sem is None and isinstance(data.get("facts"), list):
-                    sem = data.get("facts")
+                facts_list = list(data.get("facts") or []) if isinstance(data.get("facts"), list) else []
+                if sem is None and facts_list:
+                    sem = facts_list
                 if sem is None and isinstance(data.get("caption"), str):
                     sem = [data.get("caption")]
                 if sem is None and isinstance(data.get("captions"), list):
@@ -498,6 +1115,8 @@ class M3StyleLLMProvider:
                     sem = [sem]
                 if not isinstance(sem, list):
                     sem = []
+                if isinstance(sem, list) and not sem and facts_list:
+                    sem = facts_list
                 if not isinstance(eq, list):
                     eq = []
                 # 去空白并截断
@@ -514,11 +1133,11 @@ class M3StyleLLMProvider:
             last_raw: Optional[str] = None
             raw = self._adapter.generate([u], response_format=None)
             last_raw = raw if isinstance(raw, str) else None
-            data = _strip_box_and_extract_json(raw) if isinstance(raw, str) else None
+            data = _enhanced_parse_llm_response(raw) if isinstance(raw, str) else None
             if not isinstance(data, dict):
                 raw2 = self._adapter.generate([u], response_format={"type": "json_object"})
                 last_raw = raw2 if isinstance(raw2, str) else last_raw
-                data = _strip_box_and_extract_json(raw2) if isinstance(raw2, str) else None
+                data = _enhanced_parse_llm_response(raw2) if isinstance(raw2, str) else None
             # 支持 v2：允许出现 version/schema_version 字段，内容键保持不变
             if isinstance(data, dict):
                 # 等价对置信阈（默认 0）
@@ -530,7 +1149,14 @@ class M3StyleLLMProvider:
                     min_conf = 0.0
                 # 先做宽松归一化，再做严格校验
                 coerced = _coerce_structured(data)
-                return self._validate_structured(coerced, allowed_tags=allowed_tags_opt, min_conf=min_conf)
+                validated = self._validate_structured(coerced, allowed_tags=allowed_tags_opt, min_conf=min_conf)
+                try:
+                    # 附带原始解析结果，便于下游提取 semantic_timeline/events
+                    if isinstance(validated, dict):
+                        validated["_raw"] = data
+                except Exception:
+                    pass
+                return validated
             # 若两次解析均失败，但最后一次原始文本非空，视作 caption 进行兜底
             if isinstance(last_raw, str) and last_raw.strip():
                 coerced = _coerce_structured({"caption": last_raw.strip()})
@@ -540,12 +1166,22 @@ class M3StyleLLMProvider:
                         min_conf = float(llm_opts.get("equivalence_min_conf"))
                 except Exception:
                     min_conf = 0.0
-                return self._validate_structured(coerced, allowed_tags=allowed_tags_opt, min_conf=min_conf)
+                validated = self._validate_structured(coerced, allowed_tags=allowed_tags_opt, min_conf=min_conf)
+                try:
+                    if isinstance(validated, dict):
+                        validated["_raw"] = {"facts": [last_raw.strip()]}
+                except Exception:
+                    pass
+                return validated
             return {"episodic": [], "semantic": [], "equivalence": []}
 
         # 首次尝试携带媒体；若失败或结果过少/无效，进行二次极简提示回退
         try:
             res = _call_with_media(True)
+            try:
+                print(f"[LLM semantic] Single path result: episodic={len(res.get('episodic',[]))}, semantic={len(res.get('semantic',[]))}, equivalence={len(res.get('equivalence',[]))}")
+            except Exception:
+                pass
         except Exception as e1:
             try:
                 print(f"[LLM semantic] adapter error with media: {e1}")
@@ -561,11 +1197,26 @@ class M3StyleLLMProvider:
             bad_tokens = ["got it", "let's", "明白", "好的", "我将", "我们来", "首先", "接下来"]
             return any(t in s0 for t in bad_tokens)
 
-        if _looks_invalid(res.get("semantic", [])) or len(res.get("semantic", [])) < 2:
+        def _contains_metadata(sem: List[str]) -> bool:
+            if not sem:
+                return True
+            meta_tokens = ("frame", "frames", "asr", "语音段", "人脸", "face_", "voice_", "id2", "段", "索引")
+            def _meta_score(s: str) -> int:
+                sl = s.lower()
+                score = 0
+                for tok in meta_tokens:
+                    if tok in sl:
+                        score += 1
+                return score
+            total = len(sem)
+            meta = sum(1 for s in sem if _meta_score(s) >= 1)
+            return meta >= max(1, total - 1)
+
+        if _looks_invalid(res.get("semantic", [])) or len(res.get("semantic", [])) < 2 or _contains_metadata(res.get("semantic", [])):
             # 构造极简严格 JSON 提示（facts），仅附 1-2 帧，减少跑题
             prompt_simple = (
-                "只输出严格 JSON，键为 facts（中文短句，1-5 条）。\n"
-                "示例: {\"facts\":[\"客厅内两人坐在黑色沙发上。\",\"房间有电视与冰箱。\"]}。\n"
+                "只输出严格 JSON，键为 facts（中文短句，1-5 条）。描述画面中的场景、人物、动作或物体组合，禁止提及帧数、ASR 数量或 ID 列表。\n"
+                "示例: {\"facts\":[\"客厅内两人坐在黑色沙发上交谈。\",\"桌面上放着打开的笔记本电脑。\"]}。\n"
                 "不要输出任何解释或额外文本。"
             )
             u2 = _build_user_with_prompt(prompt_simple, attach_frames_override=2)

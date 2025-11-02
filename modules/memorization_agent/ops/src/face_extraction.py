@@ -53,12 +53,19 @@ def extract_faces(face_app, image_list, num_workers=4):
     faces = []  # 初始化结果列表
 
     def process_image(args):
-        frame_idx, img_base64 = args
+        frame_idx, img_input = args
         try:
-            # 将base64解码为图片
-            img_bytes = base64.b64decode(img_base64)
-            img_array = np.frombuffer(img_bytes, dtype=np.uint8)
-            img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+            # 支持两种输入：文件路径 或 base64 字符串
+            img = None
+            try:
+                if isinstance(img_input, str) and os.path.exists(img_input):
+                    img = cv2.imread(img_input, cv2.IMREAD_COLOR)
+                else:
+                    img_bytes = base64.b64decode(img_input)
+                    img_array = np.frombuffer(img_bytes, dtype=np.uint8)
+                    img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+            except Exception:
+                img = None
 
             if img is None:
                 return []
@@ -121,7 +128,15 @@ def extract_faces(face_app, image_list, num_workers=4):
             print(f"处理图片 {frame_idx} 时出错: {str(e)}")
             return []
 
-    indexed_inputs = list(enumerate(image_list))
+    # Accept either a plain list of images (base64/path) or a list of (frame_idx, image) pairs.
+    # If pairs are provided, preserve the external frame_idx to keep alignment with original timeline.
+    try:
+        if image_list and isinstance(image_list[0], (list, tuple)) and len(image_list[0]) == 2 and isinstance(image_list[0][0], int):
+            indexed_inputs = list(image_list)  # already (idx, img)
+        else:
+            indexed_inputs = list(enumerate(image_list))
+    except Exception:
+        indexed_inputs = list(enumerate(image_list))
 
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
         results_iter = executor.map(process_image, indexed_inputs)

@@ -24,6 +24,13 @@ from modules.memorization_agent.application.config import get_processing_config
 from modules.memorization_agent.application.vg_access import iter_nodes as vg_iter_nodes, iter_edges as vg_iter_edges
 from modules.memory.application import runtime_config as rtconf
 from modules.memory import MemoryEntry
+from modules.memory.application.config import load_memory_config
+from modules.memorization_agent.application.config import load_memorization_config
+from shared.infra.blob_store import enforce_retention
+from modules.memory.application.embedding_adapter import build_image_embedding_from_settings
+from shared.infra.blob_store import save_bytes, ensure_dir
+from shared.infra.blob_store import build_blob_store, FSBlobStore
+from shared.lib.image_hash import average_hash_b64, is_similar
 
 
 def _ensure_processing_config(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -115,15 +122,109 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
     if fps <= 0:
         fps = 5.0
     from modules.memorization_agent.ops import video_processing
-    b64_video, frames, b64_audio = video_processing.process_video_clip(vp, fps=fps)
+
+    # Prefer FFmpeg double-stream extraction (clip/face) as validated by the smoke test
+    # Fallback to legacy base64 path if FFmpeg is unavailable or fails
+    mema_cfg = load_memorization_config()
+    streaming_cfg = ((mema_cfg.get("pipeline") or {}).get("streaming") or {})
+    art_dir = (ctx.get("orchestrator_config") or {}).get("artifacts_dir", ".artifacts/memorization")
+    frames_root = str(streaming_cfg.get("frames_dir") or (os.path.join(str(art_dir), "frames")))
+    clip_px = int(streaming_cfg.get("clip_resize_px", 256))
+    face_px = int(streaming_cfg.get("face_resize_px", 640))
+
+    ffmpeg_ok = False
+    frames_clip: list[str] = []
+    frames_face: list[str] = []
+    # Legacy placeholders
+    b64_video: bytes | str = b""
+    frames: list[str] = []
+    b64_audio: bytes | None = None
+    try:
+        res = video_processing.process_video_to_fs(
+            vp,
+            fps=fps,
+            clip_px=clip_px,
+            face_px=face_px,
+            out_base=frames_root,
+        )
+        frames_clip = list(res.get("frames_clip") or [])
+        frames_face = list(res.get("frames_face") or [])
+        b64_audio = res.get("audio_b64")  # type: ignore[assignment]
+        # For FFmpeg path, we don't keep full video base64 in memory
+        b64_video = b""
+        # For downstream segmentation logic that historically reads `frames`,
+        # point it to face-sized frame paths for compatibility
+        frames = frames_face
+        ffmpeg_ok = bool(frames_clip and frames_face)
+    except Exception:
+        # Fallback: legacy Python decode → base64 frames path
+        b64_video, frames, b64_audio = video_processing.process_video_clip(vp, fps=fps)
 
     cfg = _ensure_processing_config(ctx)
     meta = ctx.get("meta") or {}
+    # Duration from meta or FFmpeg probe; fallback to frames/fps
     duration = float(meta.get("duration") or 0.0)
+    if duration <= 0:
+        try:
+            # process_video_to_fs returns duration when available
+            if ffmpeg_ok:
+                duration = float((res.get("duration") or 0.0))  # type: ignore[name-defined]
+        except Exception:
+            pass
     if duration <= 0 and frames:
         duration = len(frames) / float(fps or 1.0)
     duration = max(duration, 0.0)
     effective_fps = (len(frames) / duration) if (duration > 0 and frames) else float(fps or 0.0)
+
+    # streaming config: frame dedup and memory cap; optionally drop video_b64
+    enable_dedup = bool(streaming_cfg.get("enable_frame_dedup", True))
+    sim_thresh = int(streaming_cfg.get("similarity_threshold", 5))
+    max_in_mem = int(streaming_cfg.get("max_frames_in_memory", 1200))
+
+    if (frames_face or frames) and effective_fps:
+        # Prefer dedup on 256px clip frames (paths), then apply kept indices to face frames
+        if ffmpeg_ok and frames_clip:
+            kept_idx: list[int] = list(range(len(frames_clip)))
+            if enable_dedup and len(frames_clip) > 2:
+                kept_idx = []
+                last_h: str | None = None
+                for i, p in enumerate(frames_clip):
+                    try:
+                        b64s = _ensure_b64_from_input(p)
+                        h = average_hash_b64(b64s)
+                    except Exception:
+                        h = None
+                    if last_h is None or h is None or not is_similar(last_h, h, threshold=sim_thresh):
+                        kept_idx.append(i)
+                        last_h = h
+            if max_in_mem > 0 and len(kept_idx) > max_in_mem:
+                stride = max(1, int(len(kept_idx) / max_in_mem))
+                kept_idx = kept_idx[::stride][:max_in_mem]
+            # apply mask to both streams and legacy `frames`
+            if frames_face:
+                frames_face = [frames_face[i] for i in kept_idx]
+            frames_clip = [frames_clip[i] for i in kept_idx]
+            frames = frames_face or frames
+        else:
+            # legacy base64 dedup/cap
+            if enable_dedup and len(frames) > 2:
+                kept: list[str] = []
+                last_h: str | None = None
+                for b64s in frames:
+                    try:
+                        h = average_hash_b64(b64s)
+                    except Exception:
+                        h = None
+                    if last_h is None or h is None or not is_similar(last_h, h, threshold=sim_thresh):
+                        kept.append(b64s)
+                        last_h = h
+                frames = kept if kept else frames
+            if max_in_mem > 0 and len(frames) > max_in_mem:
+                stride = max(1, int(len(frames) / max_in_mem))
+                frames = frames[::stride][:max_in_mem]
+        # recompute effective fps after downsampling
+        count_frames = len(frames_face) if frames_face else len(frames)
+        effective_fps = (count_frames / duration) if (duration > 0 and count_frames) else float(fps or 0.0)
 
     slice_duration = cfg.get("slice_duration", 30)
     try:
@@ -162,9 +263,39 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    drop_video_b64 = bool(streaming_cfg.get("drop_video_b64", True))
+    # If FFmpeg extraction succeeded above, we already have frame paths.
+    # Otherwise persist legacy base64 frames to disk at two sizes.
+    frame_paths_clip: list[str] = []
+    frame_paths_face: list[str] = []
+    if ffmpeg_ok and frames_clip and frames_face:
+        frame_paths_clip = frames_clip
+        frame_paths_face = frames_face
+    else:
+        art_dir = (ctx.get("orchestrator_config") or {}).get("artifacts_dir", ".artifacts/memorization")
+        frames_root = str(streaming_cfg.get("frames_dir") or (os.path.join(str(art_dir), "frames")))
+        clip_px = int(streaming_cfg.get("clip_resize_px", 256))
+        face_px = int(streaming_cfg.get("face_resize_px", 640))
+        clip_dir = os.path.join(frames_root, "clip"); ensure_dir(clip_dir)
+        face_dir = os.path.join(frames_root, "face"); ensure_dir(face_dir)
+        for b64s in frames or []:
+            try:
+                img = _decode_b64_image(b64s)
+                jpeg_clip = _jpeg_bytes(img, width=max(1, int(clip_px)), quality=80)
+                jpeg_face = _jpeg_bytes(img, width=max(1, int(face_px)), quality=85)
+                h = _sha256(jpeg_face)
+                p_clip = save_bytes(clip_dir, jpeg_clip, f"{h}.jpg")
+                p_face = save_bytes(face_dir, jpeg_face, f"{h}.jpg")
+                frame_paths_clip.append(p_clip)
+                frame_paths_face.append(p_face)
+            except Exception:
+                continue
     out = {
-        "video_b64": b64_video,
-        "frames": frames,
+        "video_b64": (b64_video if not drop_video_b64 else b""),
+        # Maintain `frames` as face-sized stream for backward compatibility
+        "frames": frame_paths_face,
+        "frames_clip": frame_paths_clip,
+        "frames_face": frame_paths_face,
         "audio_b64": b64_audio,
         "segments": segments,
         "total_duration": duration,
@@ -172,6 +303,60 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
     }
     ctx["slice"] = out
     return out
+
+
+def _select_rep_indices(n_frames: int, k: int) -> list[int]:
+    if n_frames <= 0 or k <= 0:
+        return []
+    if n_frames <= k:
+        return list(range(n_frames))
+    step = n_frames / float(k)
+    return [min(n_frames - 1, int(i * step + step / 2.0)) for i in range(k)]
+
+
+def _decode_b64_image(val: str):
+    """Load image from base64 string or filesystem path; return PIL RGB image."""
+    from PIL import Image  # type: ignore
+    import os as _os
+    import base64 as _b64
+    import io
+    try:
+        if isinstance(val, str) and _os.path.exists(val):
+            return Image.open(val).convert("RGB")
+    except Exception:
+        pass
+    raw = _b64.b64decode(val)
+    return Image.open(io.BytesIO(raw)).convert("RGB")
+
+
+def _jpeg_bytes(img, width: int = 256, quality: int = 80) -> bytes:
+    from PIL import Image  # type: ignore
+    import io
+    w, h = img.size
+    if width > 0 and w > width:
+        new_h = int(h * (width / float(w)))
+        img = img.resize((width, max(1, new_h)), Image.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def _sha256(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _ensure_b64_from_input(val: str) -> str:
+    """Return base64 string from either base64 input or file path."""
+    import os as _os
+    import base64 as _b64
+    try:
+        if isinstance(val, str) and _os.path.exists(val):
+            with open(val, "rb") as f:
+                return _b64.b64encode(f.read()).decode("utf-8")
+    except Exception:
+        pass
+    return val
 
 
 def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -184,7 +369,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
         ctx["vision"] = out
         return out
 
-    frames = (ctx.get("slice") or {}).get("frames") or []
+    # Prefer explicit face-sized frames if available
+    frames = (ctx.get("slice") or {}).get("frames_face") or (ctx.get("slice") or {}).get("frames") or []
     if not frames:
         ctx["vision"] = {"id2faces": {}, "semantic_nodes": []}
         return ctx["vision"]
@@ -204,9 +390,24 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     from modules.memorization_agent.ops import face_processing
 
+    # Vision tuning from config (stride/limits)
+    mema_cfg = load_memorization_config()
+    vision_cfg = ((mema_cfg.get("pipeline") or {}).get("vision") or {})
+    face_stride = int(vision_cfg.get("face_stride", 1))
+    face_max_per_seg = int(vision_cfg.get("face_max_frames_per_segment", 0))
+    segs_for_faces = _segments_from_ctx(ctx)
+
     # suppress native outputs from onnxruntime/insightface during heavy init
     with _suppress_native_output():
-        id2faces = face_processing.process_faces(vg, frames, save_path, preprocessing=[])
+        id2faces = face_processing.process_faces(
+            vg,
+            frames,
+            save_path,
+            preprocessing=[],
+            segments=segs_for_faces,
+            stride=face_stride,
+            max_frames_per_segment=face_max_per_seg,
+        )
     segments = _segments_from_ctx(ctx)
     sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
     semantic_nodes: List[Dict[str, Any]] = []
@@ -312,6 +513,191 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 meta["clip_id"] = int(clip_id)
             _register_semantic(str(label), meta)
 
+    # Segment-level clip_image aggregation + representative thumbnails (K<=3)
+    try:
+        segs = _segments_from_ctx(ctx)
+        frames_all = (ctx.get("slice") or {}).get("frames_clip") or (ctx.get("slice") or {}).get("frames") or []
+        if segs and frames_all:
+            cfg_mem = load_memory_config()
+            emb_root = ((cfg_mem.get("memory", {}) or {}).get("vector_store", {}) or {}).get("embedding", {}) or {}
+            clip_cfg = emb_root.get("clip_image") or emb_root.get("image") or {}
+            clip_embed = build_image_embedding_from_settings(clip_cfg)
+            art_dir = (ctx.get("orchestrator_config") or {}).get("artifacts_dir", ".artifacts/memorization")
+            thumb_root = os.path.join(str(art_dir), "thumbnails")
+            ensure_dir(thumb_root)
+            # Build blob store from memorization config (fs default)
+            mema_cfg = load_memorization_config()
+            store_cfg = ((mema_cfg.get("pipeline") or {}).get("thumbnails") or {}).get("storage")
+            try:
+                blob_store = build_blob_store(store_cfg, default_fs_dir=thumb_root)
+            except Exception:
+                # fallback to FS
+                blob_store = FSBlobStore({"root_dir": thumb_root})
+            seg_vectors: dict[int, list[float]] = {}
+            seg_thumbs: dict[int, list[str]] = {}
+            for seg in segs:
+                sidx = int(seg.get("index", 0))
+                fs = int(seg.get("frame_start", 0)); fe = int(seg.get("frame_end", -1))
+                if fe < fs:
+                    continue
+                frame_ids = list(range(fs, fe + 1))
+                if not frame_ids:
+                    continue
+                # sample up to 12 frames for aggregation
+                sample_cap = max(1, min(12, len(frame_ids)))
+                step = max(1, int(len(frame_ids) / sample_cap))
+                sample_ids = frame_ids[::step][:sample_cap]
+                vecs: list[list[float]] = []
+                # simple LRU cache for clip_image vectors across frames
+                _vec_cache: dict[str, list[float]] = {}
+                # Prepare batch for frames missing in cache
+                to_calc_idx: list[int] = []
+                to_calc_b64: list[str] = []
+                for fid in sample_ids:
+                    try:
+                        src = frames_all[fid]
+                        b64s = _ensure_b64_from_input(src)
+                        hk = None
+                        try:
+                            hk = average_hash_b64(b64s)
+                        except Exception:
+                            hk = None
+                        if hk and hk in _vec_cache:
+                            vecs.append(_vec_cache[hk])
+                        else:
+                            to_calc_idx.append(fid)
+                            to_calc_b64.append(b64s)
+                    except Exception:
+                        continue
+                if to_calc_b64:
+                    # Batch encode if available; else fallback per-item
+                    batch_fn = getattr(clip_embed, "encode_many", None)
+                    if callable(batch_fn):
+                        try:
+                            out_vecs = batch_fn(to_calc_b64)
+                        except Exception:
+                            out_vecs = []
+                    else:
+                        out_vecs = [clip_embed(s) for s in to_calc_b64]
+                    # Merge back and update cache
+                    for s, v in zip(to_calc_b64, out_vecs):
+                        try:
+                            hk = average_hash_b64(s)
+                        except Exception:
+                            hk = None
+                        if isinstance(v, list) and v:
+                            vecs.append(v)
+                            if hk:
+                                _vec_cache[hk] = v
+                # mean pool
+                if vecs:
+                    try:
+                        import numpy as _np
+                        arr = _np.array(vecs, dtype=_np.float32)
+                        mean_vec = arr.mean(axis=0).astype(_np.float32).ravel().tolist()
+                        seg_vectors[sidx] = [float(x) for x in mean_vec]
+                    except Exception:
+                        pass
+                # representative thumbnails up to K=3
+                rep_ids = _select_rep_indices(len(frame_ids), 3)
+                urls: list[str] = []
+                _bytes_saved = 0
+                for rid in rep_ids:
+                    fid = frame_ids[rid]
+                    try:
+                        img = _decode_b64_image(frames_all[fid])
+                        jpeg = _jpeg_bytes(img, width=256, quality=80)
+                        _bytes_saved += len(jpeg)
+                        h = _sha256(jpeg)
+                        fn = f"{h}.jpg"
+                        url_or_path = blob_store.save_bytes(jpeg, fn, subdir=None)
+                        # If FS and base_url configured, get public URL
+                        try:
+                            url_or_path = blob_store.get_url(url_or_path)
+                        except Exception:
+                            pass
+                        urls.append(url_or_path)
+                    except Exception:
+                        continue
+                if urls:
+                    seg_thumbs[sidx] = urls
+                    # metrics (best-effort)
+                    try:
+                        from modules.memory.application.metrics import inc as _inc, add as _add
+                        _inc("thumbnails_saved_total", len(urls))
+                        _add("thumbnails_saved_bytes_total", float(_bytes_saved))
+                    except Exception:
+                        pass
+            if seg_vectors:
+                ctx["segment_clip_image"] = seg_vectors
+            # Zero-shot labels from clip_image segment vectors (optional, fast)
+            try:
+                zcfg = ((mema_cfg.get("pipeline") or {}).get("zero_shot") or {})
+                z_enabled = bool(zcfg.get("enabled", True))
+                if z_enabled and seg_vectors:
+                    # label bank: use provided zero_shot.labels or union of scene/objects labels
+                    labels = list(zcfg.get("labels") or [])
+                    if not labels:
+                        labels = list(set(
+                            (mema_cfg.get("pipeline", {}).get("scene", {}).get("labels") or []) +
+                            (mema_cfg.get("pipeline", {}).get("objects", {}).get("labels") or [])
+                        ))
+                    labels = [str(x) for x in labels if str(x).strip()]
+                    if labels:
+                        # Encode label prompts via CLIP text encoder
+                        prompts = [str(zcfg.get("prompt_template", "a photo of a {label}")).format(label=l) for l in labels]
+                        batch_fn = getattr(clip_embed, "encode_many", None)
+                        if callable(batch_fn):
+                            txt_vecs = batch_fn(prompts)
+                        else:
+                            txt_vecs = [clip_embed(p) for p in prompts]
+                        # Normalize best-effort and compute cosine via dot (vectors are L2-normalized in embedder)
+                        import numpy as _np
+                        T = _np.array(txt_vecs, dtype=_np.float32)
+                        for sidx, ivec in seg_vectors.items():
+                            try:
+                                v = _np.array(ivec, dtype=_np.float32)
+                                sims = (T @ v).tolist()
+                                k = int(zcfg.get("top_k", 1))
+                                min_s = float(zcfg.get("min_score", 0.25))
+                                top = sorted([(i, float(s)) for i, s in enumerate(sims)], key=lambda x: -x[1])[:max(1, k)]
+                                for li, sc in top:
+                                    if sc < min_s:
+                                        continue
+                                    _register_semantic(labels[li], {"clip_id": int(sidx), "score": float(sc), "source": "zero_shot"})
+                            except Exception:
+                                continue
+            except Exception:
+                pass
+            if seg_thumbs:
+                ctx["segment_thumbnails"] = seg_thumbs
+            # enforce retention (TTL/quotas) for thumbnails
+            try:
+                mema_cfg = load_memorization_config()
+                thumbs_cfg = ((mema_cfg.get("pipeline") or {}).get("thumbnails") or {})
+                ttl_s = thumbs_cfg.get("ttl_seconds")
+                max_files = thumbs_cfg.get("max_files")
+                max_bytes = thumbs_cfg.get("max_bytes")
+                # coerce types safely
+                def _as_int(x, default=None):
+                    try:
+                        return int(x) if x is not None and str(x).strip() != "" else default
+                    except Exception:
+                        return default
+                ttl_s = _as_int(ttl_s, None)
+                max_files = _as_int(max_files, None)
+                max_bytes = _as_int(max_bytes, None)
+                if any(v is not None for v in (ttl_s, max_files, max_bytes)):
+                    # If store supports retention, use its method; else fallback to FS utility
+                    try:
+                        blob_store.enforce_retention(ttl_seconds=ttl_s, max_files=max_files, max_bytes=max_bytes)
+                    except Exception:
+                        enforce_retention(thumb_root, ttl_seconds=ttl_s, max_files=max_files, max_bytes=max_bytes)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     vision_out = {"id2faces": id2faces, "semantic_nodes": semantic_nodes}
     # Debug: 打印语义标签与场景的概要（帮助定位检索词是否与图谱一致）
     try:
@@ -368,18 +754,37 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         ctx["audio"] = out
         return out
     # optional: only import when enabled
-    enable = bool(ctx.get("routing_ctx", {}).get("enable_diarization", False))
+    rctx = ctx.get("routing_ctx", {}) or {}
+    enable = bool(rctx.get("enable_diarization", False))
+    # allow explicit asr.mode off to disable audio processing regardless of enable flag
+    try:
+        asr_mode = str(((rctx.get("asr") or {}).get("mode", "local"))).lower()
+        if asr_mode == "off":
+            enable = False
+    except Exception:
+        pass
     audio_b64 = ctx.get("slice", {}).get("audio_b64")
     if not enable or not audio_b64:
         ctx["audio"] = {}
         return {}
-    from modules.memorization_agent.ops import voice_processing  # local import to avoid import-time deps
+    # Allow test/dry-run override to avoid heavy deps
+    vp_override = ctx.get("voice_processing_override")
+    if not callable(vp_override):
+        from modules.memorization_agent.ops import voice_processing  # local import to avoid import-time deps
+        vp_override = voice_processing.process_voices
 
     vg = _ensure_videograph(ctx)
     cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
     os.makedirs(cache_dir, exist_ok=True)
     save_path = os.path.join(cache_dir, "audios.json")
-    id2audios = voice_processing.process_voices(vg, audio_b64, ctx.get("slice", {}).get("video_b64"), save_path, preprocessing=[])
+    id2audios = vp_override(
+        vg,
+        audio_b64,
+        ctx.get("slice", {}).get("video_b64"),
+        save_path,
+        preprocessing=[],
+        rctx=rctx,
+    )
     ctx["audio"] = {"id2audios": id2audios}
     # Derive ASR semantic texts for unified text retrieval (optional)
     try:
@@ -422,6 +827,60 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 })
         if asr_items:
             ctx["asr_memories"] = asr_items
+        # Best-effort: backfill timestamp/clip_id into VG voice nodes using earliest segment
+        try:
+            vg_local = _ensure_videograph(ctx)
+            for vid, arr in (id2audios or {}).items():
+                # pick earliest timestamp among this voice's audios
+                t_min = None
+                for a in (arr or []):
+                    st = _tc_to_sec(a.get("start_time"))
+                    if st is None:
+                        continue
+                    if t_min is None or st < t_min:
+                        t_min = st
+                if t_min is None:
+                    continue
+                # map earliest ts to a clip_id by segment containment
+                v_clip = None
+                for seg in segments:
+                    s = float(seg.get("start", 0.0)); e = float(seg.get("end", 0.0))
+                    if s <= t_min <= e:
+                        v_clip = int(seg.get("index", 0))
+                        break
+                # try direct node id match; fallback to populate all voice nodes missing ts/clip
+                updated = False
+                try:
+                    node = getattr(vg_local, "nodes", {}).get(int(vid))
+                    if node and hasattr(node, "metadata"):
+                        mdn = dict(getattr(node, "metadata", {}) or {})
+                        if "timestamp" not in mdn:
+                            mdn["timestamp"] = float(t_min)
+                            updated = True
+                        if v_clip is not None and "clip_id" not in mdn:
+                            mdn["clip_id"] = int(v_clip)
+                            updated = True or updated
+                        node.metadata = mdn
+                except Exception:
+                    updated = False
+                if not updated:
+                    try:
+                        for n in getattr(vg_local, "nodes", {}).values():
+                            if getattr(n, "type", None) == "voice":
+                                mdv = dict(getattr(n, "metadata", {}) or {})
+                                chg = False
+                                if "timestamp" not in mdv:
+                                    mdv["timestamp"] = float(t_min)
+                                    chg = True
+                                if v_clip is not None and "clip_id" not in mdv:
+                                    mdv["clip_id"] = int(v_clip)
+                                    chg = True
+                                if chg:
+                                    n.metadata = mdv
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     except Exception:
         pass
     return ctx["audio"]
@@ -441,6 +900,9 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
     voice_links = 0
     semantic_links = 0
 
+    # voice-face cooccurrence counting across segments
+    vf_counts: Dict[int, Dict[int, int]] = {}
+
     for seg in segments:
         clip_id = int(seg.get("index", 0))
         start = float(seg.get("start", 0.0))
@@ -459,6 +921,8 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
         episodic_id = vg.add_episodic_node(metadata)
         episodic_nodes.append({"node_id": episodic_id, "clip_id": clip_id})
 
+        # collect faces present in this segment
+        faces_in_seg: set[int] = set()
         for faces in id2faces.values():
             for face in faces or []:
                 matched = face.get("matched_node") if isinstance(face, dict) else None
@@ -468,11 +932,15 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 if frame_id < 0:
                     continue
                 if frame_start <= frame_id <= frame_end:
-                    if vg.add_edge(episodic_id, int(matched)):
+                    mid = int(matched)
+                    if vg.add_edge(episodic_id, mid):
                         face_links += 1
+                    faces_in_seg.add(mid)
 
         seg_start = start
         seg_end = end
+        # voices present in this segment (overlap by time)
+        voices_in_seg: set[int] = set()
         for node_id, audios in id2audios.items():
             matched_node_default = int(node_id)
             for audio_item in audios or []:
@@ -489,13 +957,22 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     continue
                 if matched is None:
                     matched = matched_node_default
-                if vg.add_edge(episodic_id, int(matched)):
+                vid = int(matched)
+                if vg.add_edge(episodic_id, vid):
                     voice_links += 1
+                voices_in_seg.add(vid)
 
         for sem in semantic_nodes:
             if sem.get("clip_id") == clip_id:
                 if vg.add_edge(sem["node_id"], episodic_id):
                     semantic_links += 1
+
+        # accumulate cooccurrence counts for this segment
+        if faces_in_seg and voices_in_seg:
+            for v in voices_in_seg:
+                row = vf_counts.setdefault(v, {})
+                for f in faces_in_seg:
+                    row[f] = 1 + int(row.get(f, 0))
 
     if face_links:
         inc("mema_face_links_total", face_links)
@@ -514,6 +991,8 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "semantic_links": semantic_links,
     }
     ctx["fusion"] = fus
+    if vf_counts:
+        ctx["voice_face_counts"] = vf_counts
     return fus
 
 
@@ -576,31 +1055,103 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
     if not enable:
         ctx["semantic_memories"] = []
         return {"semantic_enhance": False}
+    
+    # 诊断日志：输出routing_ctx的完整内容
+    try:
+        rctx = ctx.get("routing_ctx", {})
+        print(f"[LLM semantic] routing_ctx keys: {list(rctx.keys())}")
+        print(f"[LLM semantic] enable_llm_semantic={rctx.get('enable_llm_semantic')}")
+        print(f"[LLM semantic] llm_provider_name={rctx.get('llm_provider_name')}")
+        print(f"[LLM semantic] llm_semantic config={rctx.get('llm_semantic')}")
+    except Exception as e:
+        print(f"[LLM semantic] Error printing routing_ctx: {e}")
+    
     # 选择 Provider：ctx.llm_provider 优先；否则根据 routing_ctx.llm_provider_name 选择；默认 DefaultLLMProvider
+    provider_origin = "ctx" if "llm_provider" in ctx else "routing_ctx"
     provider: Optional[LLMProvider] = ctx.get("llm_provider")
     if provider is None:
         name = str(ctx.get("routing_ctx", {}).get("llm_provider_name", "default")).lower()
+        print(f"[LLM semantic] Provider selection: name='{name}', will_use={'M3Style' if name in ('m3_style', 'm3style') else 'Default'}LLMProvider")
         if name in ("m3_style", "m3style"):
             provider = M3StyleLLMProvider()
         else:
             provider = DefaultLLMProvider()
+        provider_origin = "routing_ctx"
+    debug_stub = ctx.get("semantic_llm_debug")
+    if not isinstance(debug_stub, dict):
+        debug_stub = {}
+    debug_stub.setdefault("provider_origin", provider_origin)
+    debug_stub["provider_class"] = provider.__class__.__name__ if provider else "None"
+    # record underlying adapter kind if available (litellm / openrouter_http / google_genai / glm_http)
+    try:
+        adapter = getattr(provider, "_adapter", None)
+        if adapter is not None:
+            debug_stub["adapter_kind"] = getattr(adapter, "kind", "unknown")
+    except Exception:
+        pass
+    ctx["semantic_llm_debug"] = debug_stub
     # prefer structured if available
     episodic = []
     semantic = []
     eq_pairs = []
+    ctx["semantic_fallback_memories"] = []
     if hasattr(provider, "generate_structured"):
         try:
             out = provider.generate_structured(ctx)  # type: ignore[attr-defined]
             episodic = out.get("episodic", []) or []
             semantic = out.get("semantic", []) or []
-            eq_pairs = out.get("equivalence", []) or []
-        except Exception:
+            # 对于批处理模式，semantic_timeline 包含实际的事件描述（字典格式）
+            semantic_timeline = out.get("semantic_timeline", []) or []
+            if semantic_timeline and not semantic:
+                # 从timeline字典中提取text字段作为语义描述字符串列表
+                semantic = [str(ev.get("text", "")).strip() for ev in semantic_timeline if ev.get("text")]
+            raw_eq_pairs = out.get("equivalence", []) or []
+            eq_pairs = []
+            dropped_eq = 0
+            for item in raw_eq_pairs:
+                pair: list[str] | None = None
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    a, b = str(item[0]).strip(), str(item[1]).strip()
+                    if a and b:
+                        pair = [a, b]
+                elif isinstance(item, dict):
+                    tag = item.get("tag")
+                    ch = item.get("character")
+                    if isinstance(tag, str) and isinstance(ch, str):
+                        tag = tag.strip()
+                        ch = ch.strip()
+                        if tag and ch:
+                            pair = [tag, ch]
+                    elif isinstance(item.get("pair"), (list, tuple)) and len(item.get("pair", [])) == 2:
+                        a, b = item["pair"]
+                        a_s, b_s = str(a).strip(), str(b).strip()
+                        if a_s and b_s:
+                            pair = [a_s, b_s]
+                if pair:
+                    eq_pairs.append(pair)
+                else:
+                    dropped_eq += 1
+            if dropped_eq:
+                try:
+                    print(f"[LLM semantic] dropped {dropped_eq} invalid equivalence items from provider output")
+                except Exception:
+                    pass
+            ctx["semantic_llm_debug"] = {
+                "mode": "structured",
+                "raw": out,
+                "facts": list(semantic),
+                "semantic_timeline_count": len(semantic_timeline),
+            }
+        except Exception as exc:
             semantic = provider.generate_semantic_memories(ctx)
+            ctx["semantic_llm_debug"] = {"mode": "structured_error", "error": str(exc), "facts": list(semantic)}
     else:
         semantic = provider.generate_semantic_memories(ctx)
+        ctx["semantic_llm_debug"] = {"mode": "simple", "facts": list(semantic)}
     ctx["episodic_memories"] = episodic
     # Fallback: if semantic is empty and enabled, synthesize sentence-like facts from tags
     semantic_fallback = bool((ctx.get("routing_ctx", {}).get("llm_semantic", {}) or {}).get("fallback_from_tags", False))
+    tag_fallback: List[str] = []
     if (not semantic) and semantic_fallback:
         try:
             print("[LLM semantic] empty or parse-failed → fallback_from_tags enabled; synthesizing from labels…")
@@ -635,10 +1186,148 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 if uniq:
                     synthesized.append(f"clip {cid}: contains {', '.join(uniq[:6])}.")
             if synthesized:
+                tag_fallback = synthesized
                 semantic = synthesized
         except Exception:
             pass
+    if tag_fallback:
+        debug = ctx.get("semantic_llm_debug") or {}
+        if isinstance(debug, dict):
+            debug["fallback_from_tags"] = list(tag_fallback)
+            ctx["semantic_llm_debug"] = debug
+    if tag_fallback:
+        ctx["semantic_fallback_memories"] = list(tag_fallback)
     ctx["semantic_memories"] = semantic
+    # 从 LLM 返回中提取 semantic_timeline，结合附图顺序推断时间锚点，写入 ctx.semantic_objects
+    try:
+        dbg_all = (ctx.get("semantic_llm_debug") or {})
+        debug_raw = dbg_all.get("raw") or {}
+        timeline = []
+        raw_batches = dbg_all.get("raw_batches") if isinstance(dbg_all, dict) else None
+        if isinstance(raw_batches, list) and raw_batches:
+            # batched: each batch has its own timeline
+            timeline = []  # we'll process per batch below
+        elif isinstance(debug_raw, dict):
+            tl = debug_raw.get("semantic_timeline") or debug_raw.get("events")
+            if isinstance(tl, list):
+                timeline = tl
+        # 计算附图顺序映射 img1/img2 → (frame_id, ts, clip_id)
+        r_llm = (ctx.get("routing_ctx", {}) or {}).get("llm_semantic", {}) or {}
+        attach_n = 0
+        try:
+            attach_n = int(r_llm.get("attach_frames", 0))
+        except Exception:
+            attach_n = 0
+        frames_all = (ctx.get("slice") or {}).get("frames") or []
+        segments = _segments_from_ctx(ctx)
+        sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
+        img_map_batches: List[Dict[str, Dict[str, Any]]] = []
+        if isinstance(raw_batches, list) and raw_batches:
+            attach_idx_batches = list(ctx.get("semantic_attach_indices_batches") or [])
+            for bi, idx_list in enumerate(attach_idx_batches):
+                m: Dict[str, Dict[str, Any]] = {}
+                for k, fid in enumerate(idx_list, start=1):
+                    ts = (fid / sample_fps) if (sample_fps > 0) else None
+                    clip_info = _clip_for_frame(segments, fid) if segments else None
+                    cid = clip_info[0] if clip_info else None
+                    m[f"img{k}"] = {"frame_id": fid, "timestamp": ts, "clip_id": cid}
+                img_map_batches.append(m)
+        else:
+            img_map: Dict[str, Dict[str, Any]] = {}
+            attach_indices = list(ctx.get("semantic_attach_indices") or [])
+            if not attach_indices:
+                attach_indices = list(range(min(attach_n, len(frames_all))))
+            for k, fid in enumerate(attach_indices, start=1):
+                ts = (fid / sample_fps) if (sample_fps > 0) else None
+                clip_info = _clip_for_frame(segments, fid) if segments else None
+                cid = clip_info[0] if clip_info else None
+                img_map[f"img{k}"] = {"frame_id": fid, "timestamp": ts, "clip_id": cid}
+        if isinstance(raw_batches, list) and raw_batches:
+            objs_all: List[Dict[str, Any]] = []
+            for bi, b in enumerate(raw_batches):
+                tl = b.get("semantic_timeline") or b.get("events") or []
+                if not isinstance(tl, list):
+                    continue
+                m = img_map_batches[bi] if bi < len(img_map_batches) else {}
+                for ev in tl:
+                    try:
+                        text = str(ev.get("text") or "").strip()
+                        if not text:
+                            continue
+                        imgs = ev.get("images") or []
+                        times: List[float] = []
+                        clips: List[int] = []
+                        for tag in imgs or []:
+                            mm = m.get(str(tag))
+                            if not mm:
+                                continue
+                            if mm.get("timestamp") is not None:
+                                times.append(float(mm["timestamp"]))
+                            if mm.get("clip_id") is not None:
+                                clips.append(int(mm["clip_id"]))
+                        start = min(times) if times else None
+                        end = max(times) if times else None
+                        clip_id = None
+                        if clips:
+                            from collections import Counter
+                            clip_id = Counter(clips).most_common(1)[0][0]
+                        obj = {"text": text, "time_source": "llm_inferred", "batch_index": bi}
+                        if start is not None and end is not None and end >= start:
+                            obj["start"] = float(start); obj["end"] = float(end)
+                        elif start is not None:
+                            obj["timestamp"] = float(start)
+                        if clip_id is not None:
+                            obj["clip_id"] = int(clip_id)
+                        objs_all.append(obj)
+                    except Exception:
+                        continue
+            if objs_all:
+                ctx["semantic_objects"] = objs_all
+        elif timeline and img_map:
+            objs: List[Dict[str, Any]] = []
+            for ev in timeline:
+                try:
+                    text = str(ev.get("text") or "").strip()
+                    if not text:
+                        continue
+                    imgs = ev.get("images") or []
+                    times: List[float] = []
+                    clips: List[int] = []
+                    for tag in imgs or []:
+                        m = img_map.get(str(tag))
+                        if not m:
+                            continue
+                        if m.get("timestamp") is not None:
+                            times.append(float(m["timestamp"]))
+                        if m.get("clip_id") is not None:
+                            clips.append(int(m["clip_id"]))
+                    start = min(times) if times else None
+                    end = max(times) if times else None
+                    # 简单多数投票选 clip_id
+                    clip_id = None
+                    if clips:
+                        from collections import Counter
+                        clip_id = Counter(clips).most_common(1)[0][0]
+                    obj = {"text": text, "time_source": "llm_inferred"}
+                    if start is not None and end is not None and end >= start:
+                        obj["start"] = float(start)
+                        obj["end"] = float(end)
+                    elif start is not None:
+                        obj["timestamp"] = float(start)
+                    if clip_id is not None:
+                        obj["clip_id"] = int(clip_id)
+                    objs.append(obj)
+                except Exception:
+                    continue
+            if objs:
+                ctx["semantic_objects"] = objs
+        # 调试信息
+        dbg = ctx.get("semantic_llm_debug") or {}
+        if isinstance(dbg, dict):
+            dbg["images_map"] = img_map
+            ctx["semantic_llm_debug"] = dbg
+    except Exception:
+        pass
     # Debug: 打印语义描述样例与计数，便于检查是否“句子型”足够
     try:
         if semantic:
@@ -689,6 +1378,41 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         defaults["memory_domain"] = rctx.get("memory_domain")
     if rctx.get("run_id") is not None:
         defaults["run_id"] = rctx.get("run_id")
+    # Before mapping: derive voice->character suggestions via voice-face cooccurrence
+    try:
+        vf = ctx.get("voice_face_counts") or {}
+        if vf:
+            # ensure character_mappings dict exists on vg
+            if vg is None:
+                from modules.memorization_agent.ops import videograph as vg_mod
+                vg = vg_mod.VideoGraph()
+                ctx["vg"] = vg
+            char_map = getattr(vg, "character_mappings", None)
+            if not isinstance(char_map, dict):
+                char_map = {}
+                setattr(vg, "character_mappings", char_map)
+            # pick best face per voice and propose mapping to an auto character per face
+            for vid, row in vf.items():
+                # select face with max count
+                best_face = None
+                best_cnt = -1
+                for fid, cnt in (row or {}).items():
+                    if int(cnt) > best_cnt:
+                        best_cnt = int(cnt)
+                        best_face = int(fid)
+                if best_face is None or best_cnt <= 0:
+                    continue
+                face_tag = f"face_{best_face}"
+                voice_tag = f"voice_{vid}"
+                auto_char = f"auto_char_face_{best_face}"
+                tags = char_map.setdefault(auto_char, [])
+                if face_tag not in tags:
+                    tags.append(face_tag)
+                if voice_tag not in tags:
+                    tags.append(voice_tag)
+    except Exception:
+        pass
+
     entries, edges = mapper.map(vg, defaults=defaults)
     mapped_entries_count = len(entries)
     mapped_edges_count = len(edges)
@@ -697,21 +1421,135 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     after_batch_entries_count = len(entries)
     after_batch_edges_count = len(edges)
     # 附加 LLM 语义增强 + ASR 文本事实为 semantic 文本条目
-    extra = []
-    for txt in (ctx.get("semantic_memories") or []):
-        extra.append(
-            MemoryEntry(
-                kind="semantic",
-                modality="text",
-                contents=[str(txt)],
-                metadata={
+    extra: list[MemoryEntry] = []
+
+    def _cleanup_semantic_strings(items: List[Any]) -> List[str]:
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for fact in items:
+            try:
+                s = str(fact).strip()
+            except Exception:
+                continue
+            if not s:
+                continue
+            lowered = s.lower()
+            if lowered.startswith("let's ") or lowered.startswith("we need") or lowered.startswith("first,") or lowered.startswith("the goal") or lowered.startswith("here") or lowered.startswith("all right"):
+                continue
+            if lowered.startswith("1.") or lowered.startswith("2.") or lowered.startswith("3.") or lowered.startswith("4.") or lowered.startswith("5."):
+                continue
+            if s in seen:
+                continue
+            seen.add(s)
+            cleaned.append(s)
+        return cleaned[:12]
+
+    def _gather_llm_facts(debug: Any) -> List[str]:
+        if isinstance(debug, str):
+            try:
+                import json as _json
+
+                parsed = _json.loads(debug)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                debug = parsed
+        if not isinstance(debug, dict):
+            return []
+        candidates: List[str] = []
+        raw_lists: list[Any] = []
+        for key in ("facts", "raw_facts"):
+            val = debug.get(key)
+            if isinstance(val, list):
+                raw_lists.append(val)
+        raw_payload = debug.get("raw")
+        if isinstance(raw_payload, str):
+            try:
+                import json as _json
+
+                raw_payload = _json.loads(raw_payload)
+            except Exception:
+                raw_payload = None
+        if isinstance(raw_payload, dict):
+            for key in ("facts", "semantic", "episodic"):
+                val = raw_payload.get(key)
+                if isinstance(val, list):
+                    raw_lists.append(val)
+        for seq in raw_lists:
+            for item in seq:
+                try:
+                    candidates.append(str(item))
+                except Exception:
+                    continue
+        return candidates
+
+    # 若存在结构化语义（含时间信息），优先使用
+    structured_sem: List[Dict[str, Any]] = []
+    try:
+        structured_sem = list(ctx.get("semantic_objects") or [])
+    except Exception:
+        structured_sem = []
+
+    stored_semantics = ctx.get("semantic_memories") or []
+    fallback_from_ctx = _cleanup_semantic_strings(list(ctx.get("semantic_fallback_memories") or []))
+    fallback_semantics = fallback_from_ctx if fallback_from_ctx else _cleanup_semantic_strings(list(stored_semantics))
+    llm_debug = ctx.get("semantic_llm_debug") or {}
+    fact_candidates = _cleanup_semantic_strings(_gather_llm_facts(llm_debug))
+
+    if fact_candidates:
+        llm_semantics = fact_candidates
+        if fallback_semantics:
+            ctx["semantic_fallback_memories"] = fallback_semantics
+    else:
+        llm_semantics = fallback_semantics
+
+    ctx["semantic_memories"] = llm_semantics
+    fallback_count = len(ctx.get("semantic_fallback_memories") or [])
+    ctx["semantic_write_stats"] = {
+        "llm_semantics_count": len(llm_semantics),
+        "fallback_semantics_count": fallback_count,
+        "asr_count": len(ctx.get("asr_memories") or []),
+    }
+
+    if structured_sem:
+        for obj in structured_sem:
+            try:
+                txt = str(obj.get("text") or "").strip()
+                if not txt:
+                    continue
+                md = {
                     "user_id": defaults.get("user_id"),
                     "memory_domain": defaults.get("memory_domain"),
                     "run_id": defaults.get("run_id"),
                     "source": "llm_semantic",
-                },
+                    "time_source": str(obj.get("time_source") or "llm_inferred"),
+                }
+                if obj.get("timestamp") is not None:
+                    md["timestamp"] = float(obj.get("timestamp"))
+                if obj.get("start") is not None:
+                    md["start"] = float(obj.get("start"))
+                if obj.get("end") is not None:
+                    md["end"] = float(obj.get("end"))
+                if obj.get("clip_id") is not None:
+                    md["clip_id"] = int(obj.get("clip_id"))
+                extra.append(MemoryEntry(kind="semantic", modality="text", contents=[txt], metadata=md))
+            except Exception:
+                continue
+    else:
+        for txt in llm_semantics:
+            extra.append(
+                MemoryEntry(
+                    kind="semantic",
+                    modality="text",
+                    contents=[str(txt)],
+                    metadata={
+                        "user_id": defaults.get("user_id"),
+                        "memory_domain": defaults.get("memory_domain"),
+                        "run_id": defaults.get("run_id"),
+                        "source": "llm_semantic",
+                    },
+                )
             )
-        )
     for item in (ctx.get("asr_memories") or []):
         try:
             txt = str(item.get("text"))
@@ -760,21 +1598,268 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 extra.extend(dup)
     except Exception:
         pass
+    # Add segment-level image entries from thumbnails + aggregated clip_image vector
+    try:
+        seg_vectors = ctx.get("segment_clip_image") or {}
+        seg_thumbs = ctx.get("segment_thumbnails") or {}
+        if isinstance(seg_thumbs, dict) and seg_thumbs:
+            for cid, urls in seg_thumbs.items():
+                if not urls:
+                    continue
+                int_cid = int(cid)
+                md = {
+                    "user_id": defaults.get("user_id"),
+                    "memory_domain": defaults.get("memory_domain"),
+                    "run_id": defaults.get("run_id"),
+                    "source": "thumbnail",
+                    "clip_id": int_cid,
+                }
+                vectors = {}
+                try:
+                    v = seg_vectors.get(int(cid))
+                    if isinstance(v, list) and v:
+                        vectors = {"clip_image": [float(x) for x in v]}
+                except Exception:
+                    vectors = {}
+                extra.append(
+                    MemoryEntry(
+                        kind="semantic",
+                        modality="image",
+                        contents=[str(urls[0])],
+                        vectors=vectors,
+                        metadata=md,
+                    )
+                )
+    except Exception:
+        pass
     entries.extend(extra)
     # 合并一次，避免 LLM 追加的文本与 VG 派生文本重复
     entries, edges = VideoGraphMapper.merge_in_batch(entries, edges)
 
-    # 如果有跨批历史索引（由上游/服务层提供），先做跨批折叠
-    existing_index = ctx.get("existing_index")
+    # 追加：为文本条目注入场景/对象/zero-shot 标签关键词，便于下游检索命中（不中断原有内容）
+    try:
+        # 从 vision 语义节点聚合标签
+        vision = ctx.get("vision") or {}
+        sem_nodes = vision.get("semantic_nodes") or []
+        label_set: set[str] = set()
+
+        def _add_label_variants(label: str) -> None:
+            s = str(label).strip()
+            if not s:
+                return
+            label_set.add(s)
+            label_set.add(s.lower())
+            label_set.add(s.replace("_", " "))
+
+        if sem_nodes and vg is not None:
+            for n in sem_nodes:
+                try:
+                    nid = n.get("node_id")
+                    node_obj = getattr(vg, "nodes", {}).get(nid)
+                    if not node_obj:
+                        continue
+                    lab = (node_obj.metadata.get("contents") or [None])[0]
+                    if isinstance(lab, str) and lab.strip():
+                        _add_label_variants(lab)
+                except Exception:
+                    continue
+        # 若没有 vision 标签，尝试从配置的 zero_shot/scene/objects 提供一组静态关键词
+        if not label_set:
+            try:
+                mema_cfg = load_memorization_config()
+                labels = []
+                labels += list((mema_cfg.get("pipeline", {}).get("zero_shot", {}).get("labels") or []))
+                labels += list((mema_cfg.get("pipeline", {}).get("scene", {}).get("labels") or []))
+                labels += list((mema_cfg.get("pipeline", {}).get("objects", {}).get("labels") or []))
+                for lab in labels:
+                    _add_label_variants(lab)
+            except Exception:
+                pass
+        # 注入关键词：
+        # - 将标签保存到 metadata.keywords（不污染主 contents）
+        # - 限制数量到最多3个，减少噪声
+        # - 默认不修改文本内容；仅在显式配置开启时才拼接到 contents
+        if label_set:
+            kw = list({w for w in label_set if isinstance(w, str) and len(w) <= 24})[:3]
+            if kw:
+                for e in entries:
+                    try:
+                        if getattr(e, "kind", "") in ("semantic", "episodic") and getattr(e, "modality", "") == "text":
+                            md = dict(e.metadata or {})
+                            # 避免重复注入
+                            if md.get("keywords_injected"):
+                                continue
+                            # 写入到 metadata.keywords
+                            prev_kw = md.get("keywords")
+                            try:
+                                prev_kw_list = [str(x) for x in (prev_kw or [])] if isinstance(prev_kw, list) else []
+                            except Exception:
+                                prev_kw_list = []
+                            merged_kw = list(dict.fromkeys(prev_kw_list + kw))[:3]
+                            md["keywords"] = merged_kw
+                            md["keywords_injected"] = True
+                            # 可选：按配置拼接到文本（默认关闭以避免污染）
+                            try:
+                                inject_conf = (rctx.get("semantic") or {}).get("inject_keywords_into_contents", False)
+                            except Exception:
+                                inject_conf = False
+                            if inject_conf and e.contents and isinstance(e.contents[0], str) and e.kind == "semantic":
+                                src = str(md.get("source") or "").lower()
+                                if src not in {"llm_semantic", "asr"}:
+                                    suffix = " " + " ".join(merged_kw)
+                                    e.contents[0] = (e.contents[0] + suffix).strip()
+                            e.metadata = md
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+
+    # 如果有跨批历史索引（由上游/服务层提供），先做跨批折叠，并收集补写建议
+    existing_index: Dict[tuple, str] | None = ctx.get("existing_index")
+    meta_update_suggs: list[Dict[str, Any]] = []
+    # 如果上游未提供 existing_index，但提供了 existing_entries，则在本地构建一个兼容索引，
+    # 以支持 metadata_backfill（包含旧版 contents 被 keywords 注入的回退匹配）。
+    if (not isinstance(existing_index, dict) or not existing_index) and isinstance(ctx.get("existing_entries"), list):
+        try:
+            from modules.memory.contracts.memory_models import MemoryEntry as _ME  # type: ignore
+            ex_list = [e for e in ctx.get("existing_entries") if isinstance(e, _ME)]  # type: ignore[arg-type]
+
+            def _norm_users(uids: Any) -> tuple:
+                if isinstance(uids, list):
+                    try:
+                        return tuple(sorted([str(x) for x in uids]))
+                    except Exception:
+                        return tuple()
+                return (str(uids),) if uids is not None else tuple()
+
+            def _dedup_key_local(e: _ME) -> tuple:
+                md = e.metadata or {}
+                dom = md.get("memory_domain")
+                run = md.get("run_id")
+                ukey = _norm_users(md.get("user_id"))
+                src = (md.get("source") or "").strip().lower()
+                if e.modality == "text" and e.contents:
+                    norm = str(e.contents[0]).strip().lower()
+                    return (e.kind, e.modality, norm, dom, run, ukey, src)
+                return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey, src)
+
+            def _strip_keywords_suffix(text: str, keywords: list[str]) -> str:
+                if not isinstance(text, str) or not text:
+                    return text
+                t = text.strip()
+                # 反复剥离位于末尾的关键词（顺序不敏感，宽松匹配）
+                changed = True
+                kw = [str(k).strip() for k in (keywords or []) if isinstance(k, str) and k.strip()]
+                while changed and t:
+                    changed = False
+                    for k in kw:
+                        suf = (" " + k)
+                        if t.endswith(suf):
+                            t = t[: -len(suf)]
+                            t = t.strip()
+                            changed = True
+                return t.strip()
+
+            ex_index: Dict[tuple, str] = {}
+            for ee in ex_list:
+                try:
+                    k0 = _dedup_key_local(ee)
+                    if k0 not in ex_index and ee.id:
+                        ex_index[k0] = ee.id
+                    # 兼容：缺少 source 的老键（去掉最后一个元素 src）
+                    try:
+                        k_legacy = tuple(list(k0)[:-1])
+                        if k_legacy not in ex_index and ee.id:
+                            ex_index[k_legacy] = ee.id
+                    except Exception:
+                        pass
+                    # 兼容：旧版关键词注入污染了 contents，将 suffix 关键词剥离后再建键
+                    try:
+                        if ee.modality == "text" and ee.contents and isinstance(ee.contents[0], str):
+                            md = ee.metadata or {}
+                            kws = md.get("keywords") if isinstance(md.get("keywords"), list) else []
+                            if (md.get("keywords_injected") is True) or (kws):
+                                trimmed = _strip_keywords_suffix(str(ee.contents[0]), [str(x) for x in (kws or [])])
+                                if trimmed and trimmed.lower() != str(ee.contents[0]).strip().lower():
+                                    md2 = dict(md)
+                                    # 构造一个临时键：仅替换规范化文本，其他维度不变
+                                    k_list = list(k0)
+                                    # 文本键位于索引2
+                                    if len(k_list) >= 3:
+                                        k_list[2] = trimmed.strip().lower()
+                                        k_trim = tuple(k_list)
+                                        if k_trim not in ex_index and ee.id:
+                                            ex_index[k_trim] = ee.id
+                                        # 缺少 source 的 trim 版本
+                                        try:
+                                            ex_index[tuple(k_list[:-1])] = ee.id
+                                        except Exception:
+                                            pass
+                    except Exception:
+                        pass
+                except Exception:
+                    continue
+            if ex_index:
+                existing_index = ex_index
+                print(f"[DEBUG] Built existing_index with {len(ex_index)} keys")
+                # Debug: print first few keys
+                for i, (k, v) in enumerate(list(ex_index.items())[:3]):
+                    print(f"[DEBUG]   key[{i}]: {k} -> {v}")
+            else:
+                print(f"[DEBUG] existing_index build resulted in empty dict")
+        except Exception as e:
+            # 构建失败则保持现状（无 existing_index）
+            print(f"[DEBUG] existing_index build failed: {e}")
+            pass
+    print(f"[DEBUG] Before merge check: existing_index type={type(existing_index)}, is_dict={isinstance(existing_index, dict)}, bool={bool(existing_index) if isinstance(existing_index, dict) else 'N/A'}")
     if isinstance(existing_index, dict) and existing_index:
-        entries, edges, _ = VideoGraphMapper.merge_with_existing(entries, edges, existing_index)
+        print(f"[DEBUG] Calling merge_with_existing_collect_updates with {len(entries)} entries and index size {len(existing_index)}")
+        # Debug: print new entry keys for comparison
+        for i, e in enumerate(entries[:3]):
+            try:
+                if e.modality == "text" and e.contents:
+                    norm_txt = str(e.contents[0]).strip().lower()
+                    md = e.metadata or {}
+                    src = (md.get("source") or "").strip().lower()
+                    print(f"[DEBUG]   new_entry[{i}]: modality=text, norm_text='{norm_txt}', source='{src}'")
+            except Exception:
+                pass
+        try:
+            kept, new_edges2, _, patches = VideoGraphMapper.merge_with_existing_collect_updates(entries, edges, existing_index)  # type: ignore[attr-defined]
+            print(f"[DEBUG] merge result: kept={len(kept)}, patches={len(patches)}")
+            if patches:
+                for tid, patch in list(patches.items())[:2]:
+                    print(f"[DEBUG]   patch for {tid}: {patch}")
+            entries, edges = kept, new_edges2
+            # 生成补写建议（不强制自动应用，受 merge_policy.auto_apply_update 控制）
+            for tid, patch in (patches or {}).items():
+                try:
+                    meta_update_suggs.append({
+                        "action": "UPDATE",
+                        "target_id": tid,
+                        "patch": {"metadata": dict(patch.get("metadata") or {})},
+                        "reason": "metadata_backfill",
+                        "applied": False,
+                    })
+                except Exception:
+                    continue
+        except Exception:
+            # 兼容旧版本（无 collect_updates 方法时）
+            entries, edges, _ = VideoGraphMapper.merge_with_existing(entries, edges, existing_index)
 
     # 基于 existing_entries（如有）做合并建议；可选自动应用
     suggestions = []
+    # 先注入 metadata 补写建议，后续与 LLM/规则建议统一处理
+    if meta_update_suggs:
+        suggestions.extend(meta_update_suggs)
     existing_entries = ctx.get("existing_entries") or []
     merge_policy = (rctx.get("merge_policy") or {}) if isinstance(rctx.get("merge_policy"), dict) else {}
     auto_apply_update = bool(merge_policy.get("auto_apply_update", False))
     auto_apply_reinforce = bool(merge_policy.get("auto_apply_reinforce", False))
+    # 新增：metadata_backfill 的自动应用默认开启（仅限白名单安全字段，不更改文本/三键）。
+    auto_apply_backfill = merge_policy.get("auto_apply_backfill")
+    if auto_apply_backfill is None:
+        auto_apply_backfill = True
     merge_mode = str(merge_policy.get("mode", "rule")).lower()  # rule | llm | hybrid
 
     # 准备适配器（允许测试替换注入）
@@ -909,6 +1994,18 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             inc("mema_auto_merge_update_total")
                         except Exception:
                             pass
+                # 直接携带 patch 的 UPDATE 建议（例如 metadata_backfill）
+                if (auto_apply_update or (auto_apply_backfill and str(s.get("reason")) == "metadata_backfill")) and s.get("action") == "UPDATE" and s.get("target_id") and isinstance(s.get("patch"), dict):
+                    resp = await adapter.update(str(s.get("target_id")), s.get("patch"), reason=str(s.get("reason") or "auto_merge_update"))
+                    ver = resp.get("version") if isinstance(resp, dict) else None
+                    if ver:
+                        s["version"] = ver
+                        applied_versions.append(ver)
+                    s["applied"] = True
+                    try:
+                        inc("mema_auto_merge_update_total")
+                    except Exception:
+                        pass
                 elif auto_apply_reinforce and s.get("action") == "REINFORCE" and s.get("target_id"):
                     resp = await adapter.update(str(s.get("target_id")), {"metadata": {"reinforced": True}}, reason="auto_merge_reinforce")
                     ver = resp.get("version") if isinstance(resp, dict) else None

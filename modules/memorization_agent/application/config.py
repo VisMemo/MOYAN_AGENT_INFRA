@@ -104,6 +104,13 @@ def build_routing_ctx(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]:
     except Exception:
         fps_float = 5.0
 
+    # ASR/local 模式配置
+    asr_cfg = (pipeline.get("asr") or {}) if isinstance(pipeline.get("asr"), dict) else {}
+    asr_mode = str(asr_cfg.get("mode", "local")).lower()
+    asr_model = str(asr_cfg.get("model_size", "small")).lower()  # tiny|base|small|medium|large
+    asr_device = str(asr_cfg.get("device", "auto")).lower()     # auto|cpu|cuda|mps
+    asr_seg_s = float(asr_cfg.get("max_segment_s", 15))
+
     ctx: Dict[str, Any] = {
         "user_id": user_ids or ["subject_1"],
         "memory_domain": memory_domain,
@@ -112,6 +119,12 @@ def build_routing_ctx(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]:
         "memory_mode": str(memory.get("mode", "local")),
         "memory_base_url": memory.get("base_url"),
         "fps": fps_float,
+        "asr": {
+            "mode": asr_mode,
+            "model_size": asr_model,
+            "device": asr_device,
+            "max_segment_s": asr_seg_s,
+        },
     }
     if memory.get("dedup_enabled") is not None:
         try:
@@ -121,7 +134,15 @@ def build_routing_ctx(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]:
     # LLM semantic
     if isinstance(llm_sem, dict):
         ctx["enable_llm_semantic"] = bool(llm_sem.get("enable", False))
-        ctx["llm_provider_name"] = str(llm_sem.get("provider", "default"))
+        provider_name = llm_sem.get("provider", "default")
+        ctx["llm_provider_name"] = str(provider_name) if provider_name is not None else "default"
+        # 诊断日志
+        try:
+            print(f"[Config] llm_sem keys: {list(llm_sem.keys())}")
+            print(f"[Config] llm_sem.get('provider'): {llm_sem.get('provider')}")
+            print(f"[Config] ctx['llm_provider_name']: {ctx.get('llm_provider_name')}")
+        except Exception:
+            pass
         # pass-through fine controls for provider
         allowed_llm_keys = {
             "max_samples_per_type",
@@ -133,6 +154,7 @@ def build_routing_ctx(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]:
             "prompt_profile",
             "equivalence_min_conf",
             "fallback_from_tags",
+            "batch",  # 添加批处理配置的传递
         }
         ctx["llm_semantic"] = {k: v for k, v in llm_sem.items() if k in allowed_llm_keys}
     if isinstance(merge_policy, dict):

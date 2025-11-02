@@ -254,3 +254,87 @@ def verify_video_processing(video_path, output_dir, interval, strict=False):
             f.write(f"Error verifying {video_path}: {e}\n")
         logger.error(f"Error verifying {video_path}: {e}")
         return False
+
+
+def process_video_to_fs(
+    video_path: str,
+    *,
+    fps: float = 0.5,
+    clip_px: int = 256,
+    face_px: int = 640,
+    out_base: str = ".artifacts/memorization/frames",
+    audio_fps: int = 16000,
+) -> dict:
+    """Extract two parallel frame streams via FFmpeg and optional audio.
+
+    Returns dict with keys:
+      - frames_clip: list[str] clip-sized JPEG paths
+      - frames_face: list[str] face-sized JPEG paths
+      - audio_b64: Optional[bytes] base64 WAV bytes
+      - duration: float seconds (best-effort from moviepy)
+    """
+    os.makedirs(out_base, exist_ok=True)
+    # Use a unique subdir per run (video name + pid) to avoid collisions
+    base_name = os.path.splitext(os.path.basename(video_path))[0]
+    uniq_dir = os.path.join(out_base, f"{base_name}_{os.getpid()}")
+    clip_dir = os.path.join(uniq_dir, "clip")
+    face_dir = os.path.join(uniq_dir, "face")
+    os.makedirs(clip_dir, exist_ok=True)
+    os.makedirs(face_dir, exist_ok=True)
+
+    # filter_complex: single decode → split → scale two outputs
+    filter_complex = (
+        f"[0:v]fps={float(fps)},split=2[s1][s2];"
+        f"[s1]scale={int(clip_px)}:-1:flags=bilinear[out1];"
+        f"[s2]scale={int(face_px)}:-1:flags=bilinear[out2]"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", video_path,
+        "-filter_complex", filter_complex,
+        "-map", "[out1]", os.path.join(clip_dir, "%06d.jpg"),
+        "-map", "[out2]", os.path.join(face_dir, "%06d.jpg"),
+    ]
+    try:
+        ret = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if ret.returncode != 0:
+            raise RuntimeError(ret.stderr.decode("utf-8", errors="ignore"))
+    except FileNotFoundError as e:
+        raise RuntimeError("ffmpeg not found in PATH") from e
+
+    # Gather frames
+    import glob
+    frames_clip = sorted(glob.glob(os.path.join(clip_dir, "*.jpg")))
+    frames_face = sorted(glob.glob(os.path.join(face_dir, "*.jpg")))
+    if not frames_clip or not frames_face:
+        raise RuntimeError("no frames extracted via ffmpeg")
+    # Try to obtain duration
+    try:
+        info = get_video_info(video_path)
+        duration = float(info.get("duration") or 0.0)
+    except Exception:
+        duration = 0.0
+
+    # Extract audio to WAV (base64)
+    audio_b64 = None
+    try:
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+            acmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", video_path, "-vn",
+                "-acodec", "pcm_s16le", "-ar", str(int(audio_fps)), tmp.name,
+            ]
+            ares = subprocess.run(acmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if ares.returncode == 0:
+                with open(tmp.name, "rb") as f:
+                    audio_b64 = base64.b64encode(f.read())
+    except Exception:
+        audio_b64 = None
+
+    return {
+        "frames_clip": frames_clip,
+        "frames_face": frames_face,
+        "audio_b64": audio_b64,
+        "duration": duration,
+    }
