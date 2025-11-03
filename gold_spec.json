@@ -10,14 +10,34 @@
       "living_room_sofa",
       "office",
       "portrait",
-      "tv_remote"
+      "segment",
+      "tv_remote",
+      "一个人戴",
+      "台面",
+      "在擦拭窗",
+      "戴着手套",
+      "手套擦拭",
+      "手套清洁",
+      "有人戴着",
+      "的手正在",
+      "着手套正"
     ],
     "Indoor Environment": [
-      "indoor",
-      "living room",
-      "kitchen",
       "bedroom",
-      "office"
+      "indoor",
+      "kitchen",
+      "living room",
+      "office",
+      "segment",
+      "一个人戴",
+      "台面",
+      "在擦拭窗",
+      "戴着手套",
+      "手套擦拭",
+      "手套清洁",
+      "有人戴着",
+      "的手正在",
+      "着手套正"
     ],
     "Person Dialogue": [
       "conversation",
@@ -49,10 +69,20 @@
     ],
     "Long Shot Scene": [
       "long shot",
-      "wide shot",
-      "wide",
       "long_shot",
-      "outdoor"
+      "outdoor",
+      "segment",
+      "television",
+      "wide",
+      "wide shot",
+      "上显示着",
+      "下方柜子",
+      "屏幕上显",
+      "游戏菜单",
+      "电视屏幕",
+      "示着一个",
+      "示着游戏",
+      "菜单"
     ]
   },
   "ids_map": {}

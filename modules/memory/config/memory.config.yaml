@@ -113,12 +113,12 @@ memory:
     graph:
       expand: true                      # 是否进行图邻域展开
       max_hops: 3                       # 展开跳数（优化后提升到3跳）
-      rel_whitelist: [appears_in, said_by, located_in, prefer, describes, temporal_next]  # 允许的关系类型
+      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE]  # 允许的关系类型
       min_weight: 1.0                   # 最小边权（预留）
       neighbor_cap_per_seed: 10          # 每个种子节点的邻居数量上限（优化后调整）
       hop1_boost: 1.0                   # 1跳关系加权（路径分数）
       hop2_boost: 0.5                   # 2跳关系加权（路径分数，弱于1跳）
-      restrict_to_user: false            # 默认限制在相同 user_id 域内（优化后关闭）
+      restrict_to_user: true             # 启用用户隔离（确保同域内不跨用户扩散）
       restrict_to_domain: true           # 默认限制在相同 memory_domain 内（有 domain 时）（优化后开启）
       allow_cross_user: false           # 是否允许跨 user 扩展（诊断/管理场景）
       allow_cross_domain: false         # 是否允许跨 domain 扩展（诊断/管理场景）
