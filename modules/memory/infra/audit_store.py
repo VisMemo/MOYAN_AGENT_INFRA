@@ -100,3 +100,7 @@ class AuditStore:
                 return dict(e)
             except Exception:
                 return str(e)
+
+
+# Alias for backwards compatibility - AuditStore defaults to in-memory DB
+InMemAuditStore = AuditStore

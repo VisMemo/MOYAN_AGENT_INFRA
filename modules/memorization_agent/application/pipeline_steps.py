@@ -1685,7 +1685,10 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 for e in entries:
                     try:
                         if getattr(e, "kind", "") in ("semantic", "episodic") and getattr(e, "modality", "") == "text":
-                            md = dict(e.metadata or {})
+                            # 确保保留原有metadata，避免丢失source等关键字段
+                            if not hasattr(e, "metadata") or e.metadata is None:
+                                e.metadata = {}
+                            md = dict(e.metadata)
                             # 避免重复注入
                             if md.get("keywords_injected"):
                                 continue
