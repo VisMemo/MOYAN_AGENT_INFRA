@@ -14,6 +14,7 @@ import asyncio
 import time as _time
 import random
 from modules.memorization_agent.application.metrics import inc, observe
+import logging
 from modules.memorization_agent.application.sampling_log import SamplingLogger
 import uuid
 
@@ -52,6 +53,7 @@ class Orchestrator:
         self._inflight: List[asyncio.Task] = []
         self._limiter = _TokenBucket(self.cfg.rate_limit_per_sec) if self.cfg.rate_limit_per_sec else None
         self._cancel_event: asyncio.Event = asyncio.Event()
+        self._logger = logging.getLogger(__name__)
 
     def set_steps(
         self,
@@ -117,12 +119,49 @@ class Orchestrator:
                     last_exc = e
                     stats[f"step_{name}"]["status"] = f"retry_{i+1}"
                     stats[f"step_{name}"]["error"] = str(e)
+                    # structured step error log (retry)
+                    try:
+                        self._logger.error(
+                            "mema.step.error",
+                            extra={
+                                "event": "mema.step.error",
+                                "entity": "step",
+                                "verb": name,
+                                "status": "retry",
+                                "attempt": i + 1,
+                                "max": attempts,
+                                "latency_ms": int((_time.perf_counter() - t0) * 1000),
+                                "reason": str(e),
+                            },
+                            exc_info=True,
+                        )
+                        logging.error("mema.step.error")
+                    except Exception:
+                        pass
                     await asyncio.sleep(min(delay_ms / 1000.0, self.cfg.backoff_max_ms / 1000.0))
                     delay_ms = min(delay_ms * 2, self.cfg.backoff_max_ms)
             dt_ms = int((_time.perf_counter() - t0) * 1000)
             stats[f"step_{name}"]["latency_ms"] = dt_ms
             stats[f"step_{name}"]["t_end"] = _time.time()
             stats[f"step_{name}"]["status"] = f"failed: {last_exc}"
+            # give up log
+            try:
+                self._logger.error(
+                    "mema.step.error",
+                    extra={
+                        "event": "mema.step.error",
+                        "entity": "step",
+                        "verb": name,
+                        "status": "give_up",
+                        "attempt": attempts,
+                        "latency_ms": dt_ms,
+                        "reason": str(last_exc) if last_exc else None,
+                    },
+                    exc_info=True,
+                )
+                logging.error("mema.step.error")
+            except Exception:
+                pass
             raise last_exc
 
         try:
@@ -138,6 +177,22 @@ class Orchestrator:
             run_dt_ms = int((_time.perf_counter() - run_t0_perf) * 1000)
             return {"ok": True, "summary": {**rep, "trace_id": trace_id, "run_started_at": run_t0_wall, "run_finished_at": _time.time(), "run_latency_ms": run_dt_ms}}
         except Exception as e:
+            try:
+                self._logger.error(
+                    "mema.run.error",
+                    extra={
+                        "event": "mema.run.error",
+                        "entity": "run",
+                        "verb": "process_video",
+                        "status": "error",
+                        "trace_id": trace_id,
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+                logging.error("mema.run.error")
+            except Exception:
+                pass
             return {"ok": False, "summary": {**stats, "trace_id": trace_id, "error": str(e)}}
 
     # ---- Serving (backpressure + rate limit) ----

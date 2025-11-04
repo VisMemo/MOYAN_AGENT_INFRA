@@ -13,6 +13,10 @@ from typing import List, Dict, Any, Optional, Protocol, Tuple
 import base64
 import os
 import re
+import time
+import asyncio
+import concurrent.futures
+import logging
 
 
 class LLMProvider(Protocol):
@@ -29,7 +33,7 @@ class DefaultLLMProvider:
 
     说明：
     - 这里不绑定具体多模态提示，仅示意注入式调用；
-    - 实际提示词与多模态输入构造可在后续阶段完善（迁移 m3-agent 的 prompts 思想）；
+    - 实际提示词与多���态输入构造可在后续阶段完善（迁移 m3-agent 的 prompts 思想）；
     - 如果环境没有配置 LLM，返回空列表（不影响主流程）。
     """
 
@@ -82,7 +86,7 @@ class M3StyleLLMProvider:
     - 允许注入自定义 adapter（用于测试或替换实现）。
     """
 
-    def __init__(self, adapter: Optional[_AdapterProtocol] = None) -> None:
+    def __init__(self, adapter: Optional[_AdapterProtocol] = None, ctx: Dict[str, Any] | None = None) -> None:
         if adapter is not None:
             self._adapter = adapter
         else:
@@ -93,6 +97,49 @@ class M3StyleLLMProvider:
             except Exception:
                 self._adapter = None
         self._cache: Dict[Tuple[str, int, int], List[str]] = {}
+        # 从配置读取并发数，支持routing_ctx覆盖
+        from modules.memorization_agent.application.config import load_memorization_config
+        cfg = load_memorization_config()
+        llm_cfg = cfg.get("llm_semantic", {}) or {}
+        routing_ctx = (ctx or {}).get("routing_ctx", {}) if ctx else {}
+
+        # 优先级：routing_ctx > llm_cfg > 默认值（15）
+        # 注意：不能使用or操作符，因为0是有效值
+        if "max_concurrent" in routing_ctx:
+            concurrent_cfg = routing_ctx["max_concurrent"]
+        elif "max_concurrent" in llm_cfg:
+            concurrent_cfg = llm_cfg["max_concurrent"]
+        else:
+            concurrent_cfg = 15
+
+        try:
+            self.max_concurrent = int(concurrent_cfg)
+        except Exception:
+            self.max_concurrent = 15  # 配置解析失败，使用默认值
+        self._logger = logging.getLogger(__name__)
+
+    def _cleanup_old_gemini_files(self, max_age_hours: int = 24) -> None:
+        """清理24小时前上传的Gemini文件，避免配额耗尽。
+
+        Gemini Files API限制：
+        - 每个项目最多20GB存储
+        - 文件自动保留7天
+        - 定期清理避免配额耗尽
+        """
+        try:
+            from google import genai
+            client = genai.Client()
+            for f in client.files.list():
+                age = time.time() - f.create_time.timestamp()
+                if age > max_age_hours * 3600:
+                    try:
+                        client.files.delete(name=f.name)
+                        self._logger.info(f"Deleted old Gemini file: {f.name}")
+                    except Exception as e:
+                        self._logger.warning(f"Failed to delete file {f.name}: {e}")
+        except Exception as e:
+            self._logger.warning(f"Failed to cleanup Gemini files: {e}")
+            pass
 
     def _summarize_vg(self, vg: Any, limit: int = 5) -> str:
         try:
@@ -188,7 +235,10 @@ class M3StyleLLMProvider:
                     try:
                         from google import genai
                         client = genai.Client()
-                        
+
+                        # 安全加固：清理旧文件，避免配额耗尽
+                        self._cleanup_old_gemini_files(max_age_hours=24)
+
                         # 上传文件并获取引用（异步，Gemini缓存7天）
                         uploaded_file = client.files.upload(file=val)
                         # 返回特殊标记，让下游识别为file引用而非URL
@@ -262,9 +312,45 @@ class M3StyleLLMProvider:
             if facts:
                 self._cache[cache_key] = facts
                 return facts
-        except Exception:
-            pass
-        return []
+        except Exception as e:
+            # 显式记录 LLM 语义增强失败，但保持降级返回 []
+            try:
+                self._logger.error(
+                    "llm.semantic.error",
+                    extra={
+                        "event": "llm.semantic.error",
+                        "entity": "llm",
+                        "verb": "generate",
+                        "status": "error",
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+                # 也尝试带额外字段的 root 日志（若失败将继续输出纯文本记录）
+                import logging as _rootlog
+                try:
+                    _rootlog.error(
+                        "llm.semantic.error",
+                        extra={
+                            "event": "llm.semantic.error",
+                            "entity": "llm",
+                            "verb": "generate",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            # 确保至少有一条根日志（不携带 extra，避免 caplog 捕获失败）
+            try:
+                import logging as _rootlog
+                _rootlog.error("llm.semantic.error")
+            except Exception:
+                pass
+            return []
 
     def _extract_facts(self, raw: str) -> List[str]:
         if not raw:
@@ -539,41 +625,15 @@ class M3StyleLLMProvider:
                 min_equiv_conf = float(llm_opts.get("equivalence_min_conf"))
         except Exception:
             min_equiv_conf = 0.0
-        if profile == "equivalence_focus":
-            prompt = (
-                "Profile: equivalence_focus. You are a video understanding assistant. Focus on high-precision equivalence mapping.\n"
-                "Produce strict JSON with keys: episodic, semantic, equivalence. Keep episodic/semantic concise; prioritize precision for equivalence.\n"
-                "- equivalence (<= 16): pairs linking 'face_<id>' or 'voice_<id>' to a character; skip if unsure.\n"
-                "Use allowed_tags (if any) only; do not invent. Output MUST be a single JSON object."
-            )
-        elif profile == "rich_context":
-            prompt = (
-                "Profile: rich_context. You are a video understanding assistant. Given condensed context and attached frames, "
-                "produce strict JSON with keys: episodic, semantic, equivalence, semantic_timeline.\n"
-                "- 仅描述画面/事件本身，禁止复述帧数、ASR 段数、ID 列表等元信息。\n"
-                "- episodic (<= 8): 按时间排序的简短片段描述。\n"
-                "- semantic (<= 12): 可复用的��实，需描述场景/人物/动作/物体组合。\n"
-                "- semantic_timeline (<= 8): 每项为 {text: 句子, images: ['img1','img2']}，images 对应附图顺序（img1 为第一张）。\n"
-                "- equivalence (<= 16): ['face_<id>', '角色名'] 或 ['voice_<id>', '角色名']。\n"
-                "必须用中文完整句子表达，避免模板句（如“包含 …”），优先使用主谓宾结构并结合场景/时间线索。\n"
-                "仅可使用 allowed_tags（如提供）；不要杜撰。输出必须是单个 JSON 对象。"
-            )
-        else:
-            prompt = (
-                "Profile: strict_json. You are a video understanding assistant. Given condensed context和图片，生成严格 JSON，键：episodic, semantic, equivalence, semantic_timeline。\n"
-                "- episodic ≤8：按时间顺序的事件描述。\n"
-                "- semantic ≤12：面向记忆的事实，必须描述视觉场景/人物/动作，禁止仅讨论帧数、ASR 数量、ID 列表。\n"
-                "- semantic_timeline ≤8：[{text, images:['img1','img2']}], images 引用附图顺序（img1 为第一张图）。\n"
-                "- equivalence ≤16：['face_<id>', '角色'] / ['voice_<id>', '角色']。\n"
-                "输出中文完整句子，优先主谓宾结构并引用画面细节。禁止模板化“contains …”。\n"
-                "仅可使用 allowed_tags；不要杜撰新标签或人物。若不确定等价关系可跳过。\n"
-                "最终输出必须是单个 JSON 对象。"
-            )
+        # 从外部提示词模板加载（支持自定义和多语言）
+        from modules.memorization_agent.application.prompt_loader import PromptLoader
+        prompt_loader = PromptLoader()
+        prompt = prompt_loader.load_prompt(profile)
         # 组装用户内容为 content parts：
         # - 首个文本分片：明确指令（原 system 提示词）
         # - 第二个文本分片：上下文（帧数/样本/标签等）
         # - 后续分片：图片 image_url（data URL）
-        def _build_user_with_prompt(prompt_text: str, attach_frames_override: Optional[int] = None) -> Dict[str, Any]:
+        def _build_user_with_prompt(prompt_text: str, attach_frames_override: Optional[int] = None, *, frames_override: Optional[List[Any]] = None) -> Dict[str, Any]:
             parts: List[Dict[str, Any]] = []
             parts.append({"type": "text", "text": prompt_text})
             # Context reduction: 若附带图片，则尽量减少元信息，避免模型被帧数/ID牵着走
@@ -608,7 +668,34 @@ class M3StyleLLMProvider:
             try:
                 added = 0
                 attach_indices: List[int] = []
-                if attach_n > 0 and isinstance(frames, list) and len(frames) > 0:
+                # 若提供 frames_override，则直接使用该帧列表，避免读取/修改共享 ctx
+                if isinstance(frames_override, list) and len(frames_override) > 0:
+                    for img_val in frames_override:
+                        url = img_val if isinstance(img_val, str) else None
+                        if not url:
+                            url = self._to_data_url(img_val) or None
+                        if not url:
+                            continue
+                        if url.startswith("gemini-file://"):
+                            from google import genai
+                            client = genai.Client()
+                            file_ref = client.files.get(name=url.replace("gemini-file://", ""))
+                            parts.append(file_ref)
+                            added += 1
+                        elif url.startswith("bytes://"):
+                            b64_data = url.replace("bytes://", "")
+                            try:
+                                raw_bytes = base64.b64decode(b64_data)
+                                from google.genai import types
+                                parts.append(types.Part.from_bytes(data=raw_bytes, mime_type='image/jpeg'))
+                                added += 1
+                            except Exception:
+                                parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                added += 1
+                        else:
+                            parts.append({"type": "image_url", "image_url": {"url": url}})
+                            added += 1
+                elif attach_n > 0 and isinstance(frames, list) and len(frames) > 0:
                     # 均匀采样 attach_n 张帧，覆盖段内/全局时间上下文
                     n = len(frames)
                     step = n / float(attach_n)
@@ -658,11 +745,12 @@ class M3StyleLLMProvider:
                                 # 传统HTTP URL或data URL
                                 parts.append({"type": "image_url", "image_url": {"url": url}})
                                 added += 1
-                # 保存附图索引供时间映射使用
-                try:
-                    ctx["semantic_attach_indices"] = attach_indices
-                except Exception:
-                    pass
+                # 保存附图索引供时间映射使用（仅在非并发单一路径下写 ctx）
+                if frames_override is None:
+                    try:
+                        ctx["semantic_attach_indices"] = attach_indices
+                    except Exception:
+                        pass
                 if added < attach_n:
                     thumbs: List[str] = []
                     try:
@@ -924,6 +1012,8 @@ class M3StyleLLMProvider:
             win_size = max(1, int(_math.ceil(total / float(win_count))))
             results: List[Dict[str, Any]] = []
             attach_indices_batches: List[List[int]] = []
+
+            # 第1步：预构建所有batch参数（主线程、安全）
             for bi in range(win_count):
                 start = bi * win_size
                 end = min(total, (bi + 1) * win_size)
@@ -935,63 +1025,93 @@ class M3StyleLLMProvider:
                 step = n / float(k)
                 idx_list = [start + min(n - 1, int(i * step + step / 2.0)) for i in range(k)]
                 attach_indices_batches.append(idx_list)
-                # 构造 per-batch 用户消息
+
+            # 第2步：并发执行所有批次（使用ThreadPoolExecutor，最大15并发）
+            results_dict: Dict[int, Dict[str, Any]] = {}
+
+            def _process_single_batch(bi: int, idx_list: List[int]) -> Dict[str, Any]:
+                """单批次处理函数（无状态、纯函数，避免对ctx的并发访问）"""
+                # 构造 per-batch 用户消息（使用 frames_override，避免对 ctx 并发写）
                 user_mapping = _build_mapping_text(idx_list)
-                u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list))
-                # 将 u 的图片按 idx_list 替换正确的帧
-                # 我们在 _build_user_with_prompt 中默认从 frames 列表采样 attach_n 张；
-                # 这里为了确保一致性，将 ctx['slice']['frames'] 临时替换为 batch 子序列再调用一遍。
-                try:
-                    # 复制 ctx，避免污染上层
-                    _ctx_saved_frames = (ctx.get("slice") or {}).get("frames")
-                    (ctx.get("slice") or {})["frames"] = [frames[i] for i in idx_list]
-                    u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list))
-                finally:
-                    (ctx.get("slice") or {})["frames"] = _ctx_saved_frames
+                frames_subset = [frames[i] for i in idx_list]
+                u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list), frames_override=frames_subset)
                 # 注入映射文本到消息
                 u2 = {"role": "user", "content": list(u.get("content") or []) + [{"type": "text", "text": f"images_map: {user_mapping}"}]}
-                # 错误计数和观测性变量
-                batch_parse_fails = 0
+
+                # 重试机制配置
+                max_retries = 3
                 batch_success = False
+                data = {}
+                attempt = 0
 
-                try:
-                    # 第一阶段：无response_format调用（兼容性更好）
-                    raw = self._adapter.generate([u2], response_format=None)
-                    data = _enhanced_parse_llm_response(raw) if isinstance(raw, str) else None
+                while attempt < max_retries:
+                    # 错误计数和观测性变量
+                    batch_parse_fails = 0
+                    is_503_error = False
 
-                    # 记录第一阶段结果
-                    phase1_success = isinstance(data, dict) and data.get("semantic_timeline")
-
-                    # 如果第一阶段失败，第二阶段：使用JSON格式约束
-                    if not phase1_success:
-                        try:
-                            raw2 = self._adapter.generate([u2], response_format={"type": "json_object"})
-                            data = _enhanced_parse_llm_response(raw2) if isinstance(raw2, str) else None
-                            batch_parse_fails += 1  # 记录第二阶段调用
-                        except Exception as e2:
-                            # 记录第二阶段调用失败
-                            batch_parse_fails += 1
-                            try:
-                                print(f"[LLM semantic] batch {bi} phase2 error: {e2}")
-                            except Exception:
-                                pass
-
-                    # 最终数据校验
-                    if not isinstance(data, dict):
-                        data = {}
-                        batch_parse_fails += 1
-                    elif not data.get("semantic_timeline"):
-                        batch_parse_fails += 1
-                    else:
-                        batch_success = True
-
-                except Exception as batch_error:
-                    batch_parse_fails += 1
-                    data = {}
                     try:
-                        print(f"[LLM semantic] batch {bi} complete error: {batch_error}")
-                    except Exception:
-                        pass
+                        # 第一阶段：无response_format调用（兼容性更好）
+                        raw = self._adapter.generate([u2], response_format=None)
+                        data = _enhanced_parse_llm_response(raw) if isinstance(raw, str) else None
+
+                        # 记录第一阶段结果
+                        phase1_success = isinstance(data, dict) and data.get("semantic_timeline")
+
+                        # 如果第一阶段失败，第二阶段：使用JSON格式约束
+                        if not phase1_success:
+                            try:
+                                raw2 = self._adapter.generate([u2], response_format={"type": "json_object"})
+                                data = _enhanced_parse_llm_response(raw2) if isinstance(raw2, str) else None
+                                batch_parse_fails += 1  # 记录第二阶段调用
+                            except Exception as e2:
+                                # 记录第二阶段调用失败
+                                batch_parse_fails += 1
+                                # 检查是否是503错误
+                                if "503" in str(e2) or "UNAVAILABLE" in str(e2):
+                                    is_503_error = True
+                                try:
+                                    print(f"[LLM semantic] batch {bi} phase2 error: {e2}")
+                                except Exception:
+                                    pass
+
+                        # 最终数据校验
+                        if not isinstance(data, dict):
+                            data = {}
+                            batch_parse_fails += 1
+                        elif not data.get("semantic_timeline"):
+                            batch_parse_fails += 1
+                        else:
+                            batch_success = True
+
+                        # 成功则退出重试循环
+                        if batch_success:
+                            break
+
+                    except Exception as batch_error:
+                        batch_parse_fails += 1
+                        data = {}
+                        # 检查是否是503错误
+                        if "503" in str(batch_error) or "UNAVAILABLE" in str(batch_error):
+                            is_503_error = True
+                        try:
+                            print(f"[LLM semantic] batch {bi} attempt {attempt + 1}/{max_retries} error: {batch_error}")
+                        except Exception:
+                            pass
+
+                    # 如果不是最后一次尝试，等待后重试
+                    if attempt < max_retries - 1:
+                        try:
+                            import time
+                            # 对于503错误使用指数退避
+                            if is_503_error:
+                                delay = min(2 ** attempt, 10)  # 2^attempt秒，最大10秒
+                            else:
+                                delay = 1.0  # 其他错误快速重试
+                            time.sleep(delay)
+                        except Exception:
+                            pass
+
+                    attempt += 1
 
                 # 保存批次的详细结果（包含观测性数据）
                 timeline_events = data.get("semantic_timeline") or data.get("events") or []
@@ -1014,13 +1134,14 @@ class M3StyleLLMProvider:
                     "raw": data,
                     "success": batch_success,
                     "parse_attempts": 1 if batch_success else (2 if batch_parse_fails > 0 else 0),
-                    "error_count": batch_parse_fails
+                    "error_count": batch_parse_fails,
+                    "retries_used": attempt + 1 if batch_success else max_retries,  # 记录重试次数
                 }
-                results.append(result_entry)
-                
+
                 # 调试输出：记录每批次的解析结果
                 try:
-                    print(f"[LLM semantic] batch {bi}/{win_count}: parsed {len(timeline_events)} events, success={batch_success}, errors={batch_parse_fails}")
+                    retries_info = f", retries={attempt + 1}" if attempt > 0 else ""
+                    print(f"[LLM semantic] batch {bi}/{win_count}: parsed {len(timeline_events)} events, success={batch_success}, errors={batch_parse_fails}{retries_info}")
                     if timeline_events and len(timeline_events) <= 3:
                         # 输出前几个事件样本
                         for idx, evt in enumerate(timeline_events[:3]):
@@ -1028,6 +1149,41 @@ class M3StyleLLMProvider:
                             print(f"  - event{idx}: {evt_text[:60]}")
                 except Exception:
                     pass
+
+                return result_entry
+
+            # 使用线程池执行并发任务
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_concurrent) as pool:
+                # 提交所有任务
+                futures = {pool.submit(_process_single_batch, bi, idx_list): bi
+                          for bi, idx_list in enumerate(attach_indices_batches)}
+
+                # 收集结果
+                for future in concurrent.futures.as_completed(futures):
+                    bi = futures[future]
+                    try:
+                        result = future.result()
+                        results_dict[bi] = result
+                    except Exception as e:
+                        # 处理任务执行异常
+                        results_dict[bi] = {
+                            "batch_index": bi,
+                            "batch_size": 0,
+                            "semantic_timeline": [],
+                            "equivalence": [],
+                            "equivalence_raw": [],
+                            "raw": {},
+                            "success": False,
+                            "parse_attempts": 0,
+                            "error_count": 1
+                        }
+                        try:
+                            print(f"[LLM semantic] batch {bi} future error: {e}")
+                        except Exception:
+                            pass
+
+            # 第3步：按batch_index排序重组结果（主线程，确保顺序稳定）
+            results = [results_dict[i] for i in sorted(results_dict)]
             # 保存调试信息和统计数据
             dbg = ctx.get("semantic_llm_debug") or {}
             if isinstance(dbg, dict):

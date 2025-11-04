@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class MemoryEntry(BaseModel):
@@ -11,6 +11,7 @@ class MemoryEntry(BaseModel):
     - kind: episodic | semantic
     - modality: text | image | audio | structured
     - contents: primary textual form (ASR/summary/sentence). For non-text, a textual description.
+      contents MUST be List[str] - never None, never contains non-string elements.
     - vectors: optional precomputed vectors; if missing, application will embed.
     - metadata: clip_id/timestamp/entities/room/device/user/importance/ttl/pinned/stability/source/etc.
     """
@@ -21,6 +22,45 @@ class MemoryEntry(BaseModel):
     contents: List[str] = Field(default_factory=list)
     vectors: Optional[Dict[str, List[float]]] = None  # e.g. {"text": [...], "image": [...], "audio": [...]}
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("contents", mode="before")
+    @classmethod
+    def validate_contents(cls, v: Any) -> List[str]:
+        """确保contents是List[str]类型，自动转换并过滤无效值。"""
+        if v is None:
+            return []
+        if isinstance(v, list):
+            # 过滤并转换为字符串
+            result = []
+            for item in v:
+                if item is not None:
+                    result.append(str(item))
+            return result
+        # 单个值转换为列表
+        if v is not None:
+            return [str(v)]
+        return []
+
+    def get_primary_content(self, default: str = "") -> str:
+        """安全获取主要（第一个）内容，默认返回空字符串而不是抛出异常。"""
+        if self.contents and len(self.contents) > 0:
+            return self.contents[0]
+        return default
+
+    def add_content(self, content: Union[str, List[str]]) -> None:
+        """安全添加内容，自动转换为List[str]并去重。"""
+        if isinstance(content, str):
+            if content and content not in self.contents:
+                self.contents.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if item is not None and str(item) not in self.contents:
+                    self.contents.append(str(item))
+
+    def __repr__(self) -> str:
+        """友好的字符串表示，便于调试。"""
+        primary = self.get_primary_content("<empty>")
+        return f"MemoryEntry(id={self.id}, kind={self.kind}, modality={self.modality}, primary='{primary[:50]}...', contents_len={len(self.contents)})"
 
 
 class Edge(BaseModel):

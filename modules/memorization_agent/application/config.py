@@ -210,3 +210,160 @@ def get_processing_config() -> Dict[str, Any]:
             continue
     _PROC_CFG_CACHE = {}
     return _PROC_CFG_CACHE
+
+
+class ConfigManager:
+    """
+    统一配置管理器：规范配置读取优先级与默认行为。
+
+    优先级（从高到低）：
+    1. routing_ctx - 运行时动态覆盖（CLI/API传入）
+    2. memorization.config.yaml - 模块配置文件
+    3. processing_config.json - 处理相关配置
+    4. environment variables - 环境变量
+    5. hardcoded defaults - 硬编码默认值（最低优先级）
+    """
+
+    def __init__(self, cfg: Dict[str, Any] | None = None, routing_ctx: Dict[str, Any] | None = None):
+        """初始化配置管理器。
+
+        Args:
+            cfg: 从memorization.config.yaml加载的配置，如果为None则自动加载
+            routing_ctx: 运行时上下文（来自build_routing_ctx）
+        """
+        self._cfg = cfg if cfg is not None else load_memorization_config()
+        self._routing_ctx = routing_ctx or {}
+
+    def get(self, key_path: str, default: Any = None, ctx: Dict[str, Any] | None = None) -> Any:
+        """
+        按路径获取配置值，支持分层配置。
+
+        优先级（从高到低）：
+        1. routing_ctx/ctx - 运行时动态覆盖
+        2. 环境变量 - MEMA_*
+        3. memorization.config.yaml - 模块配置
+        4. processing_config.json - 处理配置
+        5. 默认值
+
+        Args:
+            key_path: 配置路径，如 'pipeline.streaming.fps' 或 'llm_semantic.max_concurrent'
+            default: 默认值
+            ctx: 可选的运行时上下文，覆盖routing_ctx
+
+        Returns:
+            配置值或默认值
+        """
+        # 解析路径
+        parts = key_path.split('.')
+        if len(parts) < 1:
+            return default
+
+        # 1. 优先从routing_ctx/ctx读取
+        if ctx is None:
+            ctx = self._routing_ctx
+        if ctx:
+            # 检查嵌套路径（如llm_semantic.max_concurrent）
+            temp = ctx
+            found = True
+            for part in parts:
+                if isinstance(temp, dict) and part in temp:
+                    temp = temp[part]
+                else:
+                    found = False
+                    break
+            if found:
+                return temp
+
+        # 2. 从环境变量读取（高于配置文件）
+        env_key = f"MEMA_{key_path.upper().replace('.', '_')}"
+        env_value = os.getenv(env_key)
+        if env_value is not None:
+            # 尝试类型转换
+            try:
+                if default is not None:
+                    if isinstance(default, bool):
+                        return env_value.lower() in ('true', '1', 'yes', 'on')
+                    elif isinstance(default, int):
+                        return int(env_value)
+                    elif isinstance(default, float):
+                        return float(env_value)
+                    elif isinstance(default, list):
+                        return env_value.split(',')
+                return env_value
+            except Exception:
+                return env_value
+
+        # 3. 从memorization.config.yaml读取
+        value = self._get_nested(self._cfg, parts)
+        if value is not None:
+            return value
+
+        # 4. 从processing_config.json读取（仅处理相关配置）
+        proc_cfg = get_processing_config()
+        # 特殊处理：processing_config中的key直接映射
+        if len(parts) == 1 and parts[0] in proc_cfg:
+            return proc_cfg.get(parts[0], default)
+        # 嵌套路径查找
+        value = self._get_nested(proc_cfg, parts)
+        if value is not None:
+            return value
+
+        # 5. 返回默认值
+        return default
+
+    def _get_nested(self, data: Dict[str, Any], parts: List[str]) -> Any:
+        """从嵌套字典中按路径获取值。"""
+        temp = data
+        for part in parts:
+            if isinstance(temp, dict) and part in temp:
+                temp = temp[part]
+            else:
+                return None
+        return temp
+
+    def get_int(self, key_path: str, default: int | None = None) -> int | None:
+        """获取整数配置。"""
+        value = self.get(key_path, default)
+        if value is None:
+            return default
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return default
+
+    def get_float(self, key_path: str, default: float | None = None) -> float | None:
+        """获取浮点配置。"""
+        value = self.get(key_path, default)
+        if value is None:
+            return default
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return default
+
+    def get_bool(self, key_path: str, default: bool | None = None) -> bool | None:
+        """获取布尔配置。"""
+        value = self.get(key_path, default)
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.lower() in ('true', '1', 'yes', 'on')
+        return bool(value)
+
+    def get_str(self, key_path: str, default: str | None = None) -> str | None:
+        """获取字符串配置。"""
+        value = self.get(key_path, default)
+        return str(value) if value is not None else default
+
+    def get_list(self, key_path: str, default: list | None = None) -> list | None:
+        """获取列表配置。"""
+        value = self.get(key_path, default)
+        if value is None:
+            return default
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str):
+            return value.split(',')
+        return list(value) if value is not None else default

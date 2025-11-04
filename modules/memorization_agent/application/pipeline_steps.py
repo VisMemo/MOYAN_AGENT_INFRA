@@ -11,6 +11,7 @@ Notes:
 from typing import Dict, Any, List, Optional, Tuple
 from contextlib import contextmanager
 import os
+import logging
 
 from modules.memorization_agent.application.videograph_to_memory import VideoGraphMapper
 from modules.memorization_agent.adapters.memory_adapter import MemoryAdapter
@@ -31,6 +32,9 @@ from modules.memory.application.embedding_adapter import build_image_embedding_f
 from shared.infra.blob_store import save_bytes, ensure_dir
 from shared.infra.blob_store import build_blob_store, FSBlobStore
 from shared.lib.image_hash import average_hash_b64, is_similar
+from .errors import SlicingError
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_processing_config(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -114,19 +118,24 @@ def step_probe(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
 def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
     vp = ctx["video_path"]
-    fps_cfg = ctx.get("routing_ctx", {}).get("fps", 5)
-    try:
-        fps = float(fps_cfg)
-    except Exception:
-        fps = 5.0
-    if fps <= 0:
-        fps = 5.0
     from modules.memorization_agent.ops import video_processing
 
     # Prefer FFmpeg double-stream extraction (clip/face) as validated by the smoke test
     # Fallback to legacy base64 path if FFmpeg is unavailable or fails
     mema_cfg = load_memorization_config()
-    streaming_cfg = ((mema_cfg.get("pipeline") or {}).get("streaming") or {})
+    pipeline_cfg = mema_cfg.get("pipeline") or {}
+    streaming_cfg = pipeline_cfg.get("streaming") or {}
+
+    # 统一配置读取：routing_ctx > pipeline.fps > 硬编码fallback
+    fps_cfg = ctx.get("routing_ctx", {}).get("fps")
+    if fps_cfg is None:
+        fps_cfg = pipeline_cfg.get("fps", 0.5)  # 从配置文件读取，默认0.5
+    try:
+        fps = float(fps_cfg)
+    except Exception:
+        fps = 0.5  # 配置解析失败，使用默认值
+    if fps <= 0:
+        fps = 0.5  # 无效值，使用默认值
     art_dir = (ctx.get("orchestrator_config") or {}).get("artifacts_dir", ".artifacts/memorization")
     frames_root = str(streaming_cfg.get("frames_dir") or (os.path.join(str(art_dir), "frames")))
     clip_px = int(streaming_cfg.get("clip_resize_px", 256))
@@ -156,9 +165,27 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         # point it to face-sized frame paths for compatibility
         frames = frames_face
         ffmpeg_ok = bool(frames_clip and frames_face)
-    except Exception:
+    except Exception as e1:
         # Fallback: legacy Python decode → base64 frames path
-        b64_video, frames, b64_audio = video_processing.process_video_clip(vp, fps=fps)
+        try:
+            b64_video, frames, b64_audio = video_processing.process_video_clip(vp, fps=fps)
+        except Exception as e2:
+            try:
+                logger.error(
+                    "mema.slice.failed",
+                    extra={
+                        "event": "mema.slice.failed",
+                        "module": "memorization_agent",
+                        "entity": "video",
+                        "verb": "slice",
+                        "status": "error",
+                        "video_path": str(vp),
+                    },
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            raise SlicingError(f"video_processing_failed: {vp}") from e2
 
     cfg = _ensure_processing_config(ctx)
     meta = ctx.get("meta") or {}
@@ -192,7 +219,21 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     try:
                         b64s = _ensure_b64_from_input(p)
                         h = average_hash_b64(b64s)
-                    except Exception:
+                    except Exception as e:
+                        try:
+                            logger.warning(
+                                "mema.slice.hash_fail",
+                                extra={
+                                    "event": "mema.slice.hash_fail",
+                                    "module": "memorization_agent",
+                                    "entity": "frame",
+                                    "verb": "hash",
+                                    "status": "warn",
+                                    "reason": str(e),
+                                },
+                            )
+                        except Exception:
+                            pass
                         h = None
                     if last_h is None or h is None or not is_similar(last_h, h, threshold=sim_thresh):
                         kept_idx.append(i)
@@ -213,7 +254,21 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 for b64s in frames:
                     try:
                         h = average_hash_b64(b64s)
-                    except Exception:
+                    except Exception as e:
+                        try:
+                            logger.warning(
+                                "mema.slice.hash_fail",
+                                extra={
+                                    "event": "mema.slice.hash_fail",
+                                    "module": "memorization_agent",
+                                    "entity": "frame",
+                                    "verb": "hash",
+                                    "status": "warn",
+                                    "reason": str(e),
+                                },
+                            )
+                        except Exception:
+                            pass
                         h = None
                     if last_h is None or h is None or not is_similar(last_h, h, threshold=sim_thresh):
                         kept.append(b64s)
@@ -278,17 +333,34 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         face_px = int(streaming_cfg.get("face_resize_px", 640))
         clip_dir = os.path.join(frames_root, "clip"); ensure_dir(clip_dir)
         face_dir = os.path.join(frames_root, "face"); ensure_dir(face_dir)
+        # JPEG quality from config (defaults preserved)
+        q_clip = int(streaming_cfg.get("jpeg_quality_clip", 80))
+        q_face = int(streaming_cfg.get("jpeg_quality_face", 85))
         for b64s in frames or []:
             try:
                 img = _decode_b64_image(b64s)
-                jpeg_clip = _jpeg_bytes(img, width=max(1, int(clip_px)), quality=80)
-                jpeg_face = _jpeg_bytes(img, width=max(1, int(face_px)), quality=85)
+                jpeg_clip = _jpeg_bytes(img, width=max(1, int(clip_px)), quality=max(1, min(100, q_clip)))
+                jpeg_face = _jpeg_bytes(img, width=max(1, int(face_px)), quality=max(1, min(100, q_face)))
                 h = _sha256(jpeg_face)
                 p_clip = save_bytes(clip_dir, jpeg_clip, f"{h}.jpg")
                 p_face = save_bytes(face_dir, jpeg_face, f"{h}.jpg")
                 frame_paths_clip.append(p_clip)
                 frame_paths_face.append(p_face)
-            except Exception:
+            except Exception as e:
+                try:
+                    logger.warning(
+                        "mema.slice.jpeg_fail",
+                        extra={
+                            "event": "mema.slice.jpeg_fail",
+                            "module": "memorization_agent",
+                            "entity": "frame",
+                            "verb": "encode",
+                            "status": "warn",
+                            "reason": str(e),
+                        },
+                    )
+                except Exception:
+                    pass
                 continue
     out = {
         "video_b64": (b64_video if not drop_video_b64 else b""),
@@ -398,16 +470,38 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     segs_for_faces = _segments_from_ctx(ctx)
 
     # suppress native outputs from onnxruntime/insightface during heavy init
-    with _suppress_native_output():
-        id2faces = face_processing.process_faces(
-            vg,
-            frames,
-            save_path,
-            preprocessing=[],
-            segments=segs_for_faces,
-            stride=face_stride,
-            max_frames_per_segment=face_max_per_seg,
-        )
+    try:
+        with _suppress_native_output():
+            id2faces = face_processing.process_faces(
+                vg,
+                frames,
+                save_path,
+                preprocessing=[],
+                segments=segs_for_faces,
+                stride=face_stride,
+                max_frames_per_segment=face_max_per_seg,
+            )
+    except Exception as e:
+        try:
+            logger.error(
+                "mema.vision.faces.error",
+                extra={
+                    "event": "mema.vision.faces.error",
+                    "entity": "vision",
+                    "verb": "faces",
+                    "status": "error",
+                    "reason": str(e),
+                },
+                exc_info=True,
+            )
+        except Exception:
+            pass
+        try:
+            import logging as _rootlog
+            _rootlog.error("mema.vision.faces.error")
+        except Exception:
+            pass
+        id2faces = {}
     segments = _segments_from_ctx(ctx)
     sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
     semantic_nodes: List[Dict[str, Any]] = []
@@ -446,14 +540,52 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
         if callable(obj_op):
             try:
                 objects_result = obj_op(ctx) or {}
-            except Exception:
+            except Exception as e:
+                try:
+                    logger.error(
+                        "mema.vision.objects.error",
+                        extra={
+                            "event": "mema.vision.objects.error",
+                            "entity": "vision",
+                            "verb": "objects",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+                try:
+                    import logging as _rootlog
+                    _rootlog.error("mema.vision.objects.error")
+                except Exception:
+                    pass
                 objects_result = {}
         else:
             try:
                 from modules.memorization_agent.ops.object_detection_yolo import yolo_objects_operator
 
                 objects_result = yolo_objects_operator(ctx) or {}
-            except Exception:
+            except Exception as e:
+                try:
+                    logger.error(
+                        "mema.vision.objects.error",
+                        extra={
+                            "event": "mema.vision.objects.error",
+                            "entity": "vision",
+                            "verb": "objects",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+                try:
+                    import logging as _rootlog
+                    _rootlog.error("mema.vision.objects.error")
+                except Exception:
+                    pass
                 objects_result = {}
         for det in objects_result.get("detections", []) or []:
             label = det.get("label")
@@ -490,14 +622,52 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
         if callable(scene_op):
             try:
                 scenes_result = scene_op(ctx) or {}
-            except Exception:
+            except Exception as e:
+                try:
+                    logger.error(
+                        "mema.vision.scene.error",
+                        extra={
+                            "event": "mema.vision.scene.error",
+                            "entity": "vision",
+                            "verb": "scene",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+                try:
+                    import logging as _rootlog
+                    _rootlog.error("mema.vision.scene.error")
+                except Exception:
+                    pass
                 scenes_result = {}
         else:
             try:
                 from modules.memorization_agent.ops.scene_classify_clip import clip_scene_operator
 
                 scenes_result = clip_scene_operator(ctx) or {}
-            except Exception:
+            except Exception as e:
+                try:
+                    logger.error(
+                        "mema.vision.scene.error",
+                        extra={
+                            "event": "mema.vision.scene.error",
+                            "entity": "vision",
+                            "verb": "scene",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+                try:
+                    import logging as _rootlog
+                    _rootlog.error("mema.vision.scene.error")
+                except Exception:
+                    pass
                 scenes_result = {}
         for scene in scenes_result.get("scenes", []) or []:
             label = scene.get("label")
@@ -543,8 +713,10 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 frame_ids = list(range(fs, fe + 1))
                 if not frame_ids:
                     continue
-                # sample up to 12 frames for aggregation
-                sample_cap = max(1, min(12, len(frame_ids)))
+                # sample up to N frames for aggregation (configurable)
+                agg_cfg = ((mema_cfg.get("pipeline") or {}).get("aggregation") or {})
+                sample_cap_cfg = int(agg_cfg.get("sample_cap", 12))
+                sample_cap = max(1, min(sample_cap_cfg, len(frame_ids)))
                 step = max(1, int(len(frame_ids) / sample_cap))
                 sample_ids = frame_ids[::step][:sample_cap]
                 vecs: list[list[float]] = []
@@ -598,15 +770,19 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                         seg_vectors[sidx] = [float(x) for x in mean_vec]
                     except Exception:
                         pass
-                # representative thumbnails up to K=3
-                rep_ids = _select_rep_indices(len(frame_ids), 3)
+                # representative thumbnails up to K (configurable, default 3)
+                thumbs_cfg = ((mema_cfg.get("pipeline") or {}).get("thumbnails") or {})
+                k_thumbs = int(thumbs_cfg.get("count", 3))
+                rep_ids = _select_rep_indices(len(frame_ids), max(1, k_thumbs))
                 urls: list[str] = []
                 _bytes_saved = 0
                 for rid in rep_ids:
                     fid = frame_ids[rid]
                     try:
                         img = _decode_b64_image(frames_all[fid])
-                        jpeg = _jpeg_bytes(img, width=256, quality=80)
+                        w_th = int(thumbs_cfg.get("width", 256))
+                        q_th = int(thumbs_cfg.get("jpeg_quality", 80))
+                        jpeg = _jpeg_bytes(img, width=max(1, w_th), quality=max(1, min(100, q_th)))
                         _bytes_saved += len(jpeg)
                         h = _sha256(jpeg)
                         fn = f"{h}.jpg"
@@ -750,7 +926,29 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         op = None
     if callable(op):
-        out = op(ctx) or {}
+        try:
+            out = op(ctx) or {}
+        except Exception as e:
+            try:
+                logger.error(
+                    "mema.audio.operator.error",
+                    extra={
+                        "event": "mema.audio.operator.error",
+                        "entity": "audio",
+                        "verb": "operator",
+                        "status": "error",
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            try:
+                import logging as _rootlog
+                _rootlog.error("mema.audio.operator.error")
+            except Exception:
+                pass
+            out = {}
         ctx["audio"] = out
         return out
     # optional: only import when enabled
@@ -777,14 +975,36 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
     cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
     os.makedirs(cache_dir, exist_ok=True)
     save_path = os.path.join(cache_dir, "audios.json")
-    id2audios = vp_override(
-        vg,
-        audio_b64,
-        ctx.get("slice", {}).get("video_b64"),
-        save_path,
-        preprocessing=[],
-        rctx=rctx,
-    )
+    try:
+        id2audios = vp_override(
+            vg,
+            audio_b64,
+            ctx.get("slice", {}).get("video_b64"),
+            save_path,
+            preprocessing=[],
+            rctx=rctx,
+        )
+    except Exception as e:
+        try:
+            logger.error(
+                "mema.audio.process.error",
+                extra={
+                    "event": "mema.audio.process.error",
+                    "entity": "audio",
+                    "verb": "process",
+                    "status": "error",
+                    "reason": str(e),
+                },
+                exc_info=True,
+            )
+        except Exception:
+            pass
+        try:
+            import logging as _rootlog
+            _rootlog.error("mema.audio.process.error")
+        except Exception:
+            pass
+        id2audios = {}
     ctx["audio"] = {"id2audios": id2audios}
     # Derive ASR semantic texts for unified text retrieval (optional)
     try:
@@ -909,8 +1129,10 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
         end = float(seg.get("end", start))
         frame_start = int(seg.get("frame_start", 0))
         frame_end = int(seg.get("frame_end", frame_start))
+        # 注意：不要在 episodic 节点上写入占位性的 contents，否则会污染下游 MemoryEntry.text
+        # 仅保留时间锚与片段元信息；若需要可视化标签，使用专用字段 segment_label
         metadata = {
-            "contents": [f"segment#{clip_id} [{start:.2f}-{end:.2f}]"],
+            "segment_label": f"segment#{clip_id} [{start:.2f}-{end:.2f}]",
             "clip_id": clip_id,
             "timestamp": start,
             "start": start,
@@ -920,6 +1142,45 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
         }
         episodic_id = vg.add_episodic_node(metadata)
         episodic_nodes.append({"node_id": episodic_id, "clip_id": clip_id})
+
+        # maintain VG.event_sequence_by_clip for downstream temporal mapping
+        try:
+            seq_map = getattr(vg, "event_sequence_by_clip", None)
+            if isinstance(seq_map, dict) and clip_id is not None:
+                seq_list = seq_map.get(clip_id)
+                if isinstance(seq_list, list):
+                    def _seq_ts(nid: int) -> float:
+                        try:
+                            node_obj = getattr(vg, "nodes", {}).get(int(nid))
+                            if node_obj:
+                                md = dict(getattr(node_obj, "metadata", {}) or {})
+                                # 优先使用 timestamp，其次 start/end
+                                if md.get("timestamp") is not None:
+                                    return float(md.get("timestamp"))
+                                if md.get("start") is not None:
+                                    return float(md.get("start"))
+                                if md.get("end") is not None:
+                                    return float(md.get("end"))
+                            # 回退：使用 segment start（当前片段的时间基准）
+                        except Exception as e:
+                            # 调试日志
+                            logger.debug(f"排序异常: node {nid}, error: {e}")
+                            pass
+                        # 最终回退：使用 segment start 时间
+                        return float(start)
+
+                    if len(seq_list) > 1:
+                        original_order = list(seq_list)
+                        seq_list.sort(key=_seq_ts)
+                        # 验证排序是否真的发生了改变（如果节点确实有不同时间戳）
+                        if seq_list != original_order:
+                            logger.debug(f"Clip {clip_id}: 事件序列已按时间排序 (长度={len(seq_list)})")
+                        else:
+                            logger.debug(f"Clip {clip_id}: 事件序列无需排序或时间戳相同")
+        except Exception as e:
+            logger.warning(f"事件序列排序失败 (clip {clip_id}): {e}")
+            # 降级策略：即使排序失败，也不影响基本流程
+            pass
 
         # collect faces present in this segment
         faces_in_seg: set[int] = set()
@@ -1378,6 +1639,126 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         defaults["memory_domain"] = rctx.get("memory_domain")
     if rctx.get("run_id") is not None:
         defaults["run_id"] = rctx.get("run_id")
+    # --- Contract guard: ensure episodic nodes carry human-readable text when structured semantics exist ---
+    # 优先使用 semantic_memories（更可靠的语义描述）进行简单映射
+    semantic_memories = ctx.get("semantic_memories") or ctx.get("semantic_fallback_memories") or []
+    if vg is not None and semantic_memories:
+        print(f"[BRIDGE] 找到 {len(semantic_memories)} 条语义描述，尝试映射到episodic节点")
+        vg_nodes = getattr(vg, "nodes", {}) or {}
+        # 按clip_id分组匹配episodic节点
+        nodes_by_clip = {}
+        for node in vg_nodes.values():
+            if getattr(node, "type", None) == "episodic":
+                md = dict(getattr(node, "metadata", {}) or {})
+                cid = md.get("clip_id")
+                if cid is not None:
+                    nodes_by_clip.setdefault(int(cid), []).append(node)
+
+        filled = 0
+        for i, text in enumerate(semantic_memories[:309]):  # 最多309个clip
+            text = str(text).strip()
+            if not text:
+                continue
+            clip_nodes = nodes_by_clip.get(i, [])
+            for node in clip_nodes:
+                md = dict(getattr(node, "metadata", {}) or {})
+                if not (md.get("contents") or []):
+                    md["contents"] = [text]
+                    node.metadata = md
+                    filled += 1
+                    break  # 每个clip只填一个
+        print(f"[BRIDGE] 填充了 {filled} 个episodic节点的文本内容")
+
+    # 降级：如果没有semantic_memories，使用复杂的结构化语义匹配
+    elif vg is not None:
+        structured_sem = list(ctx.get("semantic_objects") or [])
+        if structured_sem:
+            vg_nodes = getattr(vg, "nodes", {}) or {}
+            # 预聚合：clip -> 语义对象列表（含 text/timestamp/start/end）
+            sem_by_clip: dict[int, list[dict]] = {}
+            for obj in structured_sem:
+                try:
+                    txt = str(obj.get("text") or "").strip()
+                    cid = obj.get("clip_id")
+                    if not txt or cid is None:
+                        continue
+                    sem_by_clip.setdefault(int(cid), []).append(obj)
+                except Exception:
+                    continue
+            # 为每个 episodic 节点填充 contents（仅当为空）
+            filled = 0
+            missing_ts = 0
+            for node in getattr(vg, "nodes", {}).values():
+                try:
+                    if getattr(node, "type", None) != "episodic":
+                        continue
+                    md = dict(getattr(node, "metadata", {}) or {})
+                    if (md.get("contents") or []):
+                        continue  # 已有内容
+                    cid = md.get("clip_id")
+                    if cid is None or int(cid) not in sem_by_clip:
+                        continue
+                    start = md.get("start"); end = md.get("end"); ts = md.get("timestamp")
+                    if ts is None and start is None and end is None:
+                        missing_ts += 1
+                    # 从同 clip 的结构化语义中挑选：优先区间重叠；否则按时间最近邻
+                    cands = sem_by_clip.get(int(cid)) or []
+                    chosen = None
+                    def _obj_ts(o):
+                        if o.get("timestamp") is not None:
+                            return float(o.get("timestamp"))
+                        if o.get("start") is not None:
+                            return float(o.get("start"))
+                        if o.get("end") is not None:
+                            return float(o.get("end"))
+                        return None
+                    if start is not None or end is not None:
+                        s = float(start if start is not None else end)
+                        e = float(end if end is not None else start)
+                        overlap: list[tuple[float, dict]] = []
+                        for o in cands:
+                            try:
+                                os = float(o.get("start")) if o.get("start") is not None else float(o.get("timestamp")) if o.get("timestamp") is not None else None
+                                oe = float(o.get("end")) if o.get("end") is not None else os
+                                if os is None:
+                                    continue
+                                # 任意重叠视为匹配
+                                if not (oe < s or os > e):
+                                    overlap.append((abs(os - s), o))
+                            except Exception:
+                                continue
+                        if overlap:
+                            overlap.sort(key=lambda x: x[0])
+                            chosen = overlap[0][1]
+                    if chosen is None:
+                        # 最近邻
+                        best = None
+                        base = float(ts) if ts is not None else (float(start) if start is not None else None)
+                        for o in cands:
+                            t = _obj_ts(o)
+                            if t is None or base is None:
+                                continue
+                            d = abs(float(t) - base)
+                            if best is None or d < best[0]:
+                                best = (d, o)
+                        chosen = best[1] if best else None
+                    if chosen is not None:
+                        txt = str(chosen.get("text") or "").strip()
+                        if txt:
+                            md2 = dict(md)
+                            md2["contents"] = [txt]
+                            node.metadata = md2
+                            filled += 1
+                except Exception:
+                    continue
+            # 诊断计数，便于生产排查
+            ctx.setdefault("_diag", {})
+            ctx["_diag"].update({
+                "episodic_text_filled": filled,
+                "episodic_missing_time": missing_ts,
+                "structured_semantic_by_clip": {k: len(v) for k, v in sem_by_clip.items()},
+            })
+
     # Before mapping: derive voice->character suggestions via voice-face cooccurrence
     try:
         vf = ctx.get("voice_face_counts") or {}
@@ -1416,10 +1797,95 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     entries, edges = mapper.map(vg, defaults=defaults)
     mapped_entries_count = len(entries)
     mapped_edges_count = len(edges)
+
+    # 🔧 创建semantic_objects（供Inspector使用）
+    # 从所有episodic节点（包括已填充的）创建时间序列数据
+    episodic_objects = []
+    for entry in entries:
+        if entry.kind == "episodic" and entry.metadata:
+            md = entry.metadata
+            obj = {
+                "text": (entry.contents[0] if entry.contents else ""),
+                "timestamp": md.get("timestamp"),
+                "start": md.get("start"),
+                "end": md.get("end"),
+                "clip_id": md.get("clip_id"),
+                "time_source": md.get("time_source") or "episodic_metadata",
+                "source": md.get("source") or "pipeline",
+            }
+            episodic_objects.append(obj)
+    if episodic_objects:
+        ctx["semantic_objects"] = episodic_objects
+
     # 冲突合并（批内去重）：统一条目/边，避免重复写入
     entries, edges = VideoGraphMapper.merge_in_batch(entries, edges)
     after_batch_entries_count = len(entries)
     after_batch_edges_count = len(edges)
+
+    # ---- Build explicit Time nodes + OCCURS_AT edges (model-level temporal nodes) ----
+    try:
+        # local import to avoid heavy deps at module import time
+        from modules.memory import MemoryEntry, Edge  # type: ignore
+        # helper: fabricate stable time-id scoped by domain/run/clip/timestamp(ms)
+        def _time_id(md: Dict[str, Any]) -> str:
+            cid = md.get("clip_id")
+            ts = md.get("timestamp")
+            dom = md.get("memory_domain") or defaults.get("memory_domain")
+            run = md.get("run_id") or defaults.get("run_id")
+            try:
+                ms = int(round(float(ts) * 1000.0)) if ts is not None else None
+            except Exception:
+                ms = None
+            return f"time:{dom or '-'}:{run or '-'}:{cid if cid is not None else '-'}:{ms if ms is not None else '-'}"
+
+        time_entries: Dict[str, MemoryEntry] = {}
+        occ_edges: List[Edge] = []
+
+        for e in list(entries):
+            try:
+                if getattr(e, "kind", None) != "episodic":
+                    continue
+                md = dict(e.metadata or {})
+                if md.get("timestamp") is None:
+                    continue  # 无时间锚，跳过
+                # construct/create time entry
+                tid = _time_id(md)
+                if tid not in time_entries:
+                    t_md = {
+                        "user_id": defaults.get("user_id"),
+                        "memory_domain": defaults.get("memory_domain"),
+                        "run_id": defaults.get("run_id"),
+                        "entity_type": "time",
+                        "clip_id": md.get("clip_id"),
+                        "timestamp": md.get("timestamp"),
+                    }
+                    # human-friendly text (optional)
+                    try:
+                        clip_txt = f"clip {int(md.get('clip_id'))}" if md.get("clip_id") is not None else "clip -"
+                    except Exception:
+                        clip_txt = "clip -"
+                    try:
+                        ts_txt = f"t={float(md.get('timestamp')):.2f}s" if md.get("timestamp") is not None else "t=-"
+                    except Exception:
+                        ts_txt = "t=-"
+                    time_entries[tid] = MemoryEntry(
+                        id=tid,
+                        kind="semantic",
+                        modality="structured",
+                        contents=[f"{clip_txt}, {ts_txt}"],
+                        metadata=t_md,
+                    )
+                # add OCCURS_AT edge from episodic -> time
+                occ_edges.append(Edge(src_id=e.id, dst_id=tid, rel_type="occurs_at", weight=1.0))
+            except Exception:
+                continue
+
+        if time_entries:
+            entries.extend(list(time_entries.values()))
+        if occ_edges:
+            edges.extend(occ_edges)
+    except Exception:
+        pass
     # 附加 LLM 语义增强 + ASR 文本事实为 semantic 文本条目
     extra: list[MemoryEntry] = []
 
@@ -1632,6 +2098,108 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 )
     except Exception:
         pass
+
+    # ---- Extra → Edge generation (before merging into entries) ----
+    try:
+        from modules.memory import Edge  # type: ignore
+
+        # Build episodic index from mapped entries (by clip_id and timestamp)
+        episodic_by_clip: dict[Any, list[tuple[str, float]]] = {}
+        episodic_all: list[tuple[str, float]] = []
+        for e in entries:
+            try:
+                if getattr(e, "kind", None) != "episodic":
+                    continue
+                md = e.metadata or {}
+                clip = md.get("clip_id")
+                ts = md.get("timestamp")
+                if ts is None:
+                    continue
+                tsf = float(ts)
+                eid = e.id or ""
+                if not eid:
+                    continue
+                if clip is not None:
+                    episodic_by_clip.setdefault(clip, []).append((eid, tsf))
+                episodic_all.append((eid, tsf))
+            except Exception:
+                continue
+        for k in list(episodic_by_clip.keys()):
+            episodic_by_clip[k].sort(key=lambda x: x[1])
+        episodic_all.sort(key=lambda x: x[1])
+
+        def _nearest_in_seq(seq: list[tuple[str, float]], ts: float | None) -> str | None:
+            if not seq:
+                return None
+            if ts is None:
+                return seq[0][0]
+            # binary search nearest
+            import bisect
+            times = [t for _, t in seq]
+            i = bisect.bisect_left(times, ts)
+            cand = []
+            if i > 0:
+                cand.append(seq[i - 1])
+            if i < len(seq):
+                cand.append(seq[i])
+            best = None
+            bestd = 1e99
+            for eid, t in cand:
+                d = abs(t - ts)
+                if d < bestd:
+                    bestd = d
+                    best = eid
+            return best
+
+        def _stable_extra_id(ex: MemoryEntry) -> str:
+            try:
+                md = ex.metadata or {}
+                basis = f"{ex.kind}:{ex.modality}:{ex.contents}:{md.get('clip_id')}:{md.get('timestamp')}"
+                h = _sha256(basis.encode("utf-8"))[:16]
+                return f"tmp-extra-{h}"
+            except Exception:
+                return f"tmp-extra-{idx}"
+
+        # Assign temporary ids to extras to enable stable edge references
+        for idx, ex in enumerate(extra):
+            try:
+                if not getattr(ex, "id", None):
+                    ex.id = _stable_extra_id(ex)
+            except Exception:
+                continue
+
+        # Generate edges from extras to episodic nodes
+        new_edges: list[Edge] = []
+        for ex in extra:
+            try:
+                md = ex.metadata or {}
+                src = (md.get("source") or "").strip().lower()
+                clip = md.get("clip_id")
+                ts_raw = md.get("timestamp")
+                tsf = None
+                try:
+                    tsf = float(ts_raw) if ts_raw is not None else None
+                except Exception:
+                    tsf = None
+                tgt_id: str | None = None
+                if clip is not None and clip in episodic_by_clip:
+                    tgt_id = _nearest_in_seq(episodic_by_clip.get(clip, []), tsf)
+                if tgt_id is None:
+                    tgt_id = _nearest_in_seq(episodic_all, tsf)
+                if not tgt_id:
+                    continue
+                if src == "thumbnail" and ex.modality == "image":
+                    # text/episodic → image (APPEARS_IN) for consistency with VG mapping
+                    new_edges.append(Edge(src_id=tgt_id, dst_id=ex.id, rel_type="appears_in", weight=1.0))
+                elif src in {"llm_semantic", "asr"} and ex.modality == "text":
+                    # semantic → episodic (DESCRIBES)
+                    new_edges.append(Edge(src_id=ex.id, dst_id=tgt_id, rel_type="describes", weight=1.0))
+            except Exception:
+                continue
+        if new_edges:
+            edges.extend(new_edges)
+    except Exception:
+        pass
     entries.extend(extra)
     # 合并一次，避免 LLM 追加的文本与 VG 派生文本重复
     entries, edges = VideoGraphMapper.merge_in_batch(entries, edges)
@@ -1741,6 +2309,16 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 run = md.get("run_id")
                 ukey = _norm_users(md.get("user_id"))
                 src = (md.get("source") or "").strip().lower()
+                if e.modality == "text" and e.kind == "episodic":
+                    clip = md.get("clip_id")
+                    ts = md.get("timestamp")
+                    if ts is None:
+                        ts = md.get("start") if md.get("start") is not None else md.get("end")
+                    try:
+                        ts_norm = float(ts) if ts is not None else None
+                    except Exception:
+                        ts_norm = None
+                    return (e.kind, e.modality, (clip, ts_norm), dom, run, ukey, src)
                 if e.modality == "text" and e.contents:
                     norm = str(e.contents[0]).strip().lower()
                     return (e.kind, e.modality, norm, dom, run, ukey, src)

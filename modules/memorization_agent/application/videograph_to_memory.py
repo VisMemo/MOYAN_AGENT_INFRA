@@ -370,22 +370,112 @@ class VideoGraphMapper:
             if rel:
                 edges.append(Edge(src_id=node_id_to_entry_id.get(src, f"tmp-{src}"), dst_id=node_id_to_entry_id.get(dst, f"tmp-{dst}"), rel_type=rel, weight=float(w or 1.0)))
 
-        # 3) temporal_next：依据 event_sequence_by_clip
+        # 3) temporal_next：依据 event_sequence_by_clip（主策略）+ timestamp降级（备用策略）
         seqs = getattr(videograph, "event_sequence_by_clip", {}) or {}
+
+        # 主策略：基于 event_sequence_by_clip
+        used_edge_keys = set()  # 避免重复边
+        temporal_edge_count = 0
+
         for clip_id, seq in seqs.items():
             # seq 是按时间排序的事件节点 id
             for i in range(len(seq) - 1):
                 a = int(seq[i])
                 b = int(seq[i + 1])
                 if a in node_id_to_entry_id and b in node_id_to_entry_id:
-                    edges.append(
-                        Edge(
-                            src_id=node_id_to_entry_id[a],
-                            dst_id=node_id_to_entry_id[b],
-                            rel_type="temporal_next",
-                            weight=1.0,
+                    src_id = node_id_to_entry_id[a]
+                    dst_id = node_id_to_entry_id[b]
+                    edge_key = (src_id, dst_id, "temporal_next")
+                    if edge_key not in used_edge_keys:
+                        edges.append(
+                            Edge(
+                                src_id=src_id,
+                                dst_id=dst_id,
+                                rel_type="temporal_next",
+                                weight=1.0,
+                            )
                         )
-                    )
+                        used_edge_keys.add(edge_key)
+                        temporal_edge_count += 1
+
+        # 降级策略：如果没有 event_sequence_by_clip 或没有生成任何边，仅在“同 clip 内”按时间戳生成相邻 TEMPORAL_NEXT
+        if temporal_edge_count == 0:
+            # 分 clip 收集 episodic 节点（忽略无 clip 的节点，避免跨 clip 误联）
+            episodic_by_clip: Dict[Any, List[tuple[int, float]]] = {}
+            # 从 entries 中反查对应的 VG nid，并按 clip_ID 分组
+            for entry in entries:
+                if entry.kind != "episodic":
+                    continue
+                md = entry.metadata or {}
+                clip = md.get("clip_id")
+                ts = md.get("timestamp")
+                if clip is None or ts is None:
+                    continue
+                # 通过 entry_id 找回 nid
+                nid = None
+                for k, v in node_id_to_entry_id.items():
+                    if v == entry.id:
+                        nid = k
+                        break
+                if nid is None:
+                    continue
+                try:
+                    episodic_by_clip.setdefault(clip, []).append((int(nid), float(ts)))
+                except Exception:
+                    continue
+
+            # 按 clip 内时间排序，相邻生成 TEMPORAL_NEXT 边（主降级）
+            for clip, seq in episodic_by_clip.items():
+                if len(seq) < 2:
+                    continue
+                seq.sort(key=lambda x: x[1])
+                for i in range(len(seq) - 1):
+                    a_id = seq[i][0]
+                    b_id = seq[i + 1][0]
+                    if a_id in node_id_to_entry_id and b_id in node_id_to_entry_id:
+                        src_id = node_id_to_entry_id[a_id]
+                        dst_id = node_id_to_entry_id[b_id]
+                        edge_key = (src_id, dst_id, "temporal_next")
+                        if edge_key in used_edge_keys:
+                            continue
+                        edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="temporal_next", weight=1.0))
+                        used_edge_keys.add(edge_key)
+                        temporal_edge_count += 1
+
+            # 若仍未生成任何时序边，作为最后降级：按 clip 顺序使用每个 clip 的最早事件进行跨 clip 串联
+            if temporal_edge_count == 0 and episodic_by_clip:
+                try:
+                    all_clips = []
+                    for clip, seq in episodic_by_clip.items():
+                        if not seq:
+                            continue
+                        seq.sort(key=lambda x: x[1])
+                        all_clips.append((clip, seq[0]))  # 取每 clip 最早事件
+                    # clip 排序：优先使用数值大小；若不可比，按 str 排序
+                    def _clip_key(c):
+                        try:
+                            return (0, int(c))
+                        except Exception:
+                            return (1, str(c))
+                    all_clips.sort(key=lambda x: _clip_key(x[0]))
+                    for i in range(len(all_clips) - 1):
+                        (clip_a, (nid_a, _tsa)) = all_clips[i]
+                        (clip_b, (nid_b, _tsb)) = all_clips[i + 1]
+                        if nid_a in node_id_to_entry_id and nid_b in node_id_to_entry_id:
+                            src_id = node_id_to_entry_id[nid_a]
+                            dst_id = node_id_to_entry_id[nid_b]
+                            k1 = (src_id, dst_id, "temporal_next")
+                            if k1 not in used_edge_keys:
+                                edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="temporal_next", weight=1.0))
+                                used_edge_keys.add(k1)
+                                temporal_edge_count += 1
+                            # 同步添加 AFTER 语义边（方便下游统计）
+                            k2 = (src_id, dst_id, "after")
+                            if k2 not in used_edge_keys:
+                                edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="after", weight=1.0))
+                                used_edge_keys.add(k2)
+                except Exception:
+                    pass
 
         # 4) describes（clip 内 semantic→episodic）
         # 反向索引 clip -> nodes by type
@@ -542,9 +632,22 @@ class VideoGraphMapper:
             dom = md.get("memory_domain")
             run = md.get("run_id")
             src = (md.get("source") or "").strip().lower()
+            # Specialize episodic: do NOT use contents (often empty by design),
+            # use temporal anchors to avoid collapsing all segments into one.
+            if e.modality == "text" and e.kind == "episodic":
+                clip = md.get("clip_id")
+                ts = md.get("timestamp")
+                # fallback to start/end if timestamp missing
+                if ts is None:
+                    ts = md.get("start") if md.get("start") is not None else md.get("end")
+                try:
+                    ts_norm = float(ts) if ts is not None else None
+                except Exception:
+                    ts_norm = None
+                # include source to prevent cross-source merging (though episodic source usually 'episodic')
+                return (e.kind, e.modality, (clip, ts_norm), dom, run, ukey, src)
             if e.modality == "text" and e.contents:
                 norm = str(e.contents[0]).strip().lower()
-                # include source in key to prevent cross-source collapsing
                 return (e.kind, e.modality, norm, dom, run, ukey, src)
             # 对非文本：以 contents 散列 + 三键 近似判重；也加入 source 以隔离不同来源
             return (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey, src)
@@ -591,6 +694,16 @@ class VideoGraphMapper:
         dom = md.get("memory_domain")
         run = md.get("run_id")
         src = (md.get("source") or "").strip().lower()
+        if e.modality == "text" and e.kind == "episodic":
+            clip = md.get("clip_id")
+            ts = md.get("timestamp")
+            if ts is None:
+                ts = md.get("start") if md.get("start") is not None else md.get("end")
+            try:
+                ts_norm = float(ts) if ts is not None else None
+            except Exception:
+                ts_norm = None
+            return (e.kind, e.modality, (clip, ts_norm), dom, run, ukey, src)
         if e.modality == "text" and e.contents:
             norm = str(e.contents[0]).strip().lower()
             return (e.kind, e.modality, norm, dom, run, ukey, src)

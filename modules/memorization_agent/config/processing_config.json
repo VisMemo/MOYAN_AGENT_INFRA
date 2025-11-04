@@ -5,7 +5,7 @@
   "face_cluster_min_size": 3,
   "max_faces_per_character": 5,
   "cluster_size": 8,
-  "slice_duration": 8.0,
+  "slice_duration": 30,
   "min_duration_for_audio": 2,
   "max_retries": 10,
   "img_matching_threshold": 0.3,

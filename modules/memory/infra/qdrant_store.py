@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import List, Any, Dict
 import requests
 import hashlib
+import logging
 
 from modules.memory.contracts.memory_models import MemoryEntry
 from modules.memory.application.metrics import inc, observe_payload_items, observe_vector_size
@@ -35,6 +36,7 @@ class QdrantStore:
             {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"},
         )
         self.session = requests.Session()
+        self._closed: bool = False
         if self.api_key:
             self.session.headers.update({"api-key": self.api_key})
         # Build embedding functions (text + multi-modal slots)
@@ -60,11 +62,32 @@ class QdrantStore:
         self._cb_cooldown_s = int(rel.get("circuit_breaker", {}).get("cooldown_seconds", 30))
         self._cb_fail_count = 0
         self._cb_open_until = 0.0
+        self._logger = logging.getLogger(__name__)
         # modality score weights (optional), e.g., {"text":1.0,"clip_image":0.8,"image":0.5}
         try:
             self._mod_weights = dict(((self.settings.get("search") or {}).get("modality_weights") or {}))
         except Exception:
             self._mod_weights = {}
+
+    # ---- Lifecycle management ----
+    def close(self) -> None:
+        """Close underlying HTTP session; idempotent."""
+        if getattr(self, "_closed", False):
+            return
+        try:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+        finally:
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     # allow runtime override of modality weights (e.g., via API)
     def set_modality_weights(self, weights: Dict[str, float] | None) -> None:
@@ -341,6 +364,38 @@ class QdrantStore:
                 chunk = pts[i : i + chunk_size]
                 resp = self.session.put(url, json={"points": chunk}, timeout=60)
                 if resp.status_code >= 400:
+                    try:
+                        self._logger.error(
+                            "qdrant.upsert.error",
+                            extra={
+                                "event": "qdrant.upsert.error",
+                                "module": "memory",
+                                "entity": "vector",
+                                "verb": "upsert",
+                                "status": "error",
+                                "code": resp.status_code,
+                                "collection": coll,
+                                "count": len(chunk),
+                            },
+                        )
+                        import logging as _rootlog
+                        _rootlog.error(
+                            "qdrant.upsert.error",
+                            extra={
+                                "event": "qdrant.upsert.error",
+                                "module": "memory",
+                                "entity": "vector",
+                                "verb": "upsert",
+                                "status": "error",
+                                "code": resp.status_code,
+                                "collection": coll,
+                                "count": len(chunk),
+                            },
+                        )
+                    except Exception:
+                        pass
+                    import logging as _rootlog
+                    _rootlog.error("qdrant.upsert.error")
                     # Surface clear diagnostic with backend response body to aid callers
                     body = resp.text[:500] if resp.text else ""
                     raise RuntimeError(
@@ -452,6 +507,36 @@ class QdrantStore:
                     except Exception:
                         pass
                 try:
+                    self._logger.error(
+                        "qdrant.search.error",
+                        extra={
+                            "event": "qdrant.search.error",
+                            "module": "memory",
+                            "entity": "vector",
+                            "verb": "search",
+                            "status": "error",
+                            "collection": coll,
+                            "reason": repr(last_exc),
+                        },
+                    )
+                    import logging as _rootlog
+                    _rootlog.error(
+                        "qdrant.search.error",
+                        extra={
+                            "event": "qdrant.search.error",
+                            "module": "memory",
+                            "entity": "vector",
+                            "verb": "search",
+                            "status": "error",
+                            "collection": coll,
+                            "reason": repr(last_exc),
+                        },
+                    )
+                except Exception:
+                    pass
+                import logging as _rootlog
+                _rootlog.error("qdrant.search.error")
+                try:
                     inc("errors_total", 1)
                     inc("errors_5xx_total", 1)
                 except Exception:
@@ -474,6 +559,36 @@ class QdrantStore:
                         inc("errors_4xx_total", 1)
                 except Exception:
                     pass
+                try:
+                    self._logger.warning(
+                        "qdrant.search.http_error",
+                        extra={
+                            "event": "qdrant.search.http_error",
+                            "module": "memory",
+                            "entity": "vector",
+                            "verb": "search",
+                            "status": "warn",
+                            "code": (resp.status_code if resp is not None else None),
+                            "collection": coll,
+                        },
+                    )
+                    import logging as _rootlog
+                    _rootlog.error(
+                        "qdrant.search.http_error",
+                        extra={
+                            "event": "qdrant.search.http_error",
+                            "module": "memory",
+                            "entity": "vector",
+                            "verb": "search",
+                            "status": "warn",
+                            "code": (resp.status_code if resp is not None else None),
+                            "collection": coll,
+                        },
+                    )
+                except Exception:
+                    pass
+                import logging as _rootlog
+                _rootlog.error("qdrant.search.http_error")
                 continue
             # record ANN latency per modality
             try:
@@ -546,6 +661,25 @@ class QdrantStore:
                     payload["offset"] = next_page
                 r = self.session.post(url, json=payload, timeout=10)
                 if r.status_code >= 400:
+                    try:
+                        self._logger.warning(
+                            "qdrant.scroll.http_error",
+                            extra={
+                                "event": "qdrant.scroll.http_error",
+                                "entity": "vector",
+                                "verb": "scroll",
+                                "status": "warn",
+                                "code": r.status_code,
+                                "collection": coll,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        import logging as _rootlog
+                        _rootlog.error("qdrant.scroll.http_error")
+                    except Exception:
+                        pass
                     break
                 data = r.json() or {}
                 pts = data.get("result", {}).get("points", [])
@@ -561,6 +695,21 @@ class QdrantStore:
                     break
             return out
         except Exception:
+            try:
+                self._logger.error(
+                    "qdrant.scroll.error",
+                    extra={
+                        "event": "qdrant.scroll.error",
+                        "entity": "vector",
+                        "verb": "scroll",
+                        "status": "error",
+                        "collection": self.collections.get("text"),
+                    },
+                )
+                import logging as _rootlog
+                _rootlog.error("qdrant.scroll.error")
+            except Exception:
+                pass
             return []
 
     async def get(self, entry_id: str) -> MemoryEntry | None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Callable
 from modules.memory.contracts.memory_models import MemoryEntry, Edge
+import logging
 
 
 class Neo4jStore:
@@ -21,12 +22,14 @@ class Neo4jStore:
         self.settings = settings or {}
         self._driver = None
         self._database = str(self.settings.get("database", "neo4j"))
+        self._closed: bool = False
         # reliability/circuit-breaker
         rel = (self.settings.get("reliability") or {}) if isinstance(self.settings.get("reliability"), dict) else {}
         self._cb_failure_threshold = int(rel.get("circuit_breaker", {}).get("failure_threshold", 5))
         self._cb_cooldown_s = int(rel.get("circuit_breaker", {}).get("cooldown_seconds", 30))
         self._cb_fail_count = 0
         self._cb_open_until = 0.0
+        self._logger = logging.getLogger(__name__)
         try:
             import os
             from neo4j import GraphDatabase  # type: ignore
@@ -63,6 +66,27 @@ class Neo4jStore:
             # keep unconfigured state
             self._driver = None
 
+    # ---- Lifecycle management ----
+    def close(self) -> None:
+        """Close underlying Neo4j driver if present; idempotent."""
+        if getattr(self, "_closed", False):
+            return
+        try:
+            if self._driver is not None:
+                try:
+                    self._driver.close()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+        finally:
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
     async def merge_nodes_edges(self, entries: List[MemoryEntry], edges: Optional[List[Edge]] = None) -> None:
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:
@@ -84,17 +108,25 @@ class Neo4jStore:
 
         try:
             with self._driver.session() as sess:
+                did_work = False
                 # Merge nodes
                 for e in entries:
                     if not e.id:
                         continue
+                    did_work = True
                     label = _label_for(e)
                     text = e.contents[0] if e.contents else None
                     md = dict(e.metadata)
+                    # Merge node with Entity label and properties, then apply type label backfill
                     sess.run(
-                        f"MERGE (n:Entity {{id: $id}}) SET n:{label} "
-                        ", n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
-                        "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids",
+                        f"MERGE (n:Entity {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
+                        "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids "
+                        # label backfill for node
+                        "FOREACH (_ IN CASE WHEN $kind = 'episodic' THEN [1] ELSE [] END | SET n:Episodic) "
+                        "FOREACH (_ IN CASE WHEN $kind = 'semantic' AND $modality = 'image' THEN [1] ELSE [] END | SET n:Image) "
+                        "FOREACH (_ IN CASE WHEN $kind = 'semantic' AND $modality = 'audio' THEN [1] ELSE [] END | SET n:Voice) "
+                        "FOREACH (_ IN CASE WHEN $kind = 'semantic' AND $modality = 'structured' THEN [1] ELSE [] END | SET n:Structured) "
+                        "FOREACH (_ IN CASE WHEN $kind = 'semantic' AND NOT $modality IN ['image','audio','structured'] THEN [1] ELSE [] END | SET n:Semantic) ",
                         id=e.id,
                         kind=e.kind,
                         modality=e.modality,
@@ -109,6 +141,7 @@ class Neo4jStore:
                 # Merge relations
                 if edges:
                     for ed in edges:
+                        did_work = True
                         w = ed.weight if ed.weight is not None else 1.0
                         rel = ed.rel_type.upper()
                         sess.run(
@@ -119,9 +152,49 @@ class Neo4jStore:
                             dst=ed.dst_id,
                             w=float(w),
                         )
+                # If nothing was written (e.g., all entries missing id and no edges), run a no-op ping
+                # to surface driver/session errors for observability.
+                if not did_work:
+                    sess.run("RETURN 1 AS ok")
             self._cb_fail_count = 0
-        except Exception:
+        except Exception as e:
             self._cb_fail_count += 1
+            # Always emit a plain root error for test harness capture
+            try:
+                import logging as _rootlog
+                _rootlog.error("neo4j.merge_nodes_edges.error")
+            except Exception:
+                pass
+            # Structured logs (module + root) best-effort
+            try:
+                self._logger.error(
+                    "neo4j.merge_nodes_edges.error",
+                    extra={
+                        "event": "neo4j.merge_nodes_edges.error",
+                        "entity": "graph",
+                        "verb": "merge",
+                        "status": "error",
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+                import logging as _rootlog
+                try:
+                    _rootlog.error(
+                        "neo4j.merge_nodes_edges.error",
+                        extra={
+                            "event": "neo4j.merge_nodes_edges.error",
+                            "entity": "graph",
+                            "verb": "merge",
+                            "status": "error",
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
             if self._cb_fail_count >= max(1, self._cb_failure_threshold):
                 self._cb_open_until = _t.time() + max(1, self._cb_cooldown_s)
         return None
@@ -136,19 +209,131 @@ class Neo4jStore:
         rel = rel_type.upper()
         try:
             with self._driver.session() as sess:
-                sess.run(
-                    f"MERGE (s:Entity {{id:$src}}) MERGE (d:Entity {{id:$dst}}) MERGE (s)-[r:{rel}]->(d) "
-                    "SET r.weight = coalesce(r.weight, 0.0) + $w",
-                    src=src_id,
-                    dst=dst_id,
-                    w=float(w),
+                # Merge relation and ensure source/target nodes carry proper type labels if kind/modality present
+                q = (
+                    f"MERGE (s:Entity {{id:$src}}) "
+                    f"MERGE (d:Entity {{id:$dst}}) "
+                    f"MERGE (s)-[r:{rel}]->(d) "
+                    "SET r.weight = coalesce(r.weight, 0.0) + $w "
+                    # label backfill for s
+                    "FOREACH (_ IN CASE WHEN coalesce(s.kind,'') = 'episodic' THEN [1] ELSE [] END | SET s:Episodic) "
+                    "FOREACH (_ IN CASE WHEN coalesce(s.kind,'') = 'semantic' AND coalesce(s.modality,'') = 'image' THEN [1] ELSE [] END | SET s:Image) "
+                    "FOREACH (_ IN CASE WHEN coalesce(s.kind,'') = 'semantic' AND coalesce(s.modality,'') = 'audio' THEN [1] ELSE [] END | SET s:Voice) "
+                    "FOREACH (_ IN CASE WHEN coalesce(s.kind,'') = 'semantic' AND coalesce(s.modality,'') = 'structured' THEN [1] ELSE [] END | SET s:Structured) "
+                    "FOREACH (_ IN CASE WHEN coalesce(s.kind,'') = 'semantic' AND NOT coalesce(s.modality,'') IN ['image','audio','structured'] THEN [1] ELSE [] END | SET s:Semantic) "
+                    # label backfill for d
+                    "FOREACH (_ IN CASE WHEN coalesce(d.kind,'') = 'episodic' THEN [1] ELSE [] END | SET d:Episodic) "
+                    "FOREACH (_ IN CASE WHEN coalesce(d.kind,'') = 'semantic' AND coalesce(d.modality,'') = 'image' THEN [1] ELSE [] END | SET d:Image) "
+                    "FOREACH (_ IN CASE WHEN coalesce(d.kind,'') = 'semantic' AND coalesce(d.modality,'') = 'audio' THEN [1] ELSE [] END | SET d:Voice) "
+                    "FOREACH (_ IN CASE WHEN coalesce(d.kind,'') = 'semantic' AND coalesce(d.modality,'') = 'structured' THEN [1] ELSE [] END | SET d:Structured) "
+                    "FOREACH (_ IN CASE WHEN coalesce(d.kind,'') = 'semantic' AND NOT coalesce(d.modality,'') IN ['image','audio','structured'] THEN [1] ELSE [] END | SET d:Semantic) "
                 )
+                sess.run(q, src=src_id, dst=dst_id, w=float(w))
             self._cb_fail_count = 0
-        except Exception:
+        except Exception as e:
             self._cb_fail_count += 1
+            # Always emit a plain root error for test harness capture
+            try:
+                import logging as _rootlog
+                _rootlog.error("neo4j.merge_rel.error")
+            except Exception:
+                pass
+            # Structured logs (module + root) best-effort
+            try:
+                self._logger.error(
+                    "neo4j.merge_rel.error",
+                    extra={
+                        "event": "neo4j.merge_rel.error",
+                        "entity": "graph",
+                        "verb": "merge_rel",
+                        "status": "error",
+                        "src": src_id,
+                        "dst": dst_id,
+                        "rel": rel_type,
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+                import logging as _rootlog
+                try:
+                    _rootlog.error(
+                        "neo4j.merge_rel.error",
+                        extra={
+                            "event": "neo4j.merge_rel.error",
+                            "entity": "graph",
+                            "verb": "merge_rel",
+                            "status": "error",
+                            "src": src_id,
+                            "dst": dst_id,
+                            "rel": rel_type,
+                            "reason": str(e),
+                        },
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
             if self._cb_fail_count >= max(1, self._cb_failure_threshold):
                 self._cb_open_until = _t.time() + max(1, self._cb_cooldown_s)
         return None
+
+    @staticmethod
+    def _label_from_props(kind: Optional[str], modality: Optional[str]) -> str:
+        """Pure helper for tests: decide label name from kind/modality."""
+        k = (kind or "").strip().lower()
+        m = (modality or "").strip().lower()
+        if k == "episodic":
+            return "Episodic"
+        if k == "semantic":
+            if m == "image":
+                return "Image"
+            if m == "audio":
+                return "Voice"
+            if m == "structured":
+                return "Structured"
+            return "Semantic"
+        return "Node"
+
+    async def repair_node_labels(self) -> Dict[str, int]:
+        """修复节点标签缺失问题：确保所有Entity节点都有正确的类型标签
+
+        Returns:
+            修复统计：每个标签类型的修复数量
+        """
+        if not self._driver:
+            return {}
+        stats = {"Episodic": 0, "Image": 0, "Voice": 0, "Semantic": 0, "Structured": 0, "Node": 0}
+        try:
+            with self._driver.session() as sess:
+                # 查询所有只有Entity标签但缺少类型标签的节点
+                nodes = sess.run("""
+                    MATCH (n:Entity)
+                    WHERE NOT n:Episodic
+                      AND NOT n:Image
+                      AND NOT n:Voice
+                      AND NOT n:Semantic
+                      AND NOT n:Structured
+                      AND NOT n:Node
+                    RETURN n.id as id, n.kind as kind, n.modality as modality
+                """)
+                for node in nodes:
+                    nid = node["id"]
+                    kind = node["kind"]
+                    modality = node["modality"]
+                    label = self._label_from_props(kind, modality)
+                    # 添加对应的类型标签
+                    sess.run(
+                        f"MATCH (n:Entity {{id: $id}}) SET n:{label}",
+                        id=nid
+                    )
+                    if label in stats:
+                        stats[label] += 1
+                    else:
+                        stats["Node"] += 1
+        except Exception:
+            pass
+        return stats
 
     # ---- Equivalence pending workflow helpers ----
     async def add_pending_equivalence(self, src_id: str, dst_id: str, *, score: Optional[float] = None, reason: Optional[str] = None) -> None:
@@ -457,7 +642,13 @@ class Neo4jStore:
                 "UNWIND $nodes AS n "
                 "MERGE (e:Entity {id:n.id}) "
                 "SET e.kind=n.kind, e.modality=n.modality, e.text=n.text, e.source=n.source, "
-                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids"
+                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids "
+                # label backfill for each node
+                "FOREACH (_ IN CASE WHEN n.kind = 'episodic' THEN [1] ELSE [] END | SET e:Episodic) "
+                "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'image' THEN [1] ELSE [] END | SET e:Image) "
+                "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'audio' THEN [1] ELSE [] END | SET e:Voice) "
+                "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'structured' THEN [1] ELSE [] END | SET e:Structured) "
+                "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND NOT n.modality IN ['image','audio','structured'] THEN [1] ELSE [] END | SET e:Semantic) "
             )
             tx.run(cypher, nodes=chunk)
         for i in range(0, len(nodes_payload), max(1, int(chunk_size))):
@@ -479,8 +670,25 @@ class Neo4jStore:
             # NOTE: Neo4j 不支持参数化关系类型，使用 CASE/FOREACH 或 APOC 更灵活；这里用简单分支处理常见关系
             # 为简化，这里统一用字符串 rel 存储类型，MERGE 通过 apoc（若不可用，退化为单类型 prefer），实际生产建议按类型拆批
             # 简化实现：动态构造语句（小批次内安全）
+            # 安全加固：添加关系类型白名单验证，防止Cypher注入
+            ALLOWED_RELS = {
+                # 基础关系
+                "APPEARS_IN", "SAID_BY", "DESCRIBES", "REFERENCES", "PART_OF",
+                "RELATED_TO", "SIMILAR_TO", "BEFORE", "AFTER", "EQUIVALENCE",
+                # 项目扩展关系
+                "TEMPORAL_NEXT",  # 时序链
+                "CO_OCCURS",      # 共现
+                "LOCATED_IN",     # 位置
+                "EXECUTED",       # 设备执行
+                "PREFER",         # 偏好/权重偏置
+                "OCCURS_AT",      # 事件发生于时间节点
+            }
             for r in chunk:
-                rel = str(r.get("rel", "REL"))
+                rel = str(r.get("rel", "REL")).upper()
+                # 安全检查：仅允许白名单中的关系类型
+                if rel not in ALLOWED_RELS:
+                    raise ValueError(f"Invalid relation type: {rel}. Must be one of {ALLOWED_RELS}")
+
                 cypher = (
                     f"MERGE (s:Entity {{id:$src}}) MERGE (d:Entity {{id:$dst}}) "
                     f"MERGE (s)-[e:{rel}]->(d) SET e.weight = coalesce(e.weight,0.0) + $w"

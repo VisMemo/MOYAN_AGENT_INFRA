@@ -110,17 +110,43 @@ class MemoryService:
         self._w_delta = w.get("delta_recency", 0.05)
         # simple in-memory cache for last written entries
         self._cache: dict[str, MemoryEntry] = {}
+        # Configuration cache to avoid repeated disk I/O
+        self._cfg_cache: Optional[Dict[str, Any]] = None
+        self._cfg_cache_time: float = 0.0
+        self._cfg_cache_ttl: float = 30.0  # 30秒缓存
         # search cache (hot queries)
         self._search_cache_enabled: bool = True
         self._search_cache_ttl_s: int = 60
         self._search_cache_max: int = 256
         from collections import OrderedDict
         self._search_cache: "OrderedDict[str, tuple[float, SearchResult]]" = OrderedDict()
+        # Thread-safe lock for search cache operations
+        self._search_cache_lock = threading.RLock()
+        # Relation base weights for graph contribution (lowercase rel names)
+        self._rel_base_weights: dict[str, float] = {
+            "temporal_next": 0.8,
+            "occurs_at": 0.6,
+            "describes": 0.6,
+            "said_by": 0.6,
+            "appears_in": 0.4,
+            "co_occurs": 0.4,
+            "equivalence": 0.5,
+            "executed": 0.5,
+            "located_in": 0.5,
+            "references": 0.5,
+            "prefer": 0.5,
+            "default": 1.0,
+        }
         # write batching
         self._batch_enabled: bool = False
         self._batch_max_items: int = 50
+        self._batch_max_bytes: int = 8_000_000  # 8MB default guardrail (can be overridden)
+        self._batch_flush_chunk_items: int = 512  # chunk writes to reduce pressure
+        self._batch_flush_chunk_bytes: int = 2_000_000  # 2MB per-chunk budget
+        self._batch_max_pending: int = 10_000
         self._batch_entries: list[MemoryEntry] = []
         self._batch_links: list[Edge] = []
+        self._batch_bytes: int = 0
         # safety / editing policy
         self._safety_sensitive_rels: list[str] = ["equivalence"]
         self._safety_require_confirm_hard_delete: bool = False
@@ -137,6 +163,23 @@ class MemoryService:
             batch_cfg = ((cfg2.get("memory", {}) or {}).get("write", {}) or {}).get("batch", {}) or {}
             self._batch_enabled = bool(batch_cfg.get("enabled", False))
             self._batch_max_items = int(batch_cfg.get("max_items", 50))
+            # optional guardrails (with safe defaults)
+            try:
+                self._batch_max_bytes = int(batch_cfg.get("max_bytes", self._batch_max_bytes))
+            except Exception:
+                pass
+            try:
+                self._batch_flush_chunk_items = int(batch_cfg.get("flush_chunk_items", self._batch_flush_chunk_items))
+            except Exception:
+                pass
+            try:
+                self._batch_flush_chunk_bytes = int(batch_cfg.get("flush_chunk_bytes", self._batch_flush_chunk_bytes))
+            except Exception:
+                pass
+            try:
+                self._batch_max_pending = int(batch_cfg.get("max_pending", self._batch_max_pending))
+            except Exception:
+                pass
             # sampling config
             samp_cfg = ((cfg2.get("memory", {}) or {}).get("search", {}) or {}).get("sampling", {}) or {}
             self._sampling_enabled = bool(samp_cfg.get("enabled", False))
@@ -159,6 +202,26 @@ class MemoryService:
             "temporal_next",
             "co_occurs",
         }
+
+    # ---- Lifecycle management ----
+    def close(self) -> None:
+        """Close underlying stores if they expose close(); idempotent."""
+        for obj in (getattr(self, "vectors", None), getattr(self, "graph", None), getattr(self, "audit", None)):
+            if obj is None:
+                continue
+            try:
+                fn = getattr(obj, "close", None)
+                if callable(fn):
+                    fn()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     # ---- Safety policy ----
     def set_safety_policy(
@@ -242,35 +305,49 @@ class MemoryService:
 
     def _search_cache_get(self, key: str) -> SearchResult | None:
         import time as _t
-        item = self._search_cache.get(key)
-        if not item:
-            return None
-        exp, res = item
-        if _t.time() > exp:
-            # expired
-            self._search_cache.pop(key, None)
-            return None
-        try:
-            inc("search_cache_hits_total", 1)
-        except Exception:
-            pass
-        # LRU: move to end on access
-        try:
-            self._search_cache.move_to_end(key)
-        except Exception:
-            pass
-        return res
+        with self._search_cache_lock:
+            item = self._search_cache.get(key)
+            if not item:
+                return None
+            exp, res = item
+            if _t.time() > exp:
+                # expired
+                self._search_cache.pop(key, None)
+                return None
+            try:
+                inc("search_cache_hits_total", 1)
+            except Exception:
+                pass
+            # LRU: move to end on access
+            try:
+                self._search_cache.move_to_end(key)
+            except Exception:
+                pass
+            return res
 
     def _search_cache_put(self, key: str, res: SearchResult) -> None:
         import time as _t
-        # evict if overflow (LRU: popitem(last=False))
-        while len(self._search_cache) >= max(1, self._search_cache_max):
-            try:
-                self._search_cache.popitem(last=False)
-                inc("search_cache_evictions_total", 1)
-            except Exception:
-                break
-        self._search_cache[key] = (_t.time() + max(1, self._search_cache_ttl_s), res)
+        with self._search_cache_lock:
+            # evict if overflow (LRU: popitem(last=False))
+            while len(self._search_cache) >= max(1, self._search_cache_max):
+                try:
+                    self._search_cache.popitem(last=False)
+                    inc("search_cache_evictions_total", 1)
+                except Exception:
+                    break
+            self._search_cache[key] = (_t.time() + max(1, self._search_cache_ttl_s), res)
+
+    def _get_cached_config(self) -> Dict[str, Any]:
+        """获取缓存的配置对象，避免重复磁盘I/O。"""
+        import time as _t
+        if self._cfg_cache is None or (_t.time() - self._cfg_cache_time) > self._cfg_cache_ttl:
+            self._cfg_cache = load_memory_config()
+            self._cfg_cache_time = _t.time()
+        return self._cfg_cache
+
+    def _invalidate_cfg_cache(self) -> None:
+        """手动使配置缓存失效（用于测试或配置热更新）。"""
+        self._cfg_cache = None
 
     @staticmethod
     def _content_hash(contents: list[str]) -> str:
@@ -296,9 +373,9 @@ class MemoryService:
         - Hints: include evidence and brief explanation
         """
         t0 = time.perf_counter()
-        # hot reload weights from config on each search
+        # hot reload weights from config on each search (使用缓存避免重复磁盘I/O)
         try:
-            cfg = load_memory_config()
+            cfg = self._get_cached_config()  # 使用缓存的配置
             w = get_search_weights(cfg)
             # runtime overrides (if any) take precedence
             w_override = rtconf.get_rerank_weights_override()
@@ -314,6 +391,7 @@ class MemoryService:
         # Default threshold from config if not provided by caller
         try:
             if threshold is None:
+                cfg = self._get_cached_config()  # 使用缓存的配置
                 ann_cfg = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("ann", {}) or {})
                 thr = ann_cfg.get("threshold")
                 if thr is not None and str(thr).strip() != "" and not str(thr).strip().startswith("${"):
@@ -597,7 +675,8 @@ class MemoryService:
         neighbors = {}
         if id_to_entry:
             # resolve graph expansion settings: config -> runtime overrides -> request flag
-            gcfg = get_graph_settings(cfg if 'cfg' in locals() else {})
+            cfg = self._get_cached_config()  # 使用缓存的配置
+            gcfg = get_graph_settings(cfg)
             govr = rtconf.get_graph_params_override()
             if govr.get("rel_whitelist") is not None:
                 gcfg["rel_whitelist"] = list(govr.get("rel_whitelist") or [])
@@ -620,6 +699,17 @@ class MemoryService:
                 gcfg["allow_cross_user"] = bool(govr.get("allow_cross_user"))
             if govr.get("allow_cross_domain") is not None:
                 gcfg["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+            # optional: relation base weights override from config
+            try:
+                rbw = gcfg.get("rel_base_weights") or {}
+                if isinstance(rbw, dict):
+                    for k, v in rbw.items():
+                        try:
+                            self._rel_base_weights[str(k).lower()] = float(v)
+                        except Exception:
+                            continue
+            except Exception:
+                pass
             do_expand = bool(expand_graph and gcfg.get("expand", True))
             if do_expand:
                 seed_ids = list(id_to_entry.keys())
@@ -628,14 +718,28 @@ class MemoryService:
                     rel_whitelist = fdict.get("rel_types") or gcfg.get("rel_whitelist")
                     # graph scope restrictions
                     user_ids_ctx = None
-                    if gcfg.get("restrict_to_user", True) and fdict.get("user_id"):
-                        try:
-                            user_ids_ctx = list(fdict.get("user_id") or [])
-                        except Exception:
-                            user_ids_ctx = None
+                    if gcfg.get("restrict_to_user", True):
+                        if fdict.get("user_id"):
+                            # 使用请求中指定的user_id
+                            try:
+                                user_ids_ctx = list(fdict.get("user_id") or [])
+                            except Exception:
+                                user_ids_ctx = None
+                        else:
+                            # 未指定user_id时，使用种子节点中提取的所有user_id
+                            try:
+                                user_ids_ctx = []
+                                for entry in id_to_entry.values():
+                                    if entry.metadata.get("user_id"):
+                                        user_ids_ctx.extend(entry.metadata.get("user_id"))
+                                user_ids_ctx = list(set(user_ids_ctx)) if user_ids_ctx else None
+                            except Exception:
+                                user_ids_ctx = None
+
                     domain_ctx = None
                     if gcfg.get("restrict_to_domain", True) and fdict.get("memory_domain") is not None:
                         domain_ctx = fdict.get("memory_domain")
+
                     neighbors = await self.graph.expand_neighbors(
                         seed_ids,
                         rel_whitelist=rel_whitelist,
@@ -664,6 +768,13 @@ class MemoryService:
                 hop2_boost = float(gcfg.get("hop2_boost", 0.5)) if 'gcfg' in locals() else 0.5
                 for nbr in (neighbors.get("neighbors", {}).get(rid, []) or []):
                     w = float(nbr.get("weight", 0.0))
+                    # apply relation-type base weight
+                    try:
+                        rel_name = str(nbr.get("rel") or "").lower()
+                        base = float(self._rel_base_weights.get(rel_name, self._rel_base_weights.get("default", 1.0)))
+                        w *= base
+                    except Exception:
+                        pass
                     hop = int(nbr.get("hop", 1))
                     if hop <= 1:
                         gscore += hop1_boost * w
@@ -949,7 +1060,7 @@ class MemoryService:
         # Vector validation & observation (P0.3): enforce dimension, prefer precomputed vectors, truncate if oversized
         def _expected_dim(mod: str) -> int:
             try:
-                cfg = load_memory_config()
+                cfg = self._get_cached_config()  # 使用缓存的配置
                 emb = (cfg.get("memory", {}) or {}).get("vector_store", {}).get("embedding", {}) or {}
                 if mod == "text":
                     return int(emb.get("dim") or 1536)
@@ -1012,7 +1123,12 @@ class MemoryService:
         except Exception:
             pass
 
-        await self.vectors.upsert_vectors(safe_to_write)
+        # ---- Chunked writes to reduce memory/back-end pressure ----
+        chunk_items = max(1, int(getattr(self, "_batch_flush_chunk_items", 0) or len(safe_to_write) or 1))
+        # 1) vectors in chunks
+        for i in range(0, len(safe_to_write), chunk_items):
+            part = safe_to_write[i : i + chunk_items]
+            await self.vectors.upsert_vectors(part)
         # rewrite edge endpoints if ids were normalized
         links2 = links
         try:
@@ -1024,8 +1140,25 @@ class MemoryService:
                     links2.append(Edge(src_id=src, dst_id=dst, rel_type=ed.rel_type, weight=ed.weight))
         except Exception:
             links2 = links
-        # ensure nodes are merged into graph even if no links provided (needed for scoped neighbor filters)
-        await self.graph.merge_nodes_edges(safe_to_write, links2)
+        # 2) graph nodes first (chunked), then edges (batched)
+        if hasattr(self.graph, "merge_nodes_edges_batch"):
+            for i in range(0, len(safe_to_write), chunk_items):
+                part = safe_to_write[i : i + chunk_items]
+                await self.graph.merge_nodes_edges_batch(part, None)
+        else:
+            for i in range(0, len(safe_to_write), chunk_items):
+                part = safe_to_write[i : i + chunk_items]
+                await self.graph.merge_nodes_edges(part, None)
+        # edges second
+        if links2:
+            if hasattr(self.graph, "merge_nodes_edges_batch"):
+                await self.graph.merge_nodes_edges_batch([], links2)
+            elif hasattr(self.graph, "merge_rel_batch"):
+                lst = [(e.src_id, e.dst_id, e.rel_type, (e.weight if e.weight is not None else 1.0)) for e in links2]
+                await self.graph.merge_rel_batch(lst)
+            else:
+                for ed in links2:
+                    await self.graph.merge_rel(ed.src_id, ed.dst_id, ed.rel_type, weight=ed.weight)
         if links:
             try:
                 inc("graph_rel_merges_total", len(links))
@@ -1041,7 +1174,7 @@ class MemoryService:
                 self._cache[e.id] = e
         # Optional event publish (memory_ready)
         try:
-            cfg = load_memory_config()
+            cfg = self._get_cached_config()  # 使用缓存的配置
             ev_enabled = bool(cfg.get("memory", {}).get("events", {}).get("publish_memory_ready", True))
         except Exception:
             ev_enabled = True
@@ -1264,6 +1397,7 @@ class MemoryService:
             "SAID_BY",
             "DESCRIBES",
             "TEMPORAL_NEXT",
+            "OCCURS_AT",
             "LOCATED_IN",
             "EQUIVALENCE",
             "EXECUTED",
@@ -1346,10 +1480,43 @@ class MemoryService:
             # fallback to immediate write
             await self.write(entries, links, upsert=upsert)
             return
-        self._batch_entries.extend(entries or [])
+        # track approximate size to avoid OOM
+        def _est_bytes(e: MemoryEntry) -> int:
+            # lightweight size estimate: contents text + small overhead for metadata/vectors
+            b = 16
+            try:
+                if e.contents:
+                    for c in e.contents:
+                        b += len(str(c))
+            except Exception:
+                pass
+            try:
+                if e.vectors:
+                    for v in e.vectors.values():
+                        if isinstance(v, list):
+                            b += 8 * len(v)
+            except Exception:
+                pass
+            try:
+                for k, v in (e.metadata or {}).items():
+                    b += len(str(k)) + len(str(v))
+            except Exception:
+                pass
+            return b
+
+        add_bytes = 0
+        for e in entries or []:
+            self._batch_entries.append(e)
+            add_bytes += _est_bytes(e)
+        self._batch_bytes += add_bytes
         if links:
             self._batch_links.extend(links)
-        if len(self._batch_entries) >= max(1, self._batch_max_items):
+        # flush conditions: items, bytes, pending
+        if (
+            len(self._batch_entries) >= max(1, self._batch_max_items)
+            or self._batch_bytes >= max(1, self._batch_max_bytes)
+            or len(self._batch_entries) >= max(1, self._batch_max_pending)
+        ):
             await self.flush_write_batch(upsert=upsert)
 
     async def flush_write_batch(self, *, upsert: bool = True) -> None:
@@ -1359,6 +1526,7 @@ class MemoryService:
         links = list(self._batch_links)
         self._batch_entries.clear()
         self._batch_links.clear()
+        self._batch_bytes = 0
         # single batched write
         await self.write(entries, links, upsert=upsert)
         try:

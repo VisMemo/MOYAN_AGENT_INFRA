@@ -32,13 +32,77 @@ _write_override: Dict[str, Any] = {}
 
 
 def set_rerank_weights(weights: Dict[str, float]) -> None:
+    """设置重排权重，包含验证。
+
+    Args:
+        weights: 权重字典，包含alpha_vector/beta_bm25/gamma_graph/delta_recency等
+        核心权重（alpha/beta/gamma/delta）的和应该为1.0
+
+    Raises:
+        ValueError: 如果核心权重和不等于1.0或权重为负数
+    """
     with _lock:
+        # 验证权重并设置
+        valid_weights = {}
         for k, v in (weights or {}).items():
             if k in {"alpha_vector", "beta_bm25", "gamma_graph", "delta_recency", "user_boost", "domain_boost", "session_boost"}:
                 try:
-                    _rerank_weights_override[k] = float(v)
+                    value = float(v)
+                    if value < 0:
+                        raise ValueError(f"权重 {k} 不能为负数: {value}")
+                    valid_weights[k] = value
                 except Exception:
                     pass
+
+        # 验证核心权重和
+        core_keys = {"alpha_vector", "beta_bm25", "gamma_graph", "delta_recency"}
+        core_weights = {k: v for k, v in valid_weights.items() if k in core_keys}
+
+        if core_weights:
+            total = sum(core_weights.values())
+            # 允许小误差（0.001），处理浮点数精度问题
+            if abs(total - 1.0) > 0.001:
+                raise ValueError(
+                    f"核心权重（alpha_vector/beta_bm25/gamma_graph/delta_recency）的和必须为1.0，当前为: {total:.3f} "
+                    f"（权重: {core_weights}）"
+                )
+
+        # 设置有效权重
+        _rerank_weights_override.update(valid_weights)
+
+
+def validate_rerank_weights(weights: Dict[str, float]) -> Dict[str, float]:
+    """验证权重但不设置。
+
+    Args:
+        weights: 要验证的权重字典
+
+    Returns:
+        验证后的权重字典
+
+    Raises:
+        ValueError: 如果权重无效
+    """
+    if not weights:
+        return weights
+
+    # 核心权重和验证
+    core_keys = {"alpha_vector", "beta_bm25", "gamma_graph", "delta_recency"}
+    core_weights = {k: float(v) for k, v in weights.items() if k in core_keys}
+
+    if core_weights:
+        total = sum(core_weights.values())
+        if abs(total - 1.0) > 0.001:
+            raise ValueError(
+                f"核心权重和必须为1.0，当前为: {total:.3f}"
+            )
+
+    # 非负验证
+    for k, v in weights.items():
+        if float(v) < 0:
+            raise ValueError(f"权重 {k} 不能为负数: {v}")
+
+    return weights
 
 
 def get_rerank_weights_override() -> Dict[str, float]:

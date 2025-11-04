@@ -1,0 +1,169 @@
+{
+  "timestamp": "2025-11-04T19:03:16.102080",
+  "qdrant": {
+    "collections": [
+      {
+        "name": "memory_face"
+      },
+      {
+        "name": "memory_text"
+      },
+      {
+        "name": "memory_clip_image"
+      },
+      {
+        "name": "memory_audio"
+      },
+      {
+        "name": "memory_image"
+      }
+    ],
+    "memory_face": {
+      "exists": true,
+      "data_count": 3,
+      "has_pagination": false,
+      "sample_id": "84f4db60-b669-4779-b0a5-cfeec35347a1",
+      "modality": "image",
+      "memory_domain": "system_validation",
+      "metadata_fields": 9
+    },
+    "memory_text": {
+      "exists": true,
+      "data_count": 237,
+      "has_pagination": false,
+      "sample_id": "009aac2e-bb72-4d6e-8b67-83e0553668d3",
+      "modality": "text",
+      "memory_domain": "system_validation",
+      "metadata_fields": 16
+    },
+    "memory_clip_image": {
+      "exists": true,
+      "data_count": 75,
+      "has_pagination": false,
+      "sample_id": "02cbf8f0-1721-443f-b41b-dec4b10b9f6a",
+      "modality": "image",
+      "memory_domain": "system_validation",
+      "metadata_fields": 10
+    },
+    "memory_audio": {
+      "exists": true,
+      "data_count": 2,
+      "has_pagination": false,
+      "sample_id": "01522d97-1d60-47ef-ac1a-aed6d8096bf3",
+      "modality": "audio",
+      "memory_domain": "system_validation",
+      "metadata_fields": 11
+    }
+  },
+  "neo4j": {
+    "总节点数": {
+      "result": "count\n388"
+    },
+    "模态分布": {
+      "result": "modality, count\n\"text\", 237\n\"image\", 75\n\"structured\", 74\n\"audio\", 2"
+    },
+    "记忆域分布": {
+      "result": "domain, count\n\"system_validation\", 381\nNULL, 7"
+    },
+    "关系总数": {
+      "result": "count\n571"
+    },
+    "关系类型分布": {
+      "result": "rel_type, count\n\"DESCRIBES\", 220\n\"APPEARS_IN\", 134\n\"OCCURS_AT\", 72\n\"TEMPORAL_NEXT\", 71\n\"AFTER\", 71\n\"SAID_BY\", 3"
+    },
+    "clip_id范围": {
+      "result": "min_clip, max_clip, count\n0, 71, 376"
+    },
+    "时间戳字段": {
+      "result": "count\n300"
+    },
+    "节点属性样本": {
+      "result": "keys\n[\"kind\", \"id\", \"run_id\", \"user_id\", \"modality\", \"text\", \"memory_domain\"]"
+    }
+  },
+  "sync_status": {
+    "neo4j_nodes": 388,
+    "qdrant_vectors": 317,
+    "sync_rate": 1.22397476340694
+  },
+  "tests": {
+    "api_health": {
+      "status": "success",
+      "health": {
+        "vectors": {
+          "status": "ok",
+          "endpoint": "http://localhost:6333"
+        },
+        "graph": {
+          "status": "ok"
+        }
+      }
+    },
+    "graph_expansion": [
+      {
+        "query": "咖啡桌",
+        "hits": 2,
+        "seeds": 2,
+        "latency_ms": 25,
+        "status": "success"
+      },
+      {
+        "query": "客厅",
+        "hits": 3,
+        "seeds": 3,
+        "latency_ms": 16,
+        "status": "success"
+      },
+      {
+        "query": "沙发",
+        "hits": 2,
+        "seeds": 2,
+        "latency_ms": 12,
+        "status": "success"
+      }
+    ],
+    "temporal": {
+      "TEMPORAL_NEXT": 71,
+      "TEMPORAL": 0,
+      "timestamp": 0,
+      "AFTER": 71,
+      "BEFORE": 0,
+      "clip_id": "min_clip, max_clip, count\n0, 71, 376"
+    },
+    "temporal_chains": [
+      {
+        "sample_id": "0ccf46e5-7932-475a-8d08-6754ff74ebe8",
+        "sample_text_preview": "接着，戴手套的手将零食带到餐桌旁，并与一瓶饮料和一个杯子一同放置。",
+        "chain_length": 1,
+        "status": "success",
+        "time_span": 0.0,
+        "modalities": [
+          "text"
+        ],
+        "is_multimodal": false
+      },
+      {
+        "sample_id": "61aaee60-ffd0-4355-8df3-1132702184c1",
+        "sample_text_preview": "三位女性的姿态和表情显示她们都在专心观看电视，氛围轻松。",
+        "chain_length": 1,
+        "status": "success",
+        "time_span": 0.0,
+        "modalities": [
+          "text"
+        ],
+        "is_multimodal": false
+      },
+      {
+        "sample_id": "3ee9835c-e279-4296-a53b-ecd738aa7741",
+        "sample_text_preview": "厨房水槽的水龙头仍在放水，电水壶已装有部分水。",
+        "chain_length": 1,
+        "status": "success",
+        "time_span": 0.0,
+        "modalities": [
+          "text"
+        ],
+        "is_multimodal": false
+      }
+    ]
+  }
+}

@@ -267,21 +267,20 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
         hf_tokenizer = None
         hf_model = None
         device = "cpu"
-        try:
-            # Prefer sentence-transformers when available
-            from sentence_transformers import SentenceTransformer  # type: ignore
-            # Jina 等需要 trust_remote_code=True 才能正确加载自定义实现
-            # 使用本地路径，避免意外拉取远端权重；若需要完全离线，可设置 HF_HUB_OFFLINE=1
-            st_model = SentenceTransformer(local_path or "", device=None, trust_remote_code=True)
+        # Avoid accidental remote pulls: only try SentenceTransformer when a valid local_path exists
+        from pathlib import Path as _P
+        if local_path and _P(local_path).exists():
             try:
-                # Determine device string from model (optional)
-                device = str(getattr(st_model, "device", "cpu"))
+                from sentence_transformers import SentenceTransformer  # type: ignore
+                st_model = SentenceTransformer(local_path, device=None, trust_remote_code=True)
+                try:
+                    device = str(getattr(st_model, "device", "cpu"))
+                except Exception:
+                    device = "cpu"
             except Exception:
-                device = "cpu"
-        except Exception:
-            st_model = None
+                st_model = None
 
-        if st_model is None:
+        if st_model is None and local_path and _P(local_path).exists():
             # Fallback: raw transformers with mean pooling
             try:
                 from transformers import AutoTokenizer, AutoModel  # type: ignore

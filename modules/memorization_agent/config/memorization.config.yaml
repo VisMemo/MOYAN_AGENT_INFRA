@@ -38,13 +38,15 @@ pipeline:
   fps: 0.5
   # streaming controls: reduce peak memory by dedup/cap and avoid keeping full video b64
   streaming:
-    enable_frame_dedup: true          # 使用平均哈希做近似重复帧去重
+    enable_frame_dedup: false         # 使用平均哈希做近似重复帧去重
     similarity_threshold: 5           # 哈希海明距离阈值（越小越严格）
-    max_frames_in_memory: 1200        # 内存中最多保留帧数（>0 生效）
+    max_frames_in_memory: 3000        # 内存中最多保留帧数（>0 生效）
     drop_video_b64: true              # 不在 slice 中保留整段 video 的 base64
     frames_dir: .artifacts/memorization/frames  # 帧文件落盘目录
     clip_resize_px: 256               # clip_image 通路使用的帧宽（像素）
     face_resize_px: 640               # 人脸通路使用的帧宽（像素）
+    jpeg_quality_clip: 80             # clip 尺度 JPEG 质量（1-100）
+    jpeg_quality_face: 85             # face 尺度 JPEG 质量（1-100）
   # vision tuning（不降 FPS 前提下的轻量优化开关）
   vision:
     face_stride: 1                    # 人脸检测帧间隔（1 表示逐帧；>=2 表示跳帧）
@@ -71,12 +73,16 @@ pipeline:
     ttl_seconds: 2592000   # 30 天
     max_files: 20000       # 最多 2 万张
     max_bytes: 2147483648  # 2GB 容量上限
+    width: 256             # 代表性缩略图宽度
+    jpeg_quality: 80       # 代表性缩略图 JPEG 质量
     # 存储适配：默认本地 FS（无需额外配置）；如需 S3/MinIO 可在此处改为 kind: s3 并补充参数
     storage:
       kind: fs
       fs:
         # 可选：不填则使用 artifacts_dir/thumbnails 作为根目录
         root_dir: ".artifacts/memorization/thumbnails"
+  aggregation:
+    sample_cap: 12         # 每段用于聚合的采样帧上限
   objects:
     model: yolov8n.pt
     conf: 0.35
@@ -114,8 +120,9 @@ pipeline:
   llm_semantic:
     enable: true                  # 默认开启语义增强
     provider: m3_style            # 使用 m3_style Provider 生成更自然的句子型事实（底层模型仍由 memory/config 决定）
-    max_samples_per_type: 3       # 每类注入样本文本条数上限（episodic/semantic）
-    max_text_len: 120             # 样本文本注入长度上限
+    max_concurrent: 15            # LLM并发数（可运行时覆盖），基于Gemini 2.5 Flash-Lite速率限制
+    max_samples_per_type: 3      # 📝 LLM输入示例文本数量（合理值即可）
+    max_text_len: 300             # 🔧 修改：单条描述最大字符数（增加到300字符）
     attach_frames: 2              # 附件帧数（>=1 让模型看到画面）
     include_tag_summaries: true   # 注入标签统计
     include_samples: true         # 注入样本文本
@@ -125,8 +132,8 @@ pipeline:
     fallback_from_tags: true      # 当 LLM 返回空时，从标签自动合成句子
     batch:                        # 分段批处理配置
       mode: multi                  # 启用批处理模式 (single | multi)
-      batches: 10                 # 分段数量
-      images_per_batch: 12        # 每批图片数量
+      batches: 15                   # 💡 每批窗口，增至 15，覆盖更多片段
+      images_per_batch: 30        # 💡 每批选取帧数（30 张）
       overlap_ratio: 0.0          # 批次间重叠比例
   # 语义写入附加控制（非LLM专属）
   semantic:

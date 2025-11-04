@@ -98,7 +98,7 @@ memory:
       aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
     ann:
       default_topk: 10                  # 默认召回数量
-      threshold: 0.35                  # 召回阈值（默认 0.45；查询未指定时生效）
+      threshold: 0.1                 # 召回阈值（默认 0.45；查询未指定时生效）
       # 默认模态（未在 filters.modality 指定时生效）：
       # - 设置 default_modalities: [text, image, audio] 显式指定
       # - 或设置 default_all_modalities: true 使用全部模态
