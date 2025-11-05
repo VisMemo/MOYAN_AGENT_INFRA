@@ -1,0 +1,42 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+@layer components {
+  .log-box {
+    @apply p-3 bg-slate-50 rounded-lg text-sm font-mono max-h-48 overflow-y-auto;
+  }
+
+  .log-box::-webkit-scrollbar {
+    @apply w-2;
+  }
+
+  .log-box::-webkit-scrollbar-track {
+    @apply bg-slate-200 rounded;
+  }
+
+  .log-box::-webkit-scrollbar-thumb {
+    @apply bg-slate-400 rounded;
+  }
+
+  .log-box::-webkit-scrollbar-thumb:hover {
+    @apply bg-slate-500;
+  }
+}

@@ -45,7 +45,10 @@ class Orchestrator:
                 domain=cfg.domain,
             )
             self._ctx_map[job_id] = ctx
-            self.job_store.update(job_id, status=JobStatus.done, progress=100, current_step="done")
+            # 提取性能数据并传递给job - 修复：直接传递perf_report作为metrics
+            perf_report = ctx.ctx.get("_perf_report", {})
+            metrics = perf_report if perf_report else {}
+            self.job_store.update(job_id, status=JobStatus.done, progress=100, current_step="done", metrics=metrics)
             await self.events.publish(job_id, {"event": "finished", "job_id": job_id})
         except Exception as e:
             self.job_store.update(job_id, status=JobStatus.failed, error=str(e))
@@ -72,6 +75,30 @@ class Orchestrator:
             if job.domain:
                 snapshot["scope"]["domain"] = job.domain
         return snapshot
+
+    async def create_job(
+        self,
+        video_url: str,
+        user_id: str,
+        domain: str
+    ) -> str:
+        """
+        创建并启动一个视频处理任务
+        """
+        import uuid
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+
+        self.job_store.create(job_id, user_id=user_id, domain=domain)
+
+        cfg = OrchestratorConfig(
+            video_path=video_url,
+            user_id=user_id,
+            domain=domain
+        )
+
+        asyncio.create_task(self.run(job_id, cfg))
+
+        return job_id
 
     # ---
     def _mk_callbacks(self, job_id: str):

@@ -10,6 +10,7 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
   # 基础依赖
   "requests>=2.31.0",
+  "httpx>=0.27.0",
   "neo4j>=5.28.0",
   "python-dotenv>=1.0.1",
   "google-generativeai>=0.7.2",

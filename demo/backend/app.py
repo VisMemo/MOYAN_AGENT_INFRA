@@ -15,10 +15,12 @@ FastAPI 最薄后端：
 import asyncio
 import os
 import uuid
+import json
 from typing import Dict, Any, Optional
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
+from fastapi.encoders import jsonable_encoder
 import os as _os
 from pydantic import BaseModel
 
@@ -28,6 +30,8 @@ from .services.orchestrator import Orchestrator, OrchestratorConfig
 from .types.job import JobCreateResp, JobStatusResp
 from .types.graph import GraphSnapshot
 from .services.agent_bridge import AgentBridge
+from .services.performance_service import RealPerformanceEvaluator
+from .services.semantic_timeline import create_semantic_timeline
 
 
 app = FastAPI(title="MOYAN Demo Backend")
@@ -37,11 +41,197 @@ events = EventBus()
 orchestrator = Orchestrator(job_store=job_store, events=events)
 agent = AgentBridge()
 
+# 初始化性能评估器
+# 注意：性能测试独立于DEMO_AGENT_OFFLINE，始终使用可用的记忆服务
+performance_evaluator = RealPerformanceEvaluator(
+    memory_service=agent.memory_service  # 性能测试可以使用，即使在离线模式下
+)
+
 
 class JobCreateBody(BaseModel):
     video_url: Optional[str] = None
     user_id: Optional[str] = None
     domain: Optional[str] = None
+
+
+@app.get("/api/health")
+async def health_check():
+    """健康检查端点 - 验证服务可用性"""
+    agent_status = agent.get_status()
+    return {
+        "status": "healthy",
+        "service": "MOYAN Demo Backend",
+        "agent": agent_status
+    }
+
+
+# ==================== Fast Memory Agent API ====================
+
+class FastChatBody(BaseModel):
+    message: str
+    user_id: Optional[str] = None
+    memory_domain: Optional[str] = None
+    run_id: Optional[str] = None
+
+
+@app.post("/api/fast-chat")
+async def fast_chat(body: FastChatBody):
+    """Fast Memory Agent聊天端点 - 基于最佳实践"""
+    try:
+        if not body.message:
+            raise HTTPException(status_code=400, detail="消息不能为空")
+
+        scope = {
+            "user_id": [body.user_id] if body.user_id else None,
+            "memory_domain": body.memory_domain,
+            "run_id": body.run_id
+        }
+
+        result = await agent.chat(
+            job_id=None,
+            message=body.message,
+            scope=scope
+        )
+
+        return {
+            "success": True,
+            "answer": result.answer,
+            "trace": result.trace,
+            "processing_time": result.processing_time,
+            "memory_hits": result.memory_hits
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "answer": "抱歉，处理您的请求时出现了错误。"
+        }
+
+
+@app.post("/api/fast-chat/stream")
+async def fast_chat_stream(body: FastChatBody):
+    """Fast Memory Agent流式聊天端点 - 实时用户体验"""
+    try:
+        if not body.message:
+            raise HTTPException(status_code=400, detail="消息不能为空")
+
+        scope = {
+            "user_id": [body.user_id] if body.user_id else None,
+            "memory_domain": body.memory_domain,
+            "run_id": body.run_id
+        }
+
+        async def generate():
+            try:
+                async for event in agent.chat_stream(
+                    job_id=None,
+                    message=body.message,
+                    scope=scope
+                ):
+                    yield f"event: {event.get('type', 'message')}\n"
+                    yield f"data: {json.dumps(jsonable_encoder(event), ensure_ascii=False)}\n\n"
+            except Exception as e:
+                error_event = {
+                    "type": "error",
+                    "content": f"流式处理错误: {str(e)}"
+                }
+                yield f"event: error\n"
+                yield f"data: {json.dumps(jsonable_encoder(error_event), ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "*",
+            }
+        )
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.websocket("/ws/fast-chat")
+async def websocket_fast_chat(websocket: WebSocket):
+    """WebSocket Fast Memory Agent - 实时交互"""
+    await websocket.accept()
+
+    try:
+        # 接收初始消息
+        data = await websocket.receive_json()
+        message = data.get("message", "")
+
+        if not message:
+            await websocket.send_json({
+                "type": "error",
+                "content": "消息不能为空",
+                "timestamp": asyncio.get_event_loop().time()
+            })
+            return
+
+        scope = {
+            "user_id": [data.get("user_id")] if data.get("user_id") else None,
+            "memory_domain": data.get("memory_domain"),
+            "run_id": data.get("run_id")
+        }
+
+        # 启动流式处理
+        await agent.chat_stream_websocket(
+            websocket=websocket,
+            message=message,
+            scope=scope
+        )
+
+    except WebSocketDisconnect:
+        print("客户端断开连接")
+    except Exception as e:
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "content": f"WebSocket错误: {str(e)}",
+                "timestamp": asyncio.get_event_loop().time()
+            })
+        except:
+            pass
+
+
+@app.get("/api/fast-chat/status")
+async def get_fast_agent_status():
+    """获取Fast Memory Agent状态"""
+    return agent.get_status()
+
+
+@app.get("/api/semantic/timeline")
+async def get_semantic_timeline(job_id: Optional[str] = None):
+    """获取语义时序信息 - 替换硬编码系统状态"""
+    try:
+        # 如果提供了job_id，尝试从图数据中提取
+        if job_id and job_store.get(job_id):
+            job = job_store.get(job_id)
+            # 这里应该从实际的图数据中提取
+            # 暂时返回示例数据
+            graph_data = job.get("graph_data", {})
+            timeline = create_semantic_timeline(graph_data or {})
+            return timeline
+        else:
+            # 默认返回示例数据
+            mock_graph = {
+                "nodes": [
+                    {"id": 1, "label": "face_0", "type": "face", "timestamp": 0, "clip_id": 0},
+                    {"id": 2, "label": "sofa", "type": "object", "timestamp": 0, "clip_id": 0},
+                ],
+                "edges": []
+            }
+            timeline = create_semantic_timeline(mock_graph)
+            return timeline
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"获取语义时序失败: {str(e)}"}
+        )
 
 
 @app.post("/api/video_jobs", response_model=JobCreateResp)
@@ -263,6 +453,61 @@ async def chat_stream(body: ChatBody):
         "Access-Control-Allow-Headers": "*"
     }
     return StreamingResponse(event_stream(), headers=headers)
+
+
+class PerformanceTestBody(BaseModel):
+    job_id: Optional[str] = None
+    max_queries: Optional[int] = 5
+
+
+@app.post("/api/performance/test")
+async def run_performance_test(body: PerformanceTestBody):
+    """
+    运行真实的记忆系统性能测试
+
+    基于预设查询词进行真实检索，计算 P@K, R@K, MRR, nDCG 等指标
+    """
+    try:
+        scope: Dict[str, Any] | None = None
+        if body.job_id:
+            job = job_store.get(body.job_id)
+            if job:
+                scope = {
+                    "run_id": body.job_id,
+                    "memory_domain": job.domain or "demo_domain",
+                    "user_id": job.user_id or "demo_user",
+                }
+
+        # 运行性能测试
+        metrics = await performance_evaluator.run_performance_test(
+            scope=scope,
+            max_queries=body.max_queries or 5
+        )
+
+        # 返回性能指标
+        return {
+            "pAt1": metrics.p_at_1,
+            "pAt5": metrics.p_at_5,
+            "rAt10": metrics.r_at_10,
+            "mrr": metrics.mrr,
+            "ndcg": metrics.ndcg,
+            "map": metrics.map_score,
+            "latency": metrics.avg_latency_ms,
+            "hitRate": metrics.hit_rate,
+            "kendallTau": 0.0,  # 暂时设为0，后续可实现
+            "queryCount": metrics.total_queries,
+            "avgPrecision": metrics.p_at_5,
+            "avgRecall": metrics.r_at_10,
+            "quality": metrics.quality,
+            "isRealData": performance_evaluator.memory_service is not None and performance_evaluator.is_connected,
+            "isConnected": performance_evaluator.memory_service is not None and performance_evaluator.is_connected,
+            "totalHits": metrics.total_hits
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"性能测试失败: {str(e)}")
+
+
 @app.get("/")
 async def serve_index():
     # 同源提供前端页面，避免 CORS/Origin 问题

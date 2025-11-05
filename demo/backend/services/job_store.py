@@ -47,3 +47,23 @@ class JobStore:
             if hasattr(job, k):
                 setattr(job, k, v)
 
+    def get_status(self, job_id: str):
+        """获取任务状态响应数据（字典格式）"""
+        job = self._jobs.get(job_id)
+        if not job:
+            return None
+        return {
+            "job_id": job.job_id,
+            "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
+            "progress": job.progress,
+            "current_step": job.current_step,
+            "metrics": job.metrics,
+            "error": job.error
+        }
+
+    async def count_jobs(self, status: Optional[JobStatus] = None) -> int:
+        """统计任务数量"""
+        if status is None:
+            return len(self._jobs)
+        return sum(1 for job in self._jobs.values() if job.status == status)
+

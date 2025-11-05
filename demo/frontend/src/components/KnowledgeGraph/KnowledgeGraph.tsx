@@ -1,0 +1,630 @@
+import { useEffect, useRef, useState } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
+import { RefreshCw, Eye, BarChart3, Layout, Network, GitBranch, CircleDot, Info } from 'lucide-react'
+import cytoscape, { Core } from 'cytoscape'
+import dagre from 'cytoscape-dagre'
+import { useAppStore } from '@/stores/appStore'
+
+// Register dagre layout for cytoscape
+cytoscape.use(dagre)
+
+type LayoutType = 'hierarchical' | 'circular' | 'concentric' | 'force' | 'breadthfirst'
+
+export function KnowledgeGraph() {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const cyRef = useRef<Core | null>(null)
+  const [selectedLayout, setSelectedLayout] = useState<LayoutType>('hierarchical')
+  const [selectedNode, setSelectedNode] = useState<any>(null)
+  const { graphData, graphMode, actions, currentJob } = useAppStore()
+
+  useEffect(() => {
+    if (!graphData || !containerRef.current) return
+
+    if (graphMode === 'interactive') {
+      renderInteractiveGraph()
+    } else {
+      renderStaticGraph()
+    }
+
+    return () => {
+      // 清理Cytoscape实例
+      if (cyRef.current) {
+        cyRef.current.destroy()
+        cyRef.current = null
+      }
+    }
+  }, [graphData, graphMode, selectedLayout])
+
+  const renderInteractiveGraph = () => {
+    if (!containerRef.current || !graphData) return
+
+    // Clean up existing instance
+    if (cyRef.current) {
+      cyRef.current.destroy()
+    }
+
+    try {
+      const elements: any[] = []
+
+      // Add nodes
+      graphData.nodes.forEach((node) => {
+        const nodeId = String(node.id)
+        const enhancedLabel = getEnhancedNodeLabel(node)
+
+        elements.push({
+          data: {
+            id: nodeId,
+            label: enhancedLabel,
+            type: node.type,
+            originalLabel: node.label,
+            degree: node.degree || 0,
+            fullData: node,
+          },
+        })
+      })
+
+      // Add edges
+      graphData.edges.forEach((edge, index) => {
+        const sourceId = edge.source ?? edge.src
+        const targetId = edge.target ?? edge.dst
+
+        if (sourceId != null && targetId != null) {
+          elements.push({
+            data: {
+              id: `edge-${index}`,
+              source: String(sourceId),
+              target: String(targetId),
+              label: edge.label || edge.rel || '',
+              weight: edge.weight || 1,
+            },
+          })
+        }
+      })
+
+      // Apply layout based on selection
+      const layoutConfig = getLayoutConfig(selectedLayout)
+
+      // Initialize Cytoscape
+      const cy = cytoscape({
+        container: containerRef.current,
+        elements,
+        style: getCytoscapeStyle() as any,
+        layout: layoutConfig,
+        minZoom: 0.3,
+        maxZoom: 3,
+        wheelSensitivity: 0.2,
+      })
+
+      cyRef.current = cy
+
+      // Add event listeners
+      cy.on('tap', 'node', (evt) => {
+        const node = evt.target
+        setSelectedNode({
+          ...node.data('fullData'),
+          label: node.data('label'),
+          type: node.data('type'),
+        })
+      })
+
+      // Add click outside to close details
+      cy.on('tap', (evt) => {
+        if (evt.target === cy) {
+          setSelectedNode(null)
+        }
+      })
+
+      // Run layout
+      cy.layout(layoutConfig).run()
+
+      // Fit to screen after layout
+      cy.on('layoutstop', () => {
+        cy.fit(undefined, 50)
+      })
+
+    } catch (error) {
+      console.error('Failed to render graph:', error)
+    }
+  }
+
+  const getEnhancedNodeLabel = (node: any): string => {
+    const type = node.type
+
+    // Expand node type to meaningful descriptions
+    const typeDescriptions: Record<string, string> = {
+      img: '🖼️ Image Memory',
+      semantic: '🧠 Semantic Concept',
+      episodic: '📖 Episodic Memory',
+      person: '👤 Person',
+      location: '📍 Location',
+      action: '⚡ Action',
+      time: '⏰ Time',
+      object: '🎯 Object',
+      concept: '💡 Concept',
+    }
+
+    const description = typeDescriptions[type] || `📄 ${type}`
+
+    // If label is short or generic, combine type and label
+    if (!node.label || node.label.length < 3) {
+      return description
+    }
+
+    // Truncate long labels
+    const label = node.label.length > 25 ? node.label.substring(0, 22) + '...' : node.label
+    return `${description}\n${label}`
+  }
+
+  const getLayoutConfig = (layoutType: LayoutType): any => {
+    const configs = {
+      hierarchical: {
+        name: 'dagre',
+        rankDir: 'TB', // Top to Bottom
+        ranker: 'longest-path',
+        nodeSep: 50,
+        rankSep: 100,
+        spacingFactor: 1.2,
+      },
+      circular: {
+        name: 'circle',
+        radius: null,
+        startAngle: 1 / 2 * Math.PI,
+        sweep: null,
+        clockwise: true,
+        avoidOverlap: true,
+        spacingFactor: 1.5,
+      },
+      concentric: {
+        name: 'concentric',
+        concentric: (node: any) => node.degree(),
+        levelWidth: (nodes: any) => Math.max.apply(Math, nodes.map((n: any) => n.degree())) / 4,
+        minNodeSpacing: 30,
+        spacingFactor: 1.5,
+      },
+      force: {
+        name: 'force-directed',
+        randomize: true,
+        infinite: false,
+        idealEdgeLength: 150,
+        edgeElasticity: 0.45,
+        gravity: 0.25,
+        numIter: 2500,
+      },
+      breadthfirst: {
+        name: 'breadthfirst',
+        directed: true,
+        padding: 30,
+        spacingFactor: 1.2,
+        avoidOverlap: true,
+      },
+    }
+
+    return configs[layoutType]
+  }
+
+  const getCytoscapeStyle = () => {
+    return [
+      {
+        selector: 'node',
+        style: {
+          'background-color': (ele: any) => getNodeColor(ele.data('type')),
+          'label': 'data(label)',
+          'text-wrap': 'wrap',
+          'text-max-width': '120px',
+          'text-valign': 'center',
+          'text-halign': 'center',
+          'font-size': '11px',
+          'font-weight': '500',
+          'color': '#1e293b',
+          'text-background-opacity': 0.95,
+          'text-background-color': '#ffffff',
+          'text-background-shape': 'roundrectangle',
+          'text-background-padding': '4px',
+          'border-width': (ele: any) => Math.min(ele.data('degree') / 2 + 2, 6),
+          'border-color': (ele: any) => getBorderColor(ele.data('type')),
+          'border-opacity': 0.6,
+          'width': (ele: any) => getNodeSize(ele.data('degree')),
+          'height': (ele: any) => getNodeSize(ele.data('degree')),
+          'overlay-padding': '6px',
+          'z-index': 10,
+        }
+      },
+      {
+        selector: 'edge',
+        style: {
+          'width': (ele: any) => Math.min((ele.data('weight') || 1) * 2, 6),
+          'line-color': '#cbd5e1',
+          'target-arrow-color': '#cbd5e1',
+          'target-arrow-shape': 'triangle',
+          'curve-style': 'bezier',
+          'label': 'data(label)',
+          'font-size': '9px',
+          'text-rotation': 'autorotate',
+          'text-margin-y': -10,
+          'text-background-opacity': 0.9,
+          'text-background-color': '#ffffff',
+          'text-background-shape': 'roundrectangle',
+          'text-background-padding': '2px',
+          'color': '#475569',
+        }
+      },
+      {
+        selector: 'node:selected',
+        style: {
+          'border-width': '4px',
+          'border-color': '#3b82f6',
+          'border-opacity': 1,
+          'background-opacity': 0.95,
+          'shadow-blur': 20,
+          'shadow-color': '#3b82f6',
+          'shadow-opacity': 0.3,
+          'shadow-offset-x': 0,
+          'shadow-offset-y': 0,
+        }
+      },
+      {
+        selector: 'edge:selected',
+        style: {
+          'line-color': '#3b82f6',
+          'target-arrow-color': '#3b82f6',
+          'width': 4,
+        }
+      },
+    ]
+  }
+
+  const getBorderColor = (type: string): string => {
+    const colors: Record<string, string> = {
+      img: '#1d4ed8',
+      semantic: '#059669',
+      episodic: '#d97706',
+      person: '#7c3aed',
+      location: '#db2777',
+      action: '#d97706',
+      time: '#0891b2',
+      object: '#0d9488',
+      concept: '#9333ea',
+    }
+    return colors[type] || '#475569'
+  }
+
+  const getNodeSize = (degree: number): number => {
+    // Base size increases with degree, but capped for readability
+    const base = 35
+    const multiplier = 1 + Math.min(degree / 8, 2)
+    return Math.min(base * multiplier, 80)
+  }
+
+  const handleLayoutChange = (layout: LayoutType) => {
+    setSelectedLayout(layout)
+    if (cyRef.current) {
+      const layoutConfig = getLayoutConfig(layout)
+      cyRef.current.layout(layoutConfig).run()
+    }
+  }
+
+  const renderStaticGraph = () => {
+    if (!containerRef.current || !graphData) return
+
+    const { nodes, edges, stats, faces } = graphData
+
+    // 统计节点类型
+    const nodeTypes = nodes.reduce((acc: Record<string, number>, node) => {
+      acc[node.type] = (acc[node.type] || 0) + 1
+      return acc
+    }, {})
+
+    // 统计度数分布
+    const degreeStats = nodes.reduce((acc: Record<string, number>, node) => {
+      const degree = node.degree || 0
+      const bucket = degree === 0 ? '0' : degree <= 5 ? '1-5' : degree <= 10 ? '6-10' : '10+'
+      acc[bucket] = (acc[bucket] || 0) + 1
+      return acc
+    }, {})
+
+    containerRef.current.innerHTML = `
+      <div class="space-y-4">
+        <div class="text-center">
+          <h3 class="text-lg font-semibold text-slate-900 mb-4">知识图谱统计</h3>
+          <div class="grid grid-cols-3 gap-4 max-w-md mx-auto">
+            <div class="p-3 bg-blue-50 rounded-lg">
+              <div class="text-2xl font-bold text-blue-600">${stats?.nodeCount ?? nodes.length}</div>
+              <div class="text-sm text-slate-600">节点</div>
+            </div>
+            <div class="p-3 bg-green-50 rounded-lg">
+              <div class="text-2xl font-bold text-green-600">${stats?.edgeCount ?? edges.length}</div>
+              <div class="text-sm text-slate-600">边</div>
+            </div>
+            <div class="p-3 bg-purple-50 rounded-lg">
+              <div class="text-2xl font-bold text-purple-600">${stats?.memoryCount ?? 0}</div>
+              <div class="text-sm text-slate-600">记忆</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div class="bg-white border border-slate-200 rounded-lg p-4">
+            <h4 class="font-medium text-slate-900 mb-3">节点类型分布</h4>
+            <div class="space-y-2">
+              ${Object.entries(nodeTypes).map(([type, count]) => `
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <div class="w-3 h-3 rounded-full" style="background-color: ${getNodeColor(type)}"></div>
+                    <span class="text-sm text-slate-700">${type}</span>
+                  </div>
+                  <span class="text-sm font-medium text-slate-900">${count}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-lg p-4">
+            <h4 class="font-medium text-slate-900 mb-3">连接度分布</h4>
+            <div class="space-y-2">
+              ${Object.entries(degreeStats).map(([bucket, count]) => `
+                <div class="flex items-center justify-between">
+                  <span class="text-sm text-slate-700">${bucket} 连接</span>
+                  <span class="text-sm font-medium text-slate-900">${count}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-white border border-slate-200 rounded-lg p-4">
+          <h4 class="font-medium text-slate-900 mb-3">可视化图例</h4>
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <div class="text-sm font-medium text-slate-700 mb-2">节点颜色</div>
+              <div class="space-y-2">
+                <div class="flex items-center gap-2">
+                  <div class="w-4 h-4 rounded-full bg-blue-500"></div>
+                  <span class="text-xs text-slate-600">图像节点 (img)</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div class="w-4 h-4 rounded-full bg-green-500"></div>
+                  <span class="text-xs text-slate-600">语义节点 (semantic)</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div class="w-4 h-4 rounded-full bg-orange-500"></div>
+                  <span class="text-xs text-slate-600">情节节点 (episodic)</span>
+                </div>
+              </div>
+            </div>
+            <div>
+              <div class="text-sm font-medium text-slate-700 mb-2">节点大小</div>
+              <div class="space-y-2">
+                <div class="flex items-center gap-2">
+                  <div class="w-3 h-3 rounded-full bg-slate-400"></div>
+                  <span class="text-xs text-slate-600">普通节点</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div class="w-5 h-5 rounded-full bg-slate-500"></div>
+                  <span class="text-xs text-slate-600">高连接度节点</span>
+                </div>
+                <div class="text-xs text-slate-500 mt-1">
+                  💡 节点大小 = 基础大小 × (1 + 连接度 × 0.3)
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-slate-50 rounded-lg p-6 min-h-96 flex items-center justify-center">
+          <div class="text-center">
+            <BarChart3 className="h-16 w-16 text-slate-400 mx-auto mb-4" />
+            <p class="text-slate-600">图谱数据已加载 (${nodes.length} 节点, ${edges.length} 边)</p>
+            <p class="text-sm text-slate-500 mt-2">使用交互模式查看图谱可视化</p>
+            <p class="text-xs text-slate-400 mt-2">
+              💡 提示：图像节点显示为蓝色，语义节点显示为绿色，情节节点显示为橙色
+            </p>
+          </div>
+        </div>
+
+        ${faces && faces.length > 0 ? `
+          <div class="bg-white border border-slate-200 rounded-lg p-4">
+            <div class="flex items-center gap-2 mb-3">
+              <Users className="h-5 w-5 text-slate-600" />
+              <h4 class="font-medium text-slate-900">关键人物</h4>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              ${faces.map((face: any) => `<span class="px-3 py-1 bg-slate-100 rounded-full text-sm text-slate-700">${face}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `
+  }
+
+  const getNodeColor = (type: string, node?: any) => {
+    // 增强颜色方案
+    const colors: Record<string, string> = {
+      img: '#3b82f6',         // 蓝色 - 图像
+      semantic: '#10b981',    // 绿色 - 语义
+      episodic: '#f59e0b',    // 橙色 - 情节
+      person: '#8b5cf6',
+      location: '#ec4899',
+      action: '#f59e0b',
+      time: '#06b6d4',
+      object: '#14b8a6',
+      concept: '#a855f7',
+    }
+
+    // 根据度数调整颜色亮度
+    const baseColor = colors[type] || '#64748b'
+    if (node && node.degree > 0) {
+      // 高连接度节点使用更亮的颜色
+      const brightness = Math.min(node.degree / 10, 1)
+      return adjustColorBrightness(baseColor, brightness)
+    }
+
+    return baseColor
+  }
+
+  const adjustColorBrightness = (color: string, factor: number) => {
+    // 调整颜色亮度的辅助函数
+    const hex = color.replace('#', '')
+    const r = Math.min(255, parseInt(hex.substr(0, 2), 16) + factor * 50)
+    const g = Math.min(255, parseInt(hex.substr(2, 2), 16) + factor * 50)
+    const b = Math.min(255, parseInt(hex.substr(4, 2), 16) + factor * 50)
+    return `rgb(${r}, ${g}, ${b})`
+  }
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      className="bg-white rounded-xl shadow-lg p-4"
+    >
+      <div className="flex items-center justify-between mb-3">
+        <h2 className="text-base font-semibold text-slate-900">
+          知识图谱
+        </h2>
+        <div className="flex gap-2">
+          <div className="flex bg-slate-100 rounded-md p-0.5">
+            <button
+              onClick={() => actions.setGraphMode('interactive')}
+              className={`px-2 py-1 rounded text-xs font-medium transition ${
+                graphMode === 'interactive'
+                  ? 'bg-white text-blue-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Eye className="h-3 w-3 inline mr-0.5" />
+              交互
+            </button>
+            <button
+              onClick={() => actions.setGraphMode('static')}
+              className={`px-2 py-1 rounded text-xs font-medium transition ${
+                graphMode === 'static'
+                  ? 'bg-white text-blue-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="h-3 w-3 inline mr-0.5" />
+              统计
+            </button>
+          </div>
+          <button
+            onClick={() => actions.loadGraphData()}
+            disabled={!currentJob}
+            className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition disabled:opacity-50"
+            title="刷新"
+          >
+            <RefreshCw className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* Layout Selection */}
+      {graphData && graphMode === 'interactive' && (
+        <div className="mb-3 bg-slate-50 rounded-lg p-3">
+          <div className="flex items-center gap-2 mb-2">
+            <Layout className="h-4 w-4 text-slate-600" />
+            <h3 className="text-xs font-medium text-slate-900">布局算法</h3>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {[
+              { type: 'hierarchical', icon: GitBranch, name: '分层', key: 'hierarchical' },
+              { type: 'circular', icon: CircleDot, name: '环形', key: 'circular' },
+              { type: 'force', icon: Network, name: '力导', key: 'force' },
+            ].map((option) => {
+              const Icon = option.icon
+              return (
+                <button
+                  key={option.key}
+                  onClick={() => handleLayoutChange(option.type as LayoutType)}
+                  className={`p-2 rounded-md border transition-all text-center ${
+                    selectedLayout === option.type
+                      ? 'border-blue-500 bg-blue-50'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                  title={option.name}
+                >
+                  <Icon className="h-4 w-4 mb-1 text-slate-700 mx-auto" />
+                  <div className="text-xs font-medium text-slate-900">{option.name}</div>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-3">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={graphMode}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="h-80 border border-slate-200 rounded-lg overflow-hidden"
+          >
+            {graphMode === 'interactive' ? (
+              <div className="relative">
+                <div
+                  ref={containerRef}
+                  className="w-full h-full bg-white"
+                  style={{ cursor: 'grab' }}
+                />
+
+                {/* Compact Node Details Modal */}
+                <AnimatePresence>
+                  {selectedNode && (
+                    <motion.div
+                      initial={{ opacity: 0, scale: 0.9 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.9 }}
+                      className="absolute top-2 right-2 bg-white border border-slate-200 rounded-lg shadow-xl p-3 max-w-xs z-50"
+                    >
+                      <div className="flex items-start justify-between mb-2">
+                        <div className="flex items-center gap-1.5">
+                          <Info className="h-4 w-4 text-blue-600" />
+                          <h4 className="text-sm font-semibold text-slate-900">节点详情</h4>
+                        </div>
+                        <button
+                          onClick={() => setSelectedNode(null)}
+                          className="text-slate-400 hover:text-slate-600 text-xs"
+                        >
+                          ✕
+                        </button>
+                      </div>
+
+                      <div className="space-y-2 text-xs">
+                        <div>
+                          <span className="text-slate-500">类型:</span>
+                          <span className="ml-1 font-medium text-slate-900">{selectedNode.type}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">标签:</span>
+                          <span className="ml-1 text-slate-700">{selectedNode.label}</span>
+                        </div>
+                        {selectedNode.degree && (
+                          <div>
+                            <span className="text-slate-500">连接度:</span>
+                            <span className="ml-1 text-slate-700">{selectedNode.degree}</span>
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            ) : (
+              <div
+                ref={containerRef}
+                className="w-full h-full p-4 bg-slate-50 overflow-y-auto"
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
+
+        {!graphData && (
+          <div className="text-center py-8 text-slate-500">
+            <BarChart3 className="h-8 w-8 mx-auto mb-2 text-slate-300" />
+            <p className="text-sm">等待图谱数据加载...</p>
+          </div>
+        )}
+      </div>
+    </motion.div>
+  )
+}

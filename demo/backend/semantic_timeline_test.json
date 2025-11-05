@@ -1,0 +1,449 @@
+{
+  "provider": "VisMemo",
+  "origin": "Video Analysis",
+  "adapter": "CLIP-based",
+  "segments": 72,
+  "duration": "28.00s",
+  "time_range": "0.00s → 28.00s",
+  "events": [
+    {
+      "id": "01",
+      "clip": 0,
+      "time_range": "[0.00–27.79s]",
+      "description": "face_0 | sofa"
+    },
+    {
+      "id": "02",
+      "clip": 1,
+      "time_range": "[27.79–55.57s]",
+      "description": "clip=1 | face_0 | TV"
+    },
+    {
+      "id": "03",
+      "clip": 2,
+      "time_range": "[55.57–83.36s]",
+      "description": "clip=2 | 场景保持静止状态"
+    },
+    {
+      "id": "04",
+      "clip": 3,
+      "time_range": "[83.36–111.14s]",
+      "description": "clip=3 | 场景保持静止状态"
+    },
+    {
+      "id": "05",
+      "clip": 4,
+      "time_range": "[111.14–138.93s]",
+      "description": "clip=4 | 场景保持静止状态"
+    },
+    {
+      "id": "06",
+      "clip": 5,
+      "time_range": "[138.93–166.72s]",
+      "description": "clip=5 | 场景保持静止状态"
+    },
+    {
+      "id": "07",
+      "clip": 6,
+      "time_range": "[166.72–194.50s]",
+      "description": "clip=6 | 场景保持静止状态"
+    },
+    {
+      "id": "08",
+      "clip": 7,
+      "time_range": "[194.50–222.29s]",
+      "description": "clip=7 | 场景保持静止状态"
+    },
+    {
+      "id": "09",
+      "clip": 8,
+      "time_range": "[222.29–250.07s]",
+      "description": "clip=8 | 场景保持静止状态"
+    },
+    {
+      "id": "10",
+      "clip": 9,
+      "time_range": "[250.07–277.86s]",
+      "description": "clip=9 | 场景保持静止状态"
+    },
+    {
+      "id": "11",
+      "clip": 10,
+      "time_range": "[277.86–305.65s]",
+      "description": "clip=10 | 场景保持静止状态"
+    },
+    {
+      "id": "12",
+      "clip": 11,
+      "time_range": "[305.65–333.43s]",
+      "description": "clip=11 | 场景保持静止状态"
+    },
+    {
+      "id": "13",
+      "clip": 12,
+      "time_range": "[333.43–361.22s]",
+      "description": "clip=12 | 场景保持静止状态"
+    },
+    {
+      "id": "14",
+      "clip": 13,
+      "time_range": "[361.22–389.00s]",
+      "description": "clip=13 | 场景保持静止状态"
+    },
+    {
+      "id": "15",
+      "clip": 14,
+      "time_range": "[389.00–416.79s]",
+      "description": "clip=14 | 场景保持静止状态"
+    },
+    {
+      "id": "16",
+      "clip": 15,
+      "time_range": "[416.79–444.58s]",
+      "description": "clip=15 | 场景保持静止状态"
+    },
+    {
+      "id": "17",
+      "clip": 16,
+      "time_range": "[444.58–472.36s]",
+      "description": "clip=16 | 场景保持静止状态"
+    },
+    {
+      "id": "18",
+      "clip": 17,
+      "time_range": "[472.36–500.15s]",
+      "description": "clip=17 | 场景保持静止状态"
+    },
+    {
+      "id": "19",
+      "clip": 18,
+      "time_range": "[500.15–527.93s]",
+      "description": "clip=18 | 场景保持静止状态"
+    },
+    {
+      "id": "20",
+      "clip": 19,
+      "time_range": "[527.93–555.72s]",
+      "description": "clip=19 | 场景保持静止状态"
+    },
+    {
+      "id": "21",
+      "clip": 20,
+      "time_range": "[555.72–583.51s]",
+      "description": "clip=20 | 场景保持静止状态"
+    },
+    {
+      "id": "22",
+      "clip": 21,
+      "time_range": "[583.51–611.29s]",
+      "description": "clip=21 | 场景保持静止状态"
+    },
+    {
+      "id": "23",
+      "clip": 22,
+      "time_range": "[611.29–639.08s]",
+      "description": "clip=22 | 场景保持静止状态"
+    },
+    {
+      "id": "24",
+      "clip": 23,
+      "time_range": "[639.08–666.86s]",
+      "description": "clip=23 | 场景保持静止状态"
+    },
+    {
+      "id": "25",
+      "clip": 24,
+      "time_range": "[666.86–694.65s]",
+      "description": "clip=24 | 场景保持静止状态"
+    },
+    {
+      "id": "26",
+      "clip": 25,
+      "time_range": "[694.65–722.44s]",
+      "description": "clip=25 | 场景保持静止状态"
+    },
+    {
+      "id": "27",
+      "clip": 26,
+      "time_range": "[722.44–750.22s]",
+      "description": "clip=26 | 场景保持静止状态"
+    },
+    {
+      "id": "28",
+      "clip": 27,
+      "time_range": "[750.22–778.01s]",
+      "description": "clip=27 | 场景保持静止状态"
+    },
+    {
+      "id": "29",
+      "clip": 28,
+      "time_range": "[778.01–805.79s]",
+      "description": "clip=28 | 场景保持静止状态"
+    },
+    {
+      "id": "30",
+      "clip": 29,
+      "time_range": "[805.79–833.58s]",
+      "description": "clip=29 | 场景保持静止状态"
+    },
+    {
+      "id": "31",
+      "clip": 30,
+      "time_range": "[833.58–861.37s]",
+      "description": "clip=30 | 场景保持静止状态"
+    },
+    {
+      "id": "32",
+      "clip": 31,
+      "time_range": "[861.37–889.15s]",
+      "description": "clip=31 | 场景保持静止状态"
+    },
+    {
+      "id": "33",
+      "clip": 32,
+      "time_range": "[889.15–916.94s]",
+      "description": "clip=32 | 场景保持静止状态"
+    },
+    {
+      "id": "34",
+      "clip": 33,
+      "time_range": "[916.94–944.72s]",
+      "description": "clip=33 | 场景保持静止状态"
+    },
+    {
+      "id": "35",
+      "clip": 34,
+      "time_range": "[944.72–972.51s]",
+      "description": "clip=34 | 场景保持静止状态"
+    },
+    {
+      "id": "36",
+      "clip": 35,
+      "time_range": "[972.51–1000.29s]",
+      "description": "clip=35 | 场景保持静止状态"
+    },
+    {
+      "id": "37",
+      "clip": 36,
+      "time_range": "[1000.29–1028.08s]",
+      "description": "clip=36 | 场景保持静止状态"
+    },
+    {
+      "id": "38",
+      "clip": 37,
+      "time_range": "[1028.08–1055.87s]",
+      "description": "clip=37 | 场景保持静止状态"
+    },
+    {
+      "id": "39",
+      "clip": 38,
+      "time_range": "[1055.87–1083.65s]",
+      "description": "clip=38 | 场景保持静止状态"
+    },
+    {
+      "id": "40",
+      "clip": 39,
+      "time_range": "[1083.65–1111.44s]",
+      "description": "clip=39 | 场景保持静止状态"
+    },
+    {
+      "id": "41",
+      "clip": 40,
+      "time_range": "[1111.44–1139.22s]",
+      "description": "clip=40 | 场景保持静止状态"
+    },
+    {
+      "id": "42",
+      "clip": 41,
+      "time_range": "[1139.22–1167.01s]",
+      "description": "clip=41 | 场景保持静止状态"
+    },
+    {
+      "id": "43",
+      "clip": 42,
+      "time_range": "[1167.01–1194.80s]",
+      "description": "clip=42 | 场景保持静止状态"
+    },
+    {
+      "id": "44",
+      "clip": 43,
+      "time_range": "[1194.80–1222.58s]",
+      "description": "clip=43 | 场景保持静止状态"
+    },
+    {
+      "id": "45",
+      "clip": 44,
+      "time_range": "[1222.58–1250.37s]",
+      "description": "clip=44 | 场景保持静止状态"
+    },
+    {
+      "id": "46",
+      "clip": 45,
+      "time_range": "[1250.37–1278.15s]",
+      "description": "clip=45 | 场景保持静止状态"
+    },
+    {
+      "id": "47",
+      "clip": 46,
+      "time_range": "[1278.15–1305.94s]",
+      "description": "clip=46 | 场景保持静止状态"
+    },
+    {
+      "id": "48",
+      "clip": 47,
+      "time_range": "[1305.94–1333.73s]",
+      "description": "clip=47 | 场景保持静止状态"
+    },
+    {
+      "id": "49",
+      "clip": 48,
+      "time_range": "[1333.73–1361.51s]",
+      "description": "clip=48 | 场景保持静止状态"
+    },
+    {
+      "id": "50",
+      "clip": 49,
+      "time_range": "[1361.51–1389.30s]",
+      "description": "clip=49 | 场景保持静止状态"
+    },
+    {
+      "id": "51",
+      "clip": 50,
+      "time_range": "[1389.30–1417.08s]",
+      "description": "clip=50 | 场景保持静止状态"
+    },
+    {
+      "id": "52",
+      "clip": 51,
+      "time_range": "[1417.08–1444.87s]",
+      "description": "clip=51 | 场景保持静止状态"
+    },
+    {
+      "id": "53",
+      "clip": 52,
+      "time_range": "[1444.87–1472.66s]",
+      "description": "clip=52 | 场景保持静止状态"
+    },
+    {
+      "id": "54",
+      "clip": 53,
+      "time_range": "[1472.66–1500.44s]",
+      "description": "clip=53 | 场景保持静止状态"
+    },
+    {
+      "id": "55",
+      "clip": 54,
+      "time_range": "[1500.44–1528.23s]",
+      "description": "clip=54 | 场景保持静止状态"
+    },
+    {
+      "id": "56",
+      "clip": 55,
+      "time_range": "[1528.23–1556.01s]",
+      "description": "clip=55 | 场景保持静止状态"
+    },
+    {
+      "id": "57",
+      "clip": 56,
+      "time_range": "[1556.01–1583.80s]",
+      "description": "clip=56 | 场景保持静止状态"
+    },
+    {
+      "id": "58",
+      "clip": 57,
+      "time_range": "[1583.80–1611.59s]",
+      "description": "clip=57 | 场景保持静止状态"
+    },
+    {
+      "id": "59",
+      "clip": 58,
+      "time_range": "[1611.59–1639.37s]",
+      "description": "clip=58 | 场景保持静止状态"
+    },
+    {
+      "id": "60",
+      "clip": 59,
+      "time_range": "[1639.37–1667.16s]",
+      "description": "clip=59 | 场景保持静止状态"
+    },
+    {
+      "id": "61",
+      "clip": 60,
+      "time_range": "[1667.16–1694.94s]",
+      "description": "clip=60 | 场景保持静止状态"
+    },
+    {
+      "id": "62",
+      "clip": 61,
+      "time_range": "[1694.94–1722.73s]",
+      "description": "clip=61 | 场景保持静止状态"
+    },
+    {
+      "id": "63",
+      "clip": 62,
+      "time_range": "[1722.73–1750.52s]",
+      "description": "clip=62 | 场景保持静止状态"
+    },
+    {
+      "id": "64",
+      "clip": 63,
+      "time_range": "[1750.52–1778.30s]",
+      "description": "clip=63 | 场景保持静止状态"
+    },
+    {
+      "id": "65",
+      "clip": 64,
+      "time_range": "[1778.30–1806.09s]",
+      "description": "clip=64 | 场景保持静止状态"
+    },
+    {
+      "id": "66",
+      "clip": 65,
+      "time_range": "[1806.09–1833.87s]",
+      "description": "clip=65 | 场景保持静止状态"
+    },
+    {
+      "id": "67",
+      "clip": 66,
+      "time_range": "[1833.87–1861.66s]",
+      "description": "clip=66 | 场景保持静止状态"
+    },
+    {
+      "id": "68",
+      "clip": 67,
+      "time_range": "[1861.66–1889.45s]",
+      "description": "clip=67 | 场景保持静止状态"
+    },
+    {
+      "id": "69",
+      "clip": 68,
+      "time_range": "[1889.45–1917.23s]",
+      "description": "clip=68 | 场景保持静止状态"
+    },
+    {
+      "id": "70",
+      "clip": 69,
+      "time_range": "[1917.23–1945.02s]",
+      "description": "clip=69 | 场景保持静止状态"
+    },
+    {
+      "id": "71",
+      "clip": 70,
+      "time_range": "[1945.02–1972.80s]",
+      "description": "clip=70 | 场景保持静止状态"
+    },
+    {
+      "id": "72",
+      "clip": 71,
+      "time_range": "[1972.80–2000.59s]",
+      "description": "clip=71 | 场景保持静止状态"
+    }
+  ],
+  "total_clips": 72,
+  "statistics": {
+    "node_count": 4,
+    "edge_count": 2,
+    "segment_count": 72,
+    "avg_clip_duration": 0.3888888888888889
+  }
+}
