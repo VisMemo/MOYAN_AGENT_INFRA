@@ -93,7 +93,10 @@ export function AgentChat() {
 
   const getTraceVisuals = (trace: ChatTrace) => {
     const { data, stage } = trace
-    const phase = data.metadata?.phase
+    const meta = data.metadata || {}
+    const phase = meta.phase
+
+    // REACT（反思）独立处理
     if (data.type === 'thinking' && phase === 'reasoning') {
       return {
         label: '检索推理',
@@ -103,17 +106,74 @@ export function AgentChat() {
         badgeLabel: 'REACT',
       }
     }
+
+    // THINK的子阶段处理
+    if (data.type === 'thinking') {
+      switch (phase) {
+        case 'understand':
+          return {
+            label: '理解问题',
+            icon: Lightbulb,
+            iconClass: 'text-yellow-600',
+            badgeClass: 'bg-yellow-50 text-yellow-600',
+            badgeLabel: 'UNDERSTAND'
+          }
+        case 'strategy':
+          return {
+            label: '制定策略',
+            icon: NotebookPen,
+            iconClass: 'text-amber-600',
+            badgeClass: 'bg-amber-50 text-amber-600',
+            badgeLabel: 'STRATEGY'
+          }
+        case 'query':
+          return {
+            label: '生成查询',
+            icon: Search,
+            iconClass: 'text-blue-600',
+            badgeClass: 'bg-blue-50 text-blue-600',
+            badgeLabel: 'QUERY',
+            details: meta.query
+          }
+        default:
+          return {
+            label: '分析',
+            icon: Brain,
+            iconClass: 'text-slate-600',
+            badgeClass: 'bg-slate-100 text-slate-600',
+            badgeLabel: 'THINK'
+          }
+      }
+    }
+
     switch (data.type) {
       case 'start':
         return { label: '开始', icon: PlayCircle, iconClass: 'text-blue-600', badgeClass: 'bg-blue-50 text-blue-600', badgeLabel: 'START' }
-      case 'thinking':
-        return { label: '分析', icon: Brain, iconClass: 'text-slate-600', badgeClass: 'bg-slate-100 text-slate-600', badgeLabel: 'THINK' }
       case 'search':
-        return { label: '向量检索', icon: Search, iconClass: 'text-indigo-600', badgeClass: 'bg-indigo-50 text-indigo-600', badgeLabel: 'SEARCH' }
+        return {
+          label: '向量检索',
+          icon: Search,
+          iconClass: 'text-indigo-600',
+          badgeClass: 'bg-indigo-50 text-indigo-600',
+          badgeLabel: 'SEARCH',
+          details: meta.search_type
+        }
       case 'search_result':
-        return { label: '检索结果', icon: BarChart3, iconClass: 'text-emerald-600', badgeClass: 'bg-emerald-50 text-emerald-600', badgeLabel: 'RESULT' }
+        return {
+          label: '检索结果',
+          icon: BarChart3,
+          iconClass: 'text-emerald-600',
+          badgeClass: 'bg-emerald-50 text-emerald-600',
+          badgeLabel: 'RESULT'
+        }
       case 'planning':
-        return { label: '答案规划', icon: NotebookPen, iconClass: 'text-amber-600', badgeClass: 'bg-amber-50 text-amber-600', badgeLabel: 'PLAN' }
+        return {
+          label: '答案规划',
+          icon: NotebookPen,
+          iconClass: 'text-amber-600',
+          badgeClass: 'bg-amber-50 text-amber-600',
+          badgeLabel: 'PLAN'
+        }
       case 'executing':
         return { label: '生成回答', icon: Sparkles, iconClass: 'text-cyan-600', badgeClass: 'bg-cyan-50 text-cyan-600', badgeLabel: 'EXEC' }
       case 'complete':
@@ -134,55 +194,140 @@ export function AgentChat() {
   const renderTraceDetails = (trace: ChatTrace) => {
     const meta = trace.data.metadata || {}
     const topExamples = Array.isArray(meta.top_examples) ? meta.top_examples : []
+
     return (
       <div className="space-y-2 mt-2">
-        {meta.query && (
+        {/* UNDERSTAND阶段：显示原始问题 */}
+        {meta.phase === 'understand' && meta.query && (
           <div className="text-[11px] font-mono text-slate-600 bg-white border border-slate-200 rounded px-2 py-1">
+            问题: {meta.query}
+          </div>
+        )}
+
+        {/* STRATEGY阶段：显示策略 */}
+        {meta.phase === 'strategy' && meta.strategy && (
+          <div className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded px-2 py-1">
+            策略: {meta.strategy}
+          </div>
+        )}
+
+        {/* QUERY阶段：显示检索Query */}
+        {meta.phase === 'query' && meta.query && (
+          <div className="text-[11px] font-mono text-blue-600 bg-blue-50 border border-blue-200 rounded px-2 py-1">
             Query: {meta.query}
           </div>
         )}
-        {typeof meta.hit_count === 'number' && (
-          <div className="text-[11px] text-slate-500">
-            命中数量: <span className="font-medium text-slate-700">{meta.hit_count}</span>
-          </div>
+
+        {/* REACT阶段：显示反思内容 */}
+        {meta.phase === 'reasoning' && (
+          <>
+            {meta.reasoning && (
+              <div className="text-[11px] text-purple-600 bg-purple-50 border border-purple-200 rounded px-2 py-1">
+                反思: {meta.reasoning}
+              </div>
+            )}
+            {meta.confidence && (
+              <div className="text-[11px] text-slate-500">
+                置信度: <span className="font-medium text-slate-700">{Math.round(meta.confidence * 100)}%</span>
+              </div>
+            )}
+          </>
         )}
-        {meta.processing_time && (
-          <div className="text-[11px] text-slate-500">
-            耗时: <span className="font-medium text-slate-700">{Math.round(meta.processing_time * 1000) / 1000}s</span>
-          </div>
+
+        {/* SEARCH阶段：显示检索参数 */}
+        {trace.data.type === 'search' && (
+          <>
+            {meta.query && (
+              <div className="text-[11px] font-mono text-slate-600 bg-white border border-slate-200 rounded px-2 py-1">
+                Query: {meta.query}
+              </div>
+            )}
+            {meta.search_params && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-slate-500">检索参数:</div>
+                <div className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded px-2 py-1">
+                  top_k: {meta.search_params.top_k} | threshold: {meta.search_params.threshold} | domain: {meta.search_params.domain}
+                </div>
+              </div>
+            )}
+          </>
         )}
-        {meta.error && (
-          <div className="text-[11px] text-red-600 bg-red-50 border border-red-100 rounded px-2 py-1">
-            {meta.error}
-          </div>
-        )}
-        {topExamples.length > 0 && (
-          <div className="space-y-1">
-            <div className="text-[11px] text-slate-500">命中样本:</div>
-            <div className="space-y-1">
-              {topExamples.map((example, idx) => (
-                <div
-                  key={`${example.id ?? idx}-${idx}`}
-                  className="border border-slate-200 rounded px-2 py-1 bg-white text-[11px] text-slate-600"
-                >
-                  <div className="flex justify-between gap-2">
-                    <span className="font-medium text-slate-700 truncate">
-                      {example.id || `#${idx + 1}`}
-                    </span>
-                    {typeof example.score === 'number' && (
-                      <span className="text-slate-400">
-                        {example.score.toFixed(3)}
-                      </span>
-                    )}
-                  </div>
-                  {example.content && (
-                    <div className="mt-0.5 text-slate-500 leading-snug line-clamp-2">
-                      {example.content}
+
+        {/* SEARCH_RESULT阶段：显示检索统计和样本 */}
+        {trace.data.type === 'search_result' && (
+          <>
+            {typeof meta.hit_count === 'number' && (
+              <div className="text-[11px] text-slate-500">
+                命中数量: <span className="font-medium text-slate-700">{meta.hit_count}</span>
+              </div>
+            )}
+            {meta.processing_time && (
+              <div className="text-[11px] text-slate-500">
+                耗时: <span className="font-medium text-slate-700">{Math.round(meta.processing_time * 1000) / 1000}s</span>
+              </div>
+            )}
+            {meta.query && (
+              <div className="text-[11px] font-mono text-emerald-600 bg-emerald-50 border border-emerald-200 rounded px-2 py-1">
+                检索Query: {meta.query}
+              </div>
+            )}
+            {topExamples.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-slate-500">命中样本:</div>
+                <div className="space-y-1 max-h-32 overflow-y-auto">
+                  {topExamples.slice(0, 3).map((example, idx) => (
+                    <div
+                      key={`${example.id ?? idx}-${idx}`}
+                      className="border border-slate-200 rounded px-2 py-1 bg-white text-[11px] text-slate-600"
+                    >
+                      <div className="flex justify-between gap-2">
+                        <span className="font-medium text-slate-700 truncate">
+                          {example.id || `#${idx + 1}`}
+                        </span>
+                        {typeof example.score === 'number' && (
+                          <span className="text-slate-400">
+                            {example.score.toFixed(3)}
+                          </span>
+                        )}
+                      </div>
+                      {example.content && (
+                        <div className="mt-0.5 text-slate-500 leading-snug line-clamp-2">
+                          {example.content}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {topExamples.length > 3 && (
+                    <div className="text-[11px] text-slate-400 text-center">
+                      ... 还有 {topExamples.length - 3} 个样本
                     </div>
                   )}
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* PLAN阶段：显示规划信息 */}
+        {trace.data.type === 'planning' && (
+          <>
+            {meta.source_count && (
+              <div className="text-[11px] text-slate-500">
+                参考源数量: <span className="font-medium text-slate-700">{meta.source_count}</span>
+              </div>
+            )}
+            {meta.strategy && (
+              <div className="text-[11px] text-slate-600 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                规划策略: {meta.strategy}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* 错误信息 */}
+        {meta.error && (
+          <div className="text-[11px] text-red-600 bg-red-50 border border-red-100 rounded px-2 py-1">
+            错误: {meta.error}
           </div>
         )}
       </div>
@@ -347,6 +492,92 @@ export function AgentChat() {
                   )}
 
                   <div className={`max-w-[85%] ${msg.type === 'user' ? 'order-first' : ''}`}>
+                    {/* 思维链在消息上方 */}
+                    {msg.type === 'assistant' && msg.trace && (
+                      <div className="mb-2">
+                        <div className='flex items-center gap-1 px-1 justify-start'>
+                          <button
+                            onClick={() => {
+                              const newExpanded = { ...expandedTraces }
+                              if (expandedTraces[msg.id]) {
+                                delete newExpanded[msg.id]
+                              } else {
+                                newExpanded[msg.id] = true
+                              }
+                              setExpandedTraces(newExpanded)
+                            }}
+                            className='flex items-center gap-1 px-2 py-0.5 text-xs text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors'
+                          >
+                            {expandedTraces[msg.id] ? (
+                              <>
+                                <ChevronUp className='h-3 w-3' />
+                                <span>折叠思维链</span>
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className='h-3 w-3' />
+                                <span>展开思维链</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        {/* 思维链展开显示 */}
+                        {expandedTraces[msg.id] && (
+                          <motion.div
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            className='overflow-hidden'
+                          >
+                            <div className='bg-slate-50 rounded-lg p-3 border border-slate-200'>
+                              <div className='flex items-center gap-2 mb-3'>
+                                <Brain className='h-4 w-4 text-purple-600' />
+                                <span className='text-xs font-medium text-slate-700'>Agent 思维链</span>
+                              </div>
+                              <div className='space-y-2'>
+                                {msg.trace.reduce((acc, trace, _traceIdx) => {
+                                  // 过滤重复的EXECUTING事件，只保留第一个
+                                  if (trace.data.type === 'executing') {
+                                    const hasExecuting = acc.find(t => t.data.type === 'executing')
+                                    if (hasExecuting) {
+                                      return acc
+                                    }
+                                  }
+                                  acc.push(trace)
+                                  return acc
+                                }, [] as typeof msg.trace).map((trace, traceIdx) => {
+                                  const visuals = getTraceVisuals(trace)
+                                  const Icon = visuals.icon
+                                  return (
+                                    <div key={traceIdx} className='flex items-start gap-2'>
+                                      <div className={`flex-shrink-0 w-5 h-5 rounded-full flex items-center justify-center ${visuals.badgeClass}`}>
+                                        <Icon className={`h-3 w-3 ${visuals.iconClass}`} />
+                                      </div>
+                                      <div className='flex-1 min-w-0'>
+                                        <div className='flex items-center gap-2 mb-1'>
+                                          <span className='text-xs font-medium text-slate-700'>
+                                            {visuals.label}
+                                          </span>
+                                          {visuals.badgeLabel && (
+                                            <span className={`px-1.5 py-0.5 text-[10px] font-mono rounded ${visuals.badgeClass}`}>
+                                              {visuals.badgeLabel}
+                                            </span>
+                                          )}
+                                        </div>
+                                        {renderTraceDetails(trace)}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 消息内容 */}
                     <div
                       className={`px-4 py-3 rounded-2xl shadow-sm ${
                         msg.type === 'user'
@@ -362,92 +593,15 @@ export function AgentChat() {
                         </div>
                       )}
                     </div>
+
+                    {/* 时间戳在消息下方 */}
                     <div className={`flex items-center gap-1 mt-1 px-1 ${
                       msg.type === 'user' ? 'justify-end' : 'justify-start'
                     }`}>
                       <span className='text-xs text-slate-400'>
                         {formatTime(msg.timestamp)}
                       </span>
-                      {msg.type === 'assistant' && msg.trace && (
-                        <button
-                          onClick={() => {
-                            const newExpanded = { ...expandedTraces }
-                            if (expandedTraces[msg.id]) {
-                              delete newExpanded[msg.id]
-                            } else {
-                              newExpanded[msg.id] = true
-                            }
-                            setExpandedTraces(newExpanded)
-                          }}
-                          className='flex items-center gap-1 px-2 py-0.5 text-xs text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors'
-                        >
-                          {expandedTraces[msg.id] ? (
-                            <>
-                              <ChevronUp className='h-3 w-3' />
-                              <span>折叠思维链</span>
-                            </>
-                          ) : (
-                            <>
-                              <ChevronDown className='h-3 w-3' />
-                              <span>展开思维链</span>
-                            </>
-                          )}
-                        </button>
-                      )}
                     </div>
-
-                    {/* 思维链展开显示 */}
-                    {msg.type === 'assistant' && msg.trace && expandedTraces[msg.id] && (
-                      <motion.div
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: 'auto', opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        className='mt-2 overflow-hidden'
-                      >
-                        <div className='bg-slate-50 rounded-lg p-3 border border-slate-200'>
-                          <div className='flex items-center gap-2 mb-3'>
-                            <Brain className='h-4 w-4 text-purple-600' />
-                            <span className='text-xs font-medium text-slate-700'>Agent 思维链</span>
-                          </div>
-                          <div className='space-y-2'>
-                            {msg.trace.reduce((acc, trace, _traceIdx) => {
-                              // 过滤重复的EXECUTING事件，只保留第一个
-                              if (trace.data.type === 'executing') {
-                                const hasExecuting = acc.find(t => t.data.type === 'executing')
-                                if (hasExecuting) {
-                                  return acc
-                                }
-                              }
-                              acc.push(trace)
-                              return acc
-                            }, [] as typeof msg.trace).map((trace, traceIdx) => {
-                              const visuals = getTraceVisuals(trace)
-                              const Icon = visuals.icon
-                              return (
-                                <div key={traceIdx} className='flex items-start gap-2'>
-                                  <div className={`flex-shrink-0 w-5 h-5 rounded-full flex items-center justify-center ${visuals.badgeClass}`}>
-                                    <Icon className={`h-3 w-3 ${visuals.iconClass}`} />
-                                  </div>
-                                  <div className='flex-1 min-w-0'>
-                                    <div className='flex items-center gap-2 mb-1'>
-                                      <span className='text-xs font-medium text-slate-700'>
-                                        {visuals.label}
-                                      </span>
-                                      {visuals.badgeLabel && (
-                                        <span className={`px-1.5 py-0.5 text-[10px] font-mono rounded ${visuals.badgeClass}`}>
-                                          {visuals.badgeLabel}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {renderTraceDetails(trace)}
-                                  </div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      </motion.div>
-                    )}
                   </div>
 
                   {msg.type === 'user' && (

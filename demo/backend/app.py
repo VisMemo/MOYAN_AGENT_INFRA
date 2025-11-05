@@ -16,7 +16,10 @@ import asyncio
 import os
 import uuid
 import json
+import re
+import hashlib
 from typing import Dict, Any, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
@@ -48,10 +51,67 @@ performance_evaluator = RealPerformanceEvaluator(
 )
 
 
+# ==================== 记忆域生成辅助函数 ====================
+
+def generate_memory_domain(
+    job_id: str,
+    video_name: Optional[str] = None,
+    video_url: Optional[str] = None,
+    video_content: Optional[bytes] = None
+) -> str:
+    """
+    生成可读的记忆域名称
+
+    优先级：
+    1. 视频文件名（如果提供且可读）
+    2. 从 URL 提取文件名
+    3. 视频内容哈希（如果提供）
+    4. JobID（兜底）
+
+    格式：{可读部分}_{job_id前缀}
+    """
+    # 1. 优先使用视频名称
+    if video_name:
+        base_name = os.path.splitext(video_name)[0]
+        if len(base_name) > 2:  # 确保名称有意义
+            # 清理特殊字符，保留字母、数字、下划线、连字符
+            clean_name = re.sub(r'[^a-zA-Z0-9_-]', '_', base_name)
+            # 限制长度避免过长
+            clean_name = clean_name[:20].strip('_')
+            if clean_name:
+                return f"{clean_name}_{job_id[:8]}"
+
+    # 2. 从 URL 提取
+    if video_url:
+        try:
+            parsed = urlparse(video_url)
+            path_name = os.path.basename(parsed.path)
+            if path_name:
+                base_name = os.path.splitext(path_name)[0]
+                clean_name = re.sub(r'[^a-zA-Z0-9_-]', '_', base_name)[:20].strip('_')
+                if clean_name:
+                    return f"{clean_name}_{job_id[:8]}"
+        except:
+            pass
+
+    # 3. 使用内容哈希（文件上传场景）
+    if video_content:
+        try:
+            hash_obj = hashlib.md5(video_content)
+            hash_short = hash_obj.hexdigest()[:8]
+            return f"v_{hash_short}_{job_id[:8]}"
+        except:
+            pass
+
+    # 4. 兜底方案
+    return job_id
+
+
 class JobCreateBody(BaseModel):
     video_url: Optional[str] = None
+    video_name: Optional[str] = None  # 可选：视频文件名（用于生成可读记忆域）
     user_id: Optional[str] = None
-    domain: Optional[str] = None
+    domain: Optional[str] = None  # 保留向后兼容，但会优先使用自动生成
 
 
 @app.get("/api/health")
@@ -217,16 +277,11 @@ async def get_semantic_timeline(job_id: Optional[str] = None):
             timeline = create_semantic_timeline(graph_data or {})
             return timeline
         else:
-            # 默认返回示例数据
-            mock_graph = {
-                "nodes": [
-                    {"id": 1, "label": "face_0", "type": "face", "timestamp": 0, "clip_id": 0},
-                    {"id": 2, "label": "sofa", "type": "object", "timestamp": 0, "clip_id": 0},
-                ],
-                "edges": []
-            }
-            timeline = create_semantic_timeline(mock_graph)
-            return timeline
+            # 没有job_id时返回错误提示，前端会显示"请先上传视频"
+            return JSONResponse(
+                status_code=400,
+                content={"error": "未指定job_id或job不存在"}
+            )
     except Exception as e:
         return JSONResponse(
             status_code=500,
@@ -240,13 +295,21 @@ async def create_job_json(body: JobCreateBody):
         raise HTTPException(status_code=400, detail="video_url required")
 
     job_id = str(uuid.uuid4())
-    job_store.create(job_id, user_id=body.user_id or "demo_user", domain=body.domain or job_id)
+
+    # 生成可读的记忆域名称
+    memory_domain = generate_memory_domain(
+        job_id=job_id,
+        video_name=body.video_name,
+        video_url=body.video_url
+    )
+
+    job_store.create(job_id, user_id=body.user_id or "demo_user", domain=memory_domain)
 
     async def _runner():
         cfg = OrchestratorConfig(
             video_path=body.video_url,
             user_id=job_store.get(job_id).user_id or "demo_user",
-            domain=job_store.get(job_id).domain or "demo_domain",
+            domain=memory_domain,  # 使用生成的可读记忆域
         )
         await orchestrator.run(job_id, cfg)
 
@@ -257,7 +320,6 @@ async def create_job_json(body: JobCreateBody):
 @app.post("/api/video_jobs/upload", response_model=JobCreateResp)
 async def create_job_upload(file: UploadFile = File(...)):
     job_id = str(uuid.uuid4())
-    job_store.create(job_id, user_id="demo_user", domain=job_id)
 
     # 将上传的文件保存到临时目录
     os.makedirs(".artifacts/demo_uploads", exist_ok=True)
@@ -265,6 +327,15 @@ async def create_job_upload(file: UploadFile = File(...)):
     content = await file.read()
     with open(local_path, "wb") as f:
         f.write(content)
+
+    # 使用视频文件名生成可读记忆域
+    memory_domain = generate_memory_domain(
+        job_id=job_id,
+        video_name=file.filename,
+        video_content=content
+    )
+
+    job_store.create(job_id, user_id="demo_user", domain=memory_domain)
 
     # 生成首帧缩略图（最佳努力，不影响主流程）
     try:
@@ -292,7 +363,7 @@ async def create_job_upload(file: UploadFile = File(...)):
         cfg = OrchestratorConfig(
             video_path=local_path,
             user_id=job_store.get(job_id).user_id or "demo_user",
-            domain=job_store.get(job_id).domain or "demo_domain",
+            domain=memory_domain,  # 使用生成的可读记忆域
         )
         await orchestrator.run(job_id, cfg)
 
@@ -458,6 +529,7 @@ async def chat_stream(body: ChatBody):
 class PerformanceTestBody(BaseModel):
     job_id: Optional[str] = None
     max_queries: Optional[int] = 5
+    expand_graph: Optional[bool] = True  # 默认开启图扩展
 
 
 @app.post("/api/performance/test")
@@ -481,7 +553,8 @@ async def run_performance_test(body: PerformanceTestBody):
         # 运行性能测试
         metrics = await performance_evaluator.run_performance_test(
             scope=scope,
-            max_queries=body.max_queries or 5
+            max_queries=body.max_queries or 5,
+            expand_graph=body.expand_graph if body.expand_graph is not None else True  # 默认开启图扩展
         )
 
         # 返回性能指标

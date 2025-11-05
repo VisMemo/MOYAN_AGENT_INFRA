@@ -1,14 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSemanticStore } from '@/stores/semanticStore'
+import { useAppStore } from '@/stores/appStore'
 import { Clock, Play, Database } from 'lucide-react'
 
-export function SemanticTimeline() {
+interface SemanticTimelineProps {
+  jobId?: string | null
+}
+
+export function SemanticTimeline({ jobId }: SemanticTimelineProps = {}) {
   const { timeline, isLoading, error, actions } = useSemanticStore()
+  const { graphData } = useAppStore()
   const [showAllEvents, setShowAllEvents] = useState(false)
 
+  // 当有 jobId 且图谱数据已加载时，自动加载语义时序
   useEffect(() => {
-    actions.loadSemanticTimeline()
-  }, [])
+    if (jobId && graphData) {
+      actions.loadSemanticTimeline(jobId)
+    }
+  }, [jobId, graphData, actions])
 
   // Calculate values - Hooks MUST be called in the same order every render
   const displayEvents = timeline?.events.slice(0, 8) || []
@@ -42,11 +51,21 @@ export function SemanticTimeline() {
     )
   }
 
+  if (!timeline && !jobId) {
+    return (
+      <div className="space-y-3 text-sm">
+        <div className="flex justify-between items-center p-2 bg-slate-50 rounded">
+          <span className="text-slate-600">请先上传视频</span>
+        </div>
+      </div>
+    )
+  }
+
   if (!timeline) {
     return (
       <div className="space-y-3 text-sm">
         <div className="flex justify-between items-center p-2 bg-slate-50 rounded">
-          <span className="text-slate-600">无数据</span>
+          <span className="text-slate-600">等待视频处理...</span>
         </div>
       </div>
     )

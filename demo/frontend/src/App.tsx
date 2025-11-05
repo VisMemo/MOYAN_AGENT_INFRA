@@ -3,13 +3,13 @@ import { StreamlinedVideoUploader } from './components/VideoUploader/Streamlined
 import { EnhancedProcessingStatus } from './components/ProcessingStatus/EnhancedProcessingStatus'
 import { PerformanceEvaluator } from './components/PerformancePanel/PerformanceEvaluator'
 import { AgentChat } from './components/AgentChat/AgentChat'
-import { KnowledgeViewer } from './components/core/KnowledgeViewer'
+import { KnowledgeGraph } from './components/KnowledgeGraph/KnowledgeGraph'
 import { SemanticTimeline } from './components/SemanticTimeline/SemanticTimeline'
-import { useGraphStore } from './stores/graphStore'
+import { useAppStore } from './stores/appStore'
 import { useState } from 'react'
 
 function App() {
-  const { graphData } = useGraphStore()
+  const { graphData, currentJob } = useAppStore()
   const [selectedNode, setSelectedNode] = useState<any>(null)
 
   return (
@@ -33,14 +33,8 @@ function App() {
           <div className='col-span-12 lg:col-span-6 flex flex-col space-y-8'>
             {/* 知识图谱 */}
             <Panel title='知识图谱' priority='high'>
-              <div className='min-h-[450px]'>
-                <KnowledgeViewer
-                  mode='full'
-                  interactive={true}
-                  graphData={graphData}
-                  selectedNode={selectedNode}
-                  onNodeSelect={setSelectedNode}
-                />
+              <div className='min-h-[300px]'>
+                <KnowledgeGraph />
               </div>
             </Panel>
 
@@ -55,7 +49,7 @@ function App() {
           {/* 右侧上下文面板 - 25% */}
           <div className='col-span-12 lg:col-span-3 flex flex-col space-y-8'>
             <Panel title='语义时序' priority='medium' collapsible defaultCollapsed={false}>
-              <SemanticTimeline />
+              <SemanticTimeline jobId={currentJob} />
             </Panel>
 
             <Panel title='性能评估' priority='low' collapsible defaultCollapsed={false}>

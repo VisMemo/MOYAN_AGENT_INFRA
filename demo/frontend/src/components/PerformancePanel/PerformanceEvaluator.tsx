@@ -37,12 +37,12 @@ export function PerformanceEvaluator() {
   // 雷达图数据生成
   const generateRadarData = (baseMetrics: any) => {
     return [
-      { label: 'P@5', value: baseMetrics.pAt5, max: 1.0 },
-      { label: 'R@10', value: baseMetrics.rAt10, max: 1.0 },
-      { label: 'MRR', value: baseMetrics.mrr, max: 1.0 },
-      { label: 'nDCG', value: baseMetrics.ndcg, max: 1.0 },
-      { label: 'MAP', value: baseMetrics.map, max: 1.0 },
-      { label: 'Hit Rate', value: baseMetrics.hitRate, max: 1.0 }
+      { label: `P@5: ${baseMetrics.pAt5.toFixed(2)}`, value: baseMetrics.pAt5, max: 1.0 },
+      { label: `R@10: ${baseMetrics.rAt10.toFixed(2)}`, value: baseMetrics.rAt10, max: 1.0 },
+      { label: `MRR: ${baseMetrics.mrr.toFixed(2)}`, value: baseMetrics.mrr, max: 1.0 },
+      { label: `nDCG: ${baseMetrics.ndcg.toFixed(2)}`, value: baseMetrics.ndcg, max: 1.0 },
+      { label: `MAP: ${baseMetrics.map.toFixed(2)}`, value: baseMetrics.map, max: 1.0 },
+      { label: `Hit: ${baseMetrics.hitRate.toFixed(2)}`, value: baseMetrics.hitRate, max: 1.0 }
     ]
   }
 
@@ -216,9 +216,11 @@ export function PerformanceEvaluator() {
   }
 
   // 雷达图组件（SVG实现）
-  const RadarChart = ({ data, size = 160 }: { data: any[], size?: number }) => {
-    const center = size / 2
-    const radius = size * 0.35
+  const RadarChart = ({ data, size = 200 }: { data: any[], size?: number }) => {
+    // 正方形画布
+    const svgSize = 240  // 固定240x240正方形
+    const center = svgSize / 2.3
+    const radius = size * 0.45  // 增大雷达图半径
     const angleStep = (2 * Math.PI) / data.length
 
     // 生成路径点
@@ -255,18 +257,31 @@ export function PerformanceEvaluator() {
     const dataPoints = points.map(p => `${p.x},${p.y}`).join(' ')
     const dataPath = `<polygon points="${dataPoints}" fill="#3b82f6" fill-opacity="0.3" stroke="#3b82f6" stroke-width="2" />`
 
-    // 生成标签
+    // 生成标签 - 简化逻辑，确保显示
     const labels = points.map((p, i) => {
-      const labelRadius = radius + 20
-      const labelAngle = angleStep * i - Math.PI / 2
-      const x = center + labelRadius * Math.cos(labelAngle)
-      const y = center + labelRadius * Math.sin(labelAngle)
-      return `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="middle" class="text-xs fill-slate-600 font-medium">${data[i].label}</text>`
+      const angle = angleStep * i - Math.PI / 2
+      const label = data[i].label
+      const [paramName, ...scoreParts] = label.split(': ')
+      const scoreText = scoreParts.join(': ') || p.value.toFixed(2)
+
+      // 参数名位置（雷达图边缘）
+      const paramX = center + (radius + 15) * Math.cos(angle)
+      const paramY = center + (radius + 15) * Math.sin(angle)
+
+      // 数值位置（根据数据点实际值计算位置）
+      const pointValueRadius = (p.value / data[i].max) * radius
+      const valueX = center + (pointValueRadius + 15) * Math.cos(angle)
+      const valueY = center + (pointValueRadius + 15) * Math.sin(angle)
+
+      return `
+        <text x="${paramX}" y="${paramY}" text-anchor="middle" class="text-[10px] fill-slate-700 font-medium">${paramName}</text>
+        <text x="${valueX}" y="${valueY}" text-anchor="middle" class="text-[10px] fill-blue-600 font-semibold">${scoreText}</text>
+      `
     }).join('')
 
     return (
-      <div className="flex justify-center items-center py-4">
-        <svg width={size} height={size} className="drop-shadow-sm">
+      <div className="flex justify-center items-center py-2">
+        <svg width={svgSize} height={svgSize} className="drop-shadow-sm">
           <g dangerouslySetInnerHTML={{ __html: gridPaths + axes + dataPath }} />
           <g dangerouslySetInnerHTML={{ __html: labels }} />
           {/* 数据点 */}
@@ -310,11 +325,11 @@ export function PerformanceEvaluator() {
           {(() => {
             const radarData = generateRadarData(metrics)
             return (
-              <div className='bg-gradient-to-br from-slate-50 to-white rounded-lg p-2 mb-4 border border-slate-200'>
+              <div className='bg-gradient-to-br from-slate-50 to-white rounded-lg p-3 mb-4 border border-slate-200 h-[280px]'>
                 <div className='text-center mb-2'>
                   <span className='text-xs font-semibold text-slate-700'>性能雷达图</span>
                 </div>
-                <RadarChart data={radarData} size={180} />
+                <RadarChart data={radarData} size={170} />
               </div>
             )
           })()}

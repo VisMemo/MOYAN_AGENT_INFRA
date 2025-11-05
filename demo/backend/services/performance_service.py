@@ -139,6 +139,41 @@ class RealPerformanceEvaluator:
             self.is_connected = False
             return False
 
+    async def cleanup_test_data(self):
+        """清理之前的测试数据，避免ID冲突"""
+        if not self.memory_service:
+            print("  跳过数据清理（记忆服务不可用）")
+            return
+
+        print("  清理之前的测试数据...")
+
+        try:
+            from modules.memory.contracts.memory_models import SearchFilters
+
+            # 使用测试隔离范围清理旧数据
+            if hasattr(self, 'test_user_id') and hasattr(self, 'test_domain') and hasattr(self, 'test_run_id'):
+                cleanup_filters = SearchFilters(
+                    user_id=[self.test_user_id],
+                    memory_domain=self.test_domain,
+                    run_id=self.test_run_id
+                )
+
+                # 执行清理（删除符合过滤器的所有数据）
+                # 注意：这里假设记忆服务有删除方法，如果不能删除则忽略
+                try:
+                    if hasattr(self.memory_service, 'delete_by_filters'):
+                        self.memory_service.delete_by_filters(cleanup_filters)
+                        print("    ✓ 已清理旧测试数据")
+                    else:
+                        print("    ⚠️ 记忆服务不支持按过滤器删除，跳过清理")
+                except Exception as e:
+                    print(f"    ⚠️ 清理数据时出现错误: {str(e)}")
+                    print("    继续执行测试（新数据会覆盖旧数据）")
+
+        except Exception as e:
+            print(f"  清理数据失败: {str(e)}")
+            print("  继续执行测试")
+
     async def write_test_data(self):
         """写入测试数据到记忆库 - 与 test_performance_standalone.py 保持完全一致"""
         if not self.memory_service:
@@ -149,40 +184,38 @@ class RealPerformanceEvaluator:
 
         try:
             from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
-            import uuid
 
-            # 使用UUID作为ID（Qdrant支持UUID格式）
-            # 生成固定ID，避免重复调用uuid.uuid4()
-            # 每个场景5个文档，共25个文档
-            kitchen_main_id = str(uuid.uuid4())
-            cooking_id = str(uuid.uuid4())
-            refrigerator_id = str(uuid.uuid4())
-            cabinet_id = str(uuid.uuid4())
-            kitchen_sink_id = str(uuid.uuid4())
+            # 使用固定UUID作为ID，确保测试数据ID一致
+            # 这些UUID在每次运行中保持不变，确保ground truth匹配
+            kitchen_main_id = "11111111-1111-1111-1111-111111111111"
+            cooking_id = "11111111-1111-1111-1111-111111111112"
+            refrigerator_id = "11111111-1111-1111-1111-111111111113"
+            cabinet_id = "11111111-1111-1111-1111-111111111114"
+            kitchen_sink_id = "11111111-1111-1111-1111-111111111115"
 
-            living_room_main_id = str(uuid.uuid4())
-            tv_watching_id = str(uuid.uuid4())
-            sofa_id = str(uuid.uuid4())
-            coffee_table_id = str(uuid.uuid4())
-            tv_stand_id = str(uuid.uuid4())
+            living_room_main_id = "22222222-2222-2222-2222-222222222221"
+            tv_watching_id = "22222222-2222-2222-2222-222222222222"
+            sofa_id = "22222222-2222-2222-2222-222222222223"
+            coffee_table_id = "22222222-2222-2222-2222-222222222224"
+            tv_stand_id = "22222222-2222-2222-2222-222222222225"
 
-            dining_table_main_id = str(uuid.uuid4())
-            meal_id = str(uuid.uuid4())
-            chair_id = str(uuid.uuid4())
-            plate_id = str(uuid.uuid4())
-            utensils_id = str(uuid.uuid4())
+            dining_table_main_id = "33333333-3333-3333-3333-333333333331"
+            meal_id = "33333333-3333-3333-3333-333333333332"
+            chair_id = "33333333-3333-3333-3333-333333333333"
+            plate_id = "33333333-3333-3333-3333-333333333334"
+            utensils_id = "33333333-3333-3333-3333-333333333335"
 
-            bedroom_main_id = str(uuid.uuid4())
-            sleep_id = str(uuid.uuid4())
-            bed_id = str(uuid.uuid4())
-            pillow_id = str(uuid.uuid4())
-            nightstand_id = str(uuid.uuid4())
+            bedroom_main_id = "44444444-4444-4444-4444-444444444441"
+            sleep_id = "44444444-4444-4444-4444-444444444442"
+            bed_id = "44444444-4444-4444-4444-444444444443"
+            pillow_id = "44444444-4444-4444-4444-444444444444"
+            nightstand_id = "44444444-4444-4444-4444-444444444445"
 
-            bathroom_main_id = str(uuid.uuid4())
-            washing_id = str(uuid.uuid4())
-            bathroom_sink_id = str(uuid.uuid4())
-            towel_id = str(uuid.uuid4())
-            mirror_id = str(uuid.uuid4())
+            bathroom_main_id = "55555555-5555-5555-5555-555555555551"
+            washing_id = "55555555-5555-5555-5555-555555555552"
+            bathroom_sink_id = "55555555-5555-5555-5555-555555555553"
+            towel_id = "55555555-5555-5555-5555-555555555554"
+            mirror_id = "55555555-5555-5555-5555-555555555555"
 
             # 创建测试记忆条目（使用UUID格式的字符串ID）
             test_entries = [
@@ -502,7 +535,8 @@ class RealPerformanceEvaluator:
     async def run_performance_test(
         self,
         scope: Optional[Dict[str, Any]] = None,
-        max_queries: int = 5
+        max_queries: int = 5,
+        expand_graph: bool = True  # 默认开启图扩展
     ) -> PerformanceMetrics:
         """
         运行性能测试 - 与 test_performance_standalone.py 保持完全一致
@@ -521,8 +555,15 @@ class RealPerformanceEvaluator:
             return self._generate_fallback_metrics()
 
         try:
+            # 0. 清理之前的测试数据（避免ID冲突）
+            await self.cleanup_test_data()
+
             # 1. 写入测试数据
             await self.write_test_data()
+
+            # 设置图扩展参数
+            default_expand_graph = expand_graph
+            print(f"🔧 图扩展设置: {'开启' if default_expand_graph else '关闭'}")
 
             from modules.memory.contracts.memory_models import SearchFilters
 
@@ -546,8 +587,17 @@ class RealPerformanceEvaluator:
             results: List[QueryResult] = []
             total_latency = 0.0
 
-            print(f"开始执行 {max_queries} 个查询的性能测试...")
+            print(f"\n{'='*60}")
+            print(f"开始执行 {max_queries} 个查询的性能测试 (含图扩展分析)")
             print(f"  使用隔离范围: user_id={test_user_id}, domain={test_domain}, run_id={test_run_id}")
+            print(f"{'='*60}\n")
+
+            # 首先运行图扩展效果分析（临时禁用以避免数据污染）
+            print("🔍 图扩展分析功能已禁用，避免数据污染")
+
+            print(f"\n{'='*60}")
+            print(f"开始标准性能测试...")
+            print(f"{'='*60}\n")
 
             # 执行查询
             for i, test_query in enumerate(self.test_queries[:max_queries]):
@@ -555,15 +605,16 @@ class RealPerformanceEvaluator:
                 start_time = time.perf_counter()
 
                 try:
-                    # 执行搜索（启用图扩展）
+                    # 执行搜索（默认开启图扩展）
                     topk = self.test_config.get("topk", 15)
                     search_result = await self.memory_service.search(
                         query=test_query.query,
                         topk=topk,
                         filters=filters,  # 过滤到测试数据
-                        expand_graph=True,
+                        expand_graph=default_expand_graph,  # 使用默认图扩展设置
                         scope="global",  # 使用global scope
                     )
+                    print(f"    图扩展: {'开启' if default_expand_graph else '关闭'} | topk={topk}")
 
                     end_time = time.perf_counter()
                     latency_ms = (end_time - start_time) * 1000

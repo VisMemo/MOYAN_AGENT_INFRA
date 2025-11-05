@@ -314,8 +314,13 @@ class ApiService {
     }
   }
 
-  async runPerformanceTest(payload: { job_id?: string; max_queries?: number } = {}): Promise<any> {
-    const response = await this.client.post('/performance/test', payload)
+  async runPerformanceTest(payload: { job_id?: string; max_queries?: number; expand_graph?: boolean } = {}): Promise<any> {
+    // 默认开启图扩展
+    const payloadWithDefaults = {
+      expand_graph: true,
+      ...payload
+    }
+    const response = await this.client.post('/performance/test', payloadWithDefaults)
     return response.data
   }
 
