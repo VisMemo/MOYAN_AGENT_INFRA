@@ -12,6 +12,7 @@
     "axios": "^1.6.8",
     "clsx": "^2.1.1",
     "cytoscape": "^3.33.1",
+    "cytoscape-d3-force": "^1.1.4",
     "cytoscape-dagre": "^2.5.0",
     "framer-motion": "^11.2.10",
     "graphology": "^0.25.4",
@@ -24,6 +25,7 @@
     "zustand": "^4.5.2"
   },
   "devDependencies": {
+    "@types/cytoscape-d3-force": "^1.0.1",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "@typescript-eslint/eslint-plugin": "^7.14.1",

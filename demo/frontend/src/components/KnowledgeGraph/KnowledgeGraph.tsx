@@ -3,10 +3,12 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { RefreshCw, Eye, BarChart3, Layout, Network, GitBranch, CircleDot, Info } from 'lucide-react'
 import cytoscape, { Core } from 'cytoscape'
 import dagre from 'cytoscape-dagre'
+import d3force from 'cytoscape-d3-force'
 import { useAppStore } from '@/stores/appStore'
 
-// Register dagre layout for cytoscape
+// Register layouts for cytoscape
 cytoscape.use(dagre)
+cytoscape.use(d3force)
 
 type LayoutType = 'hierarchical' | 'circular' | 'concentric' | 'force' | 'breadthfirst'
 
@@ -38,6 +40,14 @@ export function KnowledgeGraph() {
   const renderInteractiveGraph = () => {
     if (!containerRef.current || !graphData) return
 
+    const container = containerRef.current
+    const containerWidth = container.clientWidth || 0
+    const containerHeight = container.clientHeight || 0
+
+    // Check graph data structure
+    if (!graphData.nodes || !graphData.edges) return
+    if (graphData.nodes.length === 0) return
+
     // Clean up existing instance
     if (cyRef.current) {
       cyRef.current.destroy()
@@ -45,6 +55,10 @@ export function KnowledgeGraph() {
 
     try {
       const elements: any[] = []
+
+      // Create a set of valid node IDs for validation
+      const validNodeIds = new Set(graphData.nodes.map((node) => String(node.id)))
+      console.log('Valid node IDs:', validNodeIds)
 
       // Add nodes
       graphData.nodes.forEach((node) => {
@@ -63,37 +77,48 @@ export function KnowledgeGraph() {
         })
       })
 
-      // Add edges
+      // Add edges (only if both source and target nodes exist)
+      const validEdges: any[] = []
+      const invalidEdges: any[] = []
       graphData.edges.forEach((edge, index) => {
-        const sourceId = edge.source ?? edge.src
-        const targetId = edge.target ?? edge.dst
+        const sourceId = String(edge.source ?? edge.src)
+        const targetId = String(edge.target ?? edge.dst)
 
-        if (sourceId != null && targetId != null) {
-          elements.push({
+        // Only add edge if both source and target nodes exist
+        if (validNodeIds.has(sourceId) && validNodeIds.has(targetId)) {
+          validEdges.push({
             data: {
               id: `edge-${index}`,
-              source: String(sourceId),
-              target: String(targetId),
+              source: sourceId,
+              target: targetId,
               label: edge.label || edge.rel || '',
               weight: edge.weight || 1,
             },
           })
+        } else {
+          invalidEdges.push({ sourceId, targetId, edge, index })
         }
       })
 
-      // Apply layout based on selection
-      const layoutConfig = getLayoutConfig(selectedLayout)
+      if (invalidEdges.length > 0) {
+        console.warn(`Found ${invalidEdges.length} invalid edges:`, invalidEdges)
+      }
+
+      elements.push(...validEdges)
 
       // Initialize Cytoscape
       const cy = cytoscape({
         container: containerRef.current,
         elements,
-        style: getCytoscapeStyle() as any,
-        layout: layoutConfig,
+        style: getCytoscapeStyle(graphData.nodes.length) as any,
         minZoom: 0.3,
         maxZoom: 3,
-        wheelSensitivity: 0.2,
       })
+
+      if (!cy) {
+        console.error('Failed to create Cytoscape instance')
+        return
+      }
 
       cyRef.current = cy
 
@@ -114,12 +139,83 @@ export function KnowledgeGraph() {
         }
       })
 
-      // Run layout
-      cy.layout(layoutConfig).run()
+      // Run layout after a longer delay to ensure renderer is ready
+      setTimeout(() => {
+        try {
+          // Check if renderer is available
+          if (!cy.renderer()) {
+            console.warn('Renderer not ready, skipping layout')
+            return
+          }
+
+          // Use layout based on selectedLayout state
+          let layoutConfig
+          switch (selectedLayout) {
+            case 'hierarchical':
+              layoutConfig = {
+                name: 'dagre',
+                rankDir: 'TB',
+                ranker: 'longest-path',
+                nodeSep: 50,
+                rankSep: 100,
+                spacingFactor: 1.2,
+              }
+              break
+            case 'circular':
+              layoutConfig = {
+                name: 'circle',
+                startAngle: 1 / 2 * Math.PI,
+                clockwise: true,
+                avoidOverlap: true,
+                spacingFactor: 1.5,
+              }
+              break
+            case 'force':
+              layoutConfig = {
+                name: 'd3-force',
+                randomize: true,
+                infinite: false,
+                linkId: (d: any) => d.id,  // Extract node ID from node object
+              }
+              console.log('Using d3-force layout with config:', layoutConfig)
+              break
+            default:
+              layoutConfig = {
+                name: 'dagre',
+                rankDir: 'TB',
+                ranker: 'longest-path',
+                nodeSep: 50,
+                rankSep: 100,
+                spacingFactor: 1.2,
+              }
+          }
+
+          const layout = cy.layout(layoutConfig)
+          layout.run()
+          console.log('Layout started:', layoutConfig.name)
+        } catch (layoutError) {
+          console.error('Layout error:', layoutError)
+          // Fallback to grid
+          try {
+            cy.layout({
+              name: 'grid',
+              spacingFactor: 1.5,
+              preventOverlap: true,
+            }).run()
+            console.log('Fallback to grid layout')
+          } catch (fallbackError) {
+            console.error('Fallback layout also failed:', fallbackError)
+          }
+        }
+      }, 200)  // 增加延迟到200ms
 
       // Fit to screen after layout
       cy.on('layoutstop', () => {
-        cy.fit(undefined, 50)
+        try {
+          cy.fit(undefined, 50)
+        } catch (fitError) {
+          console.warn('Fit failed:', fitError)
+        }
       })
 
     } catch (error) {
@@ -130,28 +226,28 @@ export function KnowledgeGraph() {
   const getEnhancedNodeLabel = (node: any): string => {
     const type = node.type
 
-    // Expand node type to meaningful descriptions
+    // 简化的类型描述，更紧凑
     const typeDescriptions: Record<string, string> = {
-      img: '🖼️ Image Memory',
-      semantic: '🧠 Semantic Concept',
-      episodic: '📖 Episodic Memory',
-      person: '👤 Person',
-      location: '📍 Location',
-      action: '⚡ Action',
-      time: '⏰ Time',
-      object: '🎯 Object',
-      concept: '💡 Concept',
+      img: '🖼️',
+      semantic: '🧠',
+      episodic: '📖',
+      person: '👤',
+      location: '📍',
+      action: '⚡',
+      time: '⏰',
+      object: '🎯',
+      concept: '💡',
     }
 
-    const description = typeDescriptions[type] || `📄 ${type}`
+    const description = typeDescriptions[type] || '📄'
 
     // If label is short or generic, combine type and label
     if (!node.label || node.label.length < 3) {
       return description
     }
 
-    // Truncate long labels
-    const label = node.label.length > 25 ? node.label.substring(0, 22) + '...' : node.label
+    // 进一步缩短标签长度，更紧凑
+    const label = node.label.length > 8 ? node.label.substring(0, 6) + '...' : node.label
     return `${description}\n${label}`
   }
 
@@ -159,7 +255,7 @@ export function KnowledgeGraph() {
     const configs = {
       hierarchical: {
         name: 'dagre',
-        rankDir: 'TB', // Top to Bottom
+        rankDir: 'TB',
         ranker: 'longest-path',
         nodeSep: 50,
         rankSep: 100,
@@ -167,9 +263,7 @@ export function KnowledgeGraph() {
       },
       circular: {
         name: 'circle',
-        radius: null,
         startAngle: 1 / 2 * Math.PI,
-        sweep: null,
         clockwise: true,
         avoidOverlap: true,
         spacingFactor: 1.5,
@@ -177,18 +271,13 @@ export function KnowledgeGraph() {
       concentric: {
         name: 'concentric',
         concentric: (node: any) => node.degree(),
-        levelWidth: (nodes: any) => Math.max.apply(Math, nodes.map((n: any) => n.degree())) / 4,
         minNodeSpacing: 30,
         spacingFactor: 1.5,
       },
       force: {
-        name: 'force-directed',
+        name: 'd3-force',
         randomize: true,
         infinite: false,
-        idealEdgeLength: 150,
-        edgeElasticity: 0.45,
-        gravity: 0.25,
-        numIter: 2500,
       },
       breadthfirst: {
         name: 'breadthfirst',
@@ -202,7 +291,7 @@ export function KnowledgeGraph() {
     return configs[layoutType]
   }
 
-  const getCytoscapeStyle = () => {
+  const getCytoscapeStyle = (nodeCount: number = 1) => {
     return [
       {
         selector: 'node',
@@ -210,41 +299,41 @@ export function KnowledgeGraph() {
           'background-color': (ele: any) => getNodeColor(ele.data('type')),
           'label': 'data(label)',
           'text-wrap': 'wrap',
-          'text-max-width': '120px',
+          'text-max-width': '60px',  // 从80px进一步减小到60px
           'text-valign': 'center',
           'text-halign': 'center',
-          'font-size': '11px',
+          'font-size': '7px',  // 从9px进一步减小到7px
           'font-weight': '500',
           'color': '#1e293b',
           'text-background-opacity': 0.95,
           'text-background-color': '#ffffff',
           'text-background-shape': 'roundrectangle',
-          'text-background-padding': '4px',
-          'border-width': (ele: any) => Math.min(ele.data('degree') / 2 + 2, 6),
+          'text-background-padding': '1px',  // 从2px减小到1px
+          'border-width': (ele: any) => Math.min(ele.data('degree') / 4 + 1, 3),  // 从4px减小到3px
           'border-color': (ele: any) => getBorderColor(ele.data('type')),
           'border-opacity': 0.6,
-          'width': (ele: any) => getNodeSize(ele.data('degree')),
-          'height': (ele: any) => getNodeSize(ele.data('degree')),
-          'overlay-padding': '6px',
+          'width': (ele: any) => getNodeSize(ele.data('degree'), nodeCount),
+          'height': (ele: any) => getNodeSize(ele.data('degree'), nodeCount),
+          'overlay-padding': '3px',
           'z-index': 10,
         }
       },
       {
         selector: 'edge',
         style: {
-          'width': (ele: any) => Math.min((ele.data('weight') || 1) * 2, 6),
+          'width': (ele: any) => Math.min((ele.data('weight') || 1) * 1, 2),  // 从4px减小到2px
           'line-color': '#cbd5e1',
           'target-arrow-color': '#cbd5e1',
           'target-arrow-shape': 'triangle',
           'curve-style': 'bezier',
           'label': 'data(label)',
-          'font-size': '9px',
+          'font-size': '6px',  // 从7px进一步减小到6px
           'text-rotation': 'autorotate',
-          'text-margin-y': -10,
+          'text-margin-y': -6,
           'text-background-opacity': 0.9,
           'text-background-color': '#ffffff',
           'text-background-shape': 'roundrectangle',
-          'text-background-padding': '2px',
+          'text-background-padding': '1px',
           'color': '#475569',
         }
       },
@@ -255,11 +344,6 @@ export function KnowledgeGraph() {
           'border-color': '#3b82f6',
           'border-opacity': 1,
           'background-opacity': 0.95,
-          'shadow-blur': 20,
-          'shadow-color': '#3b82f6',
-          'shadow-opacity': 0.3,
-          'shadow-offset-x': 0,
-          'shadow-offset-y': 0,
         }
       },
       {
@@ -288,18 +372,78 @@ export function KnowledgeGraph() {
     return colors[type] || '#475569'
   }
 
-  const getNodeSize = (degree: number): number => {
-    // Base size increases with degree, but capped for readability
-    const base = 35
-    const multiplier = 1 + Math.min(degree / 8, 2)
-    return Math.min(base * multiplier, 80)
+  const getNodeSize = (degree: number, nodeCount: number = 1): number => {
+    // 自适应调整：根据节点数量调整基础大小
+    // 节点越多，基础尺寸越小
+    let base = 12
+    if (nodeCount > 20) base = 10
+    if (nodeCount > 50) base = 8
+    if (nodeCount > 100) base = 6
+
+    const multiplier = 1 + Math.min(degree / 20, 1.1)  // 进一步减小度数影响
+    const maxSize = Math.max(base * multiplier, 12)  // 确保最小可见
+    return Math.min(maxSize, base * 2)  // 最大不超过基础大小的2倍
   }
 
   const handleLayoutChange = (layout: LayoutType) => {
     setSelectedLayout(layout)
     if (cyRef.current) {
-      const layoutConfig = getLayoutConfig(layout)
-      cyRef.current.layout(layoutConfig).run()
+      try {
+        // Use different layouts based on selection
+        let layoutConfig
+        switch (layout) {
+          case 'hierarchical':
+            layoutConfig = {
+              name: 'dagre',
+              rankDir: 'TB',
+              ranker: 'longest-path',
+              nodeSep: 50,
+              rankSep: 100,
+              spacingFactor: 1.2,
+            }
+            break
+          case 'circular':
+            layoutConfig = {
+              name: 'circle',
+              startAngle: 1 / 2 * Math.PI,
+              clockwise: true,
+              avoidOverlap: true,
+              spacingFactor: 1.5,
+            }
+            break
+          case 'force':
+            layoutConfig = {
+              name: 'd3-force',
+              randomize: true,
+              infinite: false,
+            }
+            console.log('Switching to d3-force layout with config:', layoutConfig)
+            break
+          default:
+            layoutConfig = {
+              name: 'dagre',
+              rankDir: 'TB',
+              ranker: 'longest-path',
+              nodeSep: 50,
+              rankSep: 100,
+              spacingFactor: 1.2,
+            }
+        }
+        const layout = cyRef.current.layout(layoutConfig)
+        layout.run()
+      } catch (layoutError) {
+        console.error('Layout change error:', layoutError)
+        // Fallback to grid
+        try {
+          cyRef.current.layout({
+            name: 'grid',
+            spacingFactor: 1.5,
+            preventOverlap: true,
+          }).run()
+        } catch (fallbackError) {
+          console.error('Fallback layout also failed:', fallbackError)
+        }
+      }
     }
   }
 
@@ -464,9 +608,9 @@ export function KnowledgeGraph() {
   const adjustColorBrightness = (color: string, factor: number) => {
     // 调整颜色亮度的辅助函数
     const hex = color.replace('#', '')
-    const r = Math.min(255, parseInt(hex.substr(0, 2), 16) + factor * 50)
-    const g = Math.min(255, parseInt(hex.substr(2, 2), 16) + factor * 50)
-    const b = Math.min(255, parseInt(hex.substr(4, 2), 16) + factor * 50)
+    const r = Math.min(255, parseInt(hex.substring(0, 2), 16) + factor * 50)
+    const g = Math.min(255, parseInt(hex.substring(2, 4), 16) + factor * 50)
+    const b = Math.min(255, parseInt(hex.substring(4, 6), 16) + factor * 50)
     return `rgb(${r}, ${g}, ${b})`
   }
 
@@ -563,8 +707,12 @@ export function KnowledgeGraph() {
               <div className="relative">
                 <div
                   ref={containerRef}
-                  className="w-full h-full bg-white"
-                  style={{ cursor: 'grab' }}
+                  className="w-full bg-white"
+                  style={{
+                    cursor: 'grab',
+                    height: '320px',
+                    minHeight: '320px'
+                  }}
                 />
 
                 {/* Compact Node Details Modal */}
