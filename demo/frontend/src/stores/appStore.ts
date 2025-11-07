@@ -31,6 +31,8 @@ interface AppState {
   eventSource: EventSource | null
 
   actions: {
+    saveCache: () => void
+    restoreFromCache: () => void
     startVideoProcessing: (videoUrl?: string, file?: File) => Promise<void>
     subscribeToJob: () => void
     unsubscribeFromJob: () => void
@@ -61,6 +63,70 @@ export const useAppStore = create<AppState>((set, get) => ({
   eventSource: null,
 
   actions: {
+    saveCache() {
+      try {
+        const { currentJob, graphData, jobStatus } = get()
+        if (currentJob) localStorage.setItem('moyan.currentJob', currentJob)
+        if (graphData) localStorage.setItem('moyan.graphData', JSON.stringify(graphData))
+        if (jobStatus) localStorage.setItem('moyan.jobStatus', JSON.stringify(jobStatus))
+      } catch (e) {
+        // ignore storage errors
+      }
+    },
+
+    async restoreFromCache() {
+      try {
+        const jobId = localStorage.getItem('moyan.currentJob')
+        const graphStr = localStorage.getItem('moyan.graphData')
+        const statusStr = localStorage.getItem('moyan.jobStatus')
+        const graphData = graphStr ? JSON.parse(graphStr) : null
+        const jobStatus = statusStr ? JSON.parse(statusStr) : null
+        set({ currentJob: jobId, graphData, jobStatus })
+
+        // 若本地没有图谱缓存，则尝试从服务端缓存列表恢复（按视频名）
+        if (!graphData) {
+          const list = await apiService.listCachedJobs()
+          const items = list?.items || []
+          if (items.length === 0) {
+            get().actions.addLog('未发现服务器缓存', 'error')
+            return
+          }
+          let chosen = items[0]
+          if (items.length > 1) {
+            // 简易选择：弹窗列出视频名供选择
+            const menu = items
+              .map((it, idx) => `${idx + 1}. ${it.video_name}  (nodes:${it.nodes}, edges:${it.edges})`)
+              .join('\n')
+            // eslint-disable-next-line no-alert
+            const input = window.prompt(`选择要恢复的缓存：\n${menu}\n输入序号`, '1')
+            const idx = Math.max(1, Math.min(items.length, parseInt(String(input || '1'), 10) || 1)) - 1
+            chosen = items[idx]
+          }
+          try {
+            const id = chosen.job_id || ''
+            if (id) {
+              const data = await apiService.getGraphSnapshot(id)
+              set({ currentJob: id, graphData: data })
+              get().actions.saveCache()
+              get().actions.addLog(`已从缓存恢复: ${chosen.video_name}`)
+            } else {
+              // 无 job_id 时，直接调用 cached_ctx 并从 snapshot 字段恢复
+              const ctx = await apiService.getCachedCtx(chosen.video_name)
+              const snap = ctx?.snapshot
+              if (snap) {
+                set({ currentJob: chosen.video_name, graphData: snap })
+                get().actions.saveCache()
+                get().actions.addLog(`已从缓存恢复: ${chosen.video_name}`)
+              }
+            }
+          } catch {
+            get().actions.addLog('从服务器缓存恢复失败', 'error')
+          }
+        }
+      } catch (e) {
+        // ignore parse errors
+      }
+    },
     async startVideoProcessing(videoUrl, file) {
       try {
         const { job_id } = file
@@ -150,6 +216,8 @@ export const useAppStore = create<AppState>((set, get) => ({
               get().actions.addLog('任务已完成!', 'success')
               get().actions.loadGraphData()
               get().actions.loadThumbnail()
+              // 保存缓存（延时以等待 graph 加载）
+              setTimeout(() => get().actions.saveCache(), 600)
               break
 
             case 'failed':
@@ -186,6 +254,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         const data = await apiService.getGraphSnapshot(currentJob)
         set({ graphData: data })
+        // cache snapshot
+        get().actions.saveCache()
       } catch (error) {
         get().actions.addLog(`加载图谱失败: ${error}`, 'error')
       }

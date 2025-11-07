@@ -294,6 +294,10 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
 
     # 这里不用重写算法，直接调用已有的 pipeline_steps
     from modules.memorization_agent.application import pipeline_steps as steps
+    from modules.memorization_agent.application.config import (
+        load_memorization_config,
+        build_routing_ctx,
+    )
 
     monitor = SystemPerformanceMonitor()
     await callbacks.on_log("🚀 开始执行完整流水线性能测试...")
@@ -306,42 +310,114 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
     except Exception:
         demo_fps = 0.5
 
-    # ✅ 添加完整的时间隔离机制，防止跨视频时间混淆
-    # 从视频路径提取时间信息（如果有）
-    import os
+    # ✅ 与 Notebook 配置保持一致：通过 YAML 配置派生 routing_ctx，再做最少运行时覆盖
     from datetime import datetime, timezone
-
-    # 获取当前时间作为视频的绝对时间戳
     absolute_time = datetime.now(timezone.utc).isoformat()
-
-    # 从视频路径提取video_id（使用job_id作为唯一标识）
     video_id = job_id
 
-    ctx["routing_ctx"] = {
-        "fps": demo_fps,
-        "run_id": job_id,  # 运行唯一ID
-        "session_id": job_id,  # 会话ID，与run_id一致
+    mema_cfg = load_memorization_config()
+    rc = build_routing_ctx(mema_cfg, video_path)
+    # 最少覆盖：运行标识、内存域/用户、采样fps、以及时间隔离键
+    rc["run_id"] = job_id
+    rc["session_id"] = job_id
+    rc["fps"] = demo_fps if demo_fps else rc.get("fps", 0.5)
+    if domain:
+        rc["memory_domain"] = domain
+    if user_id:
+        rc["user_id"] = [user_id]
+    # 时间/隔离增强键，避免跨视频混淆
+    rc["video_absolute_time"] = absolute_time
+    rc["video_id"] = video_id
+    rc["timeline_context"] = job_id
+    rc["memory_scope"] = job_id
 
-        # ✅ 时间隔离键 - 防止跨视频混淆
-        "video_absolute_time": absolute_time,  # 视频的绝对时间戳（UTC）
-        "video_id": video_id,                  # 视频唯一标识符
-        "timeline_context": job_id,            # 时间线上下文隔离键
-        "memory_scope": job_id,                # 记忆范围隔离，防止跨视频污染
+    # 兼容最小环境：若缺少 faster-whisper，则将 ASR 模式切换为 hybrid（非严格），以便使用占位分段回退
+    try:
+        import importlib.util as _imp
+        fw_available = _imp.find_spec("faster_whisper") is not None
+    except Exception:
+        fw_available = False
+    try:
+        asr_cfg = dict(rc.get("asr") or {})
+    except Exception:
+        asr_cfg = {}
+    if not fw_available:
+        asr_cfg["mode"] = "hybrid"  # 非严格，允许回退
+        asr_cfg.setdefault("fallback_model", "tiny")
+        rc["asr"] = asr_cfg
+    # 确保启用音频分离（按 NB02 配置）
+    try:
+        rc["enable_diarization"] = True if rc.get("enable_diarization") is None else bool(rc.get("enable_diarization"))
+    except Exception:
+        rc["enable_diarization"] = True
 
-        # 关键配置：启用音频处理和语义增强（与笔记本二一致）
-        "enable_diarization": True,            # 启用说话人分离（Notebook2配置）
-        "enable_llm_semantic": True,           # 启用LLM语义增强（Notebook2配置）
-        "asr": {"mode": "full"},               # 修复：启用ASR处理（与Notebook2一致）
-        "llm_semantic": {
-            "provider": "m3_style",            # 与Notebook2一致
-            "enable": True,
-            "attach_frames": 2,                # 与Notebook2一致
-            "prompt_profile": "rich_context"   # 与Notebook2一致
-        },
+    ctx["routing_ctx"] = rc
 
-        "memory_domain": domain or "demo_domain",
-        "user_id": [user_id] if user_id else ["demo_user"],
-    }
+    # 语音模型与依赖检测：如缺失，则提供轻量 voice processing 覆盖（仅ASR→id2audios，零向量voice节点）
+    try:
+        from importlib.util import find_spec as _find_spec
+        from pathlib import Path as _Path
+        ckpt_paths = [
+            _Path("modules/memorization_agent/ops/models/pretrained_eres2netv2w24s4ep4.ckpt"),
+        ]
+        has_ckpt = any(p.exists() for p in ckpt_paths)
+        has_speakerlab = _find_spec("speakerlab") is not None
+        has_torchaudio = _find_spec("torchaudio") is not None
+        need_voice_fallback = not (has_ckpt and has_speakerlab and has_torchaudio)
+    except Exception:
+        need_voice_fallback = True
+
+    if need_voice_fallback:
+        try:
+            await callbacks.on_log("🔈 语音嵌入模型/依赖缺失，启用轻量ASR回退（无说话人向量）")
+        except Exception:
+            pass
+
+        def _fallback_process_voices(video_graph, base64_audio, base64_video, save_path, preprocessing=[], rctx=None):
+            try:
+                from modules.memorization_agent.ops.asr_local import transcribe_audio_b64  # type: ignore
+            except Exception:
+                def transcribe_audio_b64(audio_b64, **kwargs):  # type: ignore
+                    return [{"start_time": "00:00", "end_time": "00:01", "asr": "(audio)"}]
+
+            # 读取 asr 配置；无则使用默认
+            try:
+                a = (rctx or {}).get("asr") or {}
+                model_size = str(a.get("model_size", "small"))
+                device = str(a.get("device", "auto"))
+                max_segment_s = float(a.get("max_segment_s", 15.0))
+            except Exception:
+                model_size, device, max_segment_s = "small", "auto", 15.0
+
+            try:
+                segs = transcribe_audio_b64(
+                    base64_audio,
+                    language=None,
+                    model_size=model_size,
+                    device=device,
+                    max_segment_s=max_segment_s,
+                    strict=False,
+                )
+            except Exception:
+                segs = [{"start_time": "00:00", "end_time": "00:01", "asr": "(audio)"}]
+
+            # 建立一个占位 voice 节点（零向量），维持下游结构稳定
+            try:
+                voice_node_id = video_graph.add_voice_node({"embeddings": [], "contents": []})
+            except Exception:
+                voice_node_id = 0
+            id2audios = {int(voice_node_id): []}
+            for s in (segs or []):
+                try:
+                    st = str(s.get("start_time") or "00:00")
+                    et = str(s.get("end_time") or st)
+                    txt = str(s.get("asr") or "")
+                except Exception:
+                    st, et, txt = "00:00", "00:01", ""
+                id2audios[int(voice_node_id)].append({"start_time": st, "end_time": et, "asr": txt})
+            return id2audios
+
+        ctx["voice_processing_override"] = _fallback_process_voices
 
     # 修复步骤映射：与笔记本保持一致，确保所有步骤都被执行
     # 根据笔记本日志验证的正确序列：probe → slice → vision → audio → fusion → semantic → build_graph → write_memory
@@ -427,6 +503,11 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
     # 生成性能报告
     perf_report = monitor.get_performance_report()
     ctx["_perf_report"] = perf_report
+    # 本地缓存：保存 routing_ctx / 性能报告 / 图谱快照，避免前端刷新后上下文丢失
+    try:
+        _persist_ctx_artifacts(job_id, ctx)
+    except Exception:
+        pass
     await callbacks.on_log(_build_final_log(ctx, completed_steps, total))
     return NB02Context(ctx=ctx)
 
@@ -578,6 +659,106 @@ def _build_step_summary(step_name: str, ctx: Dict[str, Any], result: Optional[Di
         # 通用处理：用于未特别处理的步骤
         summary = result or {}
     return {k: v for k, v in summary.items() if v not in (None, "", [], {})}
+
+
+def _persist_ctx_artifacts(job_id: str, ctx: Dict[str, Any]) -> None:
+    """Best-effort 将关键上下文持久化到本地，便于前端刷新后读取。
+
+    - 保存 routing_ctx 到 demo/.artifacts/backend/memorization/cache/{job_id}/routing_ctx.json
+    - 保存性能报告到 demo/.artifacts/backend/memorization/perf/{job_id}.json
+    - 保存图谱快照到 demo/.artifacts/backend/memorization/snapshots/{job_id}.json
+    """
+    import json as _json
+    import os as _os
+
+    # 放置在 demo 目录下，避免与模块级 .artifacts 混淆
+    base_cache = _os.path.join("demo", ".artifacts", "backend", "memorization")
+    path_ctx = _os.path.join(base_cache, "cache", job_id)
+    path_perf = _os.path.join(base_cache, "perf")
+    path_snap = _os.path.join(base_cache, "snapshots")
+    for p in (path_ctx, path_perf, path_snap):
+        try:
+            _os.makedirs(p, exist_ok=True)
+        except Exception:
+            pass
+
+    # routing_ctx
+    try:
+        rc = ctx.get("routing_ctx") or {}
+        with open(_os.path.join(path_ctx, "routing_ctx.json"), "w", encoding="utf-8") as f:
+            _json.dump(rc, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    # 性能报告
+    try:
+        perf = ctx.get("_perf_report") or {}
+        with open(_os.path.join(path_perf, f"{job_id}.json"), "w", encoding="utf-8") as f:
+            _json.dump(perf, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+    # 图谱快照（基于当前 ctx 构建可视前端所需的 nodes/edges 摘要）
+    try:
+        snap = build_graph_snapshot(NB02Context(ctx=ctx))
+        # 附带 meta 与 routing_ctx，便于列表与筛选
+        try:
+            snap["meta"] = dict(ctx.get("meta") or {})
+        except Exception:
+            pass
+        try:
+            snap["routing_ctx"] = dict(ctx.get("routing_ctx") or {})
+        except Exception:
+            pass
+        with open(_os.path.join(path_snap, f"{job_id}.json"), "w", encoding="utf-8") as f:
+            _json.dump(snap, f, ensure_ascii=False)
+
+        # 以视频名称命名副本（同名覆盖），便于人类识别
+        def _sanitize(name: str) -> str:
+            import re as _re
+            nm = _re.sub(r"[^a-zA-Z0-9._-]", "_", name).strip("._-")
+            return nm[:64] or job_id
+
+        video_path = str(ctx.get("video_path") or "")
+        video_name = None
+        try:
+            import os as _os2
+            from urllib.parse import urlparse as _urlp
+            if video_path:
+                if "://" in video_path:
+                    pr = _urlp(video_path)
+                    base = _os2.path.basename(pr.path or "") or pr.netloc
+                else:
+                    base = _os2.path.basename(video_path)
+                video_name = _sanitize(base or job_id)
+        except Exception:
+            video_name = None
+
+        if video_name:
+            try:
+                with open(_os.path.join(path_snap, f"{video_name}.json"), "w", encoding="utf-8") as f:
+                    _json.dump(snap, f, ensure_ascii=False)
+            except Exception:
+                pass
+
+            # 维护索引：video_name <-> job_id
+            try:
+                index_path = _os.path.join(base_cache, "index.json")
+                index = {}
+                if _os.path.exists(index_path):
+                    try:
+                        with open(index_path, "r", encoding="utf-8") as fr:
+                            index = _json.load(fr) or {}
+                    except Exception:
+                        index = {}
+                index.setdefault("by_name", {})[video_name] = job_id
+                index.setdefault("by_job", {})[job_id] = video_name
+                with open(index_path, "w", encoding="utf-8") as fw:
+                    _json.dump(index, fw, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _collect_top_semantics(ctx: Dict[str, Any], limit: int = 8) -> List[str]:

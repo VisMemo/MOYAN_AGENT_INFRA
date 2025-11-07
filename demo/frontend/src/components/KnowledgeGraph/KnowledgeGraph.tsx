@@ -15,7 +15,7 @@ type LayoutType = 'hierarchical' | 'circular' | 'concentric' | 'force' | 'breadt
 export function KnowledgeGraph() {
   const containerRef = useRef<HTMLDivElement>(null)
   const cyRef = useRef<Core | null>(null)
-  const [selectedLayout, setSelectedLayout] = useState<LayoutType>('hierarchical')
+  const [selectedLayout, setSelectedLayout] = useState<LayoutType>('force')
   const [selectedNode, setSelectedNode] = useState<any>(null)
   const { graphData, graphMode, actions, currentJob } = useAppStore()
 
@@ -60,18 +60,35 @@ export function KnowledgeGraph() {
       const validNodeIds = new Set(graphData.nodes.map((node) => String(node.id)))
       console.log('Valid node IDs:', validNodeIds)
 
-      // Add nodes
-      graphData.nodes.forEach((node) => {
+      // Precompute degree map from edges to drive node size visually
+      const degreeMap = new Map<string, number>()
+      try {
+        (graphData.edges || []).forEach((edge: any) => {
+          const s = String(edge.source ?? edge.src)
+          const t = String(edge.target ?? edge.dst)
+          degreeMap.set(s, (degreeMap.get(s) || 0) + 1)
+          degreeMap.set(t, (degreeMap.get(t) || 0) + 1)
+        })
+      } catch {}
+
+      // Add nodes（文本标签 + 自适应字体/尺寸）
+      const nodeCount = graphData.nodes.length
+      graphData.nodes.forEach((node: any) => {
         const nodeId = String(node.id)
-        const enhancedLabel = getEnhancedNodeLabel(node)
+        const labelText = getNodeLabel(node)
+        const degreeVal = (degreeMap.get(nodeId) ?? Number(node.degree ?? 0)) || 0
+        const fontSize = computeFontSize(labelText, nodeCount)
+        const nodeSize = getNodeSize(degreeVal, nodeCount)
 
         elements.push({
           data: {
             id: nodeId,
-            label: enhancedLabel,
+            label: labelText,
             type: node.type,
             originalLabel: node.label,
-            degree: node.degree || 0,
+            degree: degreeVal,
+            fontSize,
+            nodeSize,
             fullData: node,
           },
         })
@@ -111,8 +128,8 @@ export function KnowledgeGraph() {
         container: containerRef.current,
         elements,
         style: getCytoscapeStyle(graphData.nodes.length) as any,
-        minZoom: 0.3,
-        maxZoom: 3,
+        minZoom: 0.1,
+        maxZoom: 5,
       })
 
       if (!cy) {
@@ -139,7 +156,7 @@ export function KnowledgeGraph() {
         }
       })
 
-      // Run layout after a longer delay to ensure renderer is ready
+      // Run layout after a short delay to ensure renderer is ready
       setTimeout(() => {
         try {
           // Check if renderer is available
@@ -148,50 +165,11 @@ export function KnowledgeGraph() {
             return
           }
 
-          // Use layout based on selectedLayout state
-          let layoutConfig
-          switch (selectedLayout) {
-            case 'hierarchical':
-              layoutConfig = {
-                name: 'dagre',
-                rankDir: 'TB',
-                ranker: 'longest-path',
-                nodeSep: 50,
-                rankSep: 100,
-                spacingFactor: 1.2,
-              }
-              break
-            case 'circular':
-              layoutConfig = {
-                name: 'circle',
-                startAngle: 1 / 2 * Math.PI,
-                clockwise: true,
-                avoidOverlap: true,
-                spacingFactor: 1.5,
-              }
-              break
-            case 'force':
-              layoutConfig = {
-                name: 'd3-force',
-                randomize: true,
-                infinite: false,
-                linkId: (d: any) => d.id,  // Extract node ID from node object
-              }
-              console.log('Using d3-force layout with config:', layoutConfig)
-              break
-            default:
-              layoutConfig = {
-                name: 'dagre',
-                rankDir: 'TB',
-                ranker: 'longest-path',
-                nodeSep: 50,
-                rankSep: 100,
-                spacingFactor: 1.2,
-              }
-          }
+          // Use shared layout config function
+          const layoutConfig = getLayoutConfig(selectedLayout)
 
-          const layout = cy.layout(layoutConfig)
-          layout.run()
+          const layoutInstance = cy.layout(layoutConfig)
+          layoutInstance.run()
           console.log('Layout started:', layoutConfig.name)
         } catch (layoutError) {
           console.error('Layout error:', layoutError)
@@ -207,48 +185,43 @@ export function KnowledgeGraph() {
             console.error('Fallback layout also failed:', fallbackError)
           }
         }
-      }, 200)  // 增加延迟到200ms
+      }, 120)
 
-      // Fit to screen after layout
+      // Fit once after layout (initial). 不在后续 resize 中强制 fit，避免用户缩放被重置
       cy.on('layoutstop', () => {
-        try {
-          cy.fit(undefined, 50)
-        } catch (fitError) {
-          console.warn('Fit failed:', fitError)
-        }
+        try { cy.fit(undefined, 40) } catch {}
       })
+
+      // 仅在容器/窗口尺寸变化时调用 resize，不主动 fit，保留用户缩放
+      const onResize = () => { try { cy.resize() } catch {} }
+      window.addEventListener('resize', onResize)
+      cy.on('destroy', () => window.removeEventListener('resize', onResize))
 
     } catch (error) {
       console.error('Failed to render graph:', error)
     }
   }
 
-  const getEnhancedNodeLabel = (node: any): string => {
-    const type = node.type
-
-    // 简化的类型描述，更紧凑
-    const typeDescriptions: Record<string, string> = {
-      img: '🖼️',
-      semantic: '🧠',
-      episodic: '📖',
-      person: '👤',
-      location: '📍',
-      action: '⚡',
-      time: '⏰',
-      object: '🎯',
-      concept: '💡',
+  const getNodeLabel = (node: any): string => {
+    // 去除 emoji，仅保留纯文本标签；为空则回退类型名
+    const raw = (node?.label ?? '').toString().trim()
+    if (!raw) return (node?.type ?? '').toString()
+    try {
+      return raw.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '') || raw
+    } catch {
+      return raw
     }
+  }
 
-    const description = typeDescriptions[type] || '📄'
-
-    // If label is short or generic, combine type and label
-    if (!node.label || node.label.length < 3) {
-      return description
-    }
-
-    // 进一步缩短标签长度，更紧凑
-    const label = node.label.length > 8 ? node.label.substring(0, 6) + '...' : node.label
-    return `${description}\n${label}`
+  const computeFontSize = (label: string, nodeCount: number): number => {
+    let base = 12
+    if (nodeCount > 30) base = 10
+    if (nodeCount > 80) base = 8
+    if (nodeCount > 150) base = 7
+    const len = (label || '').length
+    if (len > 18) base -= 2
+    else if (len > 12) base -= 1
+    return Math.max(6, base)
   }
 
   const getLayoutConfig = (layoutType: LayoutType): any => {
@@ -272,12 +245,25 @@ export function KnowledgeGraph() {
         name: 'concentric',
         concentric: (node: any) => node.degree(),
         minNodeSpacing: 30,
-        spacingFactor: 1.5,
+        spacingFactor: 1.2,
+        levelWidth: (nodes: any) => nodes.maxDegree() / 4 || 1,
       },
       force: {
-        name: 'd3-force',
+        // 使用内置 COSE 布局替代第三方 d3-force，避免不兼容报错
+        name: 'cose',
+        animate: true,
         randomize: true,
-        infinite: false,
+        refresh: 20,
+        fit: true,
+        padding: 30,
+        nodeRepulsion: 12000,
+        idealEdgeLength: 80,
+        edgeElasticity: 0.2,
+        gravity: 1,
+        numIter: 700,
+        initialTemp: 200,
+        coolingFactor: 0.95,
+        minTemp: 1.0,
       },
       breadthfirst: {
         name: 'breadthfirst',
@@ -299,21 +285,22 @@ export function KnowledgeGraph() {
           'background-color': (ele: any) => getNodeColor(ele.data('type')),
           'label': 'data(label)',
           'text-wrap': 'wrap',
-          'text-max-width': '60px',  // 从80px进一步减小到60px
+          'text-max-width': '80px',
           'text-valign': 'center',
           'text-halign': 'center',
-          'font-size': '7px',  // 从9px进一步减小到7px
+          'font-size': 'data(fontSize)',
+          'min-zoomed-font-size': 4,
           'font-weight': '500',
           'color': '#1e293b',
           'text-background-opacity': 0.95,
           'text-background-color': '#ffffff',
           'text-background-shape': 'roundrectangle',
-          'text-background-padding': '1px',  // 从2px减小到1px
+          'text-background-padding': '1px',
           'border-width': (ele: any) => Math.min(ele.data('degree') / 4 + 1, 3),  // 从4px减小到3px
           'border-color': (ele: any) => getBorderColor(ele.data('type')),
           'border-opacity': 0.6,
-          'width': (ele: any) => getNodeSize(ele.data('degree'), nodeCount),
-          'height': (ele: any) => getNodeSize(ele.data('degree'), nodeCount),
+          'width': 'data(nodeSize)',
+          'height': 'data(nodeSize)',
           'overlay-padding': '3px',
           'z-index': 10,
         }
@@ -321,7 +308,7 @@ export function KnowledgeGraph() {
       {
         selector: 'edge',
         style: {
-          'width': (ele: any) => Math.min((ele.data('weight') || 1) * 1, 2),  // 从4px减小到2px
+          'width': (ele: any) => Math.min((ele.data('weight') || 1) * 1, 2),
           'line-color': '#cbd5e1',
           'target-arrow-color': '#cbd5e1',
           'target-arrow-shape': 'triangle',
@@ -412,12 +399,7 @@ export function KnowledgeGraph() {
             }
             break
           case 'force':
-            layoutConfig = {
-              name: 'd3-force',
-              randomize: true,
-              infinite: false,
-            }
-            console.log('Switching to d3-force layout with config:', layoutConfig)
+            layoutConfig = getLayoutConfig('force')
             break
           default:
             layoutConfig = {
@@ -429,8 +411,8 @@ export function KnowledgeGraph() {
               spacingFactor: 1.2,
             }
         }
-        const layout = cyRef.current.layout(layoutConfig)
-        layout.run()
+        const layoutInstance = cyRef.current.layout(layoutConfig)
+        layoutInstance.run()
       } catch (layoutError) {
         console.error('Layout change error:', layoutError)
         // Fallback to grid
@@ -656,6 +638,15 @@ export function KnowledgeGraph() {
             title="刷新"
           >
             <RefreshCw className="h-3 w-3" />
+          </button>
+          <button
+            onClick={() => {
+              try { cyRef.current?.fit(undefined, 40) } catch {}
+            }}
+            className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition ml-1"
+            title="自适应视图"
+          >
+            <Eye className="h-3 w-3" />
           </button>
         </div>
       </div>

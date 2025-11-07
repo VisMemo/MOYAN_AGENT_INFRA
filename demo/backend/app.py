@@ -266,22 +266,23 @@ async def get_fast_agent_status():
 
 @app.get("/api/semantic/timeline")
 async def get_semantic_timeline(job_id: Optional[str] = None):
-    """获取语义时序信息 - 替换硬编码系统状态"""
+    """获取语义时序信息：基于实际图谱快照构建（支持内存/磁盘回退）。"""
     try:
-        # 如果提供了job_id，尝试从图数据中提取
-        if job_id and job_store.get(job_id):
-            job = job_store.get(job_id)
-            # 这里应该从实际的图数据中提取
-            # 暂时返回示例数据
-            graph_data = job.get("graph_data", {})
-            timeline = create_semantic_timeline(graph_data or {})
-            return timeline
-        else:
-            # 没有job_id时返回错误提示，前端会显示"请先上传视频"
-            return JSONResponse(
-                status_code=400,
-                content={"error": "未指定job_id或job不存在"}
-            )
+        # 必须指定 job_id
+        if not job_id:
+            return JSONResponse(status_code=400, content={"error": "未指定job_id"})
+
+        # 作业存在性校验
+        if not job_store.get(job_id):
+            return JSONResponse(status_code=404, content={"error": "job不存在"})
+
+        # 从 orchestrator 获取图谱快照（含磁盘快照回退）
+        snapshot = await orchestrator.get_graph_snapshot(job_id)
+        if not snapshot:
+            return JSONResponse(status_code=404, content={"error": "图谱尚未生成或不可用"})
+
+        timeline = create_semantic_timeline(snapshot)
+        return timeline
     except Exception as e:
         return JSONResponse(
             status_code=500,
@@ -417,6 +418,102 @@ async def get_graph(job_id: str):
     if not snapshot:
         raise HTTPException(status_code=404, detail="graph not ready")
     return snapshot
+
+
+@app.get("/api/video_jobs/{job_id}/cached_ctx")
+async def get_cached_ctx(job_id: str):
+    """返回 demo 缓存中的 routing_ctx 与 perf 报告，便于前端恢复上下文。"""
+    import os, json
+    base = os.path.join("demo", ".artifacts", "backend", "memorization")
+    out: Dict[str, Any] = {"job_id": job_id}
+    # routing ctx
+    try:
+        p = os.path.join(base, "cache", job_id, "routing_ctx.json")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                out["routing_ctx"] = json.load(f)
+    except Exception:
+        out["routing_ctx"] = None
+    # perf report
+    try:
+        p = os.path.join(base, "perf", f"{job_id}.json")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                out["perf"] = json.load(f)
+    except Exception:
+        out["perf"] = None
+    # snapshot
+    try:
+        p = os.path.join(base, "snapshots", f"{job_id}.json")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                out["snapshot"] = json.load(f)
+    except Exception:
+        out["snapshot"] = None
+    return out
+
+
+@app.get("/api/cached_jobs")
+async def list_cached_jobs():
+    """枚举 demo 缓存中的已完成作业（按视频名）。"""
+    import os, json, time
+    base = os.path.join("demo", ".artifacts", "backend", "memorization")
+    snaps = os.path.join(base, "snapshots")
+    index_path = os.path.join(base, "index.json")
+
+    items = []
+    by_name = {}
+    by_job = {}
+    try:
+        if os.path.exists(index_path):
+            with open(index_path, "r", encoding="utf-8") as f:
+                idx = json.load(f) or {}
+                by_name = idx.get("by_name") or {}
+                by_job = idx.get("by_job") or {}
+    except Exception:
+        by_name, by_job = {}, {}
+
+    if os.path.isdir(snaps):
+        for fn in os.listdir(snaps):
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(snaps, fn)
+            try:
+                stat = os.stat(path)
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+                # 识别视频名与 job_id
+                video_name = os.path.splitext(fn)[0]
+                job_id = None
+                # 优先使用 index 映射
+                if video_name in by_name:
+                    job_id = by_name.get(video_name)
+                # 或从文件内容推断
+                if not job_id:
+                    job_id = (data.get("scope") or {}).get("session_id") or None
+                # 粗略统计
+                node_cnt = len(data.get("nodes") or [])
+                edge_cnt = len(data.get("edges") or [])
+                items.append({
+                    "video_name": video_name,
+                    "job_id": job_id,
+                    "nodes": node_cnt,
+                    "edges": edge_cnt,
+                    "mtime": int(stat.st_mtime),
+                })
+            except Exception:
+                continue
+    # 去重：同名只保留最新 mtime
+    latest = {}
+    for it in items:
+        k = it.get("video_name")
+        if not k:
+            continue
+        if k not in latest or int(it.get("mtime") or 0) > int(latest[k].get("mtime") or 0):
+            latest[k] = it
+    # 返回按修改时间排序的列表
+    out = sorted(latest.values(), key=lambda x: -int(x.get("mtime") or 0))
+    return {"items": out}
 
 
 @app.get("/api/video_jobs/{job_id}/thumbnail")

@@ -66,6 +66,16 @@ class ApiService {
     return response.data
   }
 
+  async getCachedCtx(jobId: string): Promise<any> {
+    const response = await this.client.get(`/video_jobs/${jobId}/cached_ctx`)
+    return response.data
+  }
+
+  async listCachedJobs(): Promise<{ items: Array<{ video_name: string; job_id?: string; nodes: number; edges: number; mtime: number }> }> {
+    const response = await this.client.get('/cached_jobs')
+    return response.data
+  }
+
   async getThumbnail(jobId: string): Promise<Blob> {
     const response = await this.client.get(`/video_jobs/${jobId}/thumbnail`, {
       responseType: 'blob',
@@ -284,33 +294,8 @@ class ApiService {
       const response = await this.client.get(url)
       return response.data
     } catch (error) {
-      // 如果 API 不可用，返回模拟数据
-      console.warn('语义时序 API 不可用，使用模拟数据')
-      return {
-        provider: 'VisMemo',
-        origin: 'Video Analysis',
-        adapter: 'CLIP-based',
-        segments: 72,
-        duration: '2000.59s',
-        time_range: '0.00s → 2000.59s',
-        total_clips: 72,
-        events: [
-          { id: '01', clip: 0, time_range: '[0.00–28.01s]', description: '画面开始时，三位女性坐在沙发上，其中两人身体放松，一人（face_0）手持手机。' },
-          { id: '02', clip: 1, time_range: '[28.01–56.02s]', description: 'face_0 起身，走向电视柜附近，似乎在查看或操作。' },
-          { id: '03', clip: 2, time_range: '[56.02–84.03s]', description: 'face_0 完成操作后，回到沙发上，与另外两人一同继续观看电视。' },
-          { id: '04', clip: 3, time_range: '[84.03–112.03s]', description: '三位女性的姿态和表情显示她们都在专心观看电视，氛围轻松。' },
-          { id: '05', clip: 4, time_range: '[112.03–140.04s]', description: '三人围坐在客厅的沙发上，一位女士手中的遥控器指向电视。' },
-          { id: '06', clip: 5, time_range: '[140.04–168.05s]', description: '电视屏幕首先切换到TCL品牌Logo，随后出现奥运五环标志，表明可能与体育赛事相关。' },
-          { id: '07', clip: 6, time_range: '[168.05–196.06s]', description: '接着，电视屏幕进入会员购买界面，显示不同的VIP套餐和价格，暗示可能需要付费观看内容。' },
-          { id: '08', clip: 7, time_range: '[196.06–224.07s]', description: '随后，屏幕切换到节目分类界面，呈现出"电影"、"电视剧"等多种内容选项。' },
-        ],
-        statistics: {
-          node_count: 156,
-          edge_count: 243,
-          segment_count: 72,
-          avg_clip_duration: 27.8
-        }
-      }
+      // 将错误抛出，让上层 store 执行基于图谱的兜底构建，避免模拟数据干扰
+      throw error
     }
   }
 

@@ -125,7 +125,16 @@ export function Panel({
   )
 }
 
+import { useAppStore } from '@/stores/appStore'
+
 export function GlobalHeader() {
+  const { actions } = useAppStore()
+
+  useEffect(() => {
+    // 页面初次载入时，尝试从本地缓存恢复
+    actions.restoreFromCache()
+  }, [actions])
+
   return (
     <header className='bg-white shadow-sm border-b border-slate-200 h-[80px]'>
       <div className='max-w-full mx-auto px-6 lg:px-10 h-full'>
@@ -137,14 +146,28 @@ export function GlobalHeader() {
           >
             VisMemo
           </motion.h1>
-          <motion.span
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.2 }}
-            className='text-sm text-slate-500'
-          >
-            智能视频理解与记忆检索系统
-          </motion.span>
+          <div className='flex items-center gap-3'>
+            <button
+              onClick={() => actions.restoreFromCache()}
+              className='px-3 py-1.5 text-xs border border-slate-200 rounded-lg text-slate-600 hover:text-slate-900 hover:border-slate-300 transition-colors bg-white shadow-sm'
+            >
+              读取缓存
+            </button>
+            <button
+              onClick={() => actions.saveCache()}
+              className='px-3 py-1.5 text-xs border border-slate-200 rounded-lg text-slate-600 hover:text-slate-900 hover:border-slate-300 transition-colors bg-white shadow-sm'
+            >
+              保存缓存
+            </button>
+            <motion.span
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ delay: 0.2 }}
+              className='text-sm text-slate-500'
+            >
+              智能视频理解与记忆检索系统
+            </motion.span>
+          </div>
         </div>
       </div>
     </header>

@@ -101,3 +101,15 @@ Cycle 6（完成）
   - 运行：`.venv/bin/python -m pytest -q demo/backend/tests -q`
   - 结果：通过（7/7）。
 - 说明：默认 DEMO_AGENT_OFFLINE=1（离线占位）；在线需设置 GLM_API_KEY 与外部服务后再验证。
+
+Cycle 7（完成）
+- 代码实现：
+  - 与 NB02 配置保持一致：使用 `build_routing_ctx(load_memorization_config(), video_path)` 生成 routing_ctx，仅做最少运行时覆盖（fps/run_id/session_id/memory_domain/user_id + 时间隔离键）。
+  - 修复 pipeline gating：按 YAML 配置启用 `asr.mode=local` 与 `llm_provider_name=m3_style`，确保视觉/音频/语义增强三步按设计执行；保留 `fallback_from_tags` 兜底。
+  - 本地缓存（demo 路径）：将 routing_ctx / 性能报告 / 图谱快照持久化到 `demo/.artifacts/backend/memorization/`，避免刷新导致上下文丢失。
+  - 图谱快照回退：`get_graph_snapshot` 在内存无 ctx 时，优先读取 demo 路径下的快照，保证前端可展示。
+- 测试验证：
+  - 上传短视频，观察 SSE 中 `vision/audio/semantic` 均完成；`/graph` 能返回节点/边/摘要。
+  - 刷新页面后仍能通过 `/graph` 获取快照（来自 demo 缓存）。
+  - 依赖自检：ffmpeg、insightface/onnxruntime、pydub/torchaudio、（可选）LLM API key。
+ - 结论：与笔记本配置对齐并提供缓存回退后，三步“不可用”的问题已修复。

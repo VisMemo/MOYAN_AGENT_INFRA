@@ -57,6 +57,28 @@ class Orchestrator:
     async def get_graph_snapshot(self, job_id: str) -> Optional[Dict[str, Any]]:
         ctx = self._ctx_map.get(job_id)
         if not ctx:
+            # 若内存中没有上下文，尝试从磁盘快照恢复（优先 demo 路径，其次旧路径），避免前端刷新后丢失
+            try:
+                import os, json
+                demo_snap_path = os.path.join("demo", ".artifacts", "backend", "memorization", "snapshots", f"{job_id}.json")
+                legacy_snap_path = os.path.join(".artifacts", "memorization", "snapshots", f"{job_id}.json")
+                snap_path = demo_snap_path if os.path.exists(demo_snap_path) else legacy_snap_path
+                if os.path.exists(snap_path):
+                    with open(snap_path, "r", encoding="utf-8") as f:
+                        snapshot = json.load(f)
+                    # 仍然拼上 scope 以便前端展示
+                    job = self.job_store.get(job_id)
+                    if job:
+                        snapshot.setdefault("scope", {})["session_id"] = job_id
+                        if job.user_id:
+                            snapshot["scope"]["user_id"] = job.user_id
+                        if job.domain:
+                            snapshot["scope"]["domain"] = job.domain
+                    # 可选：视觉资源在没有 ctx 的情况下无法生成，忽略 visualization
+                    snapshot.setdefault("visualization", {})
+                    return snapshot
+            except Exception:
+                pass
             return None
         snapshot = build_graph_snapshot(ctx)
         try:
