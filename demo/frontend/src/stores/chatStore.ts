@@ -10,7 +10,7 @@ interface ChatState {
   performanceMetrics?: any
 
   actions: {
-    sendChatMessage: (message: string) => Promise<void>
+    sendChatMessage: (message: string, opts?: { mode?: 'fast'|'react'; showReasoning?: boolean }) => Promise<void>
     sendFastAgentMessage: (message: string, memoryDomain?: string) => Promise<void>
     clearChatHistory: () => void
     loadFastAgentStatus: () => Promise<void>
@@ -22,7 +22,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   isTyping: false,
 
   actions: {
-    async sendChatMessage(message: string) {
+    async sendChatMessage(message: string, opts?: { mode?: 'fast'|'react'; showReasoning?: boolean }) {
       const { currentJob, chatLog } = {
         ...useCoreStore.getState(),
         ...useChatStore.getState(),
@@ -49,20 +49,61 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
 
       try {
+        let executingContent = ''
         await apiService.subscribeToChatStream(
           currentJob,
           message,
           (chunk) => {
-            if (chunk.type === 'content') {
-              set((state) => ({
-                chatLog: state.chatLog.map((msg) =>
-                  msg.id === assistantMessage.id
-                    ? { ...msg, content: msg.content + chunk.content, isLoading: false }
-                    : msg
-                ),
-                isTyping: false,
-              }))
-            }
+            set((state) => {
+              const updatedChatLog = state.chatLog.map((msg) => {
+                if (msg.id !== assistantMessage.id) return msg
+                const updated = { ...msg }
+                switch (chunk.type) {
+                  case 'start':
+                    updated.content = `🤖 ${chunk.content}`
+                    updated.trace = [...(msg.trace || []), { stage: 'start', data: chunk }]
+                    break
+                  case 'thinking':
+                    updated.content = `💭 ${chunk.content}`
+                    updated.trace = [...(msg.trace || []), { stage: 'thinking', data: chunk }]
+                    break
+                  case 'search':
+                    updated.content = `🔍 ${chunk.content}`
+                    updated.trace = [...(msg.trace || []), { stage: 'search', data: chunk }]
+                    break
+                  case 'search_result':
+                    updated.content = `📊 ${chunk.content}`
+                    updated.trace = [...(msg.trace || []), { stage: 'search_result', data: chunk }]
+                    break
+                  case 'planning':
+                    updated.content = `📝 ${chunk.content}`
+                    updated.trace = [...(msg.trace || []), { stage: 'planning', data: chunk }]
+                    break
+                  case 'executing':
+                    executingContent += chunk.content || ''
+                    updated.content = executingContent
+                    updated.trace = [...(msg.trace || []), { stage: 'executing', data: chunk }]
+                    break
+                  case 'content':
+                    updated.content = (updated.content || '') + (chunk.content || '')
+                    updated.isLoading = false
+                    updated.trace = [...(msg.trace || []), { stage: 'content', data: chunk }]
+                    break
+                  case 'complete':
+                    // 不要覆盖之前的回答内容，complete 仅标记结束
+                    updated.isLoading = false
+                    updated.trace = [...(msg.trace || []), { stage: 'complete', data: chunk }]
+                    break
+                  case 'error':
+                    updated.content = `❌ ${chunk.content}`
+                    updated.isLoading = false
+                    updated.trace = [...(msg.trace || []), { stage: 'error', data: chunk }]
+                    break
+                }
+                return updated
+              })
+              return { chatLog: updatedChatLog, isTyping: updatedChatLog.find((m) => m.id === assistantMessage.id)?.isLoading || false }
+            })
           },
           (error) => {
             console.error('聊天错误:', error)
@@ -74,7 +115,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ),
               isTyping: false,
             }))
-          }
+          },
+          { mode: opts?.mode, showReasoning: opts?.showReasoning }
         )
       } catch (error) {
         console.error('发送消息失败:', error)

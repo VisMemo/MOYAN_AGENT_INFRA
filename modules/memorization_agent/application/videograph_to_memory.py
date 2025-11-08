@@ -55,6 +55,8 @@ class VideoGraphMapper:
                 md2["memory_domain"] = str(defaults.get("memory_domain"))
             if defaults.get("run_id") is not None:
                 md2["run_id"] = str(defaults.get("run_id"))
+            if defaults.get("memory_scope") is not None:
+                md2["memory_scope"] = str(defaults.get("memory_scope"))
         return md2
 
     def map(self, videograph: Any, *, defaults: Dict[str, Any] | None = None) -> Tuple[List[MemoryEntry], List[Edge]]:

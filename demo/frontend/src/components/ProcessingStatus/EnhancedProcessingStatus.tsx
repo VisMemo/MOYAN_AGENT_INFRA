@@ -1,4 +1,5 @@
 import { motion, AnimatePresence } from 'framer-motion'
+import { useEffect, useRef } from 'react'
 import { CheckCircle, Clock, Activity, Zap } from 'lucide-react'
 import { useAppStore } from '@/stores/appStore'
 
@@ -26,6 +27,14 @@ const stepDescriptions: Record<string, string> = {
 
 export function EnhancedProcessingStatus() {
   const { currentJob, jobStatus, logs, timeline, executedSteps } = useAppStore()
+  const logEndRef = useRef<HTMLDivElement | null>(null)
+
+  // 自动滚动到底部
+  useEffect(() => {
+    try {
+      logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    } catch {}
+  }, [logs.length])
 
   if (!currentJob) {
     return null
@@ -49,7 +58,7 @@ export function EnhancedProcessingStatus() {
     <motion.div
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
-      className="bg-white rounded-xl shadow-lg p-4"
+      className="bg-white rounded-xl shadow-lg p-4 h-full flex flex-col"
     >
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-base font-semibold text-slate-900">
@@ -178,7 +187,7 @@ export function EnhancedProcessingStatus() {
       </div>
 
       {/* 实时日志 */}
-      <div className="mt-6">
+      <div className="mt-4 flex-1 min-h-0 flex flex-col">
         <div className="flex items-center justify-between mb-2">
           <h3 className="text-xs font-medium text-slate-700">实时日志</h3>
           <button
@@ -188,9 +197,9 @@ export function EnhancedProcessingStatus() {
             清空
           </button>
         </div>
-        <div className="max-h-40 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
+        <div className="flex-1 min-h-0 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
           <AnimatePresence>
-            {logs.slice(-8).map((log, i) => (
+            {logs.slice(-200).map((log, i) => (
               <motion.div
                 key={i}
                 initial={{ opacity: 0, y: 10 }}
@@ -216,6 +225,7 @@ export function EnhancedProcessingStatus() {
               </motion.div>
             ))}
           </AnimatePresence>
+          <div ref={logEndRef} />
         </div>
       </div>
     </motion.div>

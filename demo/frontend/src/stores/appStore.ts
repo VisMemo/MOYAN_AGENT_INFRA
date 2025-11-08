@@ -17,6 +17,7 @@ interface MemoryMetrics {
 
 interface AppState {
   currentJob: string | null
+  jobActive: boolean
   jobStatus: JobStatus | null
   logs: LogEntry[]
   timeline: Record<string, TimelineStep>
@@ -33,6 +34,7 @@ interface AppState {
   actions: {
     saveCache: () => void
     restoreFromCache: () => void
+    resetForNewJob: () => void
     startVideoProcessing: (videoUrl?: string, file?: File) => Promise<void>
     subscribeToJob: () => void
     unsubscribeFromJob: () => void
@@ -49,6 +51,7 @@ interface AppState {
 
 export const useAppStore = create<AppState>((set, get) => ({
   currentJob: null,
+  jobActive: false,
   jobStatus: null,
   logs: [],
   timeline: {},
@@ -81,7 +84,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         const statusStr = localStorage.getItem('moyan.jobStatus')
         const graphData = graphStr ? JSON.parse(graphStr) : null
         const jobStatus = statusStr ? JSON.parse(statusStr) : null
-        set({ currentJob: jobId, graphData, jobStatus })
+        // 恢复缓存用于查看，不表示有活动任务
+        set({ currentJob: jobId, graphData, jobStatus, jobActive: false, eventSource: null })
 
         // 若本地没有图谱缓存，则尝试从服务端缓存列表恢复（按视频名）
         if (!graphData) {
@@ -127,6 +131,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         // ignore parse errors
       }
     },
+    resetForNewJob() {
+      // 清理任务态，便于开始新任务；不强制清空 graphData，用户仍可查看缓存
+      get().actions.unsubscribeFromJob()
+      set({ currentJob: null, jobStatus: null, jobActive: false })
+    },
+
     async startVideoProcessing(videoUrl, file) {
       try {
         const { job_id } = file
@@ -218,6 +228,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               get().actions.loadThumbnail()
               // 保存缓存（延时以等待 graph 加载）
               setTimeout(() => get().actions.saveCache(), 600)
+              set({ jobActive: false })
               break
 
             case 'failed':
@@ -228,6 +239,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                   status: 'failed',
                 },
               }))
+              set({ jobActive: false })
               break
           }
         },
@@ -236,14 +248,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       )
 
-      set({ eventSource })
+      set({ eventSource, jobActive: true })
     },
 
     unsubscribeFromJob() {
       const { eventSource } = get()
       if (eventSource) {
         eventSource.close()
-        set({ eventSource: null })
+        set({ eventSource: null, jobActive: false })
       }
     },
 

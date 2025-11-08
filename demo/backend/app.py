@@ -107,6 +107,30 @@ def generate_memory_domain(
     return job_id
 
 
+def _demo_memory_domain() -> str:
+    env_tag = os.getenv("DEMO_ENV_TAG", "local").strip() or "local"
+    override = os.getenv("DEMO_DOMAIN", "").strip()
+    return override or f"demo::{env_tag}"
+
+
+def _video_hash_from_bytes(b: bytes) -> str:
+    try:
+        h = hashlib.md5(b).hexdigest()[:8]
+        return f"vh::{h}"
+    except Exception:
+        return f"vh::{uuid.uuid4().hex[:8]}"
+
+
+def _provisional_hash_from_url(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        base = os.path.basename(parsed.path) or parsed.netloc or "url"
+        h = hashlib.md5(base.encode("utf-8")).hexdigest()[:8]
+        return f"vh::{h}"
+    except Exception:
+        return f"vh::{uuid.uuid4().hex[:8]}"
+
+
 class JobCreateBody(BaseModel):
     video_url: Optional[str] = None
     video_name: Optional[str] = None  # 可选：视频文件名（用于生成可读记忆域）
@@ -297,20 +321,19 @@ async def create_job_json(body: JobCreateBody):
 
     job_id = str(uuid.uuid4())
 
-    # 生成可读的记忆域名称
-    memory_domain = generate_memory_domain(
-        job_id=job_id,
-        video_name=body.video_name,
-        video_url=body.video_url
-    )
+    # 记忆域统一为 demo::<env_tag>
+    memory_domain = _demo_memory_domain()
+    # URL 场景：先用 URL path 生成临时 scope（probe 后在 runner 内稳定化）
+    scope = _provisional_hash_from_url(body.video_url)
 
-    job_store.create(job_id, user_id=body.user_id or "demo_user", domain=memory_domain)
+    job_store.create(job_id, user_id=body.user_id or "demo_user", domain=memory_domain, scope=scope)
 
     async def _runner():
         cfg = OrchestratorConfig(
             video_path=body.video_url,
             user_id=job_store.get(job_id).user_id or "demo_user",
-            domain=memory_domain,  # 使用生成的可读记忆域
+            domain=memory_domain,
+            scope=scope,
         )
         await orchestrator.run(job_id, cfg)
 
@@ -329,14 +352,10 @@ async def create_job_upload(file: UploadFile = File(...)):
     with open(local_path, "wb") as f:
         f.write(content)
 
-    # 使用视频文件名生成可读记忆域
-    memory_domain = generate_memory_domain(
-        job_id=job_id,
-        video_name=file.filename,
-        video_content=content
-    )
-
-    job_store.create(job_id, user_id="demo_user", domain=memory_domain)
+    # 统一记忆域与 Scope（视频哈希）
+    memory_domain = _demo_memory_domain()
+    scope = _video_hash_from_bytes(content)
+    job_store.create(job_id, user_id="demo_user", domain=memory_domain, scope=scope)
 
     # 生成首帧缩略图（最佳努力，不影响主流程）
     try:
@@ -364,7 +383,8 @@ async def create_job_upload(file: UploadFile = File(...)):
         cfg = OrchestratorConfig(
             video_path=local_path,
             user_id=job_store.get(job_id).user_id or "demo_user",
-            domain=memory_domain,  # 使用生成的可读记忆域
+            domain=memory_domain,
+            scope=scope,
         )
         await orchestrator.run(job_id, cfg)
 
@@ -422,7 +442,10 @@ async def get_graph(job_id: str):
 
 @app.get("/api/video_jobs/{job_id}/cached_ctx")
 async def get_cached_ctx(job_id: str):
-    """返回 demo 缓存中的 routing_ctx 与 perf 报告，便于前端恢复上下文。"""
+    """返回 demo 缓存中的 routing_ctx 与 perf 报告，便于前端恢复上下文。
+
+    兼容：当传入的是视频名而非 job_id 时，也尝试直接返回同名 snapshot。
+    """
     import os, json
     base = os.path.join("demo", ".artifacts", "backend", "memorization")
     out: Dict[str, Any] = {"job_id": job_id}
@@ -432,6 +455,8 @@ async def get_cached_ctx(job_id: str):
         if os.path.exists(p):
             with open(p, "r", encoding="utf-8") as f:
                 out["routing_ctx"] = json.load(f)
+        else:
+            out["routing_ctx"] = None
     except Exception:
         out["routing_ctx"] = None
     # perf report
@@ -440,14 +465,41 @@ async def get_cached_ctx(job_id: str):
         if os.path.exists(p):
             with open(p, "r", encoding="utf-8") as f:
                 out["perf"] = json.load(f)
+        else:
+            out["perf"] = None
     except Exception:
         out["perf"] = None
-    # snapshot
+    # snapshot: 支持按 job_id 或按视频名
     try:
-        p = os.path.join(base, "snapshots", f"{job_id}.json")
-        if os.path.exists(p):
-            with open(p, "r", encoding="utf-8") as f:
-                out["snapshot"] = json.load(f)
+        p1 = os.path.join(base, "snapshots", f"{job_id}.json")
+        snap = None
+        if os.path.exists(p1):
+            with open(p1, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+        # 若按 job_id 未命中，尝试按 by_job 映射找到视频名，然后再读
+        if snap is None:
+            try:
+                idx = {}
+                ip = os.path.join(base, "index.json")
+                if os.path.exists(ip):
+                    with open(ip, "r", encoding="utf-8") as fr:
+                        idx = json.load(fr) or {}
+                by_job = (idx.get("by_job") or {}) if isinstance(idx, dict) else {}
+                vname = by_job.get(job_id)
+                if vname:
+                    p2 = os.path.join(base, "snapshots", f"{vname}.json")
+                    if os.path.exists(p2):
+                        with open(p2, "r", encoding="utf-8") as f2:
+                            snap = json.load(f2)
+            except Exception:
+                pass
+        # 兜底：允许 job_id 实际就是视频名
+        if snap is None and os.path.exists(p1) is False:
+            p3 = os.path.join(base, "snapshots", f"{job_id}.json")
+            if os.path.exists(p3):
+                with open(p3, "r", encoding="utf-8") as f3:
+                    snap = json.load(f3)
+        out["snapshot"] = snap
     except Exception:
         out["snapshot"] = None
     return out
@@ -491,12 +543,20 @@ async def list_cached_jobs():
                 # 或从文件内容推断
                 if not job_id:
                     job_id = (data.get("scope") or {}).get("session_id") or None
+                # 提取 scope（如果在 routing_ctx 中）
+                scope_val = None
+                try:
+                    rctx = data.get("routing_ctx") or {}
+                    scope_val = rctx.get("memory_scope")
+                except Exception:
+                    scope_val = None
                 # 粗略统计
                 node_cnt = len(data.get("nodes") or [])
                 edge_cnt = len(data.get("edges") or [])
                 items.append({
                     "video_name": video_name,
                     "job_id": job_id,
+                    "scope": scope_val,
                     "nodes": node_cnt,
                     "edges": edge_cnt,
                     "mtime": int(stat.st_mtime),
@@ -554,6 +614,8 @@ async def get_face_thumb(job_id: str, index: int):
 class ChatBody(BaseModel):
     job_id: Optional[str] = None
     message: str
+    mode: Optional[str] = None  # 'fast' | 'react'
+    show_reasoning: Optional[bool] = None
 
 
 @app.post("/api/chat")
@@ -568,8 +630,16 @@ async def chat(body: ChatBody):
             scope = {
                 "run_id": body.job_id,
                 "memory_domain": job.domain or "demo_domain",
+                "memory_scope": getattr(job, 'scope', None),
                 "user_id": job.user_id or "demo_user",
             }
+    # pass mode and show_reasoning in scope
+    if body.mode:
+        scope = scope or {}
+        scope["mode"] = body.mode
+    if body.show_reasoning is not None:
+        scope = scope or {}
+        scope["show_reasoning"] = bool(body.show_reasoning)
     res = await agent.chat(job_id=body.job_id, message=body.message, scope=scope)
     return {"answer": res.answer, "trace": res.trace}
 
@@ -586,6 +656,7 @@ async def chat_stream(body: ChatBody):
             scope = {
                 "run_id": body.job_id,
                 "memory_domain": job.domain or "demo_domain",
+                "memory_scope": getattr(job, 'scope', None),
                 "user_id": job.user_id or "demo_user",
             }
 
@@ -598,12 +669,16 @@ async def chat_stream(body: ChatBody):
             async for chunk in agent.chat_stream(
                 job_id=body.job_id,
                 message=body.message,
-                scope=scope
+                scope={**(scope or {}), **({"mode": body.mode} if body.mode else {}), **({"show_reasoning": bool(body.show_reasoning)} if body.show_reasoning is not None else {})}
             ):
-                # 简化事件类型，只关注核心内容
-                if chunk.get("type") in ["start", "content", "end", "error"]:
-                    yield f"event: {chunk['type']}\n"
-                    yield f"data: {json.dumps(jsonable_encoder(chunk), ensure_ascii=False)}\n\n"
+                # 透传全部事件类型（start/thinking/search/search_result/planning/executing/content/complete/error）
+                ev_type = chunk.get("type") or "message"
+                # 兼容旧前端：不再使用 'end'，统一使用 'complete'
+                if ev_type == "end":
+                    ev_type = "complete"
+                payload = json.dumps(jsonable_encoder({**chunk, "type": ev_type}), ensure_ascii=False)
+                yield f"event: {ev_type}\n"
+                yield f"data: {payload}\n\n"
 
         except Exception as e:
             error_chunk = {
@@ -644,6 +719,7 @@ async def run_performance_test(body: PerformanceTestBody):
                 scope = {
                     "run_id": body.job_id,
                     "memory_domain": job.domain or "demo_domain",
+                    "memory_scope": getattr(job, 'scope', None),
                     "user_id": job.user_id or "demo_user",
                 }
 

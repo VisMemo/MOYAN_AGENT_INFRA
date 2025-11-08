@@ -120,7 +120,7 @@ class Neo4jStore:
                     # Merge node with Entity label and properties, then apply type label backfill
                     sess.run(
                         f"MERGE (n:Entity {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
-                        "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids "
+                        "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids, n.memory_scope=$scope "
                         # label backfill for node
                         "FOREACH (_ IN CASE WHEN $kind = 'episodic' THEN [1] ELSE [] END | SET n:Episodic) "
                         "FOREACH (_ IN CASE WHEN $kind = 'semantic' AND $modality = 'image' THEN [1] ELSE [] END | SET n:Image) "
@@ -137,6 +137,7 @@ class Neo4jStore:
                         domain=md.get("memory_domain"),
                         run=md.get("run_id"),
                         uids=md.get("user_id"),
+                        scope=md.get("memory_scope"),
                     )
                 # Merge relations
                 if edges:
@@ -438,8 +439,10 @@ class Neo4jStore:
         neighbor_cap_per_seed: int = 5,
         user_ids: Optional[List[str]] = None,
         memory_domain: Optional[str] = None,
+        memory_scope: Optional[str] = None,
         restrict_to_user: bool = True,
         restrict_to_domain: bool = True,
+        restrict_to_scope: bool = True,
     ) -> Dict[str, Any]:
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:
@@ -467,6 +470,9 @@ class Neo4jStore:
                     if restrict_to_domain and memory_domain is not None:
                         where_parts.append("n.memory_domain = $domain")
                         params["domain"] = memory_domain
+                    if restrict_to_scope and memory_scope is not None:
+                        where_parts.append("n.memory_scope = $mscope")
+                        params["mscope"] = memory_scope
                     where_clause = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
                     q1 = (
                         f"MATCH (s {{id:$sid}})-[r]->(n){where_clause} "
@@ -498,6 +504,9 @@ class Neo4jStore:
                         if restrict_to_domain and memory_domain is not None:
                             where_parts2.append("n.memory_domain = $domain")
                             params2["domain"] = memory_domain
+                        if restrict_to_scope and memory_scope is not None:
+                            where_parts2.append("n.memory_scope = $mscope")
+                            params2["mscope"] = memory_scope
                         where_clause2 = (" WHERE " + " AND ".join(where_parts2)) if where_parts2 else ""
                         q2 = (
                             f"MATCH (s {{id:$sid}})-[r1]->(m)-[r2]->(n){where_clause2} "
@@ -636,13 +645,14 @@ class Neo4jStore:
                 "domain": md.get("memory_domain"),
                 "run": md.get("run_id"),
                 "uids": md.get("user_id"),
+                "scope": md.get("memory_scope"),
             })
         def _merge_nodes(tx, chunk: List[Dict[str, Any]]):
             cypher = (
                 "UNWIND $nodes AS n "
                 "MERGE (e:Entity {id:n.id}) "
                 "SET e.kind=n.kind, e.modality=n.modality, e.text=n.text, e.source=n.source, "
-                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids "
+                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
                 # label backfill for each node
                 "FOREACH (_ IN CASE WHEN n.kind = 'episodic' THEN [1] ELSE [] END | SET e:Episodic) "
                 "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'image' THEN [1] ELSE [] END | SET e:Image) "

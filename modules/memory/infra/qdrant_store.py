@@ -157,6 +157,10 @@ class QdrantStore:
         rid = filters.get("run_id")
         if rid is not None:
             must.append({"key": "metadata.run_id", "match": {"value": rid}})
+        # memory_scope exact
+        mscope = filters.get("memory_scope")
+        if mscope is not None:
+            must.append({"key": "metadata.memory_scope", "match": {"value": mscope}})
         # character_id (OR across provided ids)
         chars = filters.get("character_id")
         if isinstance(chars, list) and chars:

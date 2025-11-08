@@ -3,12 +3,10 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { RefreshCw, Eye, BarChart3, Layout, Network, GitBranch, CircleDot, Info } from 'lucide-react'
 import cytoscape, { Core } from 'cytoscape'
 import dagre from 'cytoscape-dagre'
-import d3force from 'cytoscape-d3-force'
 import { useAppStore } from '@/stores/appStore'
 
 // Register layouts for cytoscape
 cytoscape.use(dagre)
-cytoscape.use(d3force)
 
 type LayoutType = 'hierarchical' | 'circular' | 'concentric' | 'force' | 'breadthfirst'
 

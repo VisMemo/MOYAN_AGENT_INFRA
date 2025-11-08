@@ -167,7 +167,8 @@ class ApiService {
     jobId: string | null,
     message: string,
     onChunk: (chunk: any) => void,
-    onError?: (error: any) => void
+    onError?: (error: any) => void,
+    options?: { mode?: 'fast' | 'react'; showReasoning?: boolean }
   ): Promise<void> {
     try {
       const response = await fetch('/api/chat/stream', {
@@ -178,6 +179,8 @@ class ApiService {
         body: JSON.stringify({
           job_id: jobId,
           message,
+          mode: options?.mode,
+          show_reasoning: options?.showReasoning,
         }),
       })
 

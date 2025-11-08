@@ -531,7 +531,18 @@ class MemoryService:
         try:
             cfg_g = get_graph_settings(cfg if 'cfg' in locals() else load_memory_config())
         except Exception:
-            cfg_g = {"expand": True, "max_hops": 1, "rel_whitelist": [], "neighbor_cap_per_seed": 5, "restrict_to_user": True, "restrict_to_domain": True, "allow_cross_user": False, "allow_cross_domain": False}
+            cfg_g = {
+                "expand": True,
+                "max_hops": 1,
+                "rel_whitelist": [],
+                "neighbor_cap_per_seed": 5,
+                "restrict_to_user": True,
+                "restrict_to_domain": True,
+                "restrict_to_scope": True,
+                "allow_cross_user": False,
+                "allow_cross_domain": False,
+                "allow_cross_scope": False,
+            }
         try:
             govr = rtconf.get_graph_params_override()
             if govr.get("rel_whitelist") is not None:
@@ -699,6 +710,10 @@ class MemoryService:
                 gcfg["allow_cross_user"] = bool(govr.get("allow_cross_user"))
             if govr.get("allow_cross_domain") is not None:
                 gcfg["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+            if govr.get("restrict_to_scope") is not None:
+                gcfg["restrict_to_scope"] = bool(govr.get("restrict_to_scope"))
+            if govr.get("allow_cross_scope") is not None:
+                gcfg["allow_cross_scope"] = bool(govr.get("allow_cross_scope"))
             # optional: relation base weights override from config
             try:
                 rbw = gcfg.get("rel_base_weights") or {}
@@ -747,8 +762,10 @@ class MemoryService:
                         neighbor_cap_per_seed=int(gcfg.get("neighbor_cap_per_seed", 5)),
                         user_ids=user_ids_ctx,
                         memory_domain=domain_ctx,
+                        memory_scope=(fdict.get("memory_scope") if fdict.get("memory_scope") is not None else None),
                         restrict_to_user=bool(gcfg.get("restrict_to_user", True) and not gcfg.get("allow_cross_user", False)),
                         restrict_to_domain=bool(gcfg.get("restrict_to_domain", True) and not gcfg.get("allow_cross_domain", False)),
+                        restrict_to_scope=bool(gcfg.get("restrict_to_scope", True) and not gcfg.get("allow_cross_scope", False)),
                     )
                 except Exception:
                     neighbors = {"neighbors": {}}
@@ -850,6 +867,8 @@ class MemoryService:
             "final_filters": fdict,
             "scope_used": applied_scope,
             "latency_ms": latency_ms,
+            "modalities": list(fdict.get("modality") or []),
+            "graph_sig": gsig,
             "weights_used": {
                 "alpha_vector": self._w_alpha,
                 "beta_bm25": self._w_beta,
@@ -896,6 +915,207 @@ class MemoryService:
             except Exception:
                 pass
         return result
+
+    async def object_search(
+        self,
+        *,
+        objects: List[str],
+        scene: Optional[str] = None,
+        query: Optional[str] = None,
+        filters: Optional[SearchFilters] = None,
+        modalities: Optional[List[str]] = None,
+        graph_params: Optional[Dict[str, Any]] = None,
+        topk: int = 20,
+    ) -> Dict[str, Any]:
+        """Multi-modal object/scene search with optional graph enrichment.
+
+        - For each object o in objects, build a query: [scene?] + o + [query?]
+        - Use modalities (default ["text","clip_image"]) for vector recall
+        - Optionally expand graph with rel whitelist for object-scene relations
+        """
+        objects = [str(o).strip() for o in (objects or []) if str(o).strip()]
+        if not objects:
+            return {"items": [], "trace": {"warning": "no_objects"}}
+        # build base filters
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        if modalities and isinstance(modalities, list) and modalities:
+            fdict["modality"] = list(modalities)
+        else:
+            fdict["modality"] = ["text", "clip_image"]
+        items: List[Dict[str, Any]] = []
+        # graph defaults
+        rel_whitelist = ["APPEARS_IN", "LOCATED_IN", "CO_OCCURS", "RELATED_TO"]
+        if graph_params and isinstance(graph_params.get("rel_whitelist"), list):
+            rel_whitelist = list(graph_params.get("rel_whitelist"))
+        for obj in objects:
+            parts = []
+            if scene:
+                parts.append(str(scene))
+            parts.append(str(obj))
+            if query:
+                parts.append(str(query))
+            q = " ".join(parts)
+            # run search
+            sf = SearchFilters.model_validate(fdict) if fdict else None
+            res = await self.search(q, topk=topk, filters=sf, expand_graph=True)
+            # assemble hits dicts for client
+            hits: List[Dict[str, Any]] = []
+            idlist: List[str] = []
+            for h in (res.hits or []):
+                e = h.entry
+                md = dict(e.metadata or {})
+                hits.append({
+                    "id": e.id,
+                    "score": h.score,
+                    "kind": e.kind,
+                    "modality": e.modality,
+                    "content": e.get_primary_content(""),
+                    "metadata": md,
+                })
+                if e.id:
+                    idlist.append(e.id)
+            # graph relations filtered by whitelist
+            rels: List[Dict[str, Any]] = []
+            nbrs = (res.neighbors or {}).get("neighbors", {}) if isinstance(res.neighbors, dict) else {}
+            for sid in idlist:
+                for n in nbrs.get(sid, []) or []:
+                    r = str(n.get("rel") or "")
+                    if r and (r.upper() in rel_whitelist):
+                        rels.append({"from": sid, **n})
+            items.append({"object": obj, "query": q, "hits": hits, "relations": rels})
+        return {"items": items, "trace": {"objects": objects, "scene": scene, "base_filters": fdict}}
+
+    async def speech_search(
+        self,
+        *,
+        keywords: List[str],
+        speaker: Optional[str] = None,
+        filters: Optional[SearchFilters] = None,
+        time_range: Optional[Dict[str, float]] = None,
+        topk: int = 20,
+    ) -> Dict[str, Any]:
+        """Search utterances by keywords (ASR text expected) and return time-anchored results.
+
+        v1 简化：
+        - 使用 text 模态，查询为关键词拼接
+        - 结果中优先筛选 metadata.source == 'asr' 的命中；否则回退 episodic 文本
+        - 生成 utterances: {text, start, end, clip, entry_id}
+        - 返回 anchors（首段命中的 id/clip/time），neighbors（若有）
+        """
+        kws = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+        if not kws:
+            return {"utterances": [], "trace": {"warning": "no_keywords"}}
+        # base filters
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        # enforce text modality
+        prev_mod = list(fdict.get("modality") or [])
+        if "text" not in prev_mod:
+            fdict["modality"] = list(sorted(set(prev_mod + ["text"])))
+        if time_range and isinstance(time_range, dict):
+            rng: Dict[str, Any] = {}
+            if time_range.get("gte") is not None:
+                rng["gte"] = float(time_range.get("gte"))
+            if time_range.get("lte") is not None:
+                rng["lte"] = float(time_range.get("lte"))
+            if rng:
+                fdict["time_range"] = rng
+        q = " ".join(kws)
+        sf = SearchFilters.model_validate(fdict) if fdict else None
+        res = await self.search(q, topk=topk, filters=sf, expand_graph=True)
+        utterances: List[Dict[str, Any]] = []
+        anchors: List[Dict[str, Any]] = []
+        for h in (res.hits or []):
+            e = h.entry
+            md = dict(e.metadata or {})
+            text = e.get_primary_content("")
+            start = md.get("start") or md.get("timestamp")
+            end = md.get("end") or md.get("timestamp")
+            clip = md.get("clip_id")
+            if text:
+                utterances.append({
+                    "entry_id": e.id,
+                    "text": text,
+                    "start": float(start) if start is not None else None,
+                    "end": float(end) if end is not None else None,
+                    "clip": int(clip) if clip is not None else None,
+                    "score": h.score,
+                    "source": md.get("source"),
+                })
+        # anchors: pick top few utterances with time
+        for u in utterances[: min(3, len(utterances))]:
+            anchors.append({
+                "entry_id": u.get("entry_id"),
+                "clip": u.get("clip"),
+                "time": u.get("start") if u.get("start") is not None else u.get("end"),
+                "text": u.get("text"),
+            })
+        return {
+            "utterances": utterances,
+            "anchors": anchors,
+            "neighbors": res.neighbors if isinstance(res.neighbors, dict) else {},
+            "trace": {"query": q, "filters": fdict, "keywords": kws, "speaker": speaker},
+        }
+
+    async def entity_event_anchor(
+        self,
+        *,
+        entity: str,
+        action: Optional[str] = None,
+        time_hint: Optional[str] = None,
+        filters: Optional[SearchFilters] = None,
+        graph_params: Optional[Dict[str, Any]] = None,
+        topk: int = 20,
+    ) -> Dict[str, Any]:
+        """Anchor a (entity, action) to time via semantic→graph→episodic chain.
+
+        v1 简化：
+        - 使用 text 检索 entity(+action)；
+        - 命中中若存在 episodic，直接抽取时间；否则使用 neighbors 辅助（若有）；
+        - 返回 triples: {entity, action, time_range, evidence[{entry_id,score}]}
+        """
+        ent = (entity or "").strip()
+        if not ent:
+            return {"triples": [], "trace": {"warning": "no_entity"}}
+        parts = [ent]
+        if action:
+            parts.append(str(action))
+        if time_hint:
+            parts.append(str(time_hint))
+        q = " ".join(parts)
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        prev_mod = list(fdict.get("modality") or [])
+        if "text" not in prev_mod:
+            fdict["modality"] = list(sorted(set(prev_mod + ["text"])))
+        sf = SearchFilters.model_validate(fdict) if fdict else None
+        res = await self.search(q, topk=topk, filters=sf, expand_graph=True)
+        triples: List[Dict[str, Any]] = []
+        for h in (res.hits or []):
+            e = h.entry
+            md = dict(e.metadata or {})
+            # prefer episodic with explicit time
+            if str(e.kind).lower() == "episodic":
+                st = md.get("start") or md.get("timestamp")
+                ed = md.get("end") or md.get("timestamp")
+                triples.append({
+                    "entity": ent,
+                    "action": action,
+                    "time_range": [float(st) if st is not None else None, float(ed) if ed is not None else None],
+                    "evidence": [{"entry_id": e.id, "score": h.score}],
+                })
+        # if nothing episodic found, fallback to first few hits as evidence without time
+        if not triples and (res.hits or []):
+            ev = [
+                {"entry_id": h.entry.id, "score": h.score}
+                for h in res.hits[: min(3, len(res.hits))]
+            ]
+            triples.append({"entity": ent, "action": action, "time_range": [None, None], "evidence": ev})
+        return {"triples": triples, "neighbors": res.neighbors if isinstance(res.neighbors, dict) else {}, "trace": {"query": q, "filters": fdict}}
 
     async def write(
         self,
@@ -1533,6 +1753,134 @@ class MemoryService:
             inc("write_batch_flush_total", 1)
         except Exception:
             pass
+
+    async def timeline_summary(
+        self,
+        *,
+        query: Optional[str] = None,
+        filters: Optional[SearchFilters] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        max_segments: int = 100,
+        granularity: str = "clip",
+        include_semantic: bool = True,
+        graph_params: Optional[Dict[str, Any]] = None,
+        topk_per_segment: int = 3,
+        topk_search: int = 200,
+    ) -> Dict[str, Any]:
+        """Build a semantic timeline summary from episodic events.
+
+        v1 实现：
+        - 调用 search()（可选 query）获取较大 topK 命中，expand_graph=True
+        - 仅使用 kind=episodic 的命中，按 timestamp 排序；按 clip_id 分组（granularity=clip）
+        - 每段生成描述与 anchors；可附邻居（若 include_semantic=True）
+        """
+        # Merge time range into filters
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        if start_time is not None or end_time is not None:
+            rng: Dict[str, Any] = {}
+            if start_time is not None:
+                rng["gte"] = float(start_time)
+            if end_time is not None:
+                rng["lte"] = float(end_time)
+            if rng:
+                fdict["time_range"] = rng
+        try:
+            search_filters = SearchFilters.model_validate(fdict) if fdict else None
+        except Exception:
+            search_filters = None
+        res = await self.search(
+            query or "",
+            topk=topk_search,
+            filters=search_filters,
+            expand_graph=True,
+            threshold=None,
+        )
+        # Collect episodic hits
+        episodic: list[dict[str, Any]] = []
+        for h in (res.hits or []):
+            e = h.entry
+            try:
+                if str(e.kind).lower() != "episodic":
+                    continue
+                md = e.metadata or {}
+                ts = md.get("timestamp")
+                clip = md.get("clip_id")
+                if ts is None and clip is None:
+                    continue
+                episodic.append({
+                    "id": e.id,
+                    "score": h.score,
+                    "timestamp": float(ts) if ts is not None else None,
+                    "clip_id": int(clip) if clip is not None else None,
+                    "text": e.get_primary_content("") or "",
+                    "metadata": md,
+                })
+            except Exception:
+                continue
+        episodic.sort(key=lambda x: (float(x.get("timestamp") or 0.0), -float(x.get("score") or 0.0)))
+        # Group by clip (v1)
+        by_clip: dict[int, list[dict[str, Any]]] = {}
+        for it in episodic:
+            cid = it.get("clip_id")
+            if isinstance(cid, int):
+                by_clip.setdefault(cid, []).append(it)
+        events: list[dict[str, Any]] = []
+        clip_ids = sorted(by_clip.keys())[: max_segments]
+        for idx, cid in enumerate(clip_ids, 1):
+            lst = by_clip.get(cid, [])
+            if not lst:
+                continue
+            ts_vals = [x.get("timestamp") for x in lst if x.get("timestamp") is not None]
+            start_ts = min(ts_vals) if ts_vals else None
+            end_ts = max(ts_vals) if ts_vals else None
+            texts = [x.get("text") for x in lst if x.get("text")] [: topk_per_segment]
+            desc = "；".join(texts) if texts else f"clip={cid}"
+            ev: dict[str, Any] = {
+                "id": f"{idx:02d}",
+                "clip": cid,
+                "time_range": f"[{(start_ts or 0.0):.2f}–{(end_ts or (start_ts or 0.0)):.2f}s]",
+                "description": desc,
+                "anchors": [{"entry_id": x.get("id"), "score": x.get("score")} for x in lst[: topk_per_segment]],
+            }
+            if include_semantic:
+                try:
+                    best = lst[0].get("id") if lst else None
+                    if best and isinstance(res.neighbors, dict):
+                        nbrs = (res.neighbors.get("neighbors") or {}).get(best, [])
+                        ev["neighbors"] = nbrs
+                except Exception:
+                    pass
+            events.append(ev)
+        all_ts = [x.get("timestamp") for x in episodic if x.get("timestamp") is not None]
+        tmin = min(all_ts) if all_ts else 0.0
+        tmax = max(all_ts) if all_ts else 0.0
+        timeline = {
+            "provider": "MemoryService",
+            "origin": "timeline_summary",
+            "adapter": "search+group",
+            "segments": len(events),
+            "duration": f"{(tmax - tmin):.2f}s",
+            "time_range": f"{tmin:.2f}s → {tmax:.2f}s",
+            "events": events,
+            "total_clips": len(clip_ids),
+            "statistics": {
+                "node_count": len(episodic),
+                "edge_count": sum(len(v) for v in ((res.neighbors or {}).get("neighbors", {}) or {}).values()) if isinstance(res.neighbors, dict) else 0,
+                "segment_count": len(events),
+                "avg_clip_duration": ((tmax - tmin) / max(1, len(clip_ids))) if clip_ids else 0.0,
+            },
+            "trace": {
+                "query": query,
+                "filters": fdict,
+                "start_time": start_time,
+                "end_time": end_time,
+                "hits": len(res.hits or []),
+            },
+        }
+        return timeline
 
     # ---- Maintenance jobs ----
     async def run_ttl_cleanup_now(self) -> int:

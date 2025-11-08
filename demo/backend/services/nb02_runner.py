@@ -289,7 +289,7 @@ class SystemPerformanceMonitor:
 
 
 # --- 核心：按 NB02 顺序调用 pipeline_steps（不改算法） ---
-async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_id: Optional[str] = None, domain: Optional[str] = None) -> NB02Context:
+async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_id: Optional[str] = None, domain: Optional[str] = None, scope: Optional[str] = None) -> NB02Context:
     setup_env_from_nb02()
 
     # 这里不用重写算法，直接调用已有的 pipeline_steps
@@ -325,11 +325,13 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
         rc["memory_domain"] = domain
     if user_id:
         rc["user_id"] = [user_id]
+    # 预设 scope（上传场景可直接传入），URL 场景会在 probe 后稳定化
+    if scope:
+        rc["memory_scope"] = scope
     # 时间/隔离增强键，避免跨视频混淆
     rc["video_absolute_time"] = absolute_time
     rc["video_id"] = video_id
     rc["timeline_context"] = job_id
-    rc["memory_scope"] = job_id
 
     # 兼容最小环境：若缺少 faster-whisper，则将 ASR 模式切换为 hybrid（非严格），以便使用占位分段回退
     try:
@@ -445,6 +447,7 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
         monitor.start_step(name)
         start = time.perf_counter()
         out = None
+        # 在 probe 结束后，若 scope 仍未设置（或为临时），根据 meta 稳定化 video_hash
         if name == "write_memory":
             # 异步步骤：并行发送心跳
             async def _ticker():
@@ -478,6 +481,22 @@ async def run_pipeline_minimal(*, job_id: str, video_path: str, callbacks, user_
                 except Exception:
                     pass
                 raise RuntimeError(f"[step={name}] {e}\n{tb}") from e
+        # stabilize scope after probe
+        if name == "probe":
+            try:
+                rc2 = ctx.get("routing_ctx", {}) or {}
+                if not rc2.get("memory_scope"):
+                    # 以视频 path + meta 中的关键字段构造稳定 hash
+                    meta = ctx.get("meta") or {}
+                    sig = f"{video_path}|{meta.get('duration')}|{meta.get('fps')}|{meta.get('width')}x{meta.get('height')}"
+                    import hashlib as _hl
+                    vh = f"vh::{_hl.md5(sig.encode('utf-8')).hexdigest()[:8]}"
+                    rc2["memory_scope"] = vh
+                    rc2["video_id"] = vh
+                    rc2["timeline_context"] = vh
+                    ctx["routing_ctx"] = rc2
+            except Exception:
+                pass
         metric = monitor.end_step(name, output=bool(out))
         normalized = _normalize_step_output(name, out)
         if normalized is not None:

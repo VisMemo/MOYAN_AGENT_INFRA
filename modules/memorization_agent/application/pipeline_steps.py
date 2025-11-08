@@ -1639,6 +1639,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         defaults["memory_domain"] = rctx.get("memory_domain")
     if rctx.get("run_id") is not None:
         defaults["run_id"] = rctx.get("run_id")
+    if rctx.get("memory_scope") is not None:
+        defaults["memory_scope"] = rctx.get("memory_scope")
     # --- Contract guard: ensure episodic nodes carry human-readable text when structured semantics exist ---
     # 优先使用 semantic_memories（更可靠的语义描述）进行简单映射
     semantic_memories = ctx.get("semantic_memories") or ctx.get("semantic_fallback_memories") or []

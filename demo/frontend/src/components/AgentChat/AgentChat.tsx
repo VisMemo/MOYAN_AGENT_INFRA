@@ -27,6 +27,7 @@ export function AgentChat() {
   const [message, setMessage] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [useFastAgent, setUseFastAgent] = useState(false)
+  const [showReasoning, setShowReasoning] = useState(true)
   const [memoryDomain, setMemoryDomain] = useState('demo_domain')
   const [showSettings, setShowSettings] = useState(false)
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({})
@@ -69,7 +70,7 @@ export function AgentChat() {
       if (useFastAgent) {
         await actions.sendFastAgentMessage(userMessage, memoryDomain)
       } else {
-        await actions.sendChatMessage(userMessage)
+        await actions.sendChatMessage(userMessage, { mode: 'react', showReasoning })
       }
     } catch (error) {
       console.error('发送消息失败:', error)
@@ -261,6 +262,26 @@ export function AgentChat() {
                 命中数量: <span className="font-medium text-slate-700">{meta.hit_count}</span>
               </div>
             )}
+            {Array.isArray(meta.tools) && meta.tools.length > 0 && (
+              <div className="text-[11px] text-slate-500">
+                工具: <span className="font-medium text-slate-700">{meta.tools.join(', ')}</span>
+              </div>
+            )}
+            {Array.isArray(meta.steps) && meta.steps.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-slate-500">步骤:</div>
+                <div className="space-y-1 max-h-40 overflow-y-auto">
+                  {meta.steps.map((st: any, i: number) => (
+                    <div key={i} className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded px-2 py-1">
+                      <div className="font-mono text-slate-700">{String(st.tool || 'tool')}</div>
+                      {st.args && (
+                        <pre className="mt-0.5 text-[10px] bg-slate-50 border border-slate-200 rounded p-1 overflow-x-auto">{JSON.stringify(st.args, null, 2)}</pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {meta.processing_time && (
               <div className="text-[11px] text-slate-500">
                 耗时: <span className="font-medium text-slate-700">{Math.round(meta.processing_time * 1000) / 1000}s</span>
@@ -295,6 +316,11 @@ export function AgentChat() {
                           {example.content}
                         </div>
                       )}
+                      {example.time_range && (
+                        <div className="mt-0.5 text-slate-400 leading-snug">
+                          {example.time_range}
+                        </div>
+                      )}
                     </div>
                   ))}
                   {topExamples.length > 3 && (
@@ -322,6 +348,21 @@ export function AgentChat() {
               </div>
             )}
           </>
+        )}
+
+        {/* 内容阶段附带信息（模型/回退/时间范围） */}
+        {trace.data.type === 'content' && (
+          <div className="text-[11px] text-slate-500">
+            {meta.model_used && (
+              <span className="mr-2">模型: <span className="font-medium text-slate-700">{meta.model_used}</span></span>
+            )}
+            {meta.fallback && (
+              <span className="mr-2 text-amber-600">(回退摘要)</span>
+            )}
+            {meta.time_range && (
+              <span className="mr-2">范围: <span className="font-medium text-slate-700">{meta.time_range}</span></span>
+            )}
+          </div>
         )}
 
         {/* 错误信息 */}
@@ -367,7 +408,7 @@ export function AgentChat() {
             }`}
           >
             <Zap className='h-3 w-3' />
-            <span>Fast模式</span>
+            <span>{useFastAgent ? 'Fast模式' : '专家模式'}</span>
           </button>
 
           <button
@@ -384,7 +425,7 @@ export function AgentChat() {
         </div>
       </div>
 
-      {/* Fast Agent Settings */}
+      {/* 模式设置 */}
       <AnimatePresence>
         {showSettings && useFastAgent && (
           <motion.div
@@ -430,6 +471,23 @@ export function AgentChat() {
                 />
                 <p className='text-xs text-slate-500'>指定用于检索的记忆域，默认为 'demo_domain'</p>
               </div>
+            </div>
+          </motion.div>
+        )}
+        {showSettings && !useFastAgent && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            className='border-b border-slate-200 bg-gradient-to-r from-blue-50 to-indigo-50'
+          >
+            <div className='p-4 space-y-3'>
+              <div className='text-xs text-slate-600'>专家模式（ReAct ≤ 3轮）</div>
+              <label className='inline-flex items-center gap-2 text-xs text-slate-600'>
+                <input type='checkbox' checked={showReasoning} onChange={(e) => setShowReasoning(e.target.checked)} />
+                显示思维链
+              </label>
+              <div className='text-xs text-slate-500'>工具：时间线/对象/语音/人-事-时（自动选择）</div>
             </div>
           </motion.div>
         )}

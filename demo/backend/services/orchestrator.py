@@ -24,6 +24,7 @@ class OrchestratorConfig:
     video_path: str
     user_id: str = "demo_user"
     domain: str = "demo_domain"
+    scope: str | None = None  # memory_scope / video_hash
 
 
 class Orchestrator:
@@ -43,6 +44,7 @@ class Orchestrator:
                 callbacks=self._mk_callbacks(job_id),
                 user_id=cfg.user_id,
                 domain=cfg.domain,
+                scope=cfg.scope,
             )
             self._ctx_map[job_id] = ctx
             # 提取性能数据并传递给job - 修复：直接传递perf_report作为metrics

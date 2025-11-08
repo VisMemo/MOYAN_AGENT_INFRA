@@ -11,7 +11,7 @@ export function StreamlinedVideoUploader() {
   const [errorMessage, setErrorMessage] = useState('')
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { currentJob, actions } = useAppStore()
+  const { currentJob, actions, jobActive } = useAppStore()
 
   const formatFileSize = (bytes: number) => {
     if (bytes === 0) return '0 Bytes'
@@ -144,7 +144,7 @@ export function StreamlinedVideoUploader() {
         accept="video/*"
         onChange={handleFileSelect}
         className="hidden"
-        disabled={uploadStatus === 'uploading' || !!currentJob}
+        disabled={uploadStatus === 'uploading'}
       />
 
       {/* 或者使用URL */}
@@ -183,7 +183,7 @@ export function StreamlinedVideoUploader() {
       {/* 开始执行按钮 */}
       <motion.button
         onClick={handleStartProcessing}
-        disabled={uploadStatus === 'uploading' || (!selectedFile && !videoUrl) || !!currentJob}
+        disabled={uploadStatus === 'uploading' || (!selectedFile && !videoUrl) || jobActive}
         className="w-full px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
         whileHover={{ scale: currentJob ? 1 : 1.02 }}
         whileTap={{ scale: currentJob ? 1 : 0.98 }}
@@ -198,7 +198,7 @@ export function StreamlinedVideoUploader() {
             <CheckCircle className="h-5 w-5" />
             处理完成
           </>
-        ) : currentJob ? (
+        ) : jobActive ? (
           <>
             <CheckCircle className="h-5 w-5" />
             任务进行中 (ID: {currentJob.slice(0, 8)}...)

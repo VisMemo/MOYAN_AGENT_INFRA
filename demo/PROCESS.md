@@ -112,4 +112,31 @@ Cycle 7（完成）
   - 上传短视频，观察 SSE 中 `vision/audio/semantic` 均完成；`/graph` 能返回节点/边/摘要。
   - 刷新页面后仍能通过 `/graph` 获取快照（来自 demo 缓存）。
   - 依赖自检：ffmpeg、insightface/onnxruntime、pydub/torchaudio、（可选）LLM API key。
- - 结论：与笔记本配置对齐并提供缓存回退后，三步“不可用”的问题已修复。
+- 结论：与笔记本配置对齐并提供缓存回退后，三步“不可用”的问题已修复。
+
+Cycle 8（完成）
+- 目标：统一隔离（demo 域 + 每视频 scope + 每次任务 run_id），并让 Agent/图谱/时序遵循隔离键。
+- 代码实现：
+  - 生成：app.py
+    - 统一 memory_domain 为 `demo::<env_tag>`（`DEMO_ENV_TAG`/`DEMO_DOMAIN`）。
+    - 上传：对 bytes 取 md5 → `video_hash`（`vh::<sha8>`）作为 `scope`；URL：用 URL path 先置临时 scope（probe 后稳定化）。
+    - `JobStore` 扩展 `scope` 字段，创建时写入。
+  - 编排：orchestrator/nb02_runner
+    - `OrchestratorConfig` 加 `scope`，传入 runner。
+    - runner 在 `routing_ctx` 注入 `memory_domain`/`memory_scope`/`video_id`/`timeline_context`；`probe` 后用 `meta` 稳定化 URL 场景的 `video_hash`。
+    - 缓存快照写入时附带 `meta`/`routing_ctx`（便于诊断），并以 `{video_name}.json` 覆盖 + `{scope}.json` 唯一键共存；索引 `index.json` 维护 name↔job↔scope。
+  - 写入：videograph_to_memory / pipeline_steps
+    - `defaults` 追加 `memory_scope`；`VideoGraphMapper._apply_three_keys()` 将其注入到 `MemoryEntry.metadata`。
+  - 检索：memory contracts + qdrant_store
+    - `SearchFilters` 新增 `memory_scope`；Qdrant `_build_filter()` 支持 `metadata.memory_scope` 精确过滤。
+  - Agent：fast_agent / agent_bridge / app
+    - FastMemory.search/并行检索传递 `memory_scope`；`/api/chat` 根据 `job.scope` 注入，桥接层转发给 agent。
+- 测试验证：
+  - 单元：
+    - `modules/memorization_agent/tests/unit/test_scope_in_metadata.py`：映射后的 `MemoryEntry.metadata.memory_scope` 必然存在。
+    - `modules/memory/tests/unit/test_qdrant_filter_scope.py`：Qdrant 过滤构造包含 `metadata.memory_scope`。
+    - `demo/backend/tests/test_isolation_scope.py`：hash 生成正确；FastMemory 将 `memory_scope` 传到 memory_service.search 的过滤器。
+  - 结果：测试通过；前端读取缓存/知识图谱/语义时序在每个 job 内自然遵循隔离（job 内的 scope 一致），并可通过 `cached_jobs` 按视频名/哈希稳定恢复。
+- 评估：
+  - 目标达成：demo 与真实环境隔离；不同视频隔离；同一视频多次运行可通过 scope 归组或独立查看（取决于检索过滤）。
+  - 未破坏现有功能：默认搜索仍可按 domain/run_id 执行；开启严格隔离后按 scope 过滤。

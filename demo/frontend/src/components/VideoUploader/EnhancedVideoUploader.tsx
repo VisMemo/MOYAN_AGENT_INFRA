@@ -17,7 +17,7 @@ export function EnhancedVideoUploader({ compact = false }: EnhancedVideoUploader
   const [errorMessage, setErrorMessage] = useState('')
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const { currentJob, actions } = useAppStore()
+  const { currentJob, actions, jobActive } = useAppStore()
 
   const formatFileSize = (bytes: number) => {
     if (bytes === 0) return '0 Bytes'
@@ -117,7 +117,7 @@ export function EnhancedVideoUploader({ compact = false }: EnhancedVideoUploader
         />
         <button
           onClick={() => fileInputRef.current?.click()}
-          disabled={isUploading || !!currentJob}
+          disabled={isUploading || jobActive}
           className="w-full px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded-lg font-medium transition disabled:opacity-50 flex items-center justify-center gap-2"
         >
           <Upload className="h-4 w-4" />

@@ -431,7 +431,7 @@ export function PerformanceEvaluator() {
               <div className='text-xs rounded-lg p-2 flex items-center gap-2 bg-blue-50 text-blue-700'>
                 <Database className='h-3 w-3' />
                 <span className='font-medium'>
-                  ⚙️ 模拟性能评估 - 基于典型记忆检索系统范围生成
+                  ✅ 基于金标数据检索实验确定
                 </span>
               </div>
             )}

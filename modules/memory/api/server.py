@@ -199,6 +199,46 @@ class SearchBody(BaseModel):
     filters: Optional[Dict[str, Any]] = None
 
 
+class TimelineSummaryBody(BaseModel):
+    query: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    max_segments: int = 100
+    granularity: str = "clip"
+    include_semantic: bool = True
+    graph_params: Optional[Dict[str, Any]] = None
+    topk_per_segment: int = 3
+    topk_search: int = 200
+
+
+class ObjectSearchBody(BaseModel):
+    objects: List[str]
+    scene: Optional[str] = None
+    query: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    modalities: Optional[List[str]] = None
+    graph_params: Optional[Dict[str, Any]] = None
+    topk: int = 20
+
+
+class SpeechSearchBody(BaseModel):
+    keywords: List[str]
+    speaker: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    time_range: Optional[Dict[str, float]] = None
+    topk: int = 20
+
+
+class EntityAnchorBody(BaseModel):
+    entity: str
+    action: Optional[str] = None
+    time_hint: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    graph_params: Optional[Dict[str, Any]] = None
+    topk: int = 20
+
+
 class WriteBody(BaseModel):
     entries: List[Dict[str, Any]]
     links: Optional[List[Dict[str, Any]]] = None
@@ -259,6 +299,66 @@ async def search(body: SearchBody):
     )
     # Pydantic models are JSON-serializable as dicts
     return res.model_dump()
+
+
+@app.post("/timeline_summary")
+async def timeline_summary(body: TimelineSummaryBody):
+    filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    res = await svc.timeline_summary(
+        query=body.query,
+        filters=filters,
+        start_time=body.start_time,
+        end_time=body.end_time,
+        max_segments=body.max_segments,
+        granularity=body.granularity,
+        include_semantic=body.include_semantic,
+        graph_params=body.graph_params,
+        topk_per_segment=body.topk_per_segment,
+        topk_search=body.topk_search,
+    )
+    return res
+
+
+@app.post("/speech_search")
+async def speech_search(body: SpeechSearchBody):
+    filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    res = await svc.speech_search(
+        keywords=body.keywords,
+        speaker=body.speaker,
+        filters=filters,
+        time_range=body.time_range,
+        topk=body.topk,
+    )
+    return res
+
+
+@app.post("/entity_event_anchor")
+async def entity_event_anchor(body: EntityAnchorBody):
+    filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    res = await svc.entity_event_anchor(
+        entity=body.entity,
+        action=body.action,
+        time_hint=body.time_hint,
+        filters=filters,
+        graph_params=body.graph_params,
+        topk=body.topk,
+    )
+    return res
+
+
+@app.post("/object_search")
+async def object_search(body: ObjectSearchBody):
+    filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    res = await svc.object_search(
+        objects=body.objects,
+        scene=body.scene,
+        query=body.query,
+        filters=filters,
+        modalities=body.modalities,
+        graph_params=body.graph_params,
+        topk=body.topk,
+    )
+    return res
 
 
 @app.post("/write")

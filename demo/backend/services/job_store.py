@@ -22,14 +22,15 @@ class Job:
     error: str | None = None
     user_id: str | None = None
     domain: str | None = None
+    scope: str | None = None  # memory_scope / video_hash
 
 
 class JobStore:
     def __init__(self):
         self._jobs: Dict[str, Job] = {}
 
-    def create(self, job_id: str, *, user_id: Optional[str] = None, domain: Optional[str] = None) -> Job:
-        job = Job(job_id=job_id, user_id=user_id, domain=domain)
+    def create(self, job_id: str, *, user_id: Optional[str] = None, domain: Optional[str] = None, scope: Optional[str] = None) -> Job:
+        job = Job(job_id=job_id, user_id=user_id, domain=domain, scope=scope)
         self._jobs[job_id] = job
         return job
 
@@ -66,4 +67,3 @@ class JobStore:
         if status is None:
             return len(self._jobs)
         return sum(1 for job in self._jobs.values() if job.status == status)
-

@@ -94,6 +94,7 @@ class SearchFilters(BaseModel):
     user_id: Optional[List[str]] = None  # strong isolation principal (can be multiple)
     memory_domain: Optional[str] = None  # domain scoping: work/home/...
     run_id: Optional[str] = None         # session/task grouping
+    memory_scope: Optional[str] = None   # per-video isolation (vh::<sha>)
     user_match: Optional[Literal['any', 'all']] = 'any'  # how to match user_id list
     # Character scoping (P2): match entries annotated with a character id/name
     character_id: Optional[List[str]] = None

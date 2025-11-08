@@ -11,6 +11,10 @@ import json
 import os
 from dataclasses import dataclass
 from typing import AsyncGenerator, Dict, Any, List, Optional, Union
+from demo.backend.config import (
+    DEFAULT_GLM_API_KEY,
+    DEFAULT_GLM_MODEL,
+)
 
 from fastapi import WebSocket
 from pydantic import BaseModel
@@ -65,7 +69,8 @@ class FastMemory:
         topk: int = 5,
         user_id: Optional[List[str]] = None,
         memory_domain: Optional[str] = None,
-        run_id: Optional[str] = None
+        run_id: Optional[str] = None,
+        memory_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """快速检索 - 单次调用，避免多轮循环"""
         try:
@@ -80,6 +85,8 @@ class FastMemory:
                 filters["memory_domain"] = memory_domain
             if run_id:
                 filters["run_id"] = run_id
+            if memory_scope:
+                filters["memory_scope"] = memory_scope
 
             # 执行搜索
             search_result = await self.memory_service.search(
@@ -138,9 +145,9 @@ class FastMemory:
 class LLMService:
     """LLM服务 - 基于Semantic Kernel设计"""
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "glm-4.6"):
-        self.api_key = api_key or os.environ.get("GLM_API_KEY")
-        self.model = model
+    def __init__(self, api_key: Optional[str] = None, model: str = DEFAULT_GLM_MODEL):
+        self.api_key = api_key or os.environ.get("GLM_API_KEY") or DEFAULT_GLM_API_KEY
+        self.model = model or DEFAULT_GLM_MODEL
         self.base_url = "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
         self._session = None
         self.available = bool(self.api_key)
@@ -518,6 +525,7 @@ class FastMemoryAgent:
         user_id: Optional[List[str]] = None,
         memory_domain: Optional[str] = None,
         run_id: Optional[str] = None,
+        memory_scope: Optional[str] = None,
         reasoning_default_expanded: bool = False,
     ) -> Dict[str, Any]:
         """并行记忆搜索 - 参考CAMEL的并行检索"""
@@ -533,6 +541,7 @@ class FastMemoryAgent:
                     user_id=user_id,
                     memory_domain=memory_domain,
                     run_id=run_id,
+                    memory_scope=memory_scope,
                 )
                 if not isinstance(res, dict):
                     raise RuntimeError("memory.search 返回了非字典结果")
@@ -625,9 +634,13 @@ class FastMemoryAgent:
 
 # ==================== Agent工厂函数 ====================
 
-def create_fast_agent(memory_service=None, offline_mode: bool = True) -> FastMemoryAgent:
+from demo.backend.config import DEFAULT_GLM_API_KEY as _DF_GLM_KEY
+from demo.backend.config import DEFAULT_DEMO_AGENT_OFFLINE as _DF_OFFLINE
+
+
+def create_fast_agent(memory_service=None, offline_mode: bool = _DF_OFFLINE) -> FastMemoryAgent:
     """创建Fast Memory Agent - 参考LangChain的工厂模式"""
-    api_key = os.environ.get("GLM_API_KEY")
+    api_key = os.environ.get("GLM_API_KEY") or _DF_GLM_KEY
 
     # 如果提供了API Key且非离线模式，则启用在线模式
     if api_key and not offline_mode:
