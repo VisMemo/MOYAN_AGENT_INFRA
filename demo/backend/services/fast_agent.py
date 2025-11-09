@@ -143,20 +143,78 @@ class FastMemory:
 # 参考Semantic Kernel的插件架构
 
 class LLMService:
-    """LLM服务 - 基于Semantic Kernel设计"""
+    """LLM服务：所有调用都必须真实命中 GLM 接口"""
 
     def __init__(self, api_key: Optional[str] = None, model: str = DEFAULT_GLM_MODEL):
         self.api_key = api_key or os.environ.get("GLM_API_KEY") or DEFAULT_GLM_API_KEY
         self.model = model or DEFAULT_GLM_MODEL
         self.base_url = "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
-        self._session = None
         self.available = bool(self.api_key)
 
-    async def generate(self, prompt: str, context: str) -> str:
-        """生成回答 - 单次调用"""
+    def _ensure_available(self) -> None:
         if not self.available:
-            return f"[demo placeholder] 基于记忆回答: {context[:100]}..."
+            raise RuntimeError("GLM API key is not configured; cannot执行LLM调用")
 
+    async def complete(self, messages: List[Dict[str, str]]) -> str:
+        """通用非流式完成"""
+        self._ensure_available()
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 1200,
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                self.base_url,
+                json=data,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
+            response.raise_for_status()
+            result = response.json()
+            choices = result.get("choices") or []
+            if choices:
+                return choices[0].get("message", {}).get("content", "").strip()
+            raise RuntimeError("LLM 返回为空结果")
+
+    async def stream_complete(self, messages: List[Dict[str, str]]) -> AsyncGenerator[str, None]:
+        """通用流式输出"""
+        self._ensure_available()
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 1200,
+            "stream": True,
+        }
+        async with httpx.AsyncClient(timeout=None) as client:
+            async with client.stream(
+                "POST",
+                self.base_url,
+                json=data,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    payload = line[6:] if line.startswith("data: ") else line
+                    if payload.strip() == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {})
+                    content = delta.get("content")
+                    if content:
+                        yield content
+
+    async def generate(self, prompt: str, context: str) -> str:
+        """兼容旧接口：生成单次回答"""
         messages = [
             {
                 "role": "system",
@@ -167,42 +225,10 @@ class LLMService:
                 "content": f"记忆信息:\n{context}\n\n用户问题: {prompt}"
             }
         ]
-
-        data = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": 1000
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(
-                    self.base_url,
-                    json=data,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                )
-                response.raise_for_status()
-                result = response.json()
-                choices = result.get("choices") or []
-                if choices:
-                    return choices[0].get("message", {}).get("content", "").strip() or "[API返回空结果]"
-                return f"[API无结果] 使用记忆信息回答: {context[:100]}..."
-        except httpx.HTTPStatusError as exc:
-            return f"[API错误 {exc.response.status_code}] 使用记忆信息回答: {context[:100]}..."
-        except Exception as exc:
-            return f"[错误] {str(exc)} - 基于记忆信息: {context[:100]}..."
+        return await self.complete(messages)
 
     async def generate_stream(self, prompt: str, context: str) -> AsyncGenerator[str, None]:
-        """流式生成 - 参考LlamaIndex的AgentStream"""
-        if not self.available:
-            # 离线模式：模拟打字效果
-            response = f"[demo] 基于记忆回答: {context[:100]}..."
-            for char in response:
-                yield char
-                await asyncio.sleep(0.02)
-            return
-
+        """兼容旧接口：流式回答"""
         messages = [
             {
                 "role": "system",
@@ -213,48 +239,8 @@ class LLMService:
                 "content": f"记忆信息:\n{context}\n\n用户问题: {prompt}"
             }
         ]
-
-        data = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": 1000,
-            "stream": True
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=None) as client:
-                async with client.stream(
-                    "POST",
-                    self.base_url,
-                    json=data,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                ) as response:
-                    response.raise_for_status()
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        if line.startswith("data: "):
-                            payload = line[6:]
-                        else:
-                            payload = line
-                        if payload.strip() == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(payload)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta", {})
-                        content = delta.get("content", "")
-                        if content:
-                            yield content
-        except httpx.HTTPStatusError as exc:
-            yield f"[API错误 {exc.response.status_code}]"
-        except Exception as exc:
-            yield f"[错误] {str(exc)}"
+        async for token in self.stream_complete(messages):
+            yield token
 
 
 # ==================== WebSocket事件处理器 ====================
@@ -295,13 +281,16 @@ class FastMemoryAgent:
         offline_mode: bool = True
     ):
         self.memory = FastMemory(memory_service)
-        self.llm = LLMService(api_key) if not offline_mode else None
-        self.offline_mode = offline_mode or not bool(api_key)
+        resolved_key = api_key or os.environ.get("GLM_API_KEY") or DEFAULT_GLM_API_KEY
+        self.offline_mode = offline_mode or not bool(resolved_key)
+        self.llm = None if self.offline_mode else LLMService(resolved_key)
 
         print(f"[FastAgent] 初始化完成 - 离线模式: {self.offline_mode}")
 
     async def chat(self, message: str, **kwargs) -> Dict[str, Any]:
         """同步聊天 - 快速响应版本"""
+        if not self.llm:
+            raise RuntimeError("FastMemoryAgent 处于离线模式，无法执行真实LLM调用")
         start_time = time.time()
         reasoning_expanded = bool(kwargs.pop("reasoning_expanded", False))
 
@@ -316,8 +305,7 @@ class FastMemoryAgent:
         context = self._build_context(search_results)
 
         # 生成回答
-        answer = await self.llm.generate(message, context) if self.llm else \
-                 f"[demo] 基于{len(search_results.get('hits', []))}条记忆回答: {context[:100]}..."
+        answer = await self.llm.generate(message, context)
 
         processing_time = time.time() - start_time
 
@@ -338,6 +326,8 @@ class FastMemoryAgent:
         **kwargs
     ) -> AsyncGenerator[AgentEvent, None]:
         """流式聊天 - 参考GPT-Researcher和LlamaIndex"""
+        if not self.llm:
+            raise RuntimeError("FastMemoryAgent 处于离线模式，无法执行真实LLM调用")
         handler = WebSocketEventHandler(websocket) if websocket else None
         start_time = time.time()
         reasoning_expanded = bool(kwargs.pop("reasoning_expanded", False))
@@ -367,8 +357,6 @@ class FastMemoryAgent:
         )):
             yield event
 
-        await asyncio.sleep(0.1)
-
         # 2.2 制定策略阶段
         async for event in emit_event(AgentEvent(
             type=AgentEventType.THINKING,
@@ -377,8 +365,6 @@ class FastMemoryAgent:
             metadata={"phase": "strategy", "strategy": "semantic_vector_search"}
         )):
             yield event
-
-        await asyncio.sleep(0.1)
 
         # 2.3 生成Query阶段（这里将使用真实Query）
         # 注意：这里先用message作为query，实际中应该用LLM优化query
@@ -390,8 +376,6 @@ class FastMemoryAgent:
             metadata={"phase": "query", "query": search_query}
         )):
             yield event
-
-        await asyncio.sleep(0.1)
 
         # 3. 搜索记忆 - 展示详细搜索参数
         async for event in emit_event(AgentEvent(
@@ -459,8 +443,6 @@ class FastMemoryAgent:
             )):
                 yield event
 
-        await asyncio.sleep(0.1)
-
         # 6. 答案规划
         async for event in emit_event(AgentEvent(
             type=AgentEventType.PLANNING,
@@ -478,29 +460,15 @@ class FastMemoryAgent:
 
         # 6. 流式生成回答（逐字显示）
         answer_text = ""
-        if self.llm:
-            # 在线模式：使用真实 LLM
-            async for chunk in self.llm.generate_stream(message, context):
-                answer_text += chunk
-                async for event in emit_event(AgentEvent(
-                    type=AgentEventType.EXECUTING,
-                    content=chunk,
-                    timestamp=time.time(),
-                    metadata={"partial": True}
-                )):
-                    yield event
-        else:
-            # 离线模式：模拟更真实的回答
-            offline_answer = f"基于 {hit_count} 条相关记忆，我对您的问题'{message}'的回答是：\n\n{self._generate_offline_answer(message, search_results)}"
-            for char in offline_answer:
-                answer_text += char
-                async for event in emit_event(AgentEvent(
-                    type=AgentEventType.EXECUTING,
-                    content=char,
-                    timestamp=time.time()
-                )):
-                    yield event
-                await asyncio.sleep(0.01)  # 稍微快一点
+        async for chunk in self.llm.generate_stream(message, context):
+            answer_text += chunk
+            async for event in emit_event(AgentEvent(
+                type=AgentEventType.EXECUTING,
+                content=chunk,
+                timestamp=time.time(),
+                metadata={"partial": True}
+            )):
+                yield event
 
         # 7. 完成事件 - 包含最终答案
         processing_time = time.time() - start_time
@@ -615,59 +583,15 @@ class FastMemoryAgent:
 
         return "\n".join(context_parts)
 
-    def _generate_offline_answer(self, question: str, search_results: Dict[str, Any]) -> str:
-        """生成离线回答 - 基于搜索结果"""
-        hits = search_results.get("hits", [])
-        hit_count = len(hits)
-
-        if hit_count == 0:
-            return "抱歉，我在记忆中未找到相关信息。建议您检查记忆域设置或提供更多上下文。"
-
-        # 模拟基于记忆的回答
-        answers = []
-        for i, hit in enumerate(hits[:3], 1):
-            content = hit.get("content", "")[:150]
-            answers.append(f"{i}. {content}")
-
-        return f"根据我找到的 {hit_count} 条相关记忆：\n\n" + "\n\n".join(answers) + "\n\n希望这些信息对您有帮助！"
-
-
 # ==================== Agent工厂函数 ====================
 
-from demo.backend.config import DEFAULT_GLM_API_KEY as _DF_GLM_KEY
 from demo.backend.config import DEFAULT_DEMO_AGENT_OFFLINE as _DF_OFFLINE
 
 
 def create_fast_agent(memory_service=None, offline_mode: bool = _DF_OFFLINE) -> FastMemoryAgent:
     """创建Fast Memory Agent - 参考LangChain的工厂模式"""
-    api_key = os.environ.get("GLM_API_KEY") or _DF_GLM_KEY
-
-    # 如果提供了API Key且非离线模式，则启用在线模式
-    if api_key and not offline_mode:
-        offline_mode = False
-
     return FastMemoryAgent(
         memory_service=memory_service,
-        api_key=api_key,
+        api_key=os.environ.get("GLM_API_KEY") or DEFAULT_GLM_API_KEY,
         offline_mode=offline_mode
     )
-
-
-if __name__ == "__main__":
-    # 测试代码
-    async def test():
-        agent = create_fast_agent(offline_mode=True)
-
-        print("=== 测试同步聊天 ===")
-        result = await agent.chat("视频中的场景是什么？")
-        print(f"回答: {result['answer']}")
-        print(f"处理时间: {result['processing_time']:.2f}秒")
-
-        print("\n=== 测试流式聊天 ===")
-        async for event in agent.chat_stream("这个产品的特点是什么？"):
-            if event.metadata and event.metadata.get("partial"):
-                print(event.content, end="", flush=True)
-            else:
-                print(f"\n[{event.type}] {event.content}")
-
-    asyncio.run(test())

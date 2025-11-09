@@ -124,8 +124,8 @@ export function ProcessingStatus() {
               清空
             </button>
           </div>
-          <div className="max-h-32 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
-            {logs.slice(-5).map((log, i) => (
+          <div className="h-36 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
+            {logs.map((log, i) => (
               <motion.div
                 key={i}
                 initial={{ opacity: 0, y: 10 }}

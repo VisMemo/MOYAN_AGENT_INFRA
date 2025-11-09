@@ -40,7 +40,7 @@ function App() {
 
             {/* Agent对话 */}
             <Panel title='Agent 对话' priority='high'>
-              <div className='h-[520px]'>
+              <div className='h-[760px]'>
                 <AgentChat />
               </div>
             </Panel>

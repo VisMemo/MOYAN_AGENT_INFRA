@@ -1,18 +1,15 @@
-import asyncio
 import pytest
 
 from demo.backend.services.agent_bridge import AgentBridge
 
 
-class SlowLLM:
-    async def generate(self, prompt: str, context: str = ""):
-        # 故意超时 > 5s
-        await asyncio.sleep(6)
-        return "不会返回"
+class EmptyLLM:
+    async def complete(self, messages):
+        return "   "
 
 
 @pytest.mark.asyncio
-async def test_finalize_timeout_fallback():
+async def test_react_finalize_uses_fallback_when_llm_returns_empty():
     bridge = AgentBridge.__new__(AgentBridge)
     exec_result = {
         "steps": [
@@ -25,10 +22,17 @@ async def test_finalize_timeout_fallback():
                     ]
                 },
             }
-        ]
+        ],
+        "hit_count": 2,
     }
-    # 超时时应回退到本地摘要，不抛异常
-    text = await asyncio.wait_for(
-        bridge._react_finalize(SlowLLM(), "问题", exec_result), timeout=7.0
-    )
-    assert "时间线摘要" in text
+    summary = bridge._summarize_exec_result(exec_result, "问题")
+    history = [{
+        "round": 1,
+        "plan": {"steps": [{"tool": "timeline_summary", "args": {"start_time": 0, "end_time": 200}}]},
+        "result": exec_result,
+        "summary": summary,
+    }]
+
+    result = await bridge._react_finalize(EmptyLLM(), "问题", history)
+    assert result.fallback is True
+    assert "时间线摘要" in result.text

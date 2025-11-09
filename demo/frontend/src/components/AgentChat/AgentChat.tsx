@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   PlayCircle,
+  PenTool,
 } from 'lucide-react'
 import { useChatStore } from '@/stores/chatStore'
 import type { ChatTrace } from '@/types'
@@ -181,6 +182,8 @@ export function AgentChat() {
         return { label: '完成', icon: CheckCircle2, iconClass: 'text-green-600', badgeClass: 'bg-green-50 text-green-600', badgeLabel: 'DONE' }
       case 'error':
         return { label: '错误', icon: AlertTriangle, iconClass: 'text-red-600', badgeClass: 'bg-red-50 text-red-600', badgeLabel: 'ERROR' }
+      case 'content':
+        return { label: '内容', icon: PenTool, iconClass: 'text-green-600', badgeClass: 'bg-green-50 text-green-600', badgeLabel: 'CONTENT' }
       default:
         return {
           label: stage || '阶段',
@@ -225,6 +228,12 @@ export function AgentChat() {
             {meta.reasoning && (
               <div className="text-[11px] text-purple-600 bg-purple-50 border border-purple-200 rounded px-2 py-1">
                 反思: {meta.reasoning}
+              </div>
+            )}
+            {/* 新增：显示LLM的reason */}
+            {meta.reason && (
+              <div className="text-[11px] text-purple-600 bg-purple-50 border border-purple-200 rounded px-2 py-1">
+                LLM推理: {meta.reason}
               </div>
             )}
             {meta.confidence && (
@@ -295,11 +304,15 @@ export function AgentChat() {
             {topExamples.length > 0 && (
               <div className="space-y-1">
                 <div className="text-[11px] text-slate-500">命中样本:</div>
-                <div className="space-y-1 max-h-32 overflow-y-auto">
-                  {topExamples.slice(0, 3).map((example, idx) => (
+                <div className="space-y-1 max-h-48 overflow-y-auto">
+                  {topExamples.map((example, idx) => (
                     <div
                       key={`${example.id ?? idx}-${idx}`}
-                      className="border border-slate-200 rounded px-2 py-1 bg-white text-[11px] text-slate-600"
+                      className={`border rounded px-2 py-1 text-[11px] ${
+                        example.is_placeholder
+                          ? 'bg-blue-50 border-blue-200 text-blue-600 cursor-pointer hover:bg-blue-100'
+                          : 'border-slate-200 bg-white text-slate-600'
+                      }`}
                     >
                       <div className="flex justify-between gap-2">
                         <span className="font-medium text-slate-700 truncate">
@@ -312,7 +325,7 @@ export function AgentChat() {
                         )}
                       </div>
                       {example.content && (
-                        <div className="mt-0.5 text-slate-500 leading-snug line-clamp-2">
+                        <div className="mt-0.5 text-slate-500 leading-snug">
                           {example.content}
                         </div>
                       )}
@@ -323,11 +336,6 @@ export function AgentChat() {
                       )}
                     </div>
                   ))}
-                  {topExamples.length > 3 && (
-                    <div className="text-[11px] text-slate-400 text-center">
-                      ... 还有 {topExamples.length - 3} 个样本
-                    </div>
-                  )}
                 </div>
               </div>
             )}

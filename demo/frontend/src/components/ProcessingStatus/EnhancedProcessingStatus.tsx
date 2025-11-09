@@ -187,7 +187,7 @@ export function EnhancedProcessingStatus() {
       </div>
 
       {/* 实时日志 */}
-      <div className="mt-4 flex-1 min-h-0 flex flex-col">
+      <div className="mt-4 flex flex-col">
         <div className="flex items-center justify-between mb-2">
           <h3 className="text-xs font-medium text-slate-700">实时日志</h3>
           <button
@@ -197,7 +197,7 @@ export function EnhancedProcessingStatus() {
             清空
           </button>
         </div>
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
+        <div className="h-48 overflow-y-auto space-y-1 p-2 bg-slate-50 rounded-lg font-mono text-xs">
           <AnimatePresence>
             {logs.slice(-200).map((log, i) => (
               <motion.div

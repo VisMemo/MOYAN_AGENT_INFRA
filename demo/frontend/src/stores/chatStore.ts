@@ -54,6 +54,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           currentJob,
           message,
           (chunk) => {
+            console.log('[DEBUG] Received chunk:', chunk.type, chunk.content)
             set((state) => {
               const updatedChatLog = state.chatLog.map((msg) => {
                 if (msg.id !== assistantMessage.id) return msg

@@ -30,8 +30,8 @@ from pydantic import BaseModel
 from .services.job_store import JobStore, JobStatus
 from .services.event_bus import EventBus
 from .services.orchestrator import Orchestrator, OrchestratorConfig
-from .types.job import JobCreateResp, JobStatusResp
-from .types.graph import GraphSnapshot
+from .schemas.job import JobCreateResp, JobStatusResp
+from .schemas.graph import GraphSnapshot
 from .services.agent_bridge import AgentBridge
 from .services.performance_service import RealPerformanceEvaluator
 from .services.semantic_timeline import create_semantic_timeline
@@ -640,6 +640,11 @@ async def chat(body: ChatBody):
     if body.show_reasoning is not None:
         scope = scope or {}
         scope["show_reasoning"] = bool(body.show_reasoning)
+    if scope is None:
+        scope = {
+            "memory_domain": _demo_memory_domain(),
+            "user_id": "demo_user",
+        }
     res = await agent.chat(job_id=body.job_id, message=body.message, scope=scope)
     return {"answer": res.answer, "trace": res.trace}
 
@@ -659,6 +664,11 @@ async def chat_stream(body: ChatBody):
                 "memory_scope": getattr(job, 'scope', None),
                 "user_id": job.user_id or "demo_user",
             }
+    if scope is None:
+        scope = {
+            "memory_domain": _demo_memory_domain(),
+            "user_id": "demo_user",
+        }
 
     async def event_stream():
         import json
