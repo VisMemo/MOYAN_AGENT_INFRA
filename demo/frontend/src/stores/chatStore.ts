@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import type { ChatMessage } from '@/types'
 import { apiService } from '@/services/api'
 import { useCoreStore } from './coreStore'
+import { useAppStore } from './appStore'
 
 interface ChatState {
   chatLog: ChatMessage[]
@@ -23,10 +24,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   actions: {
     async sendChatMessage(message: string, opts?: { mode?: 'fast'|'react'; showReasoning?: boolean }) {
-      const { currentJob, chatLog } = {
-        ...useCoreStore.getState(),
-        ...useChatStore.getState(),
-      }
+      // 优先使用 appStore 的 currentJob（视频处理流程统一管理在 appStore）
+      const { currentJob } = useAppStore.getState()
+      const { chatLog } = useChatStore.getState()
 
       const userMessage: ChatMessage = {
         id: Date.now().toString(),

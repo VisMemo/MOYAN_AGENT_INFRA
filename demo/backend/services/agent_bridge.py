@@ -87,6 +87,24 @@ class AgentBridge:
 
         print(f"[AgentBridge] 初始化完成 - 离线模式: {self.offline}")
 
+    # ------- 记忆域解析与对齐 ------
+    def _default_memory_domain(self) -> str:
+        """返回当前环境下的默认记忆域。
+
+        规则：DEMO_DOMAIN 优先；否则 demo::<DEMO_ENV_TAG|local>
+        """
+        env_tag = os.getenv("DEMO_ENV_TAG", "local").strip() or "local"
+        override = os.getenv("DEMO_DOMAIN", "").strip()
+        return override or f"demo::{env_tag}"
+
+    def _resolve_scope(self, scope: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """规范化/补全 scope：将 'demo_domain'/空值 解析为真实默认域。"""
+        s: Dict[str, Any] = dict(scope or {})
+        md = s.get("memory_domain")
+        if md is None or str(md).strip() in ("", "demo_domain", "default"):
+            s["memory_domain"] = self._default_memory_domain()
+        return s
+
     def _ensure_online(self) -> None:
         if self.offline or not self.fast_agent or self.fast_agent.offline_mode:
             raise RuntimeError("AgentBridge 当前处于离线模式（缺少可用的 GLM 配置），无法执行真实推理")
@@ -99,6 +117,7 @@ class AgentBridge:
         scope: Optional[Dict[str, Any]] = None
     ) -> ChatResult:
         """同步聊天 - 快速响应版本"""
+        scope = self._resolve_scope(scope)
         reasoning_expanded = bool(scope.get("show_reasoning")) if scope else False
         mode = str(scope.get("mode") or "fast") if scope else "fast"
         if mode == "react":
@@ -155,6 +174,7 @@ class AgentBridge:
     ):
         """流式聊天 - 实时用户体验"""
         from fastapi import WebSocket
+        scope = self._resolve_scope(scope)
         reasoning_expanded = bool(scope.get("show_reasoning")) if scope else False
 
         mode = str(scope.get("mode") or "fast") if scope else "fast"
@@ -198,6 +218,7 @@ class AgentBridge:
         scope: Optional[Dict[str, Any]] = None
     ):
         """WebSocket流式聊天 - 支持实时交互"""
+        scope = self._resolve_scope(scope)
         reasoning_expanded = bool(scope.get("show_reasoning")) if scope else False
         self._ensure_online()
 
@@ -233,6 +254,7 @@ class AgentBridge:
             "memory_service_available": self.memory_service is not None,
             "fast_agent_available": self.fast_agent is not None,
             "agent_type": "FastMemoryAgent",
+            "default_memory_domain": self._default_memory_domain(),
             "features": [
                 "parallel_memory_search",
                 "streaming_response",
@@ -404,19 +426,29 @@ class AgentBridge:
                 history_summary=history_summary,
                 history_records=history,
             )
+            # 兼容 plan 为 dict/list 两种结构（用于展示规划步骤）
+            _plan_steps = plan.get("steps", []) if isinstance(plan, dict) else (plan if isinstance(plan, list) else [])
             yield {
                 "type": "thinking",
                 "content": f"第{round_idx}轮规划完成",
                 "metadata": {
                     "phase": "reasoning",
                     "round": round_idx,
-                    "plan": plan.get("steps", []),
+                    "plan": _plan_steps,
                 },
             }
+            # 兼容 plan 为 dict/list 两种结构
+            _steps = plan.get("steps", []) if isinstance(plan, dict) else (plan if isinstance(plan, list) else [])
+            tools = []
+            for s in _steps:
+                if isinstance(s, dict):
+                    tools.append(s.get("tool"))
+                else:
+                    tools.append(str(s))
             yield {
                 "type": "search",
                 "content": "执行工具",
-                "metadata": {"round": round_idx, "tools": [s.get("tool") for s in plan.get("steps", [])]},
+                "metadata": {"round": round_idx, "tools": tools},
             }
             exec_result = await asyncio.wait_for(self._react_execute_plan(plan, scope), timeout=10.0)
             summary = self._summarize_exec_result(exec_result, message)
@@ -428,13 +460,14 @@ class AgentBridge:
             }
             history.append(record)
             top_examples = self._collect_top_examples(exec_result)
+            _steps_meta = plan.get("steps", []) if isinstance(plan, dict) else (plan if isinstance(plan, list) else [])
             yield {
                 "type": "search_result",
                 "content": f"第{round_idx}轮工具完成",
                 "metadata": {
                     "round": round_idx,
                     "hit_count": exec_result.get("hit_count"),
-                    "steps": plan.get("steps", []),
+                    "steps": _steps_meta,
                     "top_examples": top_examples,
                     "summary": summary,
                 },
@@ -462,10 +495,16 @@ class AgentBridge:
             final_result = await asyncio.wait_for(self._react_finalize(llm, message, history), timeout=timeout)
             final_answer = final_result.text
         except asyncio.TimeoutError:
-            yield {"type": "error", "content": "❌ LLM生成最终答案超时", "metadata": {"error": "timeout"}}
+            # 回退：使用执行结果的摘要作为最终回答
+            fallback_summary = history[-1].get("summary") if history else "抱歉，本轮未检索到可用信息。"
+            yield {"type": "content", "content": fallback_summary or "抱歉，生成超时。", "metadata": {"fallback": True, "reason": "timeout"}}
+            yield {"type": "complete", "content": "完成", "metadata": {"rounds": len(history), "fallback": True}}
             return
         except Exception as e:
-            yield {"type": "error", "content": f"❌ LLM生成最终答案失败: {str(e)}", "metadata": {"error": str(e), "type": type(e).__name__}}
+            # 回退：用摘要给出结果，避免报错中断
+            fallback_summary = history[-1].get("summary") if history else "抱歉，本轮未检索到可用信息。"
+            yield {"type": "content", "content": fallback_summary or f"抱歉，生成失败: {str(e)}", "metadata": {"fallback": True, "error": str(e), "type": type(e).__name__}}
+            yield {"type": "complete", "content": "完成", "metadata": {"rounds": len(history), "fallback": True}}
             return
 
         fallback_used = getattr(final_result, "fallback", False)
@@ -512,7 +551,17 @@ class AgentBridge:
         for item in history:
             round_no = item.get("round")
             summary = item.get("summary") or ""
-            plan_steps = ", ".join(step.get("tool", "?") for step in item.get("plan", {}).get("steps", []))
+            plan_obj = item.get("plan")
+            if isinstance(plan_obj, dict):
+                steps = plan_obj.get("steps", [])
+            elif isinstance(plan_obj, list):
+                steps = plan_obj
+            else:
+                steps = []
+            try:
+                plan_steps = ", ".join((s.get("tool", "?") if isinstance(s, dict) else str(s)) for s in steps)
+            except Exception:
+                plan_steps = ""
             hit_count = item.get("result", {}).get("hit_count")
             snippets.append(f"第{round_no}轮: 工具={plan_steps or '无'} 命中={hit_count} 摘要={summary}")
         return "\n".join(snippets)
@@ -522,10 +571,17 @@ class AgentBridge:
             return "[]"
         payload = []
         for item in history[-2:]:
+            plan_obj = item.get("plan")
+            if isinstance(plan_obj, dict):
+                steps = plan_obj.get("steps", [])
+            elif isinstance(plan_obj, list):
+                steps = plan_obj
+            else:
+                steps = []
             payload.append({
                 "round": item.get("round"),
                 "hit_count": item.get("result", {}).get("hit_count"),
-                "steps": item.get("plan", {}).get("steps", []),
+                "steps": steps,
                 "summary": item.get("summary"),
             })
         return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -556,14 +612,36 @@ class AgentBridge:
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_content},
         ])
+        # 容错：空响应或JSON解析失败时，回退到启发式或通用搜索
         if not response or not response.strip():
-            raise ValueError(f"LLM 返回空响应 (round {round_index})")
+            heuristic = self._detect_plan(user_query)
+            if heuristic:
+                return heuristic
+            return {"steps": [{"tool": "memory_search", "args": {"query": user_query, "topk": 10}}]}
         try:
-            plan = json.loads(response)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"LLM 规划结果无法解析: {exc}") from exc
-        normalized_steps = self._validate_plan_steps(plan, user_query)
-        return {"steps": normalized_steps}
+            parsed = json.loads(response)
+        except json.JSONDecodeError:
+            heuristic = self._detect_plan(user_query)
+            if heuristic:
+                return heuristic
+            return {"steps": [{"tool": "memory_search", "args": {"query": user_query, "topk": 10}}]}
+
+        # 支持 LLM 直接返回 steps 列表
+        if isinstance(parsed, list):
+            plan_obj = {"steps": parsed}
+        elif isinstance(parsed, dict):
+            plan_obj = parsed
+        else:
+            plan_obj = {"steps": []}
+
+        try:
+            normalized_steps = self._validate_plan_steps(plan_obj, user_query)
+            return {"steps": normalized_steps}
+        except Exception:
+            heuristic = self._detect_plan(user_query)
+            if heuristic:
+                return heuristic
+            return {"steps": [{"tool": "memory_search", "args": {"query": user_query, "topk": 10}}]}
 
     def _validate_plan_steps(self, plan: Dict[str, Any], user_query: str) -> List[Dict[str, Any]]:
         raw_steps = plan.get("steps")
@@ -622,14 +700,20 @@ class AgentBridge:
         return normalized
 
     async def _react_should_stop(self, llm: LLMService, user_query: str, history: List[Dict[str, Any]]) -> bool:
-        history_brief = [
-            {
-                "round": item["round"],
-                "plan": item["plan"].get("steps", []),
-                "summary": item.get("summary"),
-            }
-            for item in history
-        ]
+        history_brief = []
+        for item in history:
+            plan_obj = item.get("plan") if isinstance(item, dict) else None
+            if isinstance(plan_obj, dict):
+                psteps = plan_obj.get("steps", [])
+            elif isinstance(plan_obj, list):
+                psteps = plan_obj
+            else:
+                psteps = []
+            history_brief.append({
+                "round": item.get("round") if isinstance(item, dict) else None,
+                "plan": psteps,
+                "summary": item.get("summary") if isinstance(item, dict) else None,
+            })
         evaluation_prompt = (
             "你负责评估是否需要继续调用工具。"
             "输出 JSON：{\"decision\":\"YES|NO\",\"next_tool\":\"name 或 NONE\",\"reason\":\"简短说明\"}。"
@@ -706,9 +790,16 @@ class AgentBridge:
         payload: List[Dict[str, Any]] = []
         for item in history:
             steps = item.get("result", {}).get("steps", [])
+            plan_obj = item.get("plan")
+            if isinstance(plan_obj, dict):
+                psteps = plan_obj.get("steps", [])
+            elif isinstance(plan_obj, list):
+                psteps = plan_obj
+            else:
+                psteps = []
             payload.append({
                 "round": item.get("round"),
-                "plan": item.get("plan", {}).get("steps", []),
+                "plan": psteps,
                 "summary": item.get("summary"),
                 "stop_reason": item.get("stop_reason"),
                 "evidence": self._extract_key_facts_for_llm(steps),
@@ -922,12 +1013,24 @@ class AgentBridge:
     def _build_trace_payload(self, history: List[Dict[str, Any]], reasoning_expanded: bool) -> List[Dict[str, Any]]:
         trace: List[Dict[str, Any]] = []
         for record in history:
+            plan_obj = record.get("plan")
+            if isinstance(plan_obj, dict):
+                plan_steps = plan_obj.get("steps", [])
+            elif isinstance(plan_obj, list):
+                plan_steps = plan_obj
+            else:
+                plan_steps = []
+            steps_executed = []
+            try:
+                steps_executed = record.get("result", {}).get("steps", [])
+            except Exception:
+                steps_executed = []
             trace.append({
-                "stage": f"react_round_{record['round']}",
-                "steps": record["result"].get("steps", []),
+                "stage": f"react_round_{record.get('round')}",
+                "steps": steps_executed,
                 "metadata": {
-                    "round": record["round"],
-                    "plan": record["plan"].get("steps", []),
+                    "round": record.get("round"),
+                    "plan": plan_steps,
                     "summary": record.get("summary"),
                 },
                 "default_expanded": reasoning_expanded,
@@ -971,6 +1074,42 @@ class AgentBridge:
                 output = await self._execute_single_tool(service=service, tool=tool, args=args, scope_filters=filters)
                 steps_out.append({"tool": tool, "output": output})
                 hit_count += self._count_hits(tool, output)
+
+                # Fallback：针对 timeline_summary 命中为 0 的情况，自动放宽时间窗口或退化为 memory_search
+                if tool == "timeline_summary":
+                    try:
+                        ts_hits = self._count_hits(tool, output)
+                    except Exception:
+                        ts_hits = 0
+                    # 放宽时间窗口重试
+                    if ts_hits == 0:
+                        broaden_args = dict(args)
+                        broaden_args.pop("start_time", None)
+                        broaden_args.pop("end_time", None)
+                        try:
+                            out2 = await self._execute_single_tool(
+                                service=service, tool="timeline_summary", args=broaden_args, scope_filters=filters
+                            )
+                            steps_out.append({
+                                "tool": "timeline_summary",
+                                "output": {**out2, "_fallback": {"strategy": "broaden_time"}},
+                            })
+                            ts2 = self._count_hits("timeline_summary", out2)
+                            hit_count += ts2
+                            ts_hits = ts2
+                        except Exception:
+                            ts_hits = 0
+                    # 若仍然 0，则追加一次通用 memory_search 兜底
+                    if ts_hits == 0:
+                        try:
+                            ms_args = {"query": args.get("query") or "", "topk": 10, "expand_graph": True}
+                            out3 = await self._execute_single_tool(
+                                service=service, tool="memory_search", args=ms_args, scope_filters=filters
+                            )
+                            steps_out.append({"tool": "memory_search", "output": out3, "_note": "fallback"})
+                            hit_count += self._count_hits("memory_search", out3)
+                        except Exception:
+                            pass
             except Exception as exc:
                 steps_out.append({"tool": tool or "unknown", "error": str(exc)})
         return {"steps": steps_out, "hit_count": hit_count}
@@ -1034,6 +1173,24 @@ class AgentBridge:
                 output = {"hits": getattr(search_result, "hits", [])}
             return self._normalize_tool_output(tool, output)
         raise ValueError(f"unsupported_tool: {tool}")
+
+    def _normalize_tool_output(self, tool: str, res: Any) -> Dict[str, Any]:
+        """将工具返回值统一规整为 dict，避免上层处理分支爆炸。"""
+        try:
+            if hasattr(res, "model_dump"):
+                return res.model_dump()
+            if isinstance(res, dict):
+                return res
+            # 常见列表/元组结果：包装为 items
+            if isinstance(res, (list, tuple)):
+                return {"items": list(res)}
+            # 其他可序列化对象
+            return {"value": res}
+        except Exception:
+            try:
+                return json.loads(json.dumps(res, ensure_ascii=False))  # 尝试序列化后再解析
+            except Exception:
+                return {"value": str(res)}
 
     def _count_hits(self, tool: str, output: Dict[str, Any]) -> int:
         if not isinstance(output, dict):

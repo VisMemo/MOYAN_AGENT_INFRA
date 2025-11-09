@@ -287,6 +287,15 @@ class FastMemoryAgent:
 
         print(f"[FastAgent] 初始化完成 - 离线模式: {self.offline_mode}")
 
+    def _resolve_default_domain(self, maybe_domain: Optional[str]) -> str:
+        """返回传入域或环境默认域（与 AgentBridge 保持一致）。"""
+        if maybe_domain and str(maybe_domain).strip():
+            if str(maybe_domain).strip() not in ("demo_domain", "default"):
+                return str(maybe_domain).strip()
+        env_tag = os.getenv("DEMO_ENV_TAG", "local").strip() or "local"
+        override = os.getenv("DEMO_DOMAIN", "").strip()
+        return override or f"demo::{env_tag}"
+
     async def chat(self, message: str, **kwargs) -> Dict[str, Any]:
         """同步聊天 - 快速响应版本"""
         if not self.llm:
@@ -387,7 +396,7 @@ class FastMemoryAgent:
                 "top_k": 5,
                 "threshold": 0.5,
                 "search_type": "semantic_vector",
-                "domain": kwargs.get("memory_domain", "demo_domain")
+                "domain": self._resolve_default_domain(kwargs.get("memory_domain"))
             }
         )):
             yield event
@@ -421,7 +430,7 @@ class FastMemoryAgent:
                 "search_params": {
                     "top_k": 5,
                     "threshold": 0.5,
-                    "domain": kwargs.get("memory_domain", "demo_domain")
+                    "domain": self._resolve_default_domain(kwargs.get("memory_domain"))
                 }
             }
         )):

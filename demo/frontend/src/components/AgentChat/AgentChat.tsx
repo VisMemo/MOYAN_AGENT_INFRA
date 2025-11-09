@@ -40,6 +40,14 @@ export function AgentChat() {
     actions.loadFastAgentStatus()
   }, [])
 
+  // 根据后端提供的默认记忆域，初始化前端记忆域，避免读写不一致
+  useEffect(() => {
+    const dom = (fastAgentStatus as any)?.default_memory_domain
+    if (dom && (memoryDomain === 'demo_domain' || !memoryDomain)) {
+      setMemoryDomain(dom)
+    }
+  }, [fastAgentStatus])
+
   const suggestedQuestions = useFastAgent
     ? [
         '视频中的场景是什么？',
