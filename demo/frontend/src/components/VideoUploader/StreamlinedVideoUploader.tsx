@@ -73,6 +73,14 @@ export function StreamlinedVideoUploader() {
     }
   }
 
+  const handleNewJob = () => {
+    actions.reset()
+    handleRemoveFile()
+    setVideoUrl('')
+    setUploadStatus('idle')
+    setErrorMessage('')
+  }
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
@@ -180,36 +188,45 @@ export function StreamlinedVideoUploader() {
         )}
       </AnimatePresence>
 
-      {/* 开始执行按钮 */}
-      <motion.button
-        onClick={handleStartProcessing}
-        disabled={uploadStatus === 'uploading' || (!selectedFile && !videoUrl) || jobActive}
-        className="w-full px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-        whileHover={{ scale: currentJob ? 1 : 1.02 }}
-        whileTap={{ scale: currentJob ? 1 : 0.98 }}
-      >
-        {uploadStatus === 'uploading' ? (
-          <>
-            <Loader2 className="h-5 w-5 animate-spin" />
-            处理中...
-          </>
-        ) : uploadStatus === 'success' ? (
-          <>
-            <CheckCircle className="h-5 w-5" />
-            处理完成
-          </>
-        ) : jobActive ? (
-          <>
-            <CheckCircle className="h-5 w-5" />
-            任务进行中 (ID: {currentJob.slice(0, 8)}...)
-          </>
-        ) : (
-          <>
-            <Play className="h-5 w-5" />
-            开始执行 Pipeline
-          </>
-        )}
-      </motion.button>
+      <div className="flex gap-3">
+        <motion.button
+          onClick={handleStartProcessing}
+          disabled={uploadStatus === 'uploading' || (!selectedFile && !videoUrl) || jobActive}
+          className="flex-1 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+          whileHover={{ scale: currentJob ? 1 : 1.02 }}
+          whileTap={{ scale: currentJob ? 1 : 0.98 }}
+        >
+          {uploadStatus === 'uploading' ? (
+            <>
+              <Loader2 className="h-5 w-5 animate-spin" />
+              处理中...
+            </>
+          ) : uploadStatus === 'success' ? (
+            <>
+              <CheckCircle className="h-5 w-5" />
+              处理完成
+            </>
+          ) : jobActive ? (
+            <>
+              <CheckCircle className="h-5 w-5" />
+              任务进行中 (ID: {currentJob?.slice(0, 8)}…)
+            </>
+          ) : (
+            <>
+              <Play className="h-5 w-5" />
+              开始执行 Pipeline
+            </>
+          )}
+        </motion.button>
+        <button
+          type="button"
+          onClick={handleNewJob}
+          disabled={uploadStatus === 'uploading'}
+          className="px-4 py-3 border border-slate-300 rounded-lg text-sm font-medium text-slate-600 hover:text-blue-600 hover:border-blue-400 transition disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          新建任务
+        </button>
+      </div>
 
       {/* 当前任务提示 */}
       {currentJob && uploadStatus !== 'success' && (
