@@ -17,7 +17,7 @@ const stepTitles: Record<string, string> = {
 const stepDescriptions: Record<string, string> = {
   probe: '分析视频基本信息',
   slice: '将视频切分成片段',
-  vision: '提取视觉特征',
+  vision: '空间特征解析',
   audio: '提取音频特征',
   fusion: '多模态特征融合',
   semantic: '语义理解与推理',
