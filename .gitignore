@@ -90,6 +90,9 @@ datasets/
 scripts/local_*
 scripts/temp_*
 
+# Exception for modules/shared/lib - this is our shared code library
+!modules/shared/lib/
+
 # Documentation build
 docs/_build/
 docs/.doctrees/
