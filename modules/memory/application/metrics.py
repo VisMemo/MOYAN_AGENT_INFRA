@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Any
+from typing import Dict, Any, Tuple
 
 _metrics: Dict[str, Any] = {
     "writes_total": 0,
@@ -35,6 +35,9 @@ _payload_hist: Dict[str, Dict[int, int]] = {}
 # vector size (dimension) histogram per modality
 _vector_dim_buckets = [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096]
 _vector_dim_hist: Dict[str, Dict[int, int]] = {}
+
+_graph_request_counters: Dict[Tuple[str, str], int] = {}
+_graph_latency_stats: Dict[str, Dict[str, int]] = {}
 
 
 def inc(name: str, value: int = 1) -> None:
@@ -115,6 +118,19 @@ def get_metrics() -> Dict[str, Any]:
     return dict(_metrics)
 
 
+def record_graph_request(endpoint: str, status: str) -> None:
+    """Record a Graph API request outcome."""
+    inc("graph_requests_total", 1)
+    key = (endpoint, status)
+    _graph_request_counters[key] = int(_graph_request_counters.get(key, 0)) + 1
+
+
+def add_graph_latency(endpoint: str, ms: int) -> None:
+    stats = _graph_latency_stats.setdefault(endpoint, {"sum": 0, "count": 0})
+    stats["sum"] += int(ms)
+    stats["count"] += 1
+
+
 def as_prometheus_text() -> str:
     """Return metrics in Prometheus text exposition format (basic)."""
     m = get_metrics()
@@ -159,6 +175,24 @@ def as_prometheus_text() -> str:
     lines.append(f"memory_errors_4xx_total {int(m.get('errors_4xx_total', 0))}")
     lines.append("# TYPE memory_errors_5xx_total counter")
     lines.append(f"memory_errors_5xx_total {int(m.get('errors_5xx_total', 0))}")
+    lines.append("# TYPE memory_graph_requests_total counter")
+    lines.append(f"memory_graph_requests_total {int(m.get('graph_requests_total', 0))}")
+    if _graph_request_counters:
+        lines.append("# TYPE memory_graph_requests_endpoint_total counter")
+        for (endpoint, status), val in _graph_request_counters.items():
+            lines.append(
+                f'memory_graph_requests_endpoint_total{{endpoint="{endpoint}",status="{status}"}} {int(val)}'
+            )
+    if _graph_latency_stats:
+        lines.append("# TYPE memory_graph_latency_ms_sum counter")
+        lines.append("# TYPE memory_graph_latency_ms_count counter")
+        for endpoint, stats in _graph_latency_stats.items():
+            lines.append(
+                f'memory_graph_latency_ms_sum{{endpoint="{endpoint}"}} {int(stats.get("sum", 0))}'
+            )
+            lines.append(
+                f'memory_graph_latency_ms_count{{endpoint="{endpoint}"}} {int(stats.get("count", 0))}'
+            )
     # histogram (cumulative buckets)
     lines.append("# TYPE memory_search_latency_ms histogram")
     cum = 0

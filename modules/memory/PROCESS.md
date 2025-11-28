@@ -48,3 +48,32 @@
   - speech_search（ASR 文本 + said_by/occurs_at）
   - entity_event_anchor（人-事-时链路）
 - 对应 HTTP 端点：/object_search、/speech_search、/entity_event_anchor。
+
+## 新增：TKG Graph v0.1 落地记录（2025-11）
+
+- 契约：`contracts/graph_models.py` 定义 MediaSegment/Evidence/Entity/Event/Place + GraphEdge + GraphUpsertRequest；`__all__` 导出。
+- Neo4j 适配：`infra/neo4j_store.py` 增加 `_ensure_v0_schema` 约束、`upsert_graph_v0`、`query_segments_by_time`、`query_entity_timeline`，强制 tenant 过滤。
+- 服务层：`application/graph_service.py` 负责校验与调用 store，封装写入/查询。
+- API：`/graph/v0/upsert`、`/graph/v0/segments`、`/graph/v0/entities/{id}/timeline`，要求 `X-Tenant-ID` header，`_inject_tenant` 防跨租户。
+- 配置：沿用 `memory.config.yaml` 的 Neo4j/Qdrant env；tenant 从 header 注入；后续可增加 openapi 文档。
+
+## 2025-11-28 Graph v0.1 Event/Place 端到端验证
+
+### 代码
+- `infra/neo4j_store.py` 修正 `INVOLVES` 关系的方向（`Event -> Entity`），确保 `/graph/v0/events` 能关联实体列表。
+
+### 测试
+1. 启动隔离 Neo4j：`docker run -d --name graph_e2e_neo4j -p 8768:7687 -e NEO4J_AUTH=neo4j/password neo4j:5.23`.
+2. 安装驱动并启动 Memory API：`pip install neo4j==5.23.1`，然后 `NEO4J_URI=bolt://127.0.0.1:8768 uvicorn modules.memory.api.server:app --port 8010`.
+3. 使用脚本向 `/graph/v0/upsert` 写入 MediaSegment/Evidence/Entity/Event/Place 及 `SUMMARIZES/INVOLVES/OCCURS_AT` 边，随后依次调用四个查询端点，输出保存到 `/tmp/graph_e2e_results.json`。
+
+### 观测
+- `/tmp/graph_e2e_server.log` 出现 `graph.events.list`、`graph.places.list` 访问记录以及 Neo4j 生成的 WARN（缺少 `t_abs_start`）。
+- 读写链路成功返回：
+  - Segments：`seg_e2e_{0,1}`。
+  - Timeline：`face_e2e_{0,1}` 与对应片段。
+  - Events：`event_scene_e2e` 包含 `entity_person_e2e` 与 `place_lab_e2e`。
+  - Places：`place_lab_e2e` 关联 `seg_e2e_0`。
+
+### 清理
+- 结束 uvicorn 进程并移除 Neo4j 容器：`docker rm -f graph_e2e_neo4j`，防止测试数据污染。

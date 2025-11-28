@@ -1,0 +1,112 @@
+# Graph v0.1 — Usage Quickstart
+
+适用范围：Memory 服务 Graph v0.1（MediaSegment / Evidence / Entity / Event / Place + 基础关系）写入与查询。
+
+## 端点与头
+- 所有 Graph 接口需 `X-Tenant-ID` 头，禁止跨租户写/查。
+- 写入：`POST /graph/v0/upsert`
+- 查询片段：`GET /graph/v0/segments?source_id=...&start=...&end=...&modality=...&limit=...`
+- 实体时间线：`GET /graph/v0/entities/{entity_id}/timeline?limit=...`
+- 事件：`GET /graph/v0/events?segment_id=...&entity_id=...&place_id=...&source_id=...&limit=...`
+- 地点：`GET /graph/v0/places?name=...&segment_id=...&limit=...`
+- 事件详情：`GET /graph/v0/events/{event_id}`（返回挂接的 segments/entities/places）
+- 地点详情：`GET /graph/v0/places/{place_id}`（返回挂接的 events/segments）
+
+## 依赖与前置
+- Memory API（FastAPI + Uvicorn）需与 Neo4j、Qdrant 后端正常连通。
+- Python 侧脚本与 fallback HTTP 写入依赖 `requests>=2.31`；若只通过 `GraphApiClient` 访问，确保该依赖已安装。
+- 运行脚本前请准备 Neo4j 约束（`Neo4jStore._ensure_v0_schema` 会在启动时自动建索引，如失败可查看日志）以及必要的模型权重。
+
+## 最小写入示例
+```bash
+cat >/tmp/upsert_demo.json <<'JSON'
+{
+  "segments": [
+    {"id": "seg_demo", "tenant_id": "t1", "source_id": "video.mp4", "t_media_start": 0, "t_media_end": 4, "has_physical_time": false, "time_origin": "media"}
+  ],
+  "evidences": [
+    {"id": "face_0", "tenant_id": "t1", "source_id": "video.mp4", "algorithm": "demo", "algorithm_version": "v1", "confidence": 0.9, "offset_in_segment": 0.0}
+  ],
+  "entities": [
+    {"id": "person_1", "tenant_id": "t1", "type": "PERSON", "cluster_label": "person1"}
+  ],
+  "edges": [
+    {"src_id": "seg_demo", "dst_id": "face_0", "rel_type": "CONTAINS_EVIDENCE", "tenant_id": "t1"},
+    {"src_id": "face_0", "dst_id": "person_1", "rel_type": "BELONGS_TO_ENTITY", "tenant_id": "t1"}
+  ]
+}
+JSON
+curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
+     -d @/tmp/upsert_demo.json \
+     http://127.0.0.1:8002/graph/v0/upsert
+```
+
+## 查询示例
+- 最近片段：
+  `curl -H "X-Tenant-ID: t1" "http://127.0.0.1:8002/graph/v0/segments?limit=5"`
+- 实体时间线：
+  `curl -H "X-Tenant-ID: t1" "http://127.0.0.1:8002/graph/v0/entities/person_1/timeline"`
+- 事件列表（按片段 + 实体 + 场所过滤）：
+  `curl -H "X-Tenant-ID: t1" "http://127.0.0.1:8002/graph/v0/events?segment_id=seg_a&entity_id=person_1&place_id=place_lobby"`
+- 场所列表（按名称模糊 + 覆盖片段过滤）：
+  `curl -H "X-Tenant-ID: t1" "http://127.0.0.1:8002/graph/v0/places?name=Lobby&segment_id=seg_a"`
+
+### 查询参数说明
+| 端点 | 参数 | 说明 |
+| --- | --- | --- |
+| `/graph/v0/events` | `segment_id` | 仅返回通过 `SUMMARIZES` 关联的目标片段事件 |
+|  | `entity_id` | 仅返回 `INVOLVES` 指向该实体的事件 |
+|  | `place_id` | 仅返回 `OCCURS_AT` 指向该地点的事件 |
+|  | `source_id` | 仅返回关联媒体源的事件（需事件存在 `SUMMARIZES` → `MediaSegment`） |
+| `/graph/v0/places` | `name` | 模糊匹配（忽略大小写） |
+|  | `segment_id` | 仅返回包含该片段的地点（经事件 → 片段链路） |
+|  | `limit` | 上限 500 条，默认 100 |
+
+## 流水线对接（memorization_agent）
+- `routing_ctx.tenant_id` 必填；`memory_api_url` 指向 Memory API（含端口）。
+- 切片输出包含 `segment_id/source_id/start/end`，用于写 MediaSegment/NEXT_SEGMENT。
+- 检测结果放 `ctx["detections"]`：dict，键为类型（如 `face`/`object`），值为列表，字段至少 `id` 与 `clip_id`（或 `segment_id`），可选 `score`/`bbox`/`timestamp`/`model`/`version`/`text`。
+- 聚类结果放 `ctx["clusters"]`：列表，每项含 `id`（实体）、`type`（PERSON/OBJECT/PLACE/OTHER）、`evidence_ids`（挂到 BELONGS_TO_ENTITY），可选 `label`/`name`/`score`。
+- `step_write_memory` 会自动构建 MediaSegment/NEXT_SEGMENT、Evidence/CONTAINS_EVIDENCE、Entity/BELONGS_TO_ENTITY 并调用 `/graph/v0/upsert`。
+
+## 工具脚本
+- `scripts/graph_v0_ingest_video.py`：按时间窗切视频写 MediaSegment+NEXT_SEGMENT。
+- `scripts/run_pipeline_stub.py`：轻量假检测/聚类 → graph upsert → 打印实体时间线。
+
+## 注意
+- v0.1 流水线（`step_write_memory`）已默认写 Event/Place 以及 `SUMMARIZES` / `INVOLVES` / `OCCURS_AT`，确保 `ctx["scene_labels"]` 与 `semantic_objects` 结构填充。
+- 任何写入/查询都强制匹配 `tenant_id`，请求头缺失会被拒绝。
+
+## Schema 字段字典
+
+| 节点 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `MediaSegment` | `id` | str | 片段主键（`clip_id::segment_idx`） |
+|  | `source_id` | str | 原视频/音频源标识 |
+|  | `t_media_start` / `t_media_end` | float | 媒体时间轴（秒） |
+|  | `modality` | str | `video`/`audio`/`text`/`mixed` |
+| `Evidence` | `algorithm` / `version` | str | 检测器信息 |
+|  | `confidence` | float | 0~1 |
+|  | `offset_in_segment` | float | 相对片段秒数 |
+| `Entity` | `type` | str | `PERSON` / `OBJECT` / `PLACE` / `OTHER` |
+|  | `cluster_label` | str | 聚类标签 |
+| `Event` | `summary` | str | 语义概述 |
+|  | `t_abs_start` / `t_abs_end` | datetime | 绝对时间，可为空 |
+|  | `importance` | int | 0~10 重要性等级 |
+| `Place` | `name` | str | 地点名称 |
+|  | `area_type` | str | 业务自定义（如 LAB/ROOM） |
+
+| 边 | 方向 | 说明 |
+| --- | --- | --- |
+| `NEXT_SEGMENT` | `MediaSegment -> MediaSegment` | 时间顺序 |
+| `CONTAINS_EVIDENCE` | `MediaSegment -> Evidence` | 片段包含的检测结果 |
+| `BELONGS_TO_ENTITY` | `Evidence -> Entity` | 检测归属实体 |
+| `SUMMARIZES` | `Event -> MediaSegment` | 事件总结的片段 |
+| `INVOLVES` | `Event -> Entity` | 事件涉及的实体 |
+| `OCCURS_AT` | `Event -> Place` | 事件发生地点 |
+
+## 版本治理
+- Graph schema 采用 SemVer：`v0.1.x` 为兼容版本，仅在 `GraphUpsertRequest` 发生破坏性变更时才升 `0.2.0`。
+- **新增字段**：只能追加可选字段；旧客户端不需要修改。
+- **弃用字段**：以 `DeprecationWarning` + 文档标记提醒，至少保留两个次版本。
+- HTTP 端点路径固定在 `/graph/v0/*`，一旦需要破坏性行为（字段语义/返回结构变化），通过新增 `/graph/v1/*` 端点承载，旧版本持续可用。
