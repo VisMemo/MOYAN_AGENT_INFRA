@@ -11,6 +11,20 @@ from modules.memory.contracts.memory_models import (
     SearchResult,
     Version,
 )
+from modules.memory.contracts.graph_models import (
+    GraphUpsertRequest,
+    GraphEdge as GraphRel,
+    MediaSegment as GraphMediaSegment,
+    Evidence as GraphEvidence,
+    UtteranceEvidence as GraphUtteranceEvidence,
+    Entity as GraphEntity,
+    SpatioTemporalRegion as GraphSpatioTemporalRegion,
+    State as GraphState,
+    Knowledge as GraphKnowledge,
+    Event as GraphEvent,
+    Place as GraphPlace,
+    TimeSlice as GraphTimeSlice,
+)
 
 # Primary service
 from modules.memory.application.service import MemoryService
@@ -24,6 +38,18 @@ __all__ = [
     "SearchFilters",
     "SearchResult",
     "Version",
+    "GraphUpsertRequest",
+    "GraphRel",
+    "GraphMediaSegment",
+    "GraphEvidence",
+    "GraphUtteranceEvidence",
+    "GraphEntity",
+    "GraphSpatioTemporalRegion",
+    "GraphState",
+    "GraphKnowledge",
+    "GraphEvent",
+    "GraphPlace",
+    "GraphTimeSlice",
     "MemoryService",
     "create_service",
 ]

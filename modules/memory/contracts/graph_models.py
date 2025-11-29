@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class Provenance(BaseModel):
+    source: Optional[str] = None
+    model_version: Optional[str] = None
+    prompt_version: Optional[str] = None
+    confidence: Optional[float] = None
+
+
+class Provenanced(BaseModel):
+    tenant_id: Optional[str] = None
+    time_origin: Optional[str] = None
+    provenance: Optional[Provenance] = None
+    ttl: Optional[float] = None
+    importance: Optional[float] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class MediaSegment(Provenanced):
+    id: str
+    source_id: str
+    t_media_start: float
+    t_media_end: float
+    recorded_at: Optional[datetime] = None
+    has_physical_time: bool = False
+    duration_seconds: Optional[float] = None
+    vector_id: Optional[str] = None
+    thumbnail_ref: Optional[str] = None
+    modality: Optional[str] = None
+
+
+class Evidence(Provenanced):
+    id: str
+    source_id: str
+    algorithm: str
+    algorithm_version: str
+    confidence: float
+    embedding_ref: Optional[str] = None
+    bbox: Optional[str] = None
+    offset_in_segment: Optional[float] = None
+    text: Optional[str] = None
+    utterance_id: Optional[str] = None
+    span_start: Optional[int] = None
+    span_end: Optional[int] = None
+    subtype: Optional[str] = None
+
+
+class UtteranceEvidence(Provenanced):
+    id: str
+    raw_text: str
+    t_media_start: float
+    t_media_end: float
+    speaker_track_id: Optional[str] = None
+    asr_model_version: Optional[str] = None
+    lang: Optional[str] = None
+    segment_id: Optional[str] = None
+
+
+class Entity(Provenanced):
+    id: str
+    type: str
+    cluster_label: Optional[str] = None
+    manual_name: Optional[str] = None
+
+
+class SpatioTemporalRegion(Provenanced):
+    id: str
+    name: Optional[str] = None
+    polygon: Optional[str] = None
+    room: Optional[str] = None
+    region_type: Optional[str] = None
+    parent_id: Optional[str] = None
+
+
+class State(Provenanced):
+    id: str
+    subject_id: str
+    property: str
+    value: str
+    valid_from: Optional[datetime] = None
+    valid_to: Optional[datetime] = None
+
+
+class Knowledge(Provenanced):
+    id: str
+    schema_version: Optional[str] = None
+    summary: Optional[str] = None
+    buckets_meta: Optional[Dict[str, str]] = None
+    data: Optional[Dict[str, object]] = None
+
+
+class Event(Provenanced):
+    id: str
+    summary: str
+    t_abs_start: Optional[datetime] = None
+    t_abs_end: Optional[datetime] = None
+    source: Optional[str] = None
+
+
+class Place(Provenanced):
+    id: str
+    name: str
+    geo_location: Optional[str] = None
+    floor: Optional[str] = None
+    area_type: Optional[str] = None
+
+
+class TimeSlice(Provenanced):
+    id: str
+    kind: str
+    t_abs_start: Optional[datetime] = None
+    t_abs_end: Optional[datetime] = None
+    t_media_start: Optional[float] = None
+    t_media_end: Optional[float] = None
+    granularity_level: Optional[int] = None
+    parent_id: Optional[str] = None
+
+
+class GraphEdge(Provenanced):
+    src_id: str
+    dst_id: str
+    rel_type: str
+    confidence: Optional[float] = None
+    role: Optional[str] = None
+    layer: Optional[str] = None
+    kind: Optional[str] = None
+    source: Optional[str] = None
+    status: Optional[str] = None
+    weight: Optional[float] = None
+    first_seen_at: Optional[datetime] = None
+    last_seen_at: Optional[datetime] = None
+    src_type: Optional[str] = None
+    dst_type: Optional[str] = None
+
+
+class GraphUpsertRequest(BaseModel):
+    segments: List[MediaSegment] = Field(default_factory=list)
+    evidences: List[Evidence] = Field(default_factory=list)
+    utterances: List[UtteranceEvidence] = Field(default_factory=list)
+    entities: List[Entity] = Field(default_factory=list)
+    events: List[Event] = Field(default_factory=list)
+    places: List[Place] = Field(default_factory=list)
+    time_slices: List[TimeSlice] = Field(default_factory=list)
+    regions: List[SpatioTemporalRegion] = Field(default_factory=list)
+    states: List[State] = Field(default_factory=list)
+    knowledge: List[Knowledge] = Field(default_factory=list)
+    edges: List[GraphEdge] = Field(default_factory=list)
+
+
+__all__ = [
+    "Provenance",
+    "Provenanced",
+    "MediaSegment",
+    "Evidence",
+    "UtteranceEvidence",
+    "Entity",
+    "SpatioTemporalRegion",
+    "State",
+    "Knowledge",
+    "Event",
+    "Place",
+    "TimeSlice",
+    "GraphEdge",
+    "GraphUpsertRequest",
+]

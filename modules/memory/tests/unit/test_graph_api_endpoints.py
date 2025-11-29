@@ -10,12 +10,17 @@ class _GraphStub:
         self.last_timeline_args = None
         self.last_events_args = None
         self.last_places_args = None
+        self.last_timeslices_args = None
+        self.last_build_event_rel_args = None
+        self.last_build_timeslices_args = None
+        self.last_build_cooccurs_args = None
         self.last_event_detail_args = None
         self.last_place_detail_args = None
         self.segment_response: list[dict] = [{"id": "seg-1"}]
         self.timeline_response: list[dict] = [{"segment_id": "seg-1", "evidence_id": "face-1"}]
         self.events_response: list[dict] = [{"id": "event-1"}]
         self.places_response: list[dict] = [{"id": "place-1"}]
+        self.timeslices_response: list[dict] = [{"id": "ts-1"}]
         self.event_detail_response: dict = {"id": "event-1"}
         self.place_detail_response: dict = {"id": "place-1"}
 
@@ -38,6 +43,22 @@ class _GraphStub:
         self.last_places_args = kwargs
         return list(self.places_response)
 
+    async def list_time_slices(self, **kwargs):
+        self.last_timeslices_args = kwargs
+        return list(self.timeslices_response)
+
+    async def build_event_relations(self, **kwargs):
+        self.last_build_event_rel_args = kwargs
+        return {"next_event": 3, "causes": 1}
+
+    async def build_time_slices_from_segments(self, **kwargs):
+        self.last_build_timeslices_args = kwargs
+        return {"timeslices": 2, "edges": 4}
+
+    async def build_cooccurs_from_timeslices(self, **kwargs):
+        self.last_build_cooccurs_args = kwargs
+        return {"co_occurs": 5}
+
     async def event_detail(self, **kwargs):
         self.last_event_detail_args = kwargs
         return dict(self.event_detail_response)
@@ -55,7 +76,13 @@ def _setup(monkeypatch):
     monkeypatch.setattr(
         srv,
         "_auth_settings",
-        lambda: {"enabled": False, "header": "X-API-Token", "token": ""},
+        lambda: {
+            "enabled": False,
+            "header": "X-API-Token",
+            "token": "",
+            "tenant_id": "",
+            "token_map": {},
+        },
     )
     client = TestClient(srv.app)
     return srv, stub, client
@@ -89,6 +116,32 @@ def test_graph_upsert_injects_tenant_id(monkeypatch):
     assert resp.json()["ok"] is True
     assert isinstance(stub.upsert_payload, GraphUpsertRequest)
     assert all(seg.tenant_id == "tenant-a" for seg in stub.upsert_payload.segments)
+
+
+def test_graph_upsert_uses_token_mapping(monkeypatch):
+    from modules.memory.contracts.graph_models import GraphUpsertRequest
+    from modules.memory.api import server as srv
+
+    stub = _GraphStub()
+    monkeypatch.setattr(srv, "graph_svc", stub)
+    monkeypatch.setattr(
+        srv,
+        "_auth_settings",
+        lambda: {
+            "enabled": True,
+            "header": "X-API-Token",
+            "token": "legacy",
+            "tenant_id": "",
+            "token_map": {"token-1": "tenant-mapped"},
+        },
+    )
+    client = TestClient(srv.app)
+    body = {"segments": [{"id": "seg-a", "source_id": "demo.mp4", "t_media_start": 0.0, "t_media_end": 1.0}]}
+    resp = client.post("/graph/v0/upsert", headers={"X-API-Token": "token-1"}, json=body)
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert isinstance(stub.upsert_payload, GraphUpsertRequest)
+    assert all(seg.tenant_id == "tenant-mapped" for seg in stub.upsert_payload.segments)
 
 
 def test_graph_segments_endpoint(monkeypatch):
@@ -153,7 +206,7 @@ def test_graph_events_endpoint(monkeypatch):
         }
     ]
     resp = client.get(
-        "/graph/v0/events?segment_id=seg-a&entity_id=person_1&place_id=place-1&source_id=demo.mp4&limit=50",
+        "/graph/v0/events?segment_id=seg-a&entity_id=person_1&place_id=place-1&source_id=demo.mp4&relation=CAUSES&layer=hypothesis&status=candidate&limit=50",
         headers={"X-Tenant-ID": "tenant-d"},
     )
     assert resp.status_code == 200
@@ -164,6 +217,9 @@ def test_graph_events_endpoint(monkeypatch):
         "entity_id": "person_1",
         "place_id": "place-1",
         "source_id": "demo.mp4",
+        "relation": "CAUSES",
+        "layer": "hypothesis",
+        "status": "candidate",
         "limit": 50,
     }
 
@@ -179,7 +235,7 @@ def test_graph_places_endpoint(monkeypatch):
         }
     ]
     resp = client.get(
-        "/graph/v0/places?name=Lobby&segment_id=seg-a&limit=75",
+        "/graph/v0/places?name=Lobby&segment_id=seg-a&covers_timeslice=ts-1&limit=75",
         headers={"X-Tenant-ID": "tenant-e"},
     )
     assert resp.status_code == 200
@@ -188,6 +244,7 @@ def test_graph_places_endpoint(monkeypatch):
         "tenant_id": "tenant-e",
         "name": "Lobby",
         "segment_id": "seg-a",
+        "covers_timeslice": "ts-1",
         "limit": 75,
     }
 
@@ -198,6 +255,9 @@ def test_graph_event_detail_endpoint(monkeypatch):
         "id": "event-123",
         "segments": [{"id": "seg-a"}],
         "entity_ids": ["entity-1"],
+        "evidence_ids": ["ev-1"],
+        "timeslice_ids": ["ts-1"],
+        "relations": [{"type": "NEXT_EVENT", "target_event_id": "event-124"}],
     }
     resp = client.get(
         "/graph/v0/events/event-123",
@@ -214,6 +274,7 @@ def test_graph_place_detail_endpoint(monkeypatch):
         "id": "place-xyz",
         "event_ids": ["event-1"],
         "segments": [{"id": "seg-a"}],
+        "timeslice_ids": ["ts-1"],
     }
     resp = client.get(
         "/graph/v0/places/place-xyz",
@@ -223,3 +284,65 @@ def test_graph_place_detail_endpoint(monkeypatch):
     assert resp.json()["item"]["id"] == "place-xyz"
     assert stub.last_place_detail_args == {"tenant_id": "tenant-g", "place_id": "place-xyz"}
 
+
+def test_graph_timeslices_endpoint(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.timeslices_response = [{"id": "ts-1", "segment_ids": ["seg-a"]}]
+    resp = client.get(
+        "/graph/v0/timeslices?kind=media&covers_segment=seg-a&covers_event=ev-1&limit=10",
+        headers={"X-Tenant-ID": "tenant-h"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["items"] == stub.timeslices_response
+    assert stub.last_timeslices_args == {
+        "tenant_id": "tenant-h",
+        "kind": "media",
+        "covers_segment": "seg-a",
+        "covers_event": "ev-1",
+        "limit": 10,
+    }
+
+
+def test_admin_build_event_relations(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    resp = client.post(
+        "/graph/v0/admin/build_event_relations",
+        headers={"X-Tenant-ID": "tenant-i"},
+        json={"source_id": "src", "place_id": "pl", "limit": 10, "create_causes": False},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["result"] == {"next_event": 3, "causes": 1}
+    assert stub.last_build_event_rel_args == {
+        "tenant_id": "tenant-i",
+        "source_id": "src",
+        "place_id": "pl",
+        "limit": 10,
+        "create_causes": False,
+    }
+
+
+def test_admin_build_timeslices(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    resp = client.post(
+        "/graph/v0/admin/build_timeslices",
+        headers={"X-Tenant-ID": "tenant-j"},
+        json={"window_seconds": 1800, "source_id": "src", "modality": "video"},
+    )
+    assert resp.status_code == 200
+    assert stub.last_build_timeslices_args == {
+        "tenant_id": "tenant-j",
+        "window_seconds": 1800.0,
+        "source_id": "src",
+        "modality": "video",
+    }
+
+
+def test_admin_build_cooccurs(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    resp = client.post(
+        "/graph/v0/admin/build_cooccurs",
+        headers={"X-Tenant-ID": "tenant-k"},
+        json={"min_weight": 2},
+    )
+    assert resp.status_code == 200
+    assert stub.last_build_cooccurs_args == {"tenant_id": "tenant-k", "min_weight": 2.0}

@@ -11,6 +11,7 @@ from modules.memory.contracts.graph_models import (
     Entity,
     GraphEdge,
     GraphUpsertRequest,
+    TimeSlice,
 )
 
 
@@ -93,3 +94,77 @@ def test_upsert_graph_v0_merges_nodes_and_edges():
     assert "MediaSegment" in cyphers
     assert "Evidence" in cyphers
     assert "CONTAINS_EVIDENCE" in cyphers
+
+
+def test_upsert_graph_v0_with_timeslice_and_v02_edges():
+    calls: List[Dict[str, Any]] = []
+    store = Neo4jStore({})
+    store._driver = _Driver(calls)  # type: ignore[attr-defined]
+
+    ts = GraphUpsertRequest(
+        segments=[],
+        evidences=[],
+        entities=[],
+        events=[],
+        places=[],
+        time_slices=[
+            TimeSlice(
+                id="ts1",
+                tenant_id="t",
+                kind="physical",
+                t_abs_start=None,
+                t_abs_end=None,
+                t_media_start=0.0,
+                t_media_end=10.0,
+            )
+        ],
+        edges=[
+            GraphEdge(
+                src_id="ts1",
+                dst_id="e1",
+                rel_type="COVERS_EVENT",
+                tenant_id="t",
+                src_type="TimeSlice",
+                dst_type="Event",
+            ),
+            GraphEdge(
+                src_id="ev_a",
+                dst_id="ev_b",
+                rel_type="NEXT_EVENT",
+                tenant_id="t",
+            ),
+            GraphEdge(
+                src_id="ent_a",
+                dst_id="ent_b",
+                rel_type="CO_OCCURS_WITH",
+                tenant_id="t",
+            ),
+            GraphEdge(
+                src_id="ev_a",
+                dst_id="ev_b",
+                rel_type="CAUSES",
+                tenant_id="t",
+                status="candidate",
+                layer="hypothesis",
+            ),
+        ],
+    )
+
+    asyncio.run(
+        store.upsert_graph_v0(
+            segments=[],
+            evidences=[],
+            entities=[],
+            events=[],
+            places=[],
+            time_slices=ts.time_slices,
+            edges=ts.edges,
+        )
+    )
+
+    cyphers = "\n".join(c["cypher"] for c in calls)
+    assert "TimeSlice" in cyphers
+    assert "COVERS_EVENT" in cyphers
+    assert "NEXT_EVENT" in cyphers
+    assert "CO_OCCURS_WITH" in cyphers
+    assert "CAUSES" in cyphers

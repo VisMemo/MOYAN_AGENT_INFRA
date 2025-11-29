@@ -58,9 +58,35 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
 |  | `entity_id` | 仅返回 `INVOLVES` 指向该实体的事件 |
 |  | `place_id` | 仅返回 `OCCURS_AT` 指向该地点的事件 |
 |  | `source_id` | 仅返回关联媒体源的事件（需事件存在 `SUMMARIZES` → `MediaSegment`） |
+|  | `relation` | 过滤事件间关系（如 `NEXT_EVENT`/`CAUSES`） |
+|  | `layer` | 过滤边层级（`fact`/`semantic`/`hypothesis`） |
+|  | `status` | 因果候选状态（`candidate`/`accepted`/`rejected`） |
 | `/graph/v0/places` | `name` | 模糊匹配（忽略大小写） |
 |  | `segment_id` | 仅返回包含该片段的地点（经事件 → 片段链路） |
+|  | `covers_timeslice` | 仅返回被指定 TimeSlice 覆盖的地点 |
 |  | `limit` | 上限 500 条，默认 100 |
+| `/graph/v0/timeslices` | `kind` | `physical`/`media`/`logical` |
+|  | `covers_segment` | 按覆盖的 MediaSegment 过滤 |
+|  | `covers_event` | 按覆盖的 Event 过滤 |
+
+## 管理端构建端点（需认证）
+
+- 事件链/因果生成  
+  `POST /graph/v0/admin/build_event_relations`  
+  Body: `{"source_id": str|null, "place_id": str|null, "limit": 1000, "create_causes": true}`  
+  效果：按 t_abs_start 排序生成 NEXT_EVENT(kind=observed, layer=fact)，同地点相邻生成 CAUSES(status=candidate, layer=hypothesis)。
+
+- 时间窗口切片  
+  `POST /graph/v0/admin/build_timeslices`  
+  Body: `{"window_seconds": 3600.0, "source_id": str|null, "modality": str|null, "modes": ["media_window","day","hour"]}`  
+  效果：按媒体时间窗口/小时/天分桶 MediaSegment，创建 TimeSlice(kind=media_window/media_hour/media_day) + COVERS_SEGMENT。
+
+- 共现聚合  
+  `POST /graph/v0/admin/build_cooccurs`  
+  Body: `{"min_weight": 1.0}`  
+  效果：基于 TimeSlice 覆盖聚合 CO_OCCURS_WITH（weight 累加，layer=semantic, kind=timeslice）。
+
+> 提示：生产环境必须开启 auth + token→tenant 映射；admin 端点仅供受控场景使用。
 
 ## 流水线对接（memorization_agent）
 - `routing_ctx.tenant_id` 必填；`memory_api_url` 指向 Memory API（含端口）。
@@ -104,9 +130,21 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
 | `SUMMARIZES` | `Event -> MediaSegment` | 事件总结的片段 |
 | `INVOLVES` | `Event -> Entity` | 事件涉及的实体 |
 | `OCCURS_AT` | `Event -> Place` | 事件发生地点 |
+| `NEXT_EVENT` | `Event -> Event` | 事件时间序列（可带 kind/layer/status/confidence） |
+| `CO_OCCURS_WITH` | `Entity -> Entity` | 实体共现（语义层） |
+| `CAUSES` | `Event -> Event` | 因果候选/假设（status/layer 控制） |
+| `SUPPORTED_BY` | `Event|Entity -> Evidence` | 审计/证据绑定 |
+| `COVERS_SEGMENT`/`COVERS_EVENT` | `TimeSlice -> MediaSegment|Event` | TimeSlice 覆盖关系 |
 
 ## 版本治理
 - Graph schema 采用 SemVer：`v0.1.x` 为兼容版本，仅在 `GraphUpsertRequest` 发生破坏性变更时才升 `0.2.0`。
 - **新增字段**：只能追加可选字段；旧客户端不需要修改。
 - **弃用字段**：以 `DeprecationWarning` + 文档标记提醒，至少保留两个次版本。
 - HTTP 端点路径固定在 `/graph/v0/*`，一旦需要破坏性行为（字段语义/返回结构变化），通过新增 `/graph/v1/*` 端点承载，旧版本持续可用。
+
+## 服务边界与演进策略
+
+- GraphService：专注 TKG v0.1/v0.2 Schema（MediaSegment/Evidence/Entity/Event/Place/TimeSlice + v0.2 边），负责严格租户/时间校验、图写入与查询。与 Neo4j 直接交互。
+- MemoryService：统一记忆检索（向量 + 老图邻域）。不直接处理 v0.2 高阶边，保持现有接口兼容。
+- 并行模式：短期两者并行，编排层按需调用 GraphService 获取 TKG 能力；MemoryService 继续承担主搜索/写入职责。
+- 演进：如需统一，可在上层编排组合；避免 GraphService 反向调用 MemoryService 以免循环依赖。

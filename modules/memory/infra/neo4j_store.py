@@ -9,6 +9,7 @@ from modules.memory.contracts.graph_models import (
     Entity as GraphEntity,
     Event as GraphEvent,
     Place as GraphPlace,
+    TimeSlice as GraphTimeSlice,
     GraphEdge,
 )
 import logging
@@ -84,11 +85,12 @@ class Neo4jStore:
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
                 statements = [
-                    "CREATE CONSTRAINT media_segment_id IF NOT EXISTS FOR (n:MediaSegment) REQUIRE n.id IS UNIQUE",
-                    "CREATE CONSTRAINT evidence_id IF NOT EXISTS FOR (n:Evidence) REQUIRE n.id IS UNIQUE",
-                    "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE n.id IS UNIQUE",
-                    "CREATE CONSTRAINT event_id IF NOT EXISTS FOR (n:Event) REQUIRE n.id IS UNIQUE",
-                    "CREATE CONSTRAINT place_id IF NOT EXISTS FOR (n:Place) REQUIRE n.id IS UNIQUE",
+                    "CREATE CONSTRAINT media_segment_id IF NOT EXISTS FOR (n:MediaSegment) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT evidence_id IF NOT EXISTS FOR (n:Evidence) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT event_id IF NOT EXISTS FOR (n:Event) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT place_id IF NOT EXISTS FOR (n:Place) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT timeslice_id IF NOT EXISTS FOR (n:TimeSlice) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
                 ]
                 for stmt in statements:
@@ -143,6 +145,7 @@ class Neo4jStore:
         entities: List[GraphEntity],
         events: List[GraphEvent],
         places: List[GraphPlace],
+        time_slices: List[GraphTimeSlice] | None = None,
         edges: List[GraphEdge],
     ) -> None:
         """Batch MERGE v0.1 nodes/edges with tenant/time invariants.
@@ -158,13 +161,14 @@ class Neo4jStore:
         if not self._driver:
             return None
 
-        # Convert models to plain dicts for Neo4j driver
-        seg_dicts = [s.model_dump() for s in segments]
-        evid_dicts = [e.model_dump() for e in evidences]
-        ent_dicts = [e.model_dump() for e in entities]
-        evt_dicts = [e.model_dump() for e in events]
-        plc_dicts = [p.model_dump() for p in places]
-        edge_dicts = [e.model_dump() for e in edges]
+        # Convert models to plain dicts for Neo4j driver, preserving native datetime objects where applicable
+        seg_dicts = [s.model_dump(mode="python") for s in segments]
+        evid_dicts = [e.model_dump(mode="python") for e in evidences]
+        ent_dicts = [e.model_dump(mode="python") for e in entities]
+        evt_dicts = [e.model_dump(mode="python") for e in events]
+        plc_dicts = [p.model_dump(mode="python") for p in places]
+        ts_dicts = [t.model_dump(mode="python") for t in (time_slices or [])]
+        edge_dicts = [e.model_dump(mode="python") for e in edges]
 
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
@@ -173,9 +177,8 @@ class Neo4jStore:
                     sess.run(
                         """
                         UNWIND $segments AS s
-                        MERGE (n:MediaSegment {id: s.id})
-                        SET n.tenant_id = s.tenant_id,
-                            n.source_id = s.source_id,
+                        MERGE (n:MediaSegment {id: s.id, tenant_id: s.tenant_id})
+                        SET n.source_id = s.source_id,
                             n.t_media_start = s.t_media_start,
                             n.t_media_end = s.t_media_end,
                             n.recorded_at = s.recorded_at,
@@ -192,9 +195,8 @@ class Neo4jStore:
                     sess.run(
                         """
                         UNWIND $evidences AS e
-                        MERGE (n:Evidence {id: e.id})
-                        SET n.tenant_id = e.tenant_id,
-                            n.source_id = e.source_id,
+                        MERGE (n:Evidence {id: e.id, tenant_id: e.tenant_id})
+                        SET n.source_id = e.source_id,
                             n.algorithm = e.algorithm,
                             n.algorithm_version = e.algorithm_version,
                             n.confidence = e.confidence,
@@ -213,9 +215,8 @@ class Neo4jStore:
                     sess.run(
                         """
                         UNWIND $entities AS e
-                        MERGE (n:Entity {id: e.id})
-                        SET n.tenant_id = e.tenant_id,
-                            n.type = e.type,
+                        MERGE (n:Entity {id: e.id, tenant_id: e.tenant_id})
+                        SET n.type = e.type,
                             n.cluster_label = e.cluster_label,
                             n.manual_name = e.manual_name,
                             n.created_at = e.created_at,
@@ -227,9 +228,8 @@ class Neo4jStore:
                     sess.run(
                         """
                         UNWIND $events AS e
-                        MERGE (n:Event {id: e.id})
-                        SET n.tenant_id = e.tenant_id,
-                            n.summary = e.summary,
+                        MERGE (n:Event {id: e.id, tenant_id: e.tenant_id})
+                        SET n.summary = e.summary,
                             n.t_abs_start = e.t_abs_start,
                             n.t_abs_end = e.t_abs_end,
                             n.time_origin = e.time_origin,
@@ -242,14 +242,28 @@ class Neo4jStore:
                     sess.run(
                         """
                         UNWIND $places AS p
-                        MERGE (n:Place {id: p.id})
-                        SET n.tenant_id = p.tenant_id,
-                            n.name = p.name,
+                        MERGE (n:Place {id: p.id, tenant_id: p.tenant_id})
+                        SET n.name = p.name,
                             n.geo_location = p.geo_location,
                             n.floor = p.floor,
                             n.area_type = p.area_type
                         """,
                         places=plc_dicts,
+                    )
+                if ts_dicts:
+                    sess.run(
+                        """
+                        UNWIND $slices AS t
+                        MERGE (n:TimeSlice {id: t.id, tenant_id: t.tenant_id})
+                        SET n.kind = t.kind,
+                            n.t_abs_start = t.t_abs_start,
+                            n.t_abs_end = t.t_abs_end,
+                            n.t_media_start = t.t_media_start,
+                            n.t_media_end = t.t_media_end,
+                            n.time_origin = t.time_origin,
+                            n.granularity_level = t.granularity_level
+                        """,
+                        slices=ts_dicts,
                     )
 
                 if edge_dicts:
@@ -264,22 +278,45 @@ class Neo4jStore:
                         "SUMMARIZES": ("Event", "MediaSegment"),
                         "INVOLVES": ("Event", "Entity"),
                         "OCCURS_AT": ("Event", "Place"),
+                        # v0.2
+                        "NEXT_EVENT": ("Event", "Event"),
+                        "CO_OCCURS_WITH": ("Entity", "Entity"),
+                        "CAUSES": ("Event", "Event"),
+                        "SUPPORTED_BY": ("Event", "Evidence"),  # 可被 src/dst type 覆盖
+                        "COVERS_SEGMENT": ("TimeSlice", "MediaSegment"),
+                        "COVERS_EVENT": ("TimeSlice", "Event"),
                     }
 
                     for rel, batch in grouped.items():
-                        if rel not in rel_label:
+                        src_label_default, dst_label_default = rel_label.get(rel, (None, None))
+                        by_label: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+                        for e in batch:
+                            src_label = e.get("src_type") or src_label_default
+                            dst_label = e.get("dst_type") or dst_label_default
+                            if not src_label or not dst_label:
+                                continue
+                            by_label.setdefault((str(src_label), str(dst_label)), []).append(e)
+                        if not by_label:
                             continue
-                        src_label, dst_label = rel_label[rel]
-                        cypher = (
-                            f"UNWIND $edges AS e "
-                            f"MERGE (s:{src_label} {{id: e.src_id}}) "
-                            f"MERGE (d:{dst_label} {{id: e.dst_id}}) "
-                            f"MERGE (s)-[r:{rel}]->(d) "
-                            "SET r.tenant_id = e.tenant_id "
-                            "SET r.confidence = coalesce(e.confidence, r.confidence) "
-                            "SET r.role = coalesce(e.role, r.role) "
-                        )
-                        sess.run(cypher, edges=batch)
+                        for (src_label, dst_label), edge_group in by_label.items():
+                            self._logger.info(f"Upserting edges: rel={rel}, src={src_label}, dst={dst_label}, count={len(edge_group)}")
+                            cypher = (
+                                "UNWIND $edges AS e "
+                                f"MERGE (s:{src_label} {{id: e.src_id, tenant_id: e.tenant_id}}) "
+                                f"MERGE (d:{dst_label} {{id: e.dst_id, tenant_id: e.tenant_id}}) "
+                                f"MERGE (s)-[r:{rel}]->(d) "
+                                "SET r.tenant_id = e.tenant_id "
+                                "SET r.confidence = coalesce(e.confidence, r.confidence) "
+                                "SET r.role = coalesce(e.role, r.role) "
+                                "SET r.layer = coalesce(e.layer, r.layer) "
+                                "SET r.kind = coalesce(e.kind, r.kind) "
+                                "SET r.source = coalesce(e.source, r.source) "
+                                "SET r.status = coalesce(e.status, r.status) "
+                                "SET r.weight = coalesce(e.weight, r.weight) "
+                                "SET r.first_seen_at = coalesce(e.first_seen_at, r.first_seen_at) "
+                                "SET r.last_seen_at = coalesce(e.last_seen_at, r.last_seen_at) "
+                            )
+                            sess.run(cypher, edges=edge_group)
 
             self._cb_fail_count = 0
         except Exception as e:
@@ -375,6 +412,9 @@ class Neo4jStore:
         entity_id: Optional[str] = None,
         place_id: Optional[str] = None,
         source_id: Optional[str] = None,
+        relation: Optional[str] = None,
+        layer: Optional[str] = None,
+        status: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -385,16 +425,20 @@ class Neo4jStore:
             return []
 
         cypher = """
-MATCH (ev:Event)
-WHERE ev.tenant_id = $tenant
-OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment)
-OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity)
-OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place)
-WITH ev, seg, collect(DISTINCT ent.id) AS entity_ids, collect(DISTINCT pl.id) AS place_ids
+MATCH (ev:Event {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
+WITH ev, seg, collect(DISTINCT ent.id) AS entity_ids, collect(DISTINCT pl.id) AS place_ids,
+     collect(DISTINCT rel) AS rels
 WHERE ($segment_id IS NULL OR (seg IS NOT NULL AND seg.id = $segment_id))
   AND ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
   AND ($entity_id IS NULL OR ANY(x IN entity_ids WHERE x = $entity_id))
   AND ($place_id IS NULL OR ANY(x IN place_ids WHERE x = $place_id))
+  AND ($relation IS NULL OR ANY(r IN rels WHERE type(r) = $relation))
+  AND ($layer IS NULL OR ANY(r IN rels WHERE coalesce(r.layer, 'fact') = $layer))
+  AND ($status IS NULL OR ANY(r IN rels WHERE coalesce(r.status, '') = $status))
 RETURN ev AS event,
        seg.id AS segment_id,
        seg.source_id AS source_id,
@@ -412,10 +456,15 @@ LIMIT $limit
                     entity_id=entity_id,
                     place_id=place_id,
                     source_id=source_id,
+                    relation=relation,
+                    layer=layer,
+                    status=status,
                     limit=int(limit),
                 )
+                rows_list = list(rows)
+                self._logger.info(f"query_events: tenant={tenant_id}, params={segment_id, entity_id}, rows={len(rows_list)}")
                 items: List[Dict[str, Any]] = []
-                for row in rows:
+                for row in rows_list:
                     event = row.get("event")
                     seg_id = row.get("segment_id")
                     src_id = row.get("source_id")
@@ -442,7 +491,8 @@ LIMIT $limit
                         )
                     items.append(data)
                 return items
-        except Exception:
+        except Exception as e:
+            self._logger.error(f"query_events failed: {e}", exc_info=True)
             return []
 
     async def query_places(
@@ -451,6 +501,7 @@ LIMIT $limit
         tenant_id: str,
         name: Optional[str] = None,
         segment_id: Optional[str] = None,
+        covers_timeslice: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -461,18 +512,21 @@ LIMIT $limit
             return []
 
         cypher = """
-MATCH (pl:Place)
-WHERE pl.tenant_id = $tenant
+MATCH (pl:Place {tenant_id: $tenant})
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
-OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment)
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
 WITH pl,
      collect(DISTINCT seg.id) AS segment_ids,
-     collect(DISTINCT seg.source_id) AS source_ids
+     collect(DISTINCT seg.source_id) AS source_ids,
+     collect(DISTINCT ts.id) AS timeslice_ids
 WHERE ($name IS NULL OR toLower(pl.name) CONTAINS toLower($name))
   AND ($segment_id IS NULL OR ANY(x IN segment_ids WHERE x = $segment_id))
+  AND ($covers_timeslice IS NULL OR ANY(x IN timeslice_ids WHERE x = $covers_timeslice))
 RETURN pl AS place,
        segment_ids,
-       source_ids
+       source_ids,
+       timeslice_ids
 ORDER BY pl.name ASC
 LIMIT $limit
 """
@@ -483,16 +537,21 @@ LIMIT $limit
                     tenant=tenant_id,
                     name=name,
                     segment_id=segment_id,
+                    covers_timeslice=covers_timeslice,
                     limit=int(limit),
                 )
+                rows_list = list(rows)
+                self._logger.info(f"query_places: tenant={tenant_id}, params={name, segment_id, covers_timeslice}, rows={len(rows_list)}")
                 items: List[Dict[str, Any]] = []
-                for row in rows:
+                for row in rows_list:
                     place = row.get("place")
                     seg_ids = [s for s in (row.get("segment_ids") or []) if s is not None]
                     src_ids = [s for s in (row.get("source_ids") or []) if s is not None]
+                    ts_ids = [s for s in (row.get("timeslice_ids") or []) if s is not None]
                     data: Dict[str, Any] = {
                         "segment_ids": list(seg_ids),
                         "source_ids": src_ids,
+                        "timeslice_ids": ts_ids,
                     }
                     if place:
                         props = dict(place)
@@ -524,13 +583,19 @@ LIMIT $limit
 
         cypher = """
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
-OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment)
-OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity)
-OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place)
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
+OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
+OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
 RETURN ev AS event,
        collect(DISTINCT seg) AS segments,
        collect(DISTINCT ent.id) AS entity_ids,
-       collect(DISTINCT pl) AS places
+       collect(DISTINCT pl) AS places,
+       collect(DISTINCT evd.id) AS evidence_ids,
+       collect(DISTINCT ts.id) AS timeslice_ids,
+       collect(DISTINCT rel) AS rels
 """
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
@@ -569,6 +634,18 @@ RETURN ev AS event,
                         "segments": segs,
                         "entity_ids": list(row.get("entity_ids") or []),
                         "places": places,
+                        "evidence_ids": list(row.get("evidence_ids") or []),
+                        "timeslice_ids": list(row.get("timeslice_ids") or []),
+                        "relations": [
+                            {
+                                "type": rel.type,
+                                "target_event_id": rel.end_node.get("id") if hasattr(rel, "end_node") else None,  # type: ignore[attr-defined]
+                                "layer": rel.get("layer") if hasattr(rel, "get") else None,  # type: ignore[attr-defined]
+                                "status": rel.get("status") if hasattr(rel, "get") else None,  # type: ignore[attr-defined]
+                                "kind": rel.get("kind") if hasattr(rel, "get") else None,  # type: ignore[attr-defined]
+                            }
+                            for rel in (row.get("rels") or [])
+                        ],
                     }
                 )
                 return data
@@ -591,10 +668,12 @@ RETURN ev AS event,
         cypher = """
 MATCH (pl:Place {id: $place_id, tenant_id: $tenant})
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
-OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment)
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
 RETURN pl AS place,
        collect(DISTINCT ev.id) AS event_ids,
-       collect(DISTINCT seg) AS segments
+       collect(DISTINCT seg) AS segments,
+       collect(DISTINCT ts.id) AS timeslice_ids
 """
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
@@ -621,6 +700,7 @@ RETURN pl AS place,
                     {
                         "event_ids": list(row.get("event_ids") or []),
                         "segments": segs,
+                        "timeslice_ids": list(row.get("timeslice_ids") or []),
                     }
                 )
                 return data
@@ -638,12 +718,138 @@ RETURN pl AS place,
 
         if self._cb_open_until and _t.time() < self._cb_open_until:
             return []
+
+    async def build_event_relations(
+        self,
+        *,
+        tenant_id: str,
+        source_id: Optional[str] = None,
+        place_id: Optional[str] = None,
+        limit: int = 1000,
+        create_causes: bool = True,
+    ) -> Dict[str, int]:
+        """Generate NEXT_EVENT (observed) and optional CAUSES (candidate) edges.
+
+        - Orders events by t_abs_start; links adjacent events with NEXT_EVENT(kind="observed", layer="fact").
+        - Adds CAUSES(status="candidate", layer="hypothesis") when adjacent events share the same place_id.
+        """
+
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"next_event": 0, "causes": 0}
+        if not self._driver:
+            return {"next_event": 0, "causes": 0}
+
+        cypher_fetch = """
+MATCH (ev:Event {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+WITH ev, seg, pl
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+  AND ($place_id IS NULL OR (pl IS NOT NULL AND pl.id = $place_id))
+RETURN ev.id AS id,
+       ev.t_abs_start AS t_abs_start,
+       ev.t_abs_end AS t_abs_end,
+       seg.source_id AS source_id,
+       pl.id AS place_id
+ORDER BY ev.t_abs_start ASC
+LIMIT $limit
+"""
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher_fetch,
+                    tenant=tenant_id,
+                    source_id=source_id,
+                    place_id=place_id,
+                    limit=int(limit),
+                )
+                events: List[Dict[str, Any]] = []
+                for row in rows:
+                    rid = row.get("id")
+                    ts = row.get("t_abs_start")
+                    if rid is None or ts is None:
+                        continue
+                    events.append(
+                        {
+                            "id": rid,
+                            "t_abs_start": ts,
+                            "t_abs_end": row.get("t_abs_end"),
+                            "source_id": row.get("source_id"),
+                            "place_id": row.get("place_id"),
+                        }
+                    )
+
+                if len(events) < 2:
+                    return {"next_event": 0, "causes": 0}
+
+                edges: List[Dict[str, Any]] = []
+                total_causes = 0
+                for i in range(len(events) - 1):
+                    a, b = events[i], events[i + 1]
+                    edges.append(
+                        {
+                            "src_id": a["id"],
+                            "dst_id": b["id"],
+                            "tenant_id": tenant_id,
+                            "rel_type": "NEXT_EVENT",
+                            "kind": "observed",
+                            "layer": "fact",
+                            "confidence": 1.0,
+                        }
+                    )
+                    if create_causes and a.get("place_id") and a.get("place_id") == b.get("place_id"):
+                        total_causes += 1
+                        edges.append(
+                            {
+                                "src_id": a["id"],
+                                "dst_id": b["id"],
+                                "tenant_id": tenant_id,
+                                "rel_type": "CAUSES",
+                                "status": "candidate",
+                                "layer": "hypothesis",
+                                "confidence": 0.3,
+                                "source": "rule_adjacent_same_place",
+                            }
+                        )
+
+                grouped: Dict[str, List[Dict[str, Any]]] = {}
+                for e in edges:
+                    grouped.setdefault(e["rel_type"], []).append(e)
+
+                for rel, batch in grouped.items():
+                    cypher = (
+                        "UNWIND $edges AS e "
+                        "MATCH (s:Event {id: e.src_id, tenant_id: e.tenant_id}) "
+                        "MATCH (d:Event {id: e.dst_id, tenant_id: e.tenant_id}) "
+                        f"MERGE (s)-[r:{rel}]->(d) "
+                        "SET r.tenant_id = e.tenant_id "
+                        "SET r.kind = coalesce(e.kind, r.kind) "
+                        "SET r.layer = coalesce(e.layer, r.layer) "
+                        "SET r.status = coalesce(e.status, r.status) "
+                        "SET r.confidence = coalesce(e.confidence, r.confidence) "
+                        "SET r.source = coalesce(e.source, r.source) "
+                    )
+                    sess.run(cypher, edges=batch)
+
+                return {"next_event": len(grouped.get("NEXT_EVENT", [])), "causes": total_causes}
+        except Exception as exc:
+            try:
+                self._logger.error(
+                    "neo4j.build_event_relations.error",
+                    extra={"event": "neo4j.build_event_relations", "status": "error", "reason": str(exc)},
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            return {"next_event": 0, "causes": 0}
         if not self._driver:
             return []
 
         cypher = (
-            "MATCH (s:MediaSegment)-[:CONTAINS_EVIDENCE]->(ev:Evidence)-[:BELONGS_TO_ENTITY]->(ent:Entity {id: $entity_id, tenant_id: $tenant}) "
-            "WHERE ev.tenant_id = $tenant AND s.tenant_id = $tenant "
+            "MATCH (s:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(ev:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent:Entity {id: $entity_id, tenant_id: $tenant}) "
             "RETURN s.id AS segment_id, s.source_id AS source_id, s.t_media_start AS t_media_start, s.t_media_end AS t_media_end, ev.id AS evidence_id, ev.offset_in_segment AS offset_in_segment, ev.subtype AS evidence_subtype "
             "ORDER BY s.t_media_start ASC LIMIT $limit"
         )
@@ -653,6 +859,249 @@ RETURN pl AS place,
                 return [dict(row) for row in rows]
         except Exception:
             return []
+
+    async def query_time_slices(
+        self,
+        *,
+        tenant_id: str,
+        kind: Optional[str] = None,
+        covers_segment: Optional[str] = None,
+        covers_event: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant})
+OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
+OPTIONAL MATCH (ts)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+WITH ts,
+     collect(DISTINCT seg.id) AS segment_ids,
+     collect(DISTINCT ev.id) AS event_ids
+WHERE ($kind IS NULL OR ts.kind = $kind)
+  AND ($covers_segment IS NULL OR ANY(x IN segment_ids WHERE x = $covers_segment))
+  AND ($covers_event IS NULL OR ANY(x IN event_ids WHERE x = $covers_event))
+RETURN ts AS timeslice,
+       segment_ids,
+       event_ids
+ORDER BY ts.t_abs_start ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    kind=kind,
+                    covers_segment=covers_segment,
+                    covers_event=covers_event,
+                    limit=int(limit),
+                )
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    ts = row.get("timeslice")
+                    if not ts:
+                        continue
+                    props = dict(ts)
+                    items.append(
+                        {
+                            "id": props.get("id"),
+                            "kind": props.get("kind"),
+                            "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                            "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                            "t_media_start": props.get("t_media_start"),
+                            "t_media_end": props.get("t_media_end"),
+                            "time_origin": props.get("time_origin"),
+                            "granularity_level": props.get("granularity_level"),
+                            "segment_ids": list(row.get("segment_ids") or []),
+                            "event_ids": list(row.get("event_ids") or []),
+                        }
+                    )
+                return items
+        except Exception:
+            return []
+
+    async def build_time_slices_from_segments(
+        self,
+        *,
+        tenant_id: str,
+        window_seconds: float = 3600.0,
+        source_id: Optional[str] = None,
+        modality: Optional[str] = None,
+        modes: Optional[List[str]] = None,  # ["media_window","day","hour"]
+    ) -> Dict[str, int]:
+        """Create TimeSlice nodes by bucketing MediaSegments along media time and link via COVERS_SEGMENT."""
+
+        import math
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"timeslices": 0, "edges": 0}
+        if not self._driver:
+            return {"timeslices": 0, "edges": 0}
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                cypher = (
+                    "MATCH (s:MediaSegment {tenant_id: $tenant}) "
+                    "WHERE ($source_id IS NULL OR s.source_id = $source_id) "
+                    "AND ($modality IS NULL OR s.modality = $modality) "
+                    "RETURN s.id AS id, s.source_id AS source_id, s.t_media_start AS t_start, s.t_media_end AS t_end"
+                )
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    source_id=source_id,
+                    modality=modality,
+                )
+                modes = modes or ["media_window", "day", "hour"]
+                buckets: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+                covers: List[Dict[str, Any]] = []
+                for row in rows:
+                    seg_id = row.get("id")
+                    src = row.get("source_id") or "unknown"
+                    t_start = float(row.get("t_start") or 0.0)
+                    t_end = float(row.get("t_end") or 0.0)
+                    if t_end <= t_start:
+                        continue
+                    for mode in modes:
+                        if mode == "media_window":
+                            idx = int(math.floor(t_start / max(1e-6, window_seconds)))
+                            bucket_start = idx * window_seconds
+                            bucket_end = bucket_start + window_seconds
+                            key = (mode, src, idx)
+                            if key not in buckets:
+                                buckets[key] = {
+                                    "id": f"{src}#ts_media_{idx}",
+                                    "tenant_id": tenant_id,
+                                    "kind": "media_window",
+                                    "t_media_start": bucket_start,
+                                    "t_media_end": bucket_end,
+                                    "time_origin": "media",
+                                    "granularity_level": int(window_seconds),
+                                }
+                            ts_id = buckets[key]["id"]
+                        elif mode == "hour":
+                            hour_idx = int(math.floor(t_start / 3600.0))
+                            bucket_start = hour_idx * 3600.0
+                            bucket_end = bucket_start + 3600.0
+                            key = (mode, src, hour_idx)
+                            if key not in buckets:
+                                buckets[key] = {
+                                    "id": f"{src}#ts_hour_{hour_idx}",
+                                    "tenant_id": tenant_id,
+                                    "kind": "media_hour",
+                                    "t_media_start": bucket_start,
+                                    "t_media_end": bucket_end,
+                                    "time_origin": "media",
+                                    "granularity_level": 3600,
+                                }
+                            ts_id = buckets[key]["id"]
+                        elif mode == "day":
+                            day_idx = int(math.floor(t_start / 86400.0))
+                            bucket_start = day_idx * 86400.0
+                            bucket_end = bucket_start + 86400.0
+                            key = (mode, src, day_idx)
+                            if key not in buckets:
+                                buckets[key] = {
+                                    "id": f"{src}#ts_day_{day_idx}",
+                                    "tenant_id": tenant_id,
+                                    "kind": "media_day",
+                                    "t_media_start": bucket_start,
+                                    "t_media_end": bucket_end,
+                                    "time_origin": "media",
+                                    "granularity_level": 86400,
+                                }
+                            ts_id = buckets[key]["id"]
+                        else:
+                            continue
+                        covers.append(
+                            {
+                                "src_id": ts_id,
+                                "dst_id": seg_id,
+                                "rel_type": "COVERS_SEGMENT",
+                                "tenant_id": tenant_id,
+                                "src_type": "TimeSlice",
+                                "dst_type": "MediaSegment",
+                                "layer": "fact",
+                            }
+                        )
+
+                ts_models = [GraphTimeSlice(**ts) for ts in buckets.values()]
+                edge_models = [GraphEdge(**edge) for edge in covers]
+                if ts_models or edge_models:
+                    await self.upsert_graph_v0(
+                        segments=[],
+                        evidences=[],
+                        entities=[],
+                        events=[],
+                        places=[],
+                        time_slices=ts_models,
+                        edges=edge_models,
+                    )
+                return {"timeslices": len(ts_models), "edges": len(edge_models)}
+        except Exception as exc:
+            try:
+                self._logger.error(
+                    "neo4j.build_time_slices.error",
+                    extra={"event": "neo4j.build_time_slices", "status": "error", "reason": str(exc)},
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            return {"timeslices": 0, "edges": 0}
+
+    async def build_cooccurs_from_timeslices(
+        self,
+        *,
+        tenant_id: str,
+        min_weight: float = 1.0,
+    ) -> Dict[str, int]:
+        """Aggregate CO_OCCURS_WITH weights based on TimeSlice coverage."""
+
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"co_occurs": 0}
+        if not self._driver:
+            return {"co_occurs": 0}
+
+        cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
+MATCH (seg)-[:CONTAINS_EVIDENCE]->(ev:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent:Entity {tenant_id: $tenant})
+WITH ts, collect(DISTINCT ent.id) AS ents
+UNWIND ents AS a
+UNWIND ents AS b
+WITH a, b
+WHERE a < b
+WITH a, b, count(*) AS w
+WHERE w >= $min_weight
+MATCH (ea:Entity {id: a, tenant_id: $tenant})
+MATCH (eb:Entity {id: b, tenant_id: $tenant})
+MERGE (ea)-[r:CO_OCCURS_WITH]->(eb)
+SET r.tenant_id = $tenant
+SET r.weight = coalesce(r.weight, 0) + w
+SET r.layer = coalesce(r.layer, 'semantic')
+SET r.kind = coalesce(r.kind, 'timeslice')
+RETURN count(*) AS updated
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, min_weight=float(min_weight)).single()
+                val = row.get("updated") if row else 0
+                return {"co_occurs": int(val or 0)}
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.build_cooccurs.error",
+                extra={"event": "neo4j.build_cooccurs", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
 
     async def merge_nodes_edges(self, entries: List[MemoryEntry], edges: Optional[List[Edge]] = None) -> None:
         import time as _t

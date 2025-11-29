@@ -1879,11 +1879,13 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             Entity as GEntity,
             GraphEdge as GEdge,
             GraphUpsertRequest,
+            TimeSlice as GTimeSlice,
         )
         graph_segments: list[GMediaSegment] = []
         graph_evidences: list[GEvidence] = []
         graph_entities: list[GEntity] = []
         graph_edges: list[GEdge] = []
+        graph_time_slices: list[GTimeSlice] = []
 
         # Derive tenant from routing_ctx; if absent, skip graph write
         tenant_id = (rctx.get("tenant_id") or rctx.get("user_id") or rctx.get("memory_domain"))
@@ -1923,6 +1925,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
 
         # Evidence from detections
         dets = ctx.get("detections") or {}
+        evidence_to_segment: Dict[str, str] = {}
         for det_type, arr in dets.items():
             if not isinstance(arr, list):
                 continue
@@ -1937,21 +1940,20 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             seg_ref = seg_entry.get("segment_id") or seg_entry.get("id")
                         except Exception:
                             seg_ref = None
-                    graph_evidences.append(
-                        GEvidence(
-                            id=ev_id,
-                            tenant_id=tenant_id,
-                            source_id=str(slice_source),
-                            algorithm=str(item.get("model") or det_type or "detector"),
-                            algorithm_version=str(item.get("version") or "v1"),
-                            confidence=float(item.get("score") or item.get("confidence") or 1.0),
-                            bbox=str(item.get("bbox")) if item.get("bbox") is not None else None,
-                            offset_in_segment=float(item.get("timestamp")) if item.get("timestamp") is not None else None,
-                            text=str(item.get("text")) if item.get("text") is not None else None,
-                            utterance_id=str(item.get("utterance_id")) if item.get("utterance_id") is not None else None,
-                            subtype=det_type,
-                        )
+                    ev_obj = GEvidence(
+                        id=ev_id,
+                        tenant_id=tenant_id,
+                        source_id=str(slice_source),
+                        algorithm=str(item.get("model") or det_type or "detector"),
+                        algorithm_version=str(item.get("version") or "v1"),
+                        confidence=float(item.get("score") or item.get("confidence") or 1.0),
+                        bbox=str(item.get("bbox")) if item.get("bbox") is not None else None,
+                        offset_in_segment=float(item.get("timestamp")) if item.get("timestamp") is not None else None,
+                        text=str(item.get("text")) if item.get("text") is not None else None,
+                        utterance_id=str(item.get("utterance_id")) if item.get("utterance_id") is not None else None,
+                        subtype=det_type,
                     )
+                    graph_evidences.append(ev_obj)
                     if seg_ref:
                         graph_edges.append(
                             GEdge(
@@ -1961,6 +1963,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 tenant_id=tenant_id,
                             )
                         )
+                        evidence_to_segment[ev_id] = str(seg_ref)
                 except Exception:
                     continue
 
@@ -1989,19 +1992,97 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 confidence=float(c.get("score") or 1.0),
                             )
                         )
+                        graph_edges.append(
+                            GEdge(
+                                src_id=ent_id,
+                                dst_id=str(ev_ref),
+                                rel_type="SUPPORTED_BY",
+                                tenant_id=tenant_id,
+                                src_type="Entity",
+                                dst_type="Evidence",
+                                layer="fact",
+                                role="primary",
+                            )
+                        )
                     except Exception:
                         continue
             except Exception:
                 continue
 
+        # TimeSlice wrapper per source (v0.2) + COVERS_SEGMENT edges
+        if graph_segments:
+            try:
+                ts_start = min(s.t_media_start for s in graph_segments)
+                ts_end = max(s.t_media_end for s in graph_segments)
+                ts_id = f"{slice_source}#ts_all"
+                graph_time_slices.append(
+                    GTimeSlice(
+                        id=ts_id,
+                        tenant_id=tenant_id,
+                        kind="media",
+                        t_media_start=ts_start,
+                        t_media_end=ts_end,
+                        time_origin="media",
+                    )
+                )
+                for seg in graph_segments:
+                    graph_edges.append(
+                        GEdge(
+                            src_id=ts_id,
+                            dst_id=seg.id,
+                            rel_type="COVERS_SEGMENT",
+                            tenant_id=tenant_id,
+                            src_type="TimeSlice",
+                            dst_type="MediaSegment",
+                            layer="fact",
+                        )
+                    )
+            except Exception:
+                pass
+
+        # CO_OCCURS_WITH (segment-level) as semantic layer
+        try:
+            seg_to_entities: Dict[str, set[str]] = {}
+            for edge in graph_edges:
+                if edge.rel_type != "BELONGS_TO_ENTITY":
+                    continue
+                ev_id = edge.src_id
+                seg_id = evidence_to_segment.get(ev_id)
+                if not seg_id:
+                    continue
+                seg_to_entities.setdefault(seg_id, set()).add(edge.dst_id)
+            co_edges = set()
+            for ents in seg_to_entities.values():
+                ents_list = sorted(ents)
+                for idx, eid in enumerate(ents_list):
+                    for eid2 in ents_list[idx + 1 :]:
+                        key = (eid, eid2)
+                        if key in co_edges:
+                            continue
+                        co_edges.add(key)
+                        graph_edges.append(
+                            GEdge(
+                                src_id=eid,
+                                dst_id=eid2,
+                                rel_type="CO_OCCURS_WITH",
+                                tenant_id=tenant_id,
+                                layer="semantic",
+                                kind="segment",
+                                weight=1.0,
+                            )
+                        )
+        except Exception:
+            pass
+
         # Only attempt graph write when tenant_id exists and there is content
-        if tenant_id and (graph_segments or graph_evidences or graph_entities or graph_edges):
+        if tenant_id and (graph_segments or graph_evidences or graph_entities or graph_edges or graph_time_slices):
             try:
                 from modules.memory import GraphUpsertRequest as _Req
                 req = _Req(
                     segments=graph_segments,
                     evidences=graph_evidences,
                     entities=graph_entities,
+                    time_slices=graph_time_slices,
                     edges=graph_edges,
                 )
                 # Best-effort: call memory graph if available in ctx
@@ -2012,10 +2093,20 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     # Fallback: call public HTTP API if app_url provided
                     api_base = (ctx.get("memory_api_url") or "").rstrip("/")
                     if api_base:
-                        import requests
-
-                        url = f"{api_base}/graph/v0/upsert"
-                        requests.post(url, json=req.model_dump(), headers={"X-Tenant-ID": tenant_id}, timeout=10)
+                        try:
+                            import httpx
+                        except Exception:
+                            httpx = None  # type: ignore
+                        if httpx:
+                            url = f"{api_base}/graph/v0/upsert"
+                            headers = {}
+                            if ctx.get("memory_api_token"):
+                                headers["X-API-Token"] = str(ctx.get("memory_api_token"))
+                            # only fall back to explicit tenant when auth disabled
+                            if ctx.get("memory_api_tenant"):
+                                headers["X-Tenant-ID"] = str(ctx.get("memory_api_tenant"))
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                await client.post(url, json=req.model_dump(), headers=headers)
             except Exception:
                 pass
     except Exception:
