@@ -1,14 +1,34 @@
 {
   "rerank": {
-    "alpha_vector": 0.35,
-    "beta_bm25": 0.35,
-    "gamma_graph": 0.3
+    "alpha_vector": 0.1,
+    "beta_bm25": 0.2,
+    "gamma_graph": 0.3,
+    "delta_recency": 0.4
   },
-  "graph": {},
-  "scoping": {},
+  "graph": {
+    "rel_whitelist": [
+      "EQUIVALENCE"
+    ],
+    "max_hops": 2,
+    "neighbor_cap_per_seed": 9,
+    "restrict_to_user": false,
+    "restrict_to_domain": true
+  },
+  "scoping": {
+    "default_scope": "domain",
+    "user_match_mode": "any",
+    "fallback_order": [
+      "session",
+      "domain",
+      "user"
+    ],
+    "require_user": false
+  },
   "ann": {
     "default_modalities": [
-      "text"
+      "text",
+      "image",
+      "audio"
     ]
   },
   "write": {}
