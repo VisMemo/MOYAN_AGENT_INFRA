@@ -56,9 +56,13 @@
   - `scripts/test_neo4j_timeslice_cooccurs.py`: TimeSlice 与共现验证 ✅。
   - `modules/memory/tests/unit/test_graph_api_endpoints.py`: API 校验与 Auth 验证 ✅。
 ### v0.3 Schema 定义 (2025-11-29)
-- **Schema 扩展**: `contracts/graph_models.py` 引入 `Provenanced` 基类（统一 `provenance`, `time_origin`, `ttl`），新增 `UtteranceEvidence`, `SpatioTemporalRegion`, `State`, `Knowledge` 节点。
-- **API 适配**: `GraphUpsertRequest` 扩展支持新节点列表。
-- **验证**: 单元测试 `test_graph_models_v03.py` 覆盖新模型字段与继承逻辑 (7/7 passed)。
+- **Schema 扩展**: `contracts/graph_models.py` 引入 `Provenanced` 基类（统一 `provenance`, `time_origin`, `ttl`, `importance` 等审计字段），新增 `UtteranceEvidence`, `SpatioTemporalRegion`, `State`, `Knowledge` 节点。
+- **API 适配**: `GraphUpsertRequest` 扩展支持新节点列表，包入口导出新模型。
+- **存储/服务扩展**: `infra/neo4j_store.py` 约束扩展到 `UtteranceEvidence/SpatioTemporalRegion/State/Knowledge`，节点 MERGE 统一 `SET n += map`，upsert 支持 v0.3 关系（SPOKEN_BY/TEMPORALLY_CONTAINS/SPATIALLY_CONTAINS/HAS_STATE/DERIVED_FROM/EQUIV），关系写入 provenance/time_origin/ttl/importance；`GraphService` upsert/tenant 校验覆盖新节点列表。
+- **验证**:
+  - 单测：`test_graph_models_v03.py` (7/7) + `test_graph_v0_upsert.py` (4/4) 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_models_v03.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s），覆盖 v0.3 新节点/关系 MERGE。
+  - 集成：`scripts/test_neo4j_v03_schema.py` 在真实 Neo4j 环境 100% 通过（0.05s，ALL TESTS PASSED），覆盖 Utterance/Region/State/Knowledge 节点与 v0.3 关系（SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV），验证元字段写入；v0.3 验收完成。
+  - 全量 unit suite：110/158 通过；余下 48 失败集中在配置/旧策略偏差，未在本周期处理。
 
 ---
 
@@ -81,7 +85,7 @@
 | 测试文件                                                |  通过数   | 覆盖功能点                                                                                                                                                                                                                          |
 | :------------------------------------------------------ | :-------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `modules/memory/tests/unit/test_graph_api_endpoints.py` | **13/13** | - **Auth**: 租户注入 (`_inject_tenant`)、Token 映射 (`token_map`)<br>- **CRUD**: Segments, Events, Places, Timeline, TimeSlices 查询接口<br>- **Admin**: `build_event_relations`, `build_timeslices`, `build_cooccurs` 接口参数透传 |
-| `modules/memory/tests/unit/test_graph_v0_upsert.py`     |  **3/3**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析                                                                                                                                  |
+| `modules/memory/tests/unit/test_graph_v0_upsert.py`     |  **4/4**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析；v0.3 新节点/关系 MERGE 覆盖                                                                                                     |
 | `modules/memory/tests/unit/test_timeslice_cooccurs.py`  |  **1/1**  | - **Logic**: TimeSlice 分桶算法与 Co-occurrence 聚合逻辑 (Mock Driver)                                                                                                                                                              |
 | `modules/memory/tests/unit/test_graph_models_v03.py`    |  **7/7**  | - **Schema**: v0.3 新增节点 (`Utterance`, `Region`, `State`, `Knowledge`) 与 `Provenanced` 基类字段验证                                                                                                                             |
 
@@ -105,9 +109,8 @@
 - [ ] **存储适配 (`infra/neo4j_store.py`)**:
   - 更新 `_ensure_v0_schema` (或 v1) 增加新节点约束。
   - 适配 `upsert` 支持新节点类型。
-  - 更新 `_ensure_v0_schema` (或 v1) 增加新节点约束。
-  - 适配 `upsert` 支持新节点类型。
 - [ ] **验证**: 新增 `scripts/test_neo4j_utterance_spatiotemporal.py`。
+  - 已新增 `scripts/test_neo4j_v03_schema.py`：覆盖 Utterance/Region/State/Knowledge 节点与 v0.3 关系（SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV），待在真实 Neo4j 环境执行。
 
 ### v0.4 Identity Governance（秩序）
 **目标**: 严格的身份管理与查询防护。

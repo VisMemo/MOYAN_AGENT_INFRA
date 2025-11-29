@@ -37,10 +37,14 @@ class GraphService:
         await self.store.upsert_graph_v0(
             segments=req.segments,
             evidences=req.evidences,
+            utterances=getattr(req, "utterances", []),
             entities=req.entities,
             events=req.events,
             places=req.places,
             time_slices=req.time_slices,
+            regions=getattr(req, "regions", []),
+            states=getattr(req, "states", []),
+            knowledge=getattr(req, "knowledge", []),
             edges=req.edges,
         )
 
@@ -206,10 +210,14 @@ class GraphService:
         for seq in (
             req.segments,
             req.evidences,
+            getattr(req, "utterances", []),
             req.entities,
             req.events,
             req.places,
             req.time_slices,
+            getattr(req, "regions", []),
+            getattr(req, "states", []),
+            getattr(req, "knowledge", []),
             req.edges,
         ):
             for item in seq:

@@ -8,7 +8,12 @@ from modules.memory.application.graph_service import GraphService, GraphValidati
 from modules.memory.contracts.graph_models import (
     MediaSegment,
     Evidence,
+    UtteranceEvidence,
     Entity,
+    Event,
+    SpatioTemporalRegion,
+    State as GraphState,
+    Knowledge as GraphKnowledge,
     GraphEdge,
     GraphUpsertRequest,
     TimeSlice,
@@ -82,9 +87,14 @@ def test_upsert_graph_v0_merges_nodes_and_edges():
         store.upsert_graph_v0(
             segments=[seg],
             evidences=[ev],
+            utterances=[],
             entities=[ent],
             events=[],
             places=[],
+            time_slices=[],
+            regions=[],
+            states=[],
+            knowledge=[],
             edges=[edge],
         )
     )
@@ -104,6 +114,7 @@ def test_upsert_graph_v0_with_timeslice_and_v02_edges():
     ts = GraphUpsertRequest(
         segments=[],
         evidences=[],
+        utterances=[],
         entities=[],
         events=[],
         places=[],
@@ -148,16 +159,23 @@ def test_upsert_graph_v0_with_timeslice_and_v02_edges():
                 layer="hypothesis",
             ),
         ],
+        regions=[],
+        states=[],
+        knowledge=[],
     )
 
     asyncio.run(
         store.upsert_graph_v0(
             segments=[],
             evidences=[],
+            utterances=[],
             entities=[],
             events=[],
             places=[],
             time_slices=ts.time_slices,
+            regions=[],
+            states=[],
+            knowledge=[],
             edges=ts.edges,
         )
     )
@@ -168,3 +186,101 @@ def test_upsert_graph_v0_with_timeslice_and_v02_edges():
     assert "NEXT_EVENT" in cyphers
     assert "CO_OCCURS_WITH" in cyphers
     assert "CAUSES" in cyphers
+
+
+def test_upsert_graph_v03_nodes_and_new_rels():
+    calls: List[Dict[str, Any]] = []
+    store = Neo4jStore({})
+    store._driver = _Driver(calls)  # type: ignore[attr-defined]
+
+    req = GraphUpsertRequest(
+        segments=[],
+        evidences=[],
+        utterances=[
+            UtteranceEvidence(
+                id="utt1",
+                tenant_id="t",
+                raw_text="hi",
+                t_media_start=0.0,
+                t_media_end=1.0,
+            )
+        ],
+        entities=[Entity(id="ent1", tenant_id="t", type="PERSON")],
+        events=[Event(id="ev1", tenant_id="t", summary="hello")],
+        places=[],
+        time_slices=[
+            TimeSlice(
+                id="ts1",
+                tenant_id="t",
+                kind="media_window",
+                t_media_start=0.0,
+                t_media_end=10.0,
+            )
+        ],
+        regions=[SpatioTemporalRegion(id="reg1", tenant_id="t", region_type="room")],
+        states=[GraphState(id="state1", tenant_id="t", subject_id="ent1", property="mood", value="happy")],
+        knowledge=[GraphKnowledge(id="kn1", tenant_id="t", summary="fact")],
+        edges=[
+            GraphEdge(
+                src_id="utt1",
+                dst_id="ent1",
+                rel_type="SPOKEN_BY",
+                tenant_id="t",
+                src_type="UtteranceEvidence",
+                dst_type="Entity",
+            ),
+            GraphEdge(
+                src_id="ts1",
+                dst_id="ev1",
+                rel_type="TEMPORALLY_CONTAINS",
+                tenant_id="t",
+            ),
+            GraphEdge(
+                src_id="ent1",
+                dst_id="state1",
+                rel_type="HAS_STATE",
+                tenant_id="t",
+                dst_type="State",
+            ),
+            GraphEdge(
+                src_id="kn1",
+                dst_id="ev1",
+                rel_type="DERIVED_FROM",
+                tenant_id="t",
+                src_type="Knowledge",
+            ),
+            GraphEdge(
+                src_id="ent1",
+                dst_id="ent2",
+                rel_type="EQUIV",
+                tenant_id="t",
+            ),
+        ],
+    )
+
+    asyncio.run(
+        store.upsert_graph_v0(
+            segments=req.segments,
+            evidences=req.evidences,
+            utterances=req.utterances,
+            entities=req.entities,
+            events=req.events,
+            places=req.places,
+            time_slices=req.time_slices,
+            regions=req.regions,
+            states=req.states,
+            knowledge=req.knowledge,
+            edges=req.edges,
+        )
+    )
+
+    cyphers = "\n".join(c["cypher"] for c in calls)
+    assert "UtteranceEvidence" in cyphers
+    assert "SpatioTemporalRegion" in cyphers or "regions" in cyphers  # MERGE regions block present
+    assert "State" in cyphers or "states" in cyphers
+    assert "Knowledge" in cyphers or "knowledge" in cyphers
+    assert "SPOKEN_BY" in cyphers
+    assert "TEMPORALLY_CONTAINS" in cyphers
+    assert "HAS_STATE" in cyphers
+    assert "DERIVED_FROM" in cyphers
+    assert "EQUIV" in cyphers

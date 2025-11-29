@@ -6,10 +6,14 @@ from modules.memory.contracts.memory_models import MemoryEntry, Edge
 from modules.memory.contracts.graph_models import (
     MediaSegment,
     Evidence as GraphEvidence,
+    UtteranceEvidence,
     Entity as GraphEntity,
     Event as GraphEvent,
     Place as GraphPlace,
     TimeSlice as GraphTimeSlice,
+    SpatioTemporalRegion,
+    State as GraphState,
+    Knowledge as GraphKnowledge,
     GraphEdge,
 )
 import logging
@@ -91,6 +95,10 @@ class Neo4jStore:
                     "CREATE CONSTRAINT event_id IF NOT EXISTS FOR (n:Event) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT place_id IF NOT EXISTS FOR (n:Place) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT timeslice_id IF NOT EXISTS FOR (n:TimeSlice) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT utterance_id IF NOT EXISTS FOR (n:UtteranceEvidence) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT region_id IF NOT EXISTS FOR (n:SpatioTemporalRegion) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT state_id IF NOT EXISTS FOR (n:State) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
                 ]
                 for stmt in statements:
@@ -142,10 +150,14 @@ class Neo4jStore:
         *,
         segments: List[MediaSegment],
         evidences: List[GraphEvidence],
-        entities: List[GraphEntity],
-        events: List[GraphEvent],
-        places: List[GraphPlace],
+        utterances: Optional[List[UtteranceEvidence]] = None,
+        entities: List[GraphEntity] = None,  # type: ignore[assignment]
+        events: List[GraphEvent] = None,  # type: ignore[assignment]
+        places: List[GraphPlace] = None,  # type: ignore[assignment]
         time_slices: List[GraphTimeSlice] | None = None,
+        regions: List[SpatioTemporalRegion] | None = None,
+        states: List[GraphState] | None = None,
+        knowledge: List[GraphKnowledge] | None = None,
         edges: List[GraphEdge],
     ) -> None:
         """Batch MERGE v0.1 nodes/edges with tenant/time invariants.
@@ -161,13 +173,28 @@ class Neo4jStore:
         if not self._driver:
             return None
 
+        segments = segments or []
+        evidences = evidences or []
+        utterances = utterances or []
+        entities = entities or []
+        events = events or []
+        places = places or []
+        time_slices = time_slices or []
+        regions = regions or []
+        states = states or []
+        knowledge = knowledge or []
+
         # Convert models to plain dicts for Neo4j driver, preserving native datetime objects where applicable
         seg_dicts = [s.model_dump(mode="python") for s in segments]
         evid_dicts = [e.model_dump(mode="python") for e in evidences]
+        utt_dicts = [u.model_dump(mode="python") for u in utterances]
         ent_dicts = [e.model_dump(mode="python") for e in entities]
         evt_dicts = [e.model_dump(mode="python") for e in events]
         plc_dicts = [p.model_dump(mode="python") for p in places]
         ts_dicts = [t.model_dump(mode="python") for t in (time_slices or [])]
+        region_dicts = [r.model_dump(mode="python") for r in (regions or [])]
+        state_dicts = [s.model_dump(mode="python") for s in (states or [])]
+        knowledge_dicts = [k.model_dump(mode="python") for k in (knowledge or [])]
         edge_dicts = [e.model_dump(mode="python") for e in edges]
 
         try:
@@ -175,95 +202,73 @@ class Neo4jStore:
                 # Nodes
                 if seg_dicts:
                     sess.run(
-                        """
-                        UNWIND $segments AS s
-                        MERGE (n:MediaSegment {id: s.id, tenant_id: s.tenant_id})
-                        SET n.source_id = s.source_id,
-                            n.t_media_start = s.t_media_start,
-                            n.t_media_end = s.t_media_end,
-                            n.recorded_at = s.recorded_at,
-                            n.has_physical_time = s.has_physical_time,
-                            n.time_origin = s.time_origin,
-                            n.duration_seconds = s.duration_seconds,
-                            n.vector_id = s.vector_id,
-                            n.thumbnail_ref = s.thumbnail_ref,
-                            n.modality = s.modality
-                        """,
+                        "UNWIND $segments AS s "
+                        "MERGE (n:MediaSegment {id: s.id, tenant_id: s.tenant_id}) "
+                        "SET n += s ",
                         segments=seg_dicts,
                     )
                 if evid_dicts:
                     sess.run(
-                        """
-                        UNWIND $evidences AS e
-                        MERGE (n:Evidence {id: e.id, tenant_id: e.tenant_id})
-                        SET n.source_id = e.source_id,
-                            n.algorithm = e.algorithm,
-                            n.algorithm_version = e.algorithm_version,
-                            n.confidence = e.confidence,
-                            n.embedding_ref = e.embedding_ref,
-                            n.bbox = e.bbox,
-                            n.offset_in_segment = e.offset_in_segment,
-                            n.text = e.text,
-                            n.utterance_id = e.utterance_id,
-                            n.span_start = e.span_start,
-                            n.span_end = e.span_end,
-                            n.subtype = e.subtype
-                        """,
+                        "UNWIND $evidences AS e "
+                        "MERGE (n:Evidence {id: e.id, tenant_id: e.tenant_id}) "
+                        "SET n += e ",
                         evidences=evid_dicts,
+                    )
+                if utt_dicts:
+                    sess.run(
+                        "UNWIND $utterances AS u "
+                        "MERGE (n:UtteranceEvidence {id: u.id, tenant_id: u.tenant_id}) "
+                        "SET n += u ",
+                        utterances=utt_dicts,
                     )
                 if ent_dicts:
                     sess.run(
-                        """
-                        UNWIND $entities AS e
-                        MERGE (n:Entity {id: e.id, tenant_id: e.tenant_id})
-                        SET n.type = e.type,
-                            n.cluster_label = e.cluster_label,
-                            n.manual_name = e.manual_name,
-                            n.created_at = e.created_at,
-                            n.updated_at = e.updated_at
-                        """,
+                        "UNWIND $entities AS e "
+                        "MERGE (n:Entity {id: e.id, tenant_id: e.tenant_id}) "
+                        "SET n += e ",
                         entities=ent_dicts,
                     )
                 if evt_dicts:
                     sess.run(
-                        """
-                        UNWIND $events AS e
-                        MERGE (n:Event {id: e.id, tenant_id: e.tenant_id})
-                        SET n.summary = e.summary,
-                            n.t_abs_start = e.t_abs_start,
-                            n.t_abs_end = e.t_abs_end,
-                            n.time_origin = e.time_origin,
-                            n.importance = e.importance,
-                            n.source = e.source
-                        """,
+                        "UNWIND $events AS e "
+                        "MERGE (n:Event {id: e.id, tenant_id: e.tenant_id}) "
+                        "SET n += e ",
                         events=evt_dicts,
                     )
                 if plc_dicts:
                     sess.run(
-                        """
-                        UNWIND $places AS p
-                        MERGE (n:Place {id: p.id, tenant_id: p.tenant_id})
-                        SET n.name = p.name,
-                            n.geo_location = p.geo_location,
-                            n.floor = p.floor,
-                            n.area_type = p.area_type
-                        """,
+                        "UNWIND $places AS p "
+                        "MERGE (n:Place {id: p.id, tenant_id: p.tenant_id}) "
+                        "SET n += p ",
                         places=plc_dicts,
                     )
                 if ts_dicts:
                     sess.run(
-                        """
-                        UNWIND $slices AS t
-                        MERGE (n:TimeSlice {id: t.id, tenant_id: t.tenant_id})
-                        SET n.kind = t.kind,
-                            n.t_abs_start = t.t_abs_start,
-                            n.t_abs_end = t.t_abs_end,
-                            n.t_media_start = t.t_media_start,
-                            n.t_media_end = t.t_media_end,
-                            n.time_origin = t.time_origin,
-                            n.granularity_level = t.granularity_level
-                        """,
+                        "UNWIND $slices AS t "
+                        "MERGE (n:TimeSlice {id: t.id, tenant_id: t.tenant_id}) "
+                        "SET n += t ",
                         slices=ts_dicts,
+                    )
+                if region_dicts:
+                    sess.run(
+                        "UNWIND $regions AS r "
+                        "MERGE (n:SpatioTemporalRegion {id: r.id, tenant_id: r.tenant_id}) "
+                        "SET n += r ",
+                        regions=region_dicts,
+                    )
+                if state_dicts:
+                    sess.run(
+                        "UNWIND $states AS s "
+                        "MERGE (n:State {id: s.id, tenant_id: s.tenant_id}) "
+                        "SET n += s ",
+                        states=state_dicts,
+                    )
+                if knowledge_dicts:
+                    sess.run(
+                        "UNWIND $knowledge AS k "
+                        "MERGE (n:Knowledge {id: k.id, tenant_id: k.tenant_id}) "
+                        "SET n += k ",
+                        knowledge=knowledge_dicts,
                     )
 
                 if edge_dicts:
@@ -285,6 +290,13 @@ class Neo4jStore:
                         "SUPPORTED_BY": ("Event", "Evidence"),  # 可被 src/dst type 覆盖
                         "COVERS_SEGMENT": ("TimeSlice", "MediaSegment"),
                         "COVERS_EVENT": ("TimeSlice", "Event"),
+                        # v0.3
+                        "SPOKEN_BY": ("UtteranceEvidence", "Entity"),
+                        "TEMPORALLY_CONTAINS": ("TimeSlice", "Event"),
+                        "SPATIALLY_CONTAINS": ("SpatioTemporalRegion", "Entity"),
+                        "HAS_STATE": ("Entity", "State"),
+                        "DERIVED_FROM": ("Knowledge", "Event"),
+                        "EQUIV": ("Entity", "Entity"),
                     }
 
                     for rel, batch in grouped.items():
@@ -315,6 +327,10 @@ class Neo4jStore:
                                 "SET r.weight = coalesce(e.weight, r.weight) "
                                 "SET r.first_seen_at = coalesce(e.first_seen_at, r.first_seen_at) "
                                 "SET r.last_seen_at = coalesce(e.last_seen_at, r.last_seen_at) "
+                                "SET r.provenance = coalesce(e.provenance, r.provenance) "
+                                "SET r.time_origin = coalesce(e.time_origin, r.time_origin) "
+                                "SET r.ttl = coalesce(e.ttl, r.ttl) "
+                                "SET r.importance = coalesce(e.importance, r.importance) "
                             )
                             sess.run(cypher, edges=edge_group)
 
@@ -1038,10 +1054,14 @@ LIMIT $limit
                     await self.upsert_graph_v0(
                         segments=[],
                         evidences=[],
+                        utterances=[],
                         entities=[],
                         events=[],
                         places=[],
                         time_slices=ts_models,
+                        regions=[],
+                        states=[],
+                        knowledge=[],
                         edges=edge_models,
                     )
                 return {"timeslices": len(ts_models), "edges": len(edge_models)}
