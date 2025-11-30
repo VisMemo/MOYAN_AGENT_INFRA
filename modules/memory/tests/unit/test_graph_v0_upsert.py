@@ -14,6 +14,7 @@ from modules.memory.contracts.graph_models import (
     SpatioTemporalRegion,
     State as GraphState,
     Knowledge as GraphKnowledge,
+    PendingEquiv,
     GraphEdge,
     GraphUpsertRequest,
     TimeSlice,
@@ -249,14 +250,23 @@ def test_upsert_graph_v03_nodes_and_new_rels():
                 tenant_id="t",
                 src_type="Knowledge",
             ),
-            GraphEdge(
-                src_id="ent1",
-                dst_id="ent2",
-                rel_type="EQUIV",
-                tenant_id="t",
-            ),
-        ],
-    )
+        GraphEdge(
+            src_id="ent1",
+            dst_id="ent2",
+            rel_type="EQUIV",
+            tenant_id="t",
+        ),
+    ],
+    pending_equivs=[
+        PendingEquiv(
+            id="peq1",
+            tenant_id="t",
+            entity_id="ent1",
+            candidate_id="ent2",
+            confidence=0.8,
+        )
+    ],
+)
 
     asyncio.run(
         store.upsert_graph_v0(
@@ -270,6 +280,7 @@ def test_upsert_graph_v03_nodes_and_new_rels():
             regions=req.regions,
             states=req.states,
             knowledge=req.knowledge,
+            pending_equivs=req.pending_equivs,
             edges=req.edges,
         )
     )

@@ -94,6 +94,8 @@ class Knowledge(Provenanced):
     summary: Optional[str] = None
     buckets_meta: Optional[Dict[str, str]] = None
     data: Optional[Dict[str, object]] = None
+    # Optional identity registry metadata for facts
+    registry_status: Optional[str] = None
 
 
 class Event(Provenanced):
@@ -152,6 +154,20 @@ class GraphUpsertRequest(BaseModel):
     states: List[State] = Field(default_factory=list)
     knowledge: List[Knowledge] = Field(default_factory=list)
     edges: List[GraphEdge] = Field(default_factory=list)
+    pending_equivs: List["PendingEquiv"] = Field(default_factory=list)
+
+
+class PendingEquiv(Provenanced):
+    """Identity registry pending record; to be approved before merging entities."""
+
+    id: str
+    entity_id: str
+    candidate_id: str
+    evidence_id: Optional[str] = None
+    confidence: Optional[float] = None
+    status: str = "pending"  # pending|approved|rejected
+    reviewer: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
 
 
 __all__ = [
@@ -164,6 +180,7 @@ __all__ = [
     "SpatioTemporalRegion",
     "State",
     "Knowledge",
+    "PendingEquiv",
     "Event",
     "Place",
     "TimeSlice",

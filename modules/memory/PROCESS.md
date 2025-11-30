@@ -63,6 +63,18 @@
   - 单测：`test_graph_models_v03.py` (7/7) + `test_graph_v0_upsert.py` (4/4) 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_models_v03.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s），覆盖 v0.3 新节点/关系 MERGE。
   - 集成：`scripts/test_neo4j_v03_schema.py` 在真实 Neo4j 环境 100% 通过（0.05s，ALL TESTS PASSED），覆盖 Utterance/Region/State/Knowledge 节点与 v0.3 关系（SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV），验证元字段写入；v0.3 验收完成。
   - 全量 unit suite：110/158 通过；余下 48 失败集中在配置/旧策略偏差，未在本周期处理。
+  - 补充（v0.4 准备）：新增 `PendingEquiv` 模型及约束，GraphUpsertRequest 支持 pending_equivs；单测 `test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s）；新增 `infra/equiv_store.py` + GraphService 挂载，API 增补 `/graph/v0/admin/equiv/pending|approve|reject|list`；新增 EquivStore 单测覆盖 list/upsert/approve/reject（沙箱依旧 segfault，用户环境 6/6 通过）。
+  - 补充（v0.4 准备）：新增 `PendingEquiv` 模型及约束，GraphUpsertRequest 支持 pending_equivs；单测 `test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s）；新增 `infra/equiv_store.py` + GraphService 挂载，API 增补 `/graph/v0/admin/equiv/pending|approve|reject|list`；新增 EquivStore/API 单测 `test_graph_equiv_api.py`（覆盖 pending/list/approve/reject 流程），用户环境 100% 通过，沙箱仍有 segfault。
+  - 集成扩展：`scripts/test_neo4j_equiv_pending.py` 在真实 Neo4j 通过（ALL TESTS PASSED），验证 PendingEquiv→approve→EQUIV 落地，v0.4 身份治理初步验收完成。
+
+### v0.4 身份治理（2025-11-29）
+- **模型/约束**：`PendingEquiv` 节点纳入 GraphUpsertRequest；Neo4j 唯一约束 `(tenant_id,id)`。
+- **存储/服务**：`infra/equiv_store.py` 提供 list/upsert/approve/reject；`GraphService` 挂载 EquivStore 并在 upsert 时写入 pending_equivs。
+- **API**：新增 `/graph/v0/admin/equiv/pending` (POST/GET)、`/graph/v0/admin/equiv/approve`、`/graph/v0/admin/equiv/reject`，统一租户注入与 auth。
+- **验证**：
+  - 单测：`test_graph_equiv_pending.py`、`test_graph_equiv_api.py`、`test_graph_v0_upsert.py` 扩展用例 100% 通过。
+  - 集成：`scripts/test_neo4j_equiv_pending.py` 通过（真实 Neo4j），确认 pending→approve→EQUIV 落地。
+
 
 ---
 
@@ -76,6 +88,7 @@
 | **4) OpenAPI/校验一致性**  |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                 |
 | **5) 生产风控与运行指南**  |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                          |
 | **6) v0.3 Schema 定义**    |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                     |
+| **7) v0.4 身份治理初验**   |   ✅   | 11-29 17:20 | PendingEquiv 模型/约束/Store/Service/API；`test_graph_equiv_*` 单测全绿；`scripts/test_neo4j_equiv_pending.py` 集成通过，approve→EQUIV 落地 |
 
 ---
 

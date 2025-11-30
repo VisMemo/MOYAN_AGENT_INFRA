@@ -30,9 +30,10 @@ from modules.memory.application.metrics import (
 )
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
-from modules.memory.contracts.graph_models import GraphUpsertRequest
+from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.neo4j_store import Neo4jStore
+from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.audit_store import AuditStore
 from urllib.parse import urlparse, urlunparse
 
@@ -248,6 +249,18 @@ def _inject_tenant(body: Any, tenant_id: str) -> GraphUpsertRequest:
             item["tenant_id"] = tenant_id
             new_items.append(item)
         data[seq_name] = new_items
+    # Pending equivs
+    peq_items = data.get("pending_equivs") or []
+    new_peq = []
+    for item in peq_items:
+        if not isinstance(item, dict):
+            try:
+                item = dict(item)
+            except Exception:
+                continue
+        item["tenant_id"] = tenant_id
+        new_peq.append(item)
+    data["pending_equivs"] = new_peq
     try:
         return GraphUpsertRequest.model_validate(data)
     except Exception as exc:
@@ -271,6 +284,7 @@ def _record_graph_metrics(endpoint: str, started_at: float, status: str = "ok") 
 # Initialize service and runtime config
 svc = create_service()
 graph_svc = GraphService(svc.graph)
+equiv_store = EquivStore(graph_svc.store)
 rtconf.load_overrides()
 
 
@@ -729,6 +743,60 @@ async def graph_upsert(body: GraphUpsertBody, request: Request):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # pragma: no cover - runtime safety net
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class PendingEquivBody(BaseModel):
+    pending_equivs: List[PendingEquiv]
+
+
+@app.post("/graph/v0/admin/equiv/pending")
+async def graph_equiv_pending(body: PendingEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    try:
+        items = [pe.model_copy(update={"tenant_id": tenant_id}) for pe in body.pending_equivs]
+        equiv_store.upsert_pending(tenant_id=tenant_id, records=items)
+        return {"ok": True, "count": len(items)}
+    except Exception as exc:  # pragma: no cover
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/graph/v0/admin/equiv/pending")
+async def graph_equiv_list(request: Request, status: str = "pending", limit: int = 200):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    items = equiv_store.list_pending(tenant_id=tenant_id, status=status, limit=limit)
+    return {"items": items}
+
+
+class ApproveEquivBody(BaseModel):
+    pending_id: str
+    reviewer: Optional[str] = None
+
+
+@app.post("/graph/v0/admin/equiv/approve")
+async def graph_equiv_approve(body: ApproveEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = equiv_store.approve(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
+    if res.get("merged", 0) == 0:
+        raise HTTPException(status_code=404, detail="pending_equiv_not_found")
+    return {"ok": True, "merged": res.get("merged", 0)}
+
+
+class RejectEquivBody(BaseModel):
+    pending_id: str
+    reviewer: Optional[str] = None
+
+
+@app.post("/graph/v0/admin/equiv/reject")
+async def graph_equiv_reject(body: RejectEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = equiv_store.reject(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
+    if res.get("updated", 0) == 0:
+        raise HTTPException(status_code=404, detail="pending_equiv_not_found")
+    return {"ok": True, "updated": res.get("updated", 0)}
 
 
 @app.get("/graph/v0/segments")

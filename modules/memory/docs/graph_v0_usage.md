@@ -1,10 +1,13 @@
-# Graph v0.1 — Usage Quickstart
+# Graph v0.x — Usage Quickstart
 
-适用范围：Memory 服务 Graph v0.1（MediaSegment / Evidence / Entity / Event / Place + 基础关系）写入与查询。
+适用范围：Memory 服务 Graph v0.1/0.2/0.3（含 TimeSlice、共现/因果、ASR/空间/状态/知识、身份治理待审）写入与查询。
 
 ## 端点与头
 - 所有 Graph 接口需 `X-Tenant-ID` 头，禁止跨租户写/查。
 - 写入：`POST /graph/v0/upsert`
+  - 支持节点：MediaSegment, Evidence, UtteranceEvidence(ASR), Entity, Event, Place, TimeSlice, SpatioTemporalRegion, State, Knowledge。
+  - 支持关系：SUMMARIZES, INVOLVES, OCCURS_AT, SUPPORTED_BY, NEXT_EVENT, CO_OCCURS_WITH, CAUSES, COVERS_SEGMENT, COVERS_EVENT, SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV。
+  - 身份治理：可随 upsert 上传 `pending_equivs`（待审核等价），服务端落库 PendingEquiv，后续经 admin 审批转为 EQUIV。
 - 查询片段：`GET /graph/v0/segments?source_id=...&start=...&end=...&modality=...&limit=...`
 - 实体时间线：`GET /graph/v0/entities/{entity_id}/timeline?limit=...`
 - 事件：`GET /graph/v0/events?segment_id=...&entity_id=...&place_id=...&source_id=...&limit=...`
@@ -69,7 +72,7 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
 |  | `covers_segment` | 按覆盖的 MediaSegment 过滤 |
 |  | `covers_event` | 按覆盖的 Event 过滤 |
 
-## 管理端构建端点（需认证）
+## 管理端构建与身份治理端点（需认证）
 
 - 事件链/因果生成  
   `POST /graph/v0/admin/build_event_relations`  
@@ -85,6 +88,12 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
   `POST /graph/v0/admin/build_cooccurs`  
   Body: `{"min_weight": 1.0}`  
   效果：基于 TimeSlice 覆盖聚合 CO_OCCURS_WITH（weight 累加，layer=semantic, kind=timeslice）。
+
+- 身份治理（v0.4 起步）  
+  - `POST /graph/v0/admin/equiv/pending`：写入待审等价候选（仅租户注入，需 auth）。
+  - `GET /graph/v0/admin/equiv/pending`：按 status（pending/approved/rejected）列出，默认 pending。
+  - `POST /graph/v0/admin/equiv/approve`：审批通过，生成 EQUIV 边（同租户）。
+  - `POST /graph/v0/admin/equiv/reject`：拒绝，更新 PendingEquiv 状态。
 
 > 提示：生产环境必须开启 auth + token→tenant 映射；admin 端点仅供受控场景使用。
 

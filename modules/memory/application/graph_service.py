@@ -13,6 +13,7 @@ from modules.memory.contracts.graph_models import (
     TimeSlice,
 )
 from modules.memory.infra.neo4j_store import Neo4jStore
+from modules.memory.infra.equiv_store import EquivStore
 
 
 class GraphValidationError(ValueError):
@@ -28,6 +29,7 @@ class GraphService:
 
     def __init__(self, store: Neo4jStore):
         self.store = store
+        self.equiv_store = EquivStore(store)
 
     # --- write paths ---
     async def upsert(self, req: GraphUpsertRequest) -> None:
@@ -45,8 +47,11 @@ class GraphService:
             regions=getattr(req, "regions", []),
             states=getattr(req, "states", []),
             knowledge=getattr(req, "knowledge", []),
+            pending_equivs=getattr(req, "pending_equivs", []),
             edges=req.edges,
         )
+        if getattr(req, "pending_equivs", []):
+            self.equiv_store.upsert_pending(tenant_id=req.pending_equivs[0].tenant_id, records=req.pending_equivs)
 
     # --- read paths ---
     async def list_segments(
@@ -218,6 +223,7 @@ class GraphService:
             getattr(req, "regions", []),
             getattr(req, "states", []),
             getattr(req, "knowledge", []),
+            getattr(req, "pending_equivs", []),
             req.edges,
         ):
             for item in seq:

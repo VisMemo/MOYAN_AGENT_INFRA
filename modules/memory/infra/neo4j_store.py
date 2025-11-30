@@ -99,6 +99,7 @@ class Neo4jStore:
                     "CREATE CONSTRAINT region_id IF NOT EXISTS FOR (n:SpatioTemporalRegion) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT state_id IF NOT EXISTS FOR (n:State) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT pending_equiv_id IF NOT EXISTS FOR (n:PendingEquiv) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
                 ]
                 for stmt in statements:
@@ -158,6 +159,7 @@ class Neo4jStore:
         regions: List[SpatioTemporalRegion] | None = None,
         states: List[GraphState] | None = None,
         knowledge: List[GraphKnowledge] | None = None,
+        pending_equivs: List[Dict[str, Any]] | List[Any] | None = None,
         edges: List[GraphEdge],
     ) -> None:
         """Batch MERGE v0.1 nodes/edges with tenant/time invariants.
@@ -183,6 +185,7 @@ class Neo4jStore:
         regions = regions or []
         states = states or []
         knowledge = knowledge or []
+        pending_equivs = pending_equivs or []
 
         # Convert models to plain dicts for Neo4j driver, preserving native datetime objects where applicable
         seg_dicts = [s.model_dump(mode="python") for s in segments]
@@ -195,6 +198,12 @@ class Neo4jStore:
         region_dicts = [r.model_dump(mode="python") for r in (regions or [])]
         state_dicts = [s.model_dump(mode="python") for s in (states or [])]
         knowledge_dicts = [k.model_dump(mode="python") for k in (knowledge or [])]
+        peq_dicts = []
+        for peq in pending_equivs:
+            if hasattr(peq, "model_dump"):
+                peq_dicts.append(peq.model_dump(mode="python"))  # type: ignore[arg-type]
+            elif isinstance(peq, dict):
+                peq_dicts.append(peq)
         edge_dicts = [e.model_dump(mode="python") for e in edges]
 
         try:
@@ -269,6 +278,13 @@ class Neo4jStore:
                         "MERGE (n:Knowledge {id: k.id, tenant_id: k.tenant_id}) "
                         "SET n += k ",
                         knowledge=knowledge_dicts,
+                    )
+                if peq_dicts:
+                    sess.run(
+                        "UNWIND $peq AS p "
+                        "MERGE (n:PendingEquiv {id: p.id, tenant_id: p.tenant_id}) "
+                        "SET n += p ",
+                        peq=peq_dicts,
                     )
 
                 if edge_dicts:
