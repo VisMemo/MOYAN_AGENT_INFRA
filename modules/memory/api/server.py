@@ -34,6 +34,7 @@ from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEqu
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
+from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
 from urllib.parse import urlparse, urlunparse
 
@@ -797,6 +798,44 @@ async def graph_equiv_reject(body: RejectEquivBody, request: Request):
     if res.get("updated", 0) == 0:
         raise HTTPException(status_code=404, detail="pending_equiv_not_found")
     return {"ok": True, "updated": res.get("updated", 0)}
+
+
+class CleanupTTLBody(BaseModel):
+    buffer_hours: float = 24.0
+    limit: int = 500
+    dry_run: bool = False
+
+
+@app.post("/graph/v0/admin/ttl/cleanup")
+async def graph_ttl_cleanup(body: CleanupTTLBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = await graph_svc.store.cleanup_expired(
+        tenant_id=tenant_id,
+        buffer_hours=body.buffer_hours,
+        limit=body.limit,
+        dry_run=body.dry_run,
+    )
+    return {"ok": True, "deleted": res}
+
+
+@app.get("/graph/v0/admin/export_srot")
+async def graph_export_srot(
+    request: Request,
+    rel: Optional[str] = None,
+    min_confidence: Optional[float] = None,
+    limit: int = 1000,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    rels = [r.strip() for r in rel.split(",")] if rel else None
+    items = await graph_svc.store.export_srot(
+        tenant_id=tenant_id,
+        rel_types=rels,
+        min_confidence=min_confidence,
+        limit=limit,
+    )
+    return {"items": items}
 
 
 @app.get("/graph/v0/segments")

@@ -110,6 +110,13 @@ class QdrantStore:
         must: list[Dict[str, Any]] = []
         should: list[Dict[str, Any]] = []
 
+        # Soft TTL: expires_at > now if present
+        try:
+            now_iso = datetime.utcnow().isoformat() + "Z"
+            must.append({"key": "expires_at", "range": {"gt": now_iso}})
+        except Exception:
+            pass
+
         # modality (AND across dimensions, OR within dimension)
         mods = filters.get("modality")
         if isinstance(mods, list) and mods:

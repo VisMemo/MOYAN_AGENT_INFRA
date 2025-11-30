@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 import uuid
+import os
 
 from modules.memory.contracts.memory_models import (
     MemoryEntry,
@@ -122,6 +123,14 @@ class MemoryService:
         self._search_cache: "OrderedDict[str, tuple[float, SearchResult]]" = OrderedDict()
         # Thread-safe lock for search cache operations
         self._search_cache_lock = threading.RLock()
+        # Touch/refresh control for graph nodes
+        self._touch_min_interval_s: float = float(os.getenv("GRAPH_TOUCH_MIN_INTERVAL_S", 30.0))
+        self._touch_max_batch: int = int(os.getenv("GRAPH_TOUCH_MAX_BATCH", 64))
+        self._touch_extend_seconds: float = float(os.getenv("GRAPH_TOUCH_EXTEND_SECONDS", 0) or 0.0)
+        self._touch_last: dict[str, float] = {}
+        self._touch_last_max: int = 2048
+        self._touch_lock = threading.RLock()
+        self._graph_touch_tenant: Optional[str] = os.getenv("GRAPH_TOUCH_TENANT_ID")
         # Relation base weights for graph contribution (lowercase rel names)
         self._rel_base_weights: dict[str, float] = {
             "temporal_next": 0.8,
@@ -878,6 +887,18 @@ class MemoryService:
             "attempts": trace_attempts,
         }
         result = SearchResult(hits=hits, neighbors=neighbors or {}, hints=hints, trace=trace)
+        # Touch nodes to extend freshness (best-effort, non-blocking)
+        try:
+            node_ids: list[str] = []
+            for h in hits:
+                hid = h.get("id")
+                if hid:
+                    node_ids.append(hid)
+            tenant = self._graph_touch_tenant
+            if node_ids and tenant:
+                asyncio.create_task(self._touch_nodes(node_ids, tenant_id=tenant))
+        except Exception:
+            pass
         # sampling log (structured)
         try:
             if getattr(self, "_sampling_enabled", False) and self._search_sampler is not None:
@@ -915,6 +936,43 @@ class MemoryService:
             except Exception:
                 pass
         return result
+
+    def set_graph_tenant(self, tenant_id: Optional[str]) -> None:
+        """Configure tenant id for graph touch/reinforce operations."""
+        self._graph_touch_tenant = tenant_id
+
+    def _filter_touch_ids(self, node_ids: list[str]) -> list[str]:
+        if not node_ids:
+            return []
+        now = time.monotonic()
+        allowed: list[str] = []
+        with self._touch_lock:
+            for nid in node_ids:
+                last = self._touch_last.get(nid)
+                if last is not None and now - last < self._touch_min_interval_s:
+                    continue
+                allowed.append(nid)
+                self._touch_last[nid] = now
+                if len(allowed) >= self._touch_max_batch:
+                    break
+            # avoid unbounded cache growth
+            if len(self._touch_last) > self._touch_last_max:
+                # drop oldest entries beyond capacity
+                to_drop = len(self._touch_last) - self._touch_last_max
+                for nid, _ in sorted(self._touch_last.items(), key=lambda kv: kv[1])[:to_drop]:
+                    self._touch_last.pop(nid, None)
+        return allowed
+
+    async def _touch_nodes(self, node_ids: list[str], *, tenant_id: str) -> None:
+        ids = self._filter_touch_ids(node_ids)
+        if not ids or not hasattr(self.graph, "touch"):
+            return
+        extend = self._touch_extend_seconds if self._touch_extend_seconds > 0 else None
+        try:
+            await self.graph.touch(tenant_id=tenant_id, node_ids=ids, extend_seconds=extend)  # type: ignore[attr-defined]
+        except Exception:
+            # Best-effort: swallow errors to keep search responsive
+            pass
 
     async def object_search(
         self,

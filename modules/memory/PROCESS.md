@@ -18,7 +18,7 @@
 
 ---
 
-## 1. 已完成里程碑（Graph v0.1 / v0.2）
+## 1. 已完成里程碑
 
 ### v0.1 基础图谱落地（2025-11）
 - **核心契约**：
@@ -75,20 +75,28 @@
   - 单测：`test_graph_equiv_pending.py`、`test_graph_equiv_api.py`、`test_graph_v0_upsert.py` 扩展用例 100% 通过。
   - 集成：`scripts/test_neo4j_equiv_pending.py` 通过（真实 Neo4j），确认 pending→approve→EQUIV 落地。
 
+### v0.5 物化门控/TTL/导出（完成）
+- **门控**：env 配置置信/重要度阈值与关系 top-K，低置信/低重要度事件/关系过滤；`test_graph_gating.py` 通过。
+- **软 TTL/衰减**：默认 TTL 填充，Neo4j/Qdrant 软过滤；衰减排序支持半衰期 env（`GRAPH_DECAY_HALF_LIFE_DAYS`）和 `memory_strength` 放大。
+- **触达延寿**：搜索命中触发触达，节流/批量上限/可选延寿（`GRAPH_TOUCH_*`），需配置触达租户。
+- **清理/导出**：TTL cleanup 支持 dry_run/buffer/limit；(s,r,o,t) 导出支持 rel/min_conf 过滤。
+- **验证**：`test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 等单测全绿。
+
 
 ---
 
 ## 2. 阶段性验收清单（v0.2 已通过）
 
-| 验收项                     | 状态  | 完成时间    | 关键产出/修复                                                                       |
-| :------------------------- | :---: | :---------- | :---------------------------------------------------------------------------------- |
-| **1) 真实 Neo4j 集成回归** |   ✅   | 11-29 14:32 | 修复 `datetime` 序列化；`test_neo4j_integration.py` 全绿                            |
-| **2) 事件链/因果生成**     |   ✅   | 11-29 14:42 | 实现 `build_event_relations`；`test_neo4j_event_relations.py` 全绿                  |
-| **3) TimeSlice 与共现**    |   ✅   | 11-29 14:48 | 实现多粒度分桶与共现聚合；修复 Cypher 逻辑；`test_neo4j_timeslice_cooccurs.py` 全绿 |
-| **4) OpenAPI/校验一致性**  |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                 |
-| **5) 生产风控与运行指南**  |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                          |
-| **6) v0.3 Schema 定义**    |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                     |
+| 验收项                     | 状态  | 完成时间    | 关键产出/修复                                                                                                                               |
+| :------------------------- | :---: | :---------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1) 真实 Neo4j 集成回归** |   ✅   | 11-29 14:32 | 修复 `datetime` 序列化；`test_neo4j_integration.py` 全绿                                                                                    |
+| **2) 事件链/因果生成**     |   ✅   | 11-29 14:42 | 实现 `build_event_relations`；`test_neo4j_event_relations.py` 全绿                                                                          |
+| **3) TimeSlice 与共现**    |   ✅   | 11-29 14:48 | 实现多粒度分桶与共现聚合；修复 Cypher 逻辑；`test_neo4j_timeslice_cooccurs.py` 全绿                                                         |
+| **4) OpenAPI/校验一致性**  |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                                                                         |
+| **5) 生产风控与运行指南**  |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                                                                                  |
+| **6) v0.3 Schema 定义**    |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                                                                             |
 | **7) v0.4 身份治理初验**   |   ✅   | 11-29 17:20 | PendingEquiv 模型/约束/Store/Service/API；`test_graph_equiv_*` 单测全绿；`scripts/test_neo4j_equiv_pending.py` 集成通过，approve→EQUIV 落地 |
+| **8) v0.5 物化门控/TTL/衰减 收尾**   |   ✅   | 11-30 13:10 | 门控预过滤（confidence/importance/topK）；Soft TTL 默认填充 + Neo4j/Qdrant 过滤；衰减排序可配置半衰期（`GRAPH_DECAY_HALF_LIFE_DAYS`，`memory_strength` 放大）；搜索触达节流/批量上限/可选延寿（`GRAPH_TOUCH_*`）；TTL 清理支持 dry_run，(s,r,o,t) 导出保持 rel/conf 过滤；单测 `test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 全绿 |
 
 ---
 
@@ -101,6 +109,15 @@
 | `modules/memory/tests/unit/test_graph_v0_upsert.py`     |  **4/4**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析；v0.3 新节点/关系 MERGE 覆盖                                                                                                     |
 | `modules/memory/tests/unit/test_timeslice_cooccurs.py`  |  **1/1**  | - **Logic**: TimeSlice 分桶算法与 Co-occurrence 聚合逻辑 (Mock Driver)                                                                                                                                                              |
 | `modules/memory/tests/unit/test_graph_models_v03.py`    |  **7/7**  | - **Schema**: v0.3 新增节点 (`Utterance`, `Region`, `State`, `Knowledge`) 与 `Provenanced` 基类字段验证                                                                                                                             |
+| `modules/memory/tests/unit/test_graph_gating.py`        |  **1/1**  | - **Gating**: 置信/重要度过滤与 top-K 关系保留（GraphService 预过滤）                                                                                                                                                               |
+| `modules/memory/tests/unit/test_graph_equiv_pending.py` |  **3/3**  | - **Identity**: PendingEquiv 模型/约束/approve/reject 流程                                                                                                                                                                         |
+| `modules/memory/tests/unit/test_graph_equiv_api.py`     |  **1/1**  | - **Identity API**: pending/list/approve/reject 端点（stub store）                                                                                                                                                                 |
+| `modules/memory/tests/unit/test_graph_soft_ttl_filters.py` | **1/1** | - **TTL**: Neo4j 查询包含 `expires_at > datetime()` 软过滤                                                                                                                                                                          |
+| `modules/memory/tests/unit/test_graph_ttl_defaults.py`    | **1/1** | - **TTL**: GraphService 填充 ttl/created_at/expires_at 默认值                                                                                                                                                                      |
+| `modules/memory/tests/unit/test_graph_ttl_export_api.py`  | **1/1** | - **Admin**: TTL 清理与导出端点 stub 覆盖（含 dry_run）                                                                                                                                                                            |
+| `modules/memory/tests/unit/test_graph_touch.py`           | **1/1** | - **Reinforce**: GraphService.touch 调用 store 更新 last_accessed_at/扩展过期                                                                                                                                                      |
+| `modules/memory/tests/unit/test_memory_touch_reinforce.py` | **1/1** | - **Reinforce**: MemoryService 触达节流/批量上限/延寿参数过滤                                                                                                                                                                      |
+| `modules/memory/tests/unit/test_graph_decay.py`            | **2/2** | - **Decay**: `GRAPH_DECAY_HALF_LIFE_DAYS` 半衰期配置生效；长半衰期降低衰减，顺序保持最近优先                                                                                                                                        |
 
 ### 集成测试 (Integration Scripts - Real Neo4j)
 | 脚本文件                                   |    状态    | 验证场景详情                                                                                                                                                    |
@@ -117,37 +134,35 @@
 
 ## 4. 下一阶段规划（对齐 TKG-Graph-v1.0-Ultimate）
 
-### v0.3 Schema Hardening（地基）
-**目标**: 对齐 Ultimate Schema，引入 ASR 与空间节点。
-- [ ] **存储适配 (`infra/neo4j_store.py`)**:
-  - 更新 `_ensure_v0_schema` (或 v1) 增加新节点约束。
-  - 适配 `upsert` 支持新节点类型。
-- [ ] **验证**: 新增 `scripts/test_neo4j_utterance_spatiotemporal.py`。
-  - 已新增 `scripts/test_neo4j_v03_schema.py`：覆盖 Utterance/Region/State/Knowledge 节点与 v0.3 关系（SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV），待在真实 Neo4j 环境执行。
+### v0.5 物化门控 / TTL / 导出（完成）
+参考文档：docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆遗忘与增强机制设计.md
+- v0.5a Schema/配置 + Soft TTL（✅）  
+  - 字段补齐：Provenanced 增 `memory_strength/last_accessed_at/expires_at/forgetting_policy`，GraphService 默认 TTL 填充；Neo4j/Qdrant 软过滤接入。  
+  - 验收：`test_graph_models_v03`、`test_graph_soft_ttl_filters`、`test_graph_ttl_defaults`。
+- v0.5b Lazy Decay + Reinforce（✅）  
+  - 衰减排序：半衰期 env `GRAPH_DECAY_HALF_LIFE_DAYS` + 个体 `memory_strength`；`_decay_score` 提取。  
+  - 触达延寿：`GRAPH_TOUCH_MIN_INTERVAL_S`、`GRAPH_TOUCH_MAX_BATCH`、`GRAPH_TOUCH_EXTEND_SECONDS`，需配置触达租户 `GRAPH_TOUCH_TENANT_ID` 或手动 `set_graph_tenant`。  
+  - 验收：`test_memory_touch_reinforce.py`、`test_graph_decay.py`。
+- v0.5c Reaper/导出（✅ 基础版）  
+  - 清理：`/graph/v0/admin/ttl/cleanup` 支持 dry_run/buffer/limit；(s,r,o,t) 导出保持 rel/min_conf 过滤。  
+  - 验收：`test_graph_ttl_export_api.py`（stub）；待补生产防护/归档/集成脚本（列入 v0.6+）。
 
-### v0.4 Identity Governance（秩序）
-**目标**: 严格的身份管理与查询防护。
-- [ ] **Entity Registry**:
-  - 仅 `Person` 启用全局 ID 聚类。
-  - 实现 `EQUIV_PENDING` 状态与审核 API。
-- [ ] **查询防护**:
-  - 强制分页 (Limit/Offset)。
-  - 默认 Hop 限制 (2-3 hops)。
-  - 默认 Layer 过滤 (Fact 层)。
+> v0.5 总结：完成门控（置信/重要度阈值 + rel top-K）、软 TTL（默认 TTL 填充 + Neo4j/Qdrant 过滤）、衰减排序（半衰期可配，memory_strength 叠加）、搜索触达节流/批量上限/可选延寿、TTL 清理 dry_run、(s,r,o,t) 导出。单测覆盖核心路径（gating/TTL defaults/soft TTL/decay/touch/cleanup/export）。
 
-### v0.5 Materialization & TTL（智慧）
-**目标**: 成本控制与高阶推理。
-- [ ] **物化门控**: 基于 `confidence` / `importance` 决定是否入图。
-- [ ] **TTL 管理**: 定期清理低价值/过期节点。
-- [ ] **推理支持**: 导出 `(s, r, o, t)` 视图。
+### v0.6 防护与治理强化
+- 需求：全局分页/hop/关系 whitelist 默认值固化；Qdrant/Neo4j 查询统一应用；OpenAPI/配置文档化。  
+- 验收：API 单测覆盖超限/非白名单拒绝；配置切换可用。
+
+### v0.7 性能与推理出口
+- 需求：导出视图性能优化（批量/游标）、可选推理视图缓存；补充 Prometheus 指标（清理/导出计数、延迟）。  
+- 验收：导出脚本在小规模真实图上通过；指标可抓取；无显著延迟回退。
 
 ### v1.0 Ultimate 目标
-- 全面实现 `TKG-Graph-v1.0-Ultimate.md` 定义的所有节点、边与约束。
-- 生产级风控、审计、运维工具完备。
+- 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备。
 
 ---
 
 ## 5. 待办摘要（执行优先队列）
-1. **v0.3 继续**: Neo4jStore/GraphService/OpenAPI 适配新节点/关系并给出默认阈值（top-K/TTL/importance）。
-2. **身份治理准备**: 设计 Entity Registry/EQUIV_PENDING 流程与查询防护（分页/hop 限制）。
-3. **集成测试扩展**: 编写并运行 ASR+空间+state/knowledge 的真实 Neo4j 集成脚本。
+1. **v0.6 防护**：全局分页/hop/关系 whitelist 默认值固化到 OpenAPI + 配置文件，补充拒绝用例单测。  
+2. **v0.6 集成**：Reaper/导出生产防护（权限、dry-run 报告、归档策略）与真实 Neo4j 导出/清理脚本验证。  
+3. **v0.7 性能/推理**：导出性能优化、推理视图缓存、指标（清理/导出/触达延迟）。

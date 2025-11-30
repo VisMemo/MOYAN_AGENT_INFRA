@@ -24,12 +24,16 @@ def test_provenanced_base():
         time_origin="media",
         provenance=Provenance(source="src"),
         ttl=3600.0,
-        created_at=dt
+        created_at=dt,
+        memory_strength=1.5,
+        forgetting_policy="normal",
     )
     assert p.tenant_id == "t1"
     assert p.provenance.source == "src"
     assert p.ttl == 3600.0
     assert p.created_at == dt
+    assert p.memory_strength == 1.5
+    assert p.forgetting_policy == "normal"
 
 def test_utterance_evidence():
     utt = UtteranceEvidence(
@@ -39,12 +43,16 @@ def test_utterance_evidence():
         t_media_end=1.0,
         speaker_track_id="spk_1",
         lang="en",
-        tenant_id="t1"
+        tenant_id="t1",
+        memory_strength=2.0,
+        forgetting_policy="persistent",
     )
     assert utt.id == "u1"
     assert utt.raw_text == "hello world"
     assert utt.speaker_track_id == "spk_1"
     assert utt.tenant_id == "t1"
+    assert utt.memory_strength == 2.0
+    assert utt.forgetting_policy == "persistent"
 
 def test_spatiotemporal_region():
     region = SpatioTemporalRegion(

@@ -19,6 +19,10 @@ class Provenanced(BaseModel):
     provenance: Optional[Provenance] = None
     ttl: Optional[float] = None
     importance: Optional[float] = None
+    memory_strength: Optional[float] = None
+    last_accessed_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    forgetting_policy: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

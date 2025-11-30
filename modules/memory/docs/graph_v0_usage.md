@@ -95,6 +95,18 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
   - `POST /graph/v0/admin/equiv/approve`：审批通过，生成 EQUIV 边（同租户）。
   - `POST /graph/v0/admin/equiv/reject`：拒绝，更新 PendingEquiv 状态。
 
+- 物化门控（v0.5 起步）  
+  - 配置（环境变量或服务初始化）：`GRAPH_GATING_CONFIDENCE_THRESHOLD`、`GRAPH_GATING_IMPORTANCE_THRESHOLD`、`GRAPH_GATING_REL_TOPK`。  
+  - 行为：低于置信/重要度阈值的事件/关系不写入；同源关系按 weight/置信排序保留 top-K，默认 top-K=100（可调）。  
+  - Soft TTL：Neo4j 查询已加 `expires_at > now` 软过滤；Provenanced 字段增加 `memory_strength/last_accessed_at/expires_at/forgetting_policy` 以支撑衰减/过期策略；Qdrant 过滤已接入。  
+  - 触达/延寿：搜索命中可触发 GraphService.touch，支持节流（`GRAPH_TOUCH_MIN_INTERVAL_S`、`GRAPH_TOUCH_MAX_BATCH`）、可选延寿秒数（`GRAPH_TOUCH_EXTEND_SECONDS`）；需配置触达租户 `GRAPH_TOUCH_TENANT_ID` 或在服务层调用 `set_graph_tenant`。
+  - 衰减排序：`GRAPH_DECAY_HALF_LIFE_DAYS` 控制半衰期（默认 1 天）；节点可携带 `memory_strength` 作为个体半衰期放大因子。
+
+- TTL 清理与导出（v0.5c 起步）  
+  - `POST /graph/v0/admin/ttl/cleanup`：按租户清理过期节点/边（基于 ttl+created_at，支持 buffer_hours、limit、dry_run，需 auth）。  
+  - `GET /graph/v0/admin/export_srot`：导出 `(subject, relation, object, time_origin, t_ref)` 视图，支持 rel 列表与 min_confidence 过滤。
+  - 清理策略：提供干跑模式（dry_run）预览删除数量；Reaper 仍为基础版本，生产需配合备份/权限管控。
+
 > 提示：生产环境必须开启 auth + token→tenant 映射；admin 端点仅供受控场景使用。
 
 ## 流水线对接（memorization_agent）

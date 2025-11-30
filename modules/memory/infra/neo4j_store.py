@@ -402,6 +402,7 @@ class Neo4jStore:
         if modality:
             filters.append("s.modality = $modality")
             params["modality"] = modality
+        filters.append("(s.expires_at IS NULL OR s.expires_at > datetime())")
 
         where_clause = " AND ".join(filters)
         cypher = (
@@ -458,7 +459,9 @@ class Neo4jStore:
 
         cypher = """
 MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
@@ -545,9 +548,13 @@ LIMIT $limit
 
         cypher = """
 MATCH (pl:Place {tenant_id: $tenant})
+WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
+  WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
 WITH pl,
      collect(DISTINCT seg.id) AS segment_ids,
      collect(DISTINCT seg.source_id) AS source_ids,
@@ -615,11 +622,14 @@ LIMIT $limit
 
         cypher = """
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
+  WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
 OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
 RETURN ev AS event,
        collect(DISTINCT seg) AS segments,
@@ -699,9 +709,13 @@ RETURN ev AS event,
 
         cypher = """
 MATCH (pl:Place {id: $place_id, tenant_id: $tenant})
+WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
+  WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
 RETURN pl AS place,
        collect(DISTINCT ev.id) AS event_ids,
        collect(DISTINCT seg) AS segments,
@@ -910,8 +924,11 @@ LIMIT $limit
 
         cypher = """
 MATCH (ts:TimeSlice {tenant_id: $tenant})
+WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
 OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 OPTIONAL MATCH (ts)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
 WITH ts,
      collect(DISTINCT seg.id) AS segment_ids,
      collect(DISTINCT ev.id) AS event_ids
@@ -1139,6 +1156,143 @@ RETURN count(*) AS updated
             )
             raise
 
+    async def cleanup_expired(self, *, tenant_id: str, buffer_hours: float = 24.0, limit: int = 500, dry_run: bool = False) -> Dict[str, int]:
+        """Delete (or preview) expired nodes/edges based on ttl + created_at with a safety buffer."""
+        import time as _t
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"nodes": 0, "edges": 0, "dry_run": dry_run}
+        if not self._driver:
+            return {"nodes": 0, "edges": 0, "dry_run": dry_run}
+        buffer_s = float(buffer_hours) * 3600.0
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                node_cypher = """
+                    MATCH (n)
+                    WHERE n.tenant_id = $tenant
+                      AND n.ttl IS NOT NULL
+                      AND n.created_at IS NOT NULL
+                      AND datetime() > n.created_at + duration({seconds: n.ttl + $buffer_s})
+                    WITH n LIMIT $limit
+                    {action}
+                """
+                edge_cypher = """
+                    MATCH ()-[r]->()
+                    WHERE r.tenant_id = $tenant
+                      AND r.ttl IS NOT NULL
+                      AND r.first_seen_at IS NOT NULL
+                      AND datetime() > r.first_seen_at + duration({seconds: r.ttl + $buffer_s})
+                    WITH r LIMIT $limit
+                    {action}
+                """
+                node_action = "RETURN count(n) AS deleted" if dry_run else "DETACH DELETE n RETURN count(*) AS deleted"
+                edge_action = "RETURN count(r) AS deleted" if dry_run else "DELETE r RETURN count(*) AS deleted"
+                node_res = sess.run(
+                    node_cypher.format(action=node_action),
+                    tenant=tenant_id,
+                    buffer_s=buffer_s,
+                    limit=int(limit),
+                ).single()
+                edge_res = sess.run(
+                    edge_cypher.format(action=edge_action),
+                    tenant=tenant_id,
+                    buffer_s=buffer_s,
+                    limit=int(limit),
+                ).single()
+                return {
+                    "nodes": int((node_res or {}).get("deleted", 0) or 0),
+                    "edges": int((edge_res or {}).get("deleted", 0) or 0),
+                    "dry_run": dry_run,
+                }
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.cleanup_expired.error",
+                extra={"event": "neo4j.cleanup_expired", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return {"nodes": 0, "edges": 0, "dry_run": dry_run}
+
+    async def export_srot(
+        self,
+        *,
+        tenant_id: str,
+        rel_types: Optional[List[str]] = None,
+        min_confidence: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Export (s,r,o,t) view with optional relation filter."""
+        import time as _t
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+        rel_filter = ""
+        params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
+        if rel_types:
+            rel_filter = "AND type(r) IN $rels"
+            params["rels"] = rel_types
+        conf_filter = ""
+        if min_confidence is not None:
+            conf_filter = "AND coalesce(r.confidence, 1.0) >= $min_conf"
+            params["min_conf"] = float(min_confidence)
+
+        cypher = (
+            "MATCH (s)-[r]->(o) "
+            "WHERE r.tenant_id = $tenant AND s.tenant_id = $tenant AND o.tenant_id = $tenant "
+            f"{rel_filter} {conf_filter} "
+            "RETURN s.id AS subject, type(r) AS relation, o.id AS object, "
+            "coalesce(r.time_origin, s.time_origin, o.time_origin) AS time_origin, "
+            "coalesce(r.last_seen_at, r.first_seen_at, s.updated_at, o.updated_at, s.created_at, o.created_at) AS t_ref "
+            "LIMIT $limit"
+        )
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, **params)
+                return [dict(row) for row in rows]
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.export_srot.error",
+                extra={"event": "neo4j.export_srot", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return []
+
+    async def touch_nodes(
+        self,
+        *,
+        tenant_id: str,
+        node_ids: List[str],
+        extend_seconds: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """Update last_accessed_at and optionally extend expires_at for given nodes."""
+        import time as _t
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"updated": 0}
+        if not self._driver or not node_ids:
+            return {"updated": 0}
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    """
+                    MATCH (n {tenant_id:$tenant})
+                    WHERE n.id IN $ids
+                    SET n.last_accessed_at = datetime()
+                    FOREACH (_ IN CASE WHEN $extend IS NULL OR n.ttl IS NULL THEN [] ELSE [1] END |
+                        SET n.expires_at = datetime() + duration({seconds: $extend})
+                    )
+                    RETURN count(n) AS updated
+                    """,
+                    tenant=tenant_id,
+                    ids=node_ids,
+                    extend=extend_seconds,
+                ).single()
+                return {"updated": int((row or {}).get("updated", 0) or 0)}
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.touch_nodes.error",
+                extra={"event": "neo4j.touch_nodes", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return {"updated": 0}
     async def merge_nodes_edges(self, entries: List[MemoryEntry], edges: Optional[List[Edge]] = None) -> None:
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:
