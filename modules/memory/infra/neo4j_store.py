@@ -530,6 +530,73 @@ LIMIT $limit
             self._logger.error(f"query_events failed: {e}", exc_info=True)
             return []
 
+    async def query_first_meeting(
+        self,
+        *,
+        tenant_id: str,
+        me_id: str,
+        other_id: str,
+    ) -> Dict[str, Any]:
+        """Return the earliest event where two entities co-occur."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {}
+        if not self._driver:
+            return {}
+
+        # NOTE: upsert_graph_v0 writes INVOLVES edges as (Event)-[:INVOLVES]->(Entity),
+        # so we must traverse from Event to Entity here instead of the other way around.
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+MATCH (ev)-[:INVOLVES]->(me:Entity {tenant_id: $tenant, id: $me_id})
+MATCH (ev)-[:INVOLVES]->(other:Entity {tenant_id: $tenant, id: $other_id})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
+  WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+WITH ev, pl, collect(DISTINCT evd.id) AS evidence_ids
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT 1
+RETURN ev AS event,
+       pl.id AS place_id,
+       evidence_ids
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    me_id=me_id,
+                    other_id=other_id,
+                ).single()
+                if not row:
+                    return {}
+                ev = row.get("event")
+                if not ev:
+                    return {}
+                props = dict(ev)
+                return {
+                    "event_id": props.get("id"),
+                    "summary": props.get("summary"),
+                    "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                    "place_id": row.get("place_id"),
+                    "evidence_ids": list(row.get("evidence_ids") or []),
+                }
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.query_first_meeting.failed",
+                extra={
+                    "event": "neo4j.query_first_meeting",
+                    "tenant_id": tenant_id,
+                    "status": "error",
+                    "reason": str(exc),
+                },
+                exc_info=True,
+            )
+            return {}
+
     async def query_places(
         self,
         *,
@@ -692,6 +759,94 @@ RETURN ev AS event,
                 )
                 return data
         except Exception:
+            return {}
+
+    async def query_event_evidence(
+        self,
+        *,
+        tenant_id: str,
+        event_id: str,
+    ) -> Dict[str, Any]:
+        """Return a structured evidence chain for a given event."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {}
+        if not self._driver:
+            return {}
+
+        cypher = """
+MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
+  WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(utt:UtteranceEvidence {tenant_id: $tenant})
+  WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
+  WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+RETURN ev AS event,
+       collect(DISTINCT ent) AS entities,
+       collect(DISTINCT pl) AS places,
+       collect(DISTINCT evd) AS evidences,
+       collect(DISTINCT utt) AS utterances,
+       collect(DISTINCT ts) AS timeslices
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, event_id=event_id).single()
+                if not row:
+                    return {}
+                ev = row.get("event")
+                if not ev:
+                    return {}
+                event_props = dict(ev)
+                event_props["t_abs_start"] = self._dt_to_iso(event_props.get("t_abs_start"))
+                event_props["t_abs_end"] = self._dt_to_iso(event_props.get("t_abs_end"))
+
+                def _serialize_nodes(nodes: Iterable[Any]) -> List[Dict[str, Any]]:
+                    out: List[Dict[str, Any]] = []
+                    for n in nodes or []:
+                        if not n:
+                            continue
+                        try:
+                            props = dict(n)
+                        except Exception:
+                            continue
+                        # Normalize common datetime fields if present
+                        for key in ("t_abs_start", "t_abs_end", "created_at", "expires_at"):
+                            if key in props:
+                                props[key] = self._dt_to_iso(props.get(key))
+                        out.append(props)
+                    return out
+
+                entities = _serialize_nodes(row.get("entities") or [])
+                places = _serialize_nodes(row.get("places") or [])
+                evidences = _serialize_nodes(row.get("evidences") or [])
+                utterances = _serialize_nodes(row.get("utterances") or [])
+                timeslices = _serialize_nodes(row.get("timeslices") or [])
+
+                return {
+                    "event": event_props,
+                    "entities": entities,
+                    "places": places,
+                    "evidences": evidences,
+                    "utterances": utterances,
+                    "timeslices": timeslices,
+                }
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.query_event_evidence.failed",
+                extra={
+                    "event": "neo4j.query_event_evidence",
+                    "tenant_id": tenant_id,
+                    "status": "error",
+                    "reason": str(exc),
+                },
+                exc_info=True,
+            )
             return {}
 
     async def query_place_detail(
@@ -1157,7 +1312,10 @@ RETURN count(*) AS updated
             raise
 
     async def cleanup_expired(self, *, tenant_id: str, buffer_hours: float = 24.0, limit: int = 500, dry_run: bool = False) -> Dict[str, int]:
-        """Delete (or preview) expired nodes/edges based on ttl + created_at with a safety buffer."""
+        """Delete (or preview) expired nodes/edges based on ttl + created_at with a safety buffer.
+
+        - `limit` applies separately to nodes和edges，防止单次删除过大。
+        """
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:
             return {"nodes": 0, "edges": 0, "dry_run": dry_run}
@@ -1218,13 +1376,17 @@ RETURN count(*) AS updated
         rel_types: Optional[List[str]] = None,
         min_confidence: Optional[float] = None,
         limit: int = 1000,
-    ) -> List[Dict[str, Any]]:
-        """Export (s,r,o,t) view with optional relation filter."""
+        cursor: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export (s,r,o,t) view with optional relation filter and simple cursor.
+
+        - Cursor is a plain subject id to resume from (exclusive).
+        """
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:
-            return []
+            return {"items": [], "next_cursor": None}
         if not self._driver:
-            return []
+            return {"items": [], "next_cursor": None}
         rel_filter = ""
         params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
         if rel_types:
@@ -1234,20 +1396,32 @@ RETURN count(*) AS updated
         if min_confidence is not None:
             conf_filter = "AND coalesce(r.confidence, 1.0) >= $min_conf"
             params["min_conf"] = float(min_confidence)
+        cursor_filter = ""
+        if cursor:
+            cursor_filter = "AND s.id > $cursor"
+            params["cursor"] = str(cursor)
 
         cypher = (
             "MATCH (s)-[r]->(o) "
             "WHERE r.tenant_id = $tenant AND s.tenant_id = $tenant AND o.tenant_id = $tenant "
-            f"{rel_filter} {conf_filter} "
+            f"{rel_filter} {conf_filter} {cursor_filter} "
             "RETURN s.id AS subject, type(r) AS relation, o.id AS object, "
             "coalesce(r.time_origin, s.time_origin, o.time_origin) AS time_origin, "
             "coalesce(r.last_seen_at, r.first_seen_at, s.updated_at, o.updated_at, s.created_at, o.created_at) AS t_ref "
+            "ORDER BY subject ASC "
             "LIMIT $limit"
         )
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
                 rows = sess.run(cypher, **params)
-                return [dict(row) for row in rows]
+                items = [dict(row) for row in rows]
+                next_cursor: Optional[str] = None
+                if len(items) == int(limit):
+                    # simple cursor: last subject id in this page
+                    last = items[-1].get("subject")
+                    if last is not None:
+                        next_cursor = str(last)
+                return {"items": items, "next_cursor": next_cursor}
         except Exception as exc:
             self._logger.error(
                 "neo4j.export_srot.error",

@@ -4,6 +4,8 @@ from typing import Iterable, List, Optional, Dict, Any
 from dataclasses import dataclass
 import os
 from datetime import datetime, timezone, timedelta
+from collections import OrderedDict
+import threading
 
 from modules.memory.contracts.graph_models import (
     Evidence,
@@ -17,6 +19,7 @@ from modules.memory.contracts.graph_models import (
 )
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
+from modules.memory.application.metrics import inc
 
 
 class GraphValidationError(ValueError):
@@ -45,6 +48,22 @@ class GraphService:
         gating = gating or {}
         self.ttl_default_days = float(os.getenv("GRAPH_TTL_DEFAULT_DAYS", 0) or gating.get("ttl_default_days", 0) or 0.0)
         self.decay_half_life_days = float(os.getenv("GRAPH_DECAY_HALF_LIFE_DAYS", 1.0) or 1.0)
+        # Explain cache (LRU, in-memory, optional)
+        try:
+            enabled_raw = os.getenv("GRAPH_EXPLAIN_CACHE_ENABLED", "true").strip().lower()
+            self._explain_cache_enabled: bool = enabled_raw not in ("0", "false", "no")
+        except Exception:
+            self._explain_cache_enabled = True
+        try:
+            self._explain_cache_ttl_s: float = float(os.getenv("GRAPH_EXPLAIN_CACHE_TTL_SECONDS", 600) or 600)
+        except Exception:
+            self._explain_cache_ttl_s = 600.0
+        try:
+            self._explain_cache_max: int = int(os.getenv("GRAPH_EXPLAIN_CACHE_MAX_ENTRIES", 256) or 256)
+        except Exception:
+            self._explain_cache_max = 256
+        self._explain_cache: "OrderedDict[str, tuple[float, Dict[str, Any]]]" = OrderedDict()
+        self._explain_cache_lock = threading.RLock()
 
     def _load_gating(self, gating: Dict[str, Any]) -> GatingConfig:
         def _get(name: str, default: Any, cast=float):
@@ -364,6 +383,133 @@ class GraphService:
         min_weight: float = 1.0,
     ) -> dict:
         return await self.store.build_cooccurs_from_timeslices(tenant_id=tenant_id, min_weight=min_weight)
+
+    # --- explain cache helpers ---
+    def _explain_cache_key_first_meeting(self, tenant_id: str, me_id: str, other_id: str) -> str:
+        return f"first_meeting|tenant={tenant_id}|me={me_id}|other={other_id}"
+
+    def _explain_cache_key_event(self, tenant_id: str, event_id: str) -> str:
+        return f"event_evidence|tenant={tenant_id}|event={event_id}"
+
+    def _explain_cache_get(self, key: str) -> Optional[Dict[str, Any]]:
+        import time as _t
+        with self._explain_cache_lock:
+            item = self._explain_cache.get(key)
+            if not item:
+                return None
+            exp, res = item
+            if _t.time() > exp:
+                # expired entry
+                self._explain_cache.pop(key, None)
+                return None
+            try:
+                # LRU: move to end
+                self._explain_cache.move_to_end(key)
+            except Exception:
+                pass
+            return dict(res)
+
+    def _explain_cache_put(self, key: str, value: Dict[str, Any]) -> None:
+        import time as _t
+        with self._explain_cache_lock:
+            # evict if overflow (LRU: popitem(last=False))
+            while len(self._explain_cache) >= max(1, self._explain_cache_max):
+                try:
+                    self._explain_cache.popitem(last=False)
+                    inc("explain_cache_evictions_total", 1)
+                except Exception:
+                    break
+            ttl = max(1.0, float(self._explain_cache_ttl_s))
+            self._explain_cache[key] = (_t.time() + ttl, dict(value))
+
+    async def explain_first_meeting(
+        self,
+        *,
+        tenant_id: str,
+        me_id: str,
+        other_id: str,
+    ) -> dict:
+        """Explain the first meeting event between two entities within a tenant.
+
+        Returns a stable structure even when no common event exists to keep the API contract predictable.
+        """
+        cache_key: Optional[str] = None
+        if self._explain_cache_enabled:
+            cache_key = self._explain_cache_key_first_meeting(tenant_id, me_id, other_id)
+            cached = self._explain_cache_get(cache_key)
+            if cached is not None:
+                inc("explain_cache_hits_total", 1)
+                return cached
+            inc("explain_cache_misses_total", 1)
+
+        res = await self.store.query_first_meeting(
+            tenant_id=tenant_id,
+            me_id=me_id,
+            other_id=other_id,
+        )
+        if not res:
+            result = {
+                "found": False,
+                "event_id": None,
+                "t_abs_start": None,
+                "place_id": None,
+                "summary": None,
+                "evidence_ids": [],
+            }
+        else:
+            result = {
+                "found": True,
+                "event_id": res.get("event_id"),
+                "t_abs_start": res.get("t_abs_start"),
+                "place_id": res.get("place_id"),
+                "summary": res.get("summary"),
+                "evidence_ids": list(res.get("evidence_ids") or []),
+            }
+        if self._explain_cache_enabled and cache_key is not None:
+            self._explain_cache_put(cache_key, result)
+        return result
+
+    async def explain_event_evidence(
+        self,
+        *,
+        tenant_id: str,
+        event_id: str,
+    ) -> dict:
+        """Return a structured evidence chain for a given event."""
+        cache_key: Optional[str] = None
+        if self._explain_cache_enabled:
+            cache_key = self._explain_cache_key_event(tenant_id, event_id)
+            cached = self._explain_cache_get(cache_key)
+            if cached is not None:
+                inc("explain_cache_hits_total", 1)
+                return cached
+            inc("explain_cache_misses_total", 1)
+
+        res = await self.store.query_event_evidence(
+            tenant_id=tenant_id,
+            event_id=event_id,
+        )
+        if not res:
+            result = {
+                "event": None,
+                "entities": [],
+                "places": [],
+                "timeslices": [],
+                "evidences": [],
+                "utterances": [],
+            }
+        else:
+            result = {
+                "event": res.get("event"),
+                "entities": list(res.get("entities") or []),
+                "places": list(res.get("places") or []),
+                "timeslices": list(res.get("timeslices") or []),
+                "evidences": list(res.get("evidences") or []),
+                "utterances": list(res.get("utterances") or []),
+            }
+        if self._explain_cache_enabled and cache_key is not None:
+            self._explain_cache_put(cache_key, result)
+        return result
 
     # --- validation helpers ---
     def _ensure_same_tenant(self, req: GraphUpsertRequest) -> None:

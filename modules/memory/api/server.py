@@ -27,6 +27,7 @@ from modules.memory.application.metrics import (
     as_prometheus_text,
     record_graph_request,
     add_graph_latency,
+    record_ttl_cleanup,
 )
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
@@ -809,13 +810,23 @@ class CleanupTTLBody(BaseModel):
 async def graph_ttl_cleanup(body: CleanupTTLBody, request: Request):
     _require_auth(request)
     tenant_id = _resolve_tenant(request)
-    res = await graph_svc.store.cleanup_expired(
-        tenant_id=tenant_id,
-        buffer_hours=body.buffer_hours,
-        limit=body.limit,
-        dry_run=body.dry_run,
-    )
-    return {"ok": True, "deleted": res}
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.store.cleanup_expired(
+            tenant_id=tenant_id,
+            buffer_hours=body.buffer_hours,
+            limit=body.limit,
+            dry_run=body.dry_run,
+        )
+        # TTL cleanup metrics (treat dry_run as a separate status)
+        status = "dry_run" if body.dry_run else "ok"
+        record_ttl_cleanup(status, res.get("nodes", 0), res.get("edges", 0))
+        add_graph_latency("ttl.cleanup", int((time.perf_counter() - started) * 1000))
+        return {"ok": True, "deleted": res}
+    except Exception:
+        record_ttl_cleanup("error", 0, 0)
+        add_graph_latency("ttl.cleanup", int((time.perf_counter() - started) * 1000))
+        raise
 
 
 @app.get("/graph/v0/admin/export_srot")
@@ -824,17 +835,19 @@ async def graph_export_srot(
     rel: Optional[str] = None,
     min_confidence: Optional[float] = None,
     limit: int = 1000,
+    cursor: Optional[str] = None,
 ):
     _require_auth(request)
     tenant_id = _resolve_tenant(request)
     rels = [r.strip() for r in rel.split(",")] if rel else None
-    items = await graph_svc.store.export_srot(
+    page = await graph_svc.store.export_srot(
         tenant_id=tenant_id,
         rel_types=rels,
         min_confidence=min_confidence,
         limit=limit,
+        cursor=cursor,
     )
-    return {"items": items}
+    return page
 
 
 @app.get("/graph/v0/segments")
@@ -1013,6 +1026,47 @@ async def graph_get_event(request: Request, event_id: str):
         raise
     except Exception:
         _record_graph_metrics("events.detail", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/explain/first_meeting")
+async def graph_explain_first_meeting(request: Request, me_id: str, other_id: str):
+    """Explain the first meeting between two entities within the current tenant."""
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.explain_first_meeting(
+            tenant_id=tenant_id,
+            me_id=me_id,
+            other_id=other_id,
+        )
+        _record_graph_metrics("explain.first_meeting", started)
+        return {"item": data}
+    except Exception:
+        _record_graph_metrics("explain.first_meeting", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/explain/event/{event_id}")
+async def graph_explain_event(request: Request, event_id: str):
+    """Return a structured evidence chain for a given event."""
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=event_id)
+        if not data.get("event"):
+            _record_graph_metrics("explain.event", started, "not_found")
+            raise HTTPException(status_code=404, detail="event_not_found")
+        _record_graph_metrics("explain.event", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("explain.event", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("explain.event", started, "server_error")
         raise
 
 

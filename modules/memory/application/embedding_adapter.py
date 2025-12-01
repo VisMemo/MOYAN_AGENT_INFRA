@@ -259,7 +259,8 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
 
     # Local provider: sentence-transformers or transformers from local path
     if provider in {"local", "offline", "native"}:
-        local_path = _sanitize_placeholder((cfg.get("local_path") if cfg else None) or (cfg.get("model") if cfg else None))
+        raw_local = (cfg.get("local_path") if cfg else None) or (cfg.get("model") if cfg else None)
+        local_path = _sanitize_placeholder(raw_local)
         batch_size = int((cfg.get("batch_size") if cfg else 0) or os.getenv("EMBEDDING_LOCAL_BATCH", 32))
         normalize = bool((cfg.get("normalize") if cfg else True))
 
@@ -267,12 +268,29 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
         hf_tokenizer = None
         hf_model = None
         device = "cpu"
-        # Avoid accidental remote pulls: only try SentenceTransformer when a valid local_path exists
+        # Avoid accidental remote pulls: only try SentenceTransformer when a valid local_path exists。
+        # 优先按配置路径解析；若为相对路径，则尝试以仓库根目录为基准进行解析，确保
+        # memory.config.yaml 中的路径（如 modules/memorization_agent/ops/...）在任意 CWD 下都可用。
         from pathlib import Path as _P
-        if local_path and _P(local_path).exists():
+        resolved_local: Optional[str] = None
+        if local_path:
+            p = _P(local_path)
+            if not p.is_absolute():
+                try:
+                    repo_root = Path(__file__).resolve().parents[3]
+                    p_root = repo_root / local_path
+                    if p_root.exists():
+                        p = p_root
+                except Exception:
+                    # 若无法解析仓库根目录，仍然退回使用相对路径 p
+                    pass
+            if p.exists():
+                resolved_local = str(p)
+
+        if resolved_local:
             try:
                 from sentence_transformers import SentenceTransformer  # type: ignore
-                st_model = SentenceTransformer(local_path, device=None, trust_remote_code=True)
+                st_model = SentenceTransformer(resolved_local, device=None, trust_remote_code=True)
                 try:
                     device = str(getattr(st_model, "device", "cpu"))
                 except Exception:
@@ -280,14 +298,14 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
             except Exception:
                 st_model = None
 
-        if st_model is None and local_path and _P(local_path).exists():
+        if st_model is None and resolved_local:
             # Fallback: raw transformers with mean pooling
             try:
                 from transformers import AutoTokenizer, AutoModel  # type: ignore
                 import torch  # type: ignore
 
-                hf_tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True)
-                hf_model = AutoModel.from_pretrained(local_path, local_files_only=True)
+                hf_tokenizer = AutoTokenizer.from_pretrained(resolved_local, local_files_only=True)
+                hf_model = AutoModel.from_pretrained(resolved_local, local_files_only=True)
                 hf_model.eval()
                 if torch.cuda.is_available():
                     device = "cuda"

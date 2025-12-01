@@ -16,6 +16,8 @@ class _GraphStub:
         self.last_build_cooccurs_args = None
         self.last_event_detail_args = None
         self.last_place_detail_args = None
+        self.last_first_meeting_args = None
+        self.last_event_explain_args = None
         self.segment_response: list[dict] = [{"id": "seg-1"}]
         self.timeline_response: list[dict] = [{"segment_id": "seg-1", "evidence_id": "face-1"}]
         self.events_response: list[dict] = [{"id": "event-1"}]
@@ -23,6 +25,22 @@ class _GraphStub:
         self.timeslices_response: list[dict] = [{"id": "ts-1"}]
         self.event_detail_response: dict = {"id": "event-1"}
         self.place_detail_response: dict = {"id": "place-1"}
+        self.first_meeting_response: dict = {
+            "found": False,
+            "event_id": None,
+            "t_abs_start": None,
+            "place_id": None,
+            "summary": None,
+            "evidence_ids": [],
+        }
+        self.event_evidence_response: dict = {
+            "event": None,
+            "entities": [],
+            "places": [],
+            "timeslices": [],
+            "evidences": [],
+            "utterances": [],
+        }
 
     async def upsert(self, req):
         self.upsert_payload = req
@@ -66,6 +84,14 @@ class _GraphStub:
     async def place_detail(self, **kwargs):
         self.last_place_detail_args = kwargs
         return dict(self.place_detail_response)
+
+    async def explain_first_meeting(self, **kwargs):
+        self.last_first_meeting_args = kwargs
+        return dict(self.first_meeting_response)
+
+    async def explain_event_evidence(self, **kwargs):
+        self.last_event_explain_args = kwargs
+        return dict(self.event_evidence_response)
 
 
 def _setup(monkeypatch):
@@ -344,3 +370,64 @@ def test_admin_build_cooccurs(monkeypatch):
     )
     assert resp.status_code == 200
     assert stub.last_build_cooccurs_args == {"tenant_id": "tenant-k", "min_weight": 2.0}
+
+
+def test_graph_explain_first_meeting_endpoint(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.first_meeting_response = {
+        "found": True,
+        "event_id": "event-42",
+        "t_abs_start": "2025-01-01T00:00:00+00:00",
+        "place_id": "place-1",
+        "summary": "Met in lobby",
+        "evidence_ids": ["ev-1"],
+    }
+    resp = client.get(
+        "/graph/v0/explain/first_meeting?me_id=me&other_id=alice",
+        headers={"X-Tenant-ID": "tenant-x"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["item"]["event_id"] == "event-42"
+    assert stub.last_first_meeting_args == {
+        "tenant_id": "tenant-x",
+        "me_id": "me",
+        "other_id": "alice",
+    }
+
+
+def test_graph_explain_event_evidence_endpoint(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.event_evidence_response = {
+        "event": {"id": "ev-1"},
+        "entities": [{"id": "ent-1"}],
+        "places": [{"id": "place-1"}],
+        "timeslices": [{"id": "ts-1"}],
+        "evidences": [{"id": "e1"}],
+        "utterances": [{"id": "utt-1"}],
+    }
+    resp = client.get(
+        "/graph/v0/explain/event/ev-1",
+        headers={"X-Tenant-ID": "tenant-y"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["item"]["event"]["id"] == "ev-1"
+    assert stub.last_event_explain_args == {"tenant_id": "tenant-y", "event_id": "ev-1"}
+
+
+def test_graph_explain_event_evidence_404_when_missing(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.event_evidence_response = {
+        "event": None,
+        "entities": [],
+        "places": [],
+        "timeslices": [],
+        "evidences": [],
+        "utterances": [],
+    }
+    resp = client.get(
+        "/graph/v0/explain/event/ev-missing",
+        headers={"X-Tenant-ID": "tenant-z"},
+    )
+    assert resp.status_code == 404

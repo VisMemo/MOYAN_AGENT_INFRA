@@ -40,6 +40,14 @@ _graph_request_counters: Dict[Tuple[str, str], int] = {}
 _graph_latency_stats: Dict[str, Dict[str, int]] = {}
 
 
+def record_ttl_cleanup(status: str, deleted_nodes: int, deleted_edges: int) -> None:
+    """Record TTL cleanup outcome."""
+    key = f"ttl_cleanup_total_{status}"
+    inc(key, 1)
+    add("ttl_cleanup_nodes_total", deleted_nodes)
+    add("ttl_cleanup_edges_total", deleted_edges)
+
+
 def inc(name: str, value: int = 1) -> None:
     cur = _metrics.get(name, 0)
     try:
@@ -291,4 +299,16 @@ def as_prometheus_text() -> str:
     if "neo4j_batch_rels_total" in m:
         lines.append("# TYPE memory_neo4j_batch_rels_total counter")
         lines.append(f"memory_neo4j_batch_rels_total {int(m.get('neo4j_batch_rels_total', 0))}")
+    # TTL cleanup metrics
+    for key, val in m.items():
+        if key.startswith("ttl_cleanup_total_"):
+            status = key.removeprefix("ttl_cleanup_total_")
+            lines.append("# TYPE memory_ttl_cleanup_total counter")
+            lines.append(f"memory_ttl_cleanup_total{{status=\"{status}\"}} {int(val)}")
+    if "ttl_cleanup_nodes_total" in m:
+        lines.append("# TYPE memory_ttl_cleanup_nodes_total counter")
+        lines.append(f"memory_ttl_cleanup_nodes_total {int(m.get('ttl_cleanup_nodes_total', 0))}")
+    if "ttl_cleanup_edges_total" in m:
+        lines.append("# TYPE memory_ttl_cleanup_edges_total counter")
+        lines.append(f"memory_ttl_cleanup_edges_total {int(m.get('ttl_cleanup_edges_total', 0))}")
     return "\n".join(lines) + "\n"

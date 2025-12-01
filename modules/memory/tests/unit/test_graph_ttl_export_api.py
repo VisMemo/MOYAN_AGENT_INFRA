@@ -10,8 +10,9 @@ def _patch_store(monkeypatch):
         async def cleanup_expired(self, *, tenant_id: str, buffer_hours: float, limit: int, dry_run: bool = False):
             return {"nodes": 2, "edges": 1, "dry_run": dry_run}
 
-        async def export_srot(self, *, tenant_id: str, rel_types=None, min_confidence=None, limit=1000):
-            return [{"subject": "a", "relation": "REL", "object": "b", "time_origin": "media", "t_ref": "now"}]
+        async def export_srot(self, *, tenant_id: str, rel_types=None, min_confidence=None, limit=1000, cursor=None):
+            items = [{"subject": "a", "relation": "REL", "object": "b", "time_origin": "media", "t_ref": "now"}]
+            return {"items": items, "next_cursor": None}
 
     import modules.memory.api.server as srv
 
