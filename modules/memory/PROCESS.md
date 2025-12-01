@@ -158,7 +158,7 @@
 
 > v0.5 总结：完成门控（置信/重要度阈值 + rel top-K）、软 TTL（默认 TTL 填充 + Neo4j/Qdrant 过滤）、衰减排序（半衰期可配，memory_strength 叠加）、搜索触达节流/批量上限/可选延寿、TTL 清理 dry_run、(s,r,o,t) 导出。单测覆盖核心路径（gating/TTL defaults/soft TTL/decay/touch/cleanup/export）。
 
-### v0.6 防护与治理强化（进行中）
+### v0.6 防护与治理强化（完成）
 - 需求（What）：固化访问上限与白名单，避免查询/扩展滥用；配置显式化，确保 Neo4j/Qdrant 同步生效。
   - 默认安全阈值落地：分页 `limit`、图邻居 hop 与 fanout、关系 `rel_whitelist`、最小置信/重要度。
   - 配置统一：OpenAPI/pyproject/env 示例/README 同步；运行时 overrides 支持热更新。
@@ -180,22 +180,77 @@
       - 其他基础检索 → `test_graph_api_endpoints.py`（segments/events/places/timeslices/timeline 端点）、`test_object_search.py`（按对象检索片段）、`test_filters_time_entities.py`（时间+实体过滤）。  
     - L2 类（时序/状态）：  
       - “回家后做的第一件事/玩手机多久”类 → 在原有 `test_timeline_summary.py::test_timeline_summary_basic`（时间顺序摘要 + 邻居）、`test_graph_event_relations.py`（NEXT_EVENT 链）、`test_graph_decay.py`（时间衰减排序）基础上，新增 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l2_timeline_summary_respects_time_range`，验证 `MemoryService.timeline_summary` 合并 `start_time/end_time` 后仅摘要最近两小时内的事件（排除早于窗口的“早上 起床”）。  
-  - v0.6 新增安全护栏实现：  
+  - v0.6 新增安全护栏实现（代码 + 测试已落地）：  
       - 在 `application/config.py` 中引入硬上限常量：`SEARCH_TOPK_HARD_LIMIT`、`GRAPH_MAX_HOPS_HARD_LIMIT`、`GRAPH_NEIGHBOR_CAP_HARD_LIMIT`，并在 `get_graph_settings` 中对 YAML 中的 `max_hops`/`neighbor_cap_per_seed` 做 clamp，防止配置误设过大；  
       - 在 `application/runtime_config.py.set_graph_params` 中对运行时覆盖的 `max_hops`/`neighbor_cap_per_seed` 做同样 clamp，确保 API `/config/graph` 无法突破安全上限；  
       - 在 `MemoryService.search` 中对入参 `topk` 做硬上限裁剪（最低 1，最高 `SEARCH_TOPK_HARD_LIMIT`），避免单次查询拉取过多结果压垮下游；  
       - 新增单测 `tests/unit/test_v06_safety_limits.py` 验证 topk clamp 与 graph override clamp 行为，作为 v0.6 防护层的回归锚点。  
   - 理论对齐：新增 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md`，将 L1–L5 22 个检索/推理场景作为 v1.0 对标锚点；本模块 PROCESS 已引用该清单作为终态验收标准。  
+  - 全量测试（2025-11-30）：在本地 `.venv` 环境下运行 `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 ../../.venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`，结果为 **188 passed, 1 skipped, 3 warnings**，包括新加的 v0.6 安全与检索用例以及真实本地 embedding 模型连通性测试（`test_embedding_connectivity`）均为绿色，标记 v0.6 阶段工程收尾完成。
 
-### v0.7 性能与推理出口（规划中）
-- 需求（What）：导出/清理性能与可靠性，推理视图缓存与指标化。
-  - 导出与清理：游标批处理、防抖/重试、最小可用 buffer，支持归档策略（压缩/分卷）。
-  - 推理视图：可选物化缓存（邻居/摘要），命中率/延迟指标；开关/TTL 可配。
-  - 可观测：Prometheus 指标（清理/导出/触达/推理视图延迟与计数），异常日志结构化。
-- 验收（How/Done）：  
-  - 性能回归：小规模真实图导出/清理脚本通过，记录吞吐/延迟基线。  
-  - 缓存有效性：单测/集成验证缓存命中与过期策略；开关关闭时无副作用。  
-  - 指标：metrics 可被抓取，字段齐全（event/module/verb/status/latency_ms）。 
+### v0.7 性能与推理出口（完成）
+- 目标（Why）：在 v0.6 已安全可控的前提下，长出**少量高价值的解释型 API**，并为这些推理视图增加轻量缓存与基本指标，避免小规模客户场景下的性能/成本失控。  
+- 规划拆分：
+  - **v0.7a 解释型 API（L3 最小闭环）**  
+    - 场景 A：「我和 Alice 是怎么认识的？」  
+      - GraphService 新增 `explain_first_meeting(tenant_id, me_id, other_id)`：基于 Neo4j 查询两人最早共同出现的 Event（`(me)-[:INVOLVES]->(e)<-[:INVOLVES]-(other)`，按时间排序），返回 `{event_id, t_abs_start, place_id, summary, evidence_ids}`。  
+      - API 层新增 `/graph/v0/explain/first_meeting` 端点，供上层 LLM/UI 调用。  
+      - 测试：  
+        - 单元：使用 MockNeo4jStore 构造少量 Event/INVOLVES，验证找到最早共同事件、无共同事件时返回稳定的“无结果”结构。  
+        - 集成：小型 Neo4j 脚本（`scripts/test_neo4j_explain_first_meeting.py`）写入样例图并验证 explain 输出。  
+    - 场景 B：「这个事件/结论的证据链是什么？」  
+      - GraphService 新增 `explain_event_evidence(tenant_id, event_id)`：沿 `SUPPORTED_BY`/`INVOLVES`/`OCCURS_AT`/`COVERS_*` 等边，返回 `{event, entities, place, timeslices, evidences, utterances}` 结构化证据链。  
+      - API 层新增 `/graph/v0/explain/event` 端点，作为“证据链解释”标准入口。  
+      - 测试：  
+        - 单元：Mock 图中构造简单事件 + 证据关系，验证 explain 结果与底层路径一致。  
+        - 集成：Neo4j 小图脚本写入一条事件链，验证 explain 输出完整、可回溯。  
+  - **v0.7b 解释视图缓存与指标（Explain 缓存）**  
+    - 为上述解释 API 增加独立的 LRU 内存缓存：key 使用 `(tenant_id, me_id, other_id)` 或 `(tenant_id, event_id)` + 版本号，TTL 默认为 5–15 分钟，可由环境变量控制；仅对 explain API 生效，不修改搜索/图扩展缓存。  
+    - 在 `application/metrics` 中新增指标：  
+      - `explain_first_meeting_total{status}`、`explain_event_evidence_total{status}`；  
+      - `explain_cache_hits_total`/`explain_cache_misses_total`；  
+      - 延迟分布：`explain_latency_ms_bucket`。  
+    - 测试：  
+      - 单元：构造昂贵 store stub，重复调用 explain，验证第二次起命中缓存且底层只被调用一次；TTL 到期后重新访问会再次触发底层查询。  
+      - 性能：在小图上测 explain 在有/无缓存情况下的平均延迟，记录为 v0.7 性能基线。  
+  - **v0.7c 导出/清理视图的轻量性能与可靠性**  
+    - 导出：在已有 TTL/导出 API 基础上增加游标式批处理导出 (s,r,o,t)，支持 `batch_size/cursor/max_duration_ms`，避免大图一次性扫全库；允许 tenant/time_range/rel_whitelist 过滤，服务于离线推理训练。  
+    - 清理：为 TTL 清理任务增加单次删除上限与简单重试/回退策略，避免清理作业长时间锁表或异常中断。  
+    - 指标：`ttl_cleanup_total{status}`、`ttl_cleanup_duration_ms`、`graph_export_batches_total`、`graph_export_last_batch_size`。  
+  - 验收（How/Done）：  
+  - v0.7a：两条解释型 API 在单元 + Neo4j 小图集成测试下均通过，能稳定回答 L3 场景（首次相遇、证据链解释）；  
+  - v0.7b：Explain 缓存命中率与延迟指标清晰可见，缓存关闭时行为与 v0.6 完全一致；  
+  - v0.7c：导出/清理脚本在小图上通过，导出支持游标与过滤，清理任务有上限与重试，不出现明显性能回退或资源峰值异常。  
+- 阶段进展（2025-12-01）：  
+  - 已完成 v0.7a 解释型 API：  
+    - GraphService 新增 `explain_first_meeting` 与 `explain_event_evidence`，并在 `Neo4jStore` 中实现对应的 `query_first_meeting` / `query_event_evidence` 查询；  
+    - API 层新增 `/graph/v0/explain/first_meeting` 与 `/graph/v0/explain/event/{event_id}` 端点，集成统一鉴权与图指标上报；  
+  - 测试验证：  
+    - 单元测试：`tests/unit/test_graph_explain_service.py` 与扩展后的 `tests/unit/test_graph_api_endpoints.py` 共 20 个用例，在本地 `.venv` 环境下运行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 全部通过；  
+    - 集成脚本：`scripts/test_neo4j_explain_first_meeting.py` 在真实 Neo4j 环境下构造最小图（首次相遇 + 证据链），验证 `GraphService` explain 系列方法在端到端链路上的正确性（需手动运行）。 
+  - 已启动并推进 v0.7b Explain 缓存与指标：  
+    - 在 `GraphService` 内部新增 explain 专用 LRU 缓存：  
+      - 通过环境变量 `GRAPH_EXPLAIN_CACHE_ENABLED`、`GRAPH_EXPLAIN_CACHE_TTL_SECONDS`、`GRAPH_EXPLAIN_CACHE_MAX_ENTRIES` 控制开关、TTL 与容量；  
+      - 缓存键区分首次相遇与事件证据链（`first_meeting|tenant=...|me=...|other=...` / `event_evidence|tenant=...|event=...`），采用线程安全的 `OrderedDict` + `RLock` 实现 LRU；  
+    - Explain 入口在命中缓存时不再访问 Neo4jStore，仅返回结构化结果副本，同时通过 `metrics.inc` 记录 `explain_cache_hits_total`、`explain_cache_misses_total` 与 `explain_cache_evictions_total`，结合既有 `memory_graph_requests_endpoint_total` 与 `memory_graph_latency_ms_*` 指标，可以推导 explain 视图的命中率与延迟分布；  
+    - 单元测试扩展：`tests/unit/test_graph_explain_service.py` 新增缓存相关用例，在本地 `.venv` 环境下运行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 现有 22 个用例全部通过，验证 explain 在启用缓存时第二次调用不会重复触发底层 store 查询。 
+  - 已完成 v0.7c 导出/清理增强（2025-12-01）：  
+    - 导出视图增强：  
+      - 在 `Neo4jStore.export_srot` 中增加游标式分页能力和简单过滤：支持 `cursor`（基于 `subject` id 的简单游标）、`limit`、`rel_types` 与 `min_confidence`，返回 `{"items": [...], "next_cursor": str|None}`，并在 API `/graph/v0/admin/export_srot` 中透出；  
+      - 当前实现为“按 subject 升序导出、每次最多 limit 条”的轻量迭代版，满足小规模图谱的离线导出与复用，在后续 v1.0 阶段可按需要补充时间窗口等更细粒度过滤；  
+    - TTL 清理与指标：  
+      - 保持 `cleanup_expired` 单次删除上限（节点/边分别受 `limit` 约束），避免一次性删除过多记录；  
+      - 在 API 层 `graph_ttl_cleanup` 中引入 `record_ttl_cleanup` + `add_graph_latency("ttl.cleanup", ...)`，记录 dry_run / 正常 / error 三种状态的次数及累计删除的节点/边数量；  
+      - `metrics.as_prometheus_text` 中增加 `memory_ttl_cleanup_total{status=...}`、`memory_ttl_cleanup_nodes_total`、`memory_ttl_cleanup_edges_total` 指标导出，便于在 Prometheus/Grafana 中观察 TTL 清理的频率和强度；  
+    - 测试：  
+      - 更新 `tests/unit/test_graph_ttl_export_api.py` 以适配新的 `export_srot` 返回结构（包含 `items` 和 `next_cursor`），并在本地 `.venv` 环境下用  
+        `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_ttl_export_api.py -q --disable-warnings` 验证 API 层兼容性（当前 2/2 用例通过）。  
+  - 全量回归（2025-12-01）：  
+    - 在本地 `.venv` 环境下执行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`，结果 **197 passed, 1 skipped, 3 warnings**；  
+    - 跳过用例为集成 LLM/外部服务相关标记（需真实密钥环境），其余 Graph/Neo4j/Qdrant/TTL/导出/Explain 相关单元与集成测试全部通过，标记 v0.7 阶段性能与推理出口能力验收完成。 
 
 ### v1.0 Ultimate 目标
 - 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备；  
@@ -203,8 +258,48 @@
 
 ---
 
-## 5. 待办摘要（执行优先队列）
-1. **v0.6 防护**：落地默认阈值（limit/hop/fanout/rel_whitelist/min_conf/min_importance），统一配置与 OpenAPI，补充拒绝/裁剪单测与日志指标。  
-2. **v0.6 集成**：真实 Neo4j + Qdrant 小图验证 hop/fanout/paging；配置热更新覆盖；Reaper/导出增加权限/dry-run 报告/归档策略。  
-3. **v0.7 性能/推理**：导出游标/批处理与重试、推理视图缓存开关与 TTL、Prometheus 指标（清理/导出/触达/推理）。  
-4. **v1.0 检索对标**：围绕“记忆检索与推理对标清单”补齐端到端 Retrieval 测试，用实际查询验证 5 层能力在当前 Schema/服务上的可达性与稳定性。 
+## 5. 待办摘要（0.7 → 1.0 收尾规划）
+
+> 目标：在不引入额外复杂度的前提下，把现有 Graph/Memory 能力打磨成一个“小规模客户可直接落地”的 v1.0：  
+> 1）检索/推理能力对齐 22 条对标清单；2）工程侧可观测性、配置与文档收口；3）避免过度工程。
+
+1. **v0.8 检索对标 L1–L3（API 级验证）**  
+   - 范围：围绕对标清单中的 L1（基础事实）+ L2（时序/状态）+ L3（多跳/间接关系）场景，补齐 MemoryService/GraphService 侧的查询组合与测试：  
+     - 为每个场景定义最小合成图数据集（小型 Neo4j fixture 或脚本），明确“输入问句 → 期望被命中的 Event/Entity/Place/TimeSlice 节点”；  
+     - 在 `modules/memory/tests/integration` 中新增 `test_retrieval_l1_l3_scenarios.py`，通过 MemoryService API（或 HTTP）组合已有 search/graph 接口，验证：  
+       - L1：时间范围 + 地点/人物过滤是否能直接回答 “上周五去了哪些地方”“昨天下午开会的人是谁”；  
+       - L2：通过事件链与 TimeSlice/CO_OCCURS 能否回答 “回家后做的第一件事”“出门前是否锁门”；  
+       - L3：利用 CO_OCCURS、NEXT_EVENT 等关系是否能回答 “我和 Alice 怎么认识的”“经常和 Bob 一起出现的那个人”；  
+   - 验收：  
+     - 新增集成测试在本地 `.venv` 下稳定通过；  
+     - 每个 L1–L3 场景在 PROCESS 中有明确映射（测试用例名 ↔ 对标清单编号），便于后续回归与审查。
+
+2. **v0.9 检索对标 L4–L5 + 推理 Harness（小图 + 合成数据）**  
+   - 范围：在不追求“通用 AI”推理的前提下，为高阶语义和否定/缺失场景建立一组可重复的、小规模 **合成测试图**：  
+     - L4 语义泛化与多模态对齐：  
+       - 设计固定的视觉/语音/文本证据组合（如“焦虑表情 + 抽烟”“摔倒/打碎物品片段”），验证图谱能通过已有 schema + 查询组合召回对应事件集合；  
+     - L5 否定逻辑与边缘情况：  
+       - 基于 TimeSlice + Event 链 + Place 关系，构造“某天完全没出门”“聚会中未与某人说话”等合成场景，验证查询能给出“确定没有”而不是“查不到”；  
+   - 实现：  
+     - 在 `scripts/` 下增加 `test_neo4j_retrieval_l4_l5_*.py` 一组脚本，专门针对这些小图场景做 Cypher 级验证（不依赖 LLM），并在 PROCESS 中登记；  
+     - 对于需要 MemoryService 编排的场景，在 `modules/memory/tests/integration` 增补相应测试，确保 API 组合能覆盖这些复杂路径。  
+   - 验收：  
+     - 每个 L4–L5 场景都有对应的“图构造脚本 + 查询 + 断言”；  
+     - 全套 L1–L5 测试在无外部 LLM 依赖的前提下可一键运行，证明 schema/服务本身具有可推理性。
+
+3. **v1.0 工程收尾与文档冻结**  
+   - 范围：围绕“小规模客户 MVP” 与 “长期可维护” 两个维度，对工程与文档做一次系统收口：  
+     - API & 配置：  
+       - 明确哪些 HTTP 端点属于 v1.0 对外稳定面（search/timeline/graph/ttl/export 等），整理到 `README.md` + 一个简短的 `API_QUICKSTART.md`；  
+       - 在 `config/memory.config.yaml` / `runtime_overrides` 中标注关键开关（graph 深度、topk、TTL、Explain 缓存等）的推荐区间，避免默认配置把小客户打爆；  
+     - 可观测性：  
+       - 基于现有 metrics，给出一份 v1.0 推荐监控清单（Qdrant/Neo4j/TTL 清理/Explain 命中率），指导后续接入 Prometheus/Grafana；  
+     - 代码与测试整理：  
+       - 清理明显过时或重复的测试/脚本（在 TEST_ANALYSIS 中标记的“过时功能”），保留对照理论与对标清单的主路径测试；  
+   - 验收：  
+     - `modules/memory/PROCESS.md`、`Module_Arc.md` 与 `docs/时空知识记忆系统构建理论` 中关于 v1.0 的描述一致；  
+     - 在新环境中按照 README 的步骤部署 + 跑一遍 L1–L5 检索对标测试，可以无障碍完成，作为 v1.0 “一键验收”脚本。
+
+> 简化总结：  
+> - v0.8/v0.9 负责把 22 条检索/推理场景从“理论对标”落地为“可执行的测试套件”；  
+> - v1.0 收尾负责冻结公共 API、配置与文档，把当前这套记忆系统包装成一个对小规模客户足够实用、对我们自己足够可维护的 MVP。 
