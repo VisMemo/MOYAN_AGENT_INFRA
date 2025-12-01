@@ -4,6 +4,13 @@
 
 ## 2025-11-02 P0 修复：ASR/Scene/Objects 记忆丢失与误合并
 
+## 2025-12-xx 配置加载 Hydra 化（最小落地）
+
+- 目标：在不破坏旧 YAML/env 的前提下，引入 Hydra 组合与 dotlist override 能力，便于流水线参数快速调优。
+- 范围：`application/config.py` 增加 Hydra loader，新增 `config/hydra/{defaults.yaml,memorization.yaml}`；单测 `tests/unit/test_config_hydra_loader.py`；README 补充使用说明。
+- 实现：`USE_HYDRA_CONFIG` 开关控制是否使用 Hydra compose；失败回退旧路径；始终返回 plain dict；`memory.base_url` 支持 env `MEMA_MEMORY_BASE_URL`。
+- 验证：`python -m pytest modules/memorization_agent/tests/unit/test_config_hydra_loader.py -q`。
+
 - 目标
   - 保留 VideoGraph 节点 metadata（source/score/start/end 等），避免被映射阶段抹平。
   - 批内/跨批去重键纳入 `metadata.source`，防止不同来源的相同文本被合并。

@@ -10,6 +10,9 @@
 - 图模型（v0.1）：`MediaSegment`, `Evidence`, `Entity`, `Event`, `Place`, `GraphEdge`, `GraphUpsertRequest`
 - 核心服务：`MemoryService`；图服务：`GraphService`
 - 工厂方法：`create_service()`（读取 `config/memory.config.yaml` 与环境变量）
+- 配置：默认读取 `config/memory.config.yaml`；可通过 `USE_HYDRA_CONFIG=1` 启用 Hydra(OmegaConf) 组合，入口 `config/hydra/defaults.yaml → memory.yaml`，示例：
+  - `USE_HYDRA_CONFIG=1 python -m modules.memory.api.server`（内部通过 Hydra compose 装载，仍返回 plain dict）
+  - Python：`load_memory_config(use_hydra=True, overrides=["memory.search.ann.default_topk=20"])`
 
 Graph v0.1（TKG-Graph-v0.1 对齐）
 - 节点：MediaSegment / Evidence / Entity / Event / Place，全部带 `tenant_id`
