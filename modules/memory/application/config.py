@@ -22,6 +22,12 @@ DEFAULT_CONFIG_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "config", "memory.config.yaml")
 )
 
+# ---- Hard safety limits for search/graph expansion（v0.6 防护层）----
+# 通过环境变量可在部署时调整上限；调用方不能绕过这些硬限制。
+SEARCH_TOPK_HARD_LIMIT: int = int(os.getenv("MEMORY_SEARCH_TOPK_HARD_LIMIT", "200"))
+GRAPH_MAX_HOPS_HARD_LIMIT: int = int(os.getenv("MEMORY_GRAPH_MAX_HOPS_HARD_LIMIT", "4"))
+GRAPH_NEIGHBOR_CAP_HARD_LIMIT: int = int(os.getenv("MEMORY_GRAPH_NEIGHBOR_CAP_HARD_LIMIT", "64"))
+
 
 def load_memory_config(path: str | None = None) -> Dict[str, Any]:
     p = path or DEFAULT_CONFIG_PATH
@@ -70,9 +76,12 @@ def get_graph_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     try:
         g = cfg.get("memory", {}).get("search", {}).get("graph", {})
         expand = bool(g.get("expand", True))
-        max_hops = int(g.get("max_hops", 1))
+        # clamp hops 和邻居 cap 到安全上限，防止 YAML 配置被误设过大
+        raw_max_hops = int(g.get("max_hops", 1))
+        max_hops = max(0, min(raw_max_hops, GRAPH_MAX_HOPS_HARD_LIMIT))
         rel_whitelist = list(g.get("rel_whitelist", []) or [])
-        cap = int(g.get("neighbor_cap_per_seed", 5))
+        raw_cap = int(g.get("neighbor_cap_per_seed", 5))
+        cap = max(0, min(raw_cap, GRAPH_NEIGHBOR_CAP_HARD_LIMIT))
         hop1 = float(g.get("hop1_boost", 1.0))
         hop2 = float(g.get("hop2_boost", 0.5))
         r_user = bool(g.get("restrict_to_user", True))

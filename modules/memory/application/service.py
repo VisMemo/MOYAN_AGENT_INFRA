@@ -17,7 +17,12 @@ from modules.memory.domain.governance import (
     default_ttl_seconds,
 )
 from modules.memory.domain.dedup import should_merge, merge_entries
-from modules.memory.application.config import load_memory_config, get_search_weights, get_graph_settings
+from modules.memory.application.config import (
+    load_memory_config,
+    get_search_weights,
+    get_graph_settings,
+    SEARCH_TOPK_HARD_LIMIT,
+)
 from modules.memory.application import runtime_config as rtconf
 from typing import Callable, Optional, Dict, Any
 from modules.memory.application.metrics import inc, add_latency_ms
@@ -388,6 +393,15 @@ class MemoryService:
         - Hints: include evidence and brief explanation
         """
         t0 = time.perf_counter()
+        # clamp topk 到安全上限，防止单次请求拉取过多结果
+        try:
+            topk = int(topk or 10)
+        except Exception:
+            topk = 10
+        if topk < 1:
+            topk = 1
+        if topk > SEARCH_TOPK_HARD_LIMIT:
+            topk = SEARCH_TOPK_HARD_LIMIT
         # hot reload weights from config on each search (使用缓存避免重复磁盘I/O)
         try:
             cfg = self._get_cached_config()  # 使用缓存的配置
@@ -1054,6 +1068,77 @@ class MemoryService:
         except Exception:
             # Best-effort: swallow errors to keep search responsive
             pass
+
+    # ---- v0.6: Retrieval helpers focused on L1/L2 场景 ----
+
+    async def list_places_by_time_range(
+        self,
+        *,
+        query: str = "",
+        filters: Optional[SearchFilters] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        topk_search: int = 200,
+    ) -> Dict[str, Any]:
+        """Return distinct 'places' (from metadata.entities) within a time range.
+
+        对标清单 L1：「某个时间范围内我去了哪些地方？」的最小实现版本：
+        - 使用 search() + time_range 过滤，限定为 episodic 文本记忆；
+        - 从 metadata.entities 中提取地点标签（例如 room:/place:/loc: 前缀），去重并统计频次；
+        - 返回 {places: [{id, count}], trace:{...}} 结构，供上层 API 或 LLM 使用。
+        """
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        # 限定为文本 / episodic 记忆（对“去过哪里”的近似）
+        if "modality" not in fdict or not fdict.get("modality"):
+            fdict["modality"] = ["text"]
+        if "memory_type" not in fdict or not fdict.get("memory_type"):
+            fdict["memory_type"] = ["episodic"]
+        # 合并时间范围
+        if start_time is not None or end_time is not None:
+            rng: Dict[str, Any] = {}
+            if start_time is not None:
+                rng["gte"] = float(start_time)
+            if end_time is not None:
+                rng["lte"] = float(end_time)
+            if rng:
+                fdict["time_range"] = rng
+        try:
+            sfilters = SearchFilters.model_validate(fdict)
+        except Exception:
+            sfilters = None
+        res = await self.search(
+            query or "",
+            topk=topk_search,
+            filters=sfilters,
+            expand_graph=False,
+            threshold=0.0,
+        )
+        # 聚合地点标签
+        counts: Dict[str, int] = {}
+        for h in res.hits or []:
+            e = h.entry
+            ents = e.metadata.get("entities") or []
+            try:
+                for ent in ents:
+                    sval = str(ent)
+                    # 简单前缀约定：视 room:/place:/loc: 为地点标签；否则仍可记录为“泛实体”
+                    if sval:
+                        counts[sval] = counts.get(sval, 0) + 1
+            except Exception:
+                continue
+        places = [{"id": pid, "count": cnt} for pid, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        return {
+            "places": places,
+            "trace": {
+                "query": query,
+                "filters": fdict,
+                "start_time": start_time,
+                "end_time": end_time,
+                "hits": len(res.hits or []),
+            },
+        }
 
     async def object_search(
         self,
@@ -1935,7 +2020,8 @@ class MemoryService:
             topk=topk_search,
             filters=search_filters,
             expand_graph=True,
-            threshold=None,
+            # timeline 摘要允许得分为0的事件参与，避免默认阈值截断
+            threshold=0.0,
         )
         # Collect episodic hits
         episodic: list[dict[str, Any]] = []

@@ -12,6 +12,11 @@ from threading import RLock
 import os
 import json
 
+from modules.memory.application.config import (
+    GRAPH_MAX_HOPS_HARD_LIMIT,
+    GRAPH_NEIGHBOR_CAP_HARD_LIMIT,
+)
+
 
 _lock = RLock()
 
@@ -130,12 +135,15 @@ def set_graph_params(
             _graph_params_override["rel_whitelist"] = list(rel_whitelist)
         if max_hops is not None:
             try:
-                _graph_params_override["max_hops"] = int(max_hops)
+                raw = int(max_hops)
+                # clamp 到安全上限，防止恶意/误用配置
+                _graph_params_override["max_hops"] = max(0, min(raw, GRAPH_MAX_HOPS_HARD_LIMIT))
             except Exception:
                 pass
         if neighbor_cap_per_seed is not None:
             try:
-                _graph_params_override["neighbor_cap_per_seed"] = int(neighbor_cap_per_seed)
+                raw_cap = int(neighbor_cap_per_seed)
+                _graph_params_override["neighbor_cap_per_seed"] = max(0, min(raw_cap, GRAPH_NEIGHBOR_CAP_HARD_LIMIT))
             except Exception:
                 pass
         if restrict_to_user is not None:

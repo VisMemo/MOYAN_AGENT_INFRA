@@ -149,20 +149,53 @@
 
 > v0.5 总结：完成门控（置信/重要度阈值 + rel top-K）、软 TTL（默认 TTL 填充 + Neo4j/Qdrant 过滤）、衰减排序（半衰期可配，memory_strength 叠加）、搜索触达节流/批量上限/可选延寿、TTL 清理 dry_run、(s,r,o,t) 导出。单测覆盖核心路径（gating/TTL defaults/soft TTL/decay/touch/cleanup/export）。
 
-### v0.6 防护与治理强化
-- 需求：全局分页/hop/关系 whitelist 默认值固化；Qdrant/Neo4j 查询统一应用；OpenAPI/配置文档化。  
-- 验收：API 单测覆盖超限/非白名单拒绝；配置切换可用。
+### v0.6 防护与治理强化（进行中）
+- 需求（What）：固化访问上限与白名单，避免查询/扩展滥用；配置显式化，确保 Neo4j/Qdrant 同步生效。
+  - 默认安全阈值落地：分页 `limit`、图邻居 hop 与 fanout、关系 `rel_whitelist`、最小置信/重要度。
+  - 配置统一：OpenAPI/pyproject/env 示例/README 同步；运行时 overrides 支持热更新。
+  - 审计：拒绝/裁剪路径写入日志/指标（超限、非白名单关系）。
+- 与检索对标清单的关系：  
+  - v0.6 聚焦 **L1/L2 场景**（基础事实 + 时序/状态），要求在默认阈值下通过 Memory/Graph API 稳定回答，不依赖“关闭门控/放开 hop”。  
+  - 为后续 L3/L4 推理保留安全余量，不在 v0.6 引入新推理模式，仅保证底座查询安全可控。
+- 验收（How/Done）：  
+  - 单测：新增 API/Service 层用例覆盖超限拒绝与白名单过滤（含大小写、scope），Qdrant/Neo4j 查询都附带阈值；对标清单中 L1/L2 的典型查询至少各落一个单元/集成用例。  
+  - 集成：真实 Neo4j 小图验证 hop/fanout/paging 生效，无越界；配置切换热加载生效。  
+  - 文档：PROCESS/README/OpenAPI 更新默认值与风控说明，并标注 v0.6 已覆盖的 L1/L2 检索场景子集。
 
-### v0.7 性能与推理出口
-- 需求：导出视图性能优化（批量/游标）、可选推理视图缓存；补充 Prometheus 指标（清理/导出计数、延迟）。  
-- 验收：导出脚本在小规模真实图上通过；指标可抓取；无显著延迟回退。
+- 当前进展（2025-11-30）：  
+  - 配置与运行时：`config/memory.config.yaml` 与 `config/runtime_overrides.json` 已给出图扩展安全默认值：`max_hops`=2（override）、`neighbor_cap_per_seed`≈9、`rel_whitelist` 精简到 APPEARS_IN/SAID_BY/LOCATED_IN/DESCRIBES/TEMPORAL_NEXT/EQUIVALENCE/EXECUTED/CO_OCCURS，且默认 `restrict_to_domain=True`；`application.config.get_graph_settings` 与 `MemoryService.search`/`_graph.expand_neighbors` 已统一使用这些参数，并纳入搜索缓存签名，保证切换时无脏缓存。  
+  - 隔离与风控：`memory.config.yaml` 中 search.scoping 默认 `default_scope=global`，但通过 `runtime_overrides.scoping` 将运行时默认收紧为 domain 级；图扩展默认 `restrict_to_user=True/restrict_to_domain=True`，结合 overrides 与 `allow_cross_*` 控制特殊诊断场景；单测 `test_qdrant_filter_user_domain.py`、`test_graph_scope_restriction_inmem.py`、`test_scoping_fallback.py` 已验证 user/domain/scope 行为无回归。  
+  - L1/L2 Retrieval 覆盖映射：  
+    - L1 类（基础事实）：  
+      - “我去了哪些地方”类 → 新增 `MemoryService.list_places_by_time_range` 聚合接口，单测 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l1_list_places_by_time_range_basic` 使用 InMemVectorStore 构造不同时刻/地点的 episodic 记忆，验证在给定时间窗口内仅返回超市/家而不包含更早的酒店；  
+      - 其他基础检索 → `test_graph_api_endpoints.py`（segments/events/places/timeslices/timeline 端点）、`test_object_search.py`（按对象检索片段）、`test_filters_time_entities.py`（时间+实体过滤）。  
+    - L2 类（时序/状态）：  
+      - “回家后做的第一件事/玩手机多久”类 → 在原有 `test_timeline_summary.py::test_timeline_summary_basic`（时间顺序摘要 + 邻居）、`test_graph_event_relations.py`（NEXT_EVENT 链）、`test_graph_decay.py`（时间衰减排序）基础上，新增 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l2_timeline_summary_respects_time_range`，验证 `MemoryService.timeline_summary` 合并 `start_time/end_time` 后仅摘要最近两小时内的事件（排除早于窗口的“早上 起床”）。  
+  - v0.6 新增安全护栏实现：  
+      - 在 `application/config.py` 中引入硬上限常量：`SEARCH_TOPK_HARD_LIMIT`、`GRAPH_MAX_HOPS_HARD_LIMIT`、`GRAPH_NEIGHBOR_CAP_HARD_LIMIT`，并在 `get_graph_settings` 中对 YAML 中的 `max_hops`/`neighbor_cap_per_seed` 做 clamp，防止配置误设过大；  
+      - 在 `application/runtime_config.py.set_graph_params` 中对运行时覆盖的 `max_hops`/`neighbor_cap_per_seed` 做同样 clamp，确保 API `/config/graph` 无法突破安全上限；  
+      - 在 `MemoryService.search` 中对入参 `topk` 做硬上限裁剪（最低 1，最高 `SEARCH_TOPK_HARD_LIMIT`），避免单次查询拉取过多结果压垮下游；  
+      - 新增单测 `tests/unit/test_v06_safety_limits.py` 验证 topk clamp 与 graph override clamp 行为，作为 v0.6 防护层的回归锚点。  
+  - 理论对齐：新增 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md`，将 L1–L5 22 个检索/推理场景作为 v1.0 对标锚点；本模块 PROCESS 已引用该清单作为终态验收标准。  
+
+### v0.7 性能与推理出口（规划中）
+- 需求（What）：导出/清理性能与可靠性，推理视图缓存与指标化。
+  - 导出与清理：游标批处理、防抖/重试、最小可用 buffer，支持归档策略（压缩/分卷）。
+  - 推理视图：可选物化缓存（邻居/摘要），命中率/延迟指标；开关/TTL 可配。
+  - 可观测：Prometheus 指标（清理/导出/触达/推理视图延迟与计数），异常日志结构化。
+- 验收（How/Done）：  
+  - 性能回归：小规模真实图导出/清理脚本通过，记录吞吐/延迟基线。  
+  - 缓存有效性：单测/集成验证缓存命中与过期策略；开关关闭时无副作用。  
+  - 指标：metrics 可被抓取，字段齐全（event/module/verb/status/latency_ms）。 
 
 ### v1.0 Ultimate 目标
-- 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备。
+- 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备；  
+- 满足 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md` 中定义的 5 层 22 个检索/推理场景，对每一层提供端到端 Retrieval 验证（Cypher + Service/API）。
 
 ---
 
 ## 5. 待办摘要（执行优先队列）
-1. **v0.6 防护**：全局分页/hop/关系 whitelist 默认值固化到 OpenAPI + 配置文件，补充拒绝用例单测。  
-2. **v0.6 集成**：Reaper/导出生产防护（权限、dry-run 报告、归档策略）与真实 Neo4j 导出/清理脚本验证。  
-3. **v0.7 性能/推理**：导出性能优化、推理视图缓存、指标（清理/导出/触达延迟）。
+1. **v0.6 防护**：落地默认阈值（limit/hop/fanout/rel_whitelist/min_conf/min_importance），统一配置与 OpenAPI，补充拒绝/裁剪单测与日志指标。  
+2. **v0.6 集成**：真实 Neo4j + Qdrant 小图验证 hop/fanout/paging；配置热更新覆盖；Reaper/导出增加权限/dry-run 报告/归档策略。  
+3. **v0.7 性能/推理**：导出游标/批处理与重试、推理视图缓存开关与 TTL、Prometheus 指标（清理/导出/触达/推理）。  
+4. **v1.0 检索对标**：围绕“记忆检索与推理对标清单”补齐端到端 Retrieval 测试，用实际查询验证 5 层能力在当前 Schema/服务上的可达性与稳定性。 
