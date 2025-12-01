@@ -57,6 +57,14 @@ class InMemGraphStore:
     def dump_nodes(self) -> Dict[str, MemoryEntry]:
         return dict(self._nodes)
 
+    def _edge_rels_lower(self) -> Dict[_EdgeKey, Dict[str, Any]]:
+        out: Dict[_EdgeKey, Dict[str, Any]] = {}
+        for k, v in self._edges.items():
+            vv = dict(v)
+            vv["orig_rel"] = vv.get("orig_rel", k.rel)
+            out[_EdgeKey(k.src, k.dst, k.rel.lower())] = vv
+        return out
+
     def dump_edges(self) -> List[Tuple[str, str, str, Optional[float]]]:
         out = []
         for k, v in self._edges.items():
@@ -89,13 +97,16 @@ class InMemGraphStore:
         memory_domain: Optional[str] = None,
         restrict_to_user: bool = True,
         restrict_to_domain: bool = True,
+        memory_scope: Optional[str] = None,
+        restrict_to_scope: bool = True,
     ) -> Dict[str, Any]:
         """Return neighbors per seed up to max_hops (BFS), with simple cap.
 
         - hop=1: direct neighbors (both directions)
         - hop>1: expand on frontier, avoid revisiting; aggregate by node taking max weight seen
         """
-        rels = set(rel_whitelist or [])
+        rels = {r.lower() for r in (rel_whitelist or [])}
+        edges = self._edge_rels_lower()
         summary: Dict[str, Any] = {"neighbors": {}, "edges": []}
         if max_hops <= 0:
             return summary
@@ -108,7 +119,7 @@ class InMemGraphStore:
                 nxt: List[str] = []
                 for nid in frontier:
                     # gather hop-1 neighbors
-                    for k, v in self._edges.items():
+                    for k, v in edges.items():
                         if rels and k.rel not in rels:
                             continue
                         def _acc(target: str, rel: str, w: float) -> None:
@@ -135,7 +146,7 @@ class InMemGraphStore:
                             prev = scores.get(target)
                             # keep strongest edge and minimal hop seen for target
                             if prev is None or w > float(prev.get("weight", 0.0)):
-                                scores[target] = {"to": target, "rel": rel, "weight": w, "hop": hop + 1}
+                                scores[target] = {"to": target, "rel": v.get("orig_rel", rel), "weight": w, "hop": hop + 1}
                             elif prev is not None:
                                 # update minimal hop if smaller
                                 try:

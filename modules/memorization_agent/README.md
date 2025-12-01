@@ -18,6 +18,7 @@
 - 主配置：`application/config.py::load_memorization_config()` 读取 `config/memorization.config.yaml`
 - 处理配置：`application/config.py::get_processing_config()` 读取 `config/processing_config.json`（可用 `MEMA_PROCESSING_CONFIG` 覆盖）
 - 语音权重路径：`MEMA_VOICE_MODEL_PATH`
+- 可选 Hydra：`USE_HYDRA_CONFIG=1` 时从 `config/hydra/defaults.yaml` 组合（入口 `memorization.yaml`），支持 dotlist override（示例：`USE_HYDRA_CONFIG=1 python -m modules.memorization_agent ... pipeline.concurrency=3`）
 
 分层与依赖
 - application → adapters/ops → domain（向下依赖）
@@ -28,4 +29,3 @@
 
 注意
 - 视觉/语音重依赖延迟初始化；失败时优雅降级，不影响主流程。
-

@@ -82,7 +82,7 @@ def test_write_is_chunked_by_items(event_loop=None):
     # build 25 entries
     entries = [_new_entry(i) for i in range(25)]
     # run write (no links)
-    asyncio.get_event_loop().run_until_complete(_aw(svc.write(entries, [])))
+    asyncio.run(_aw(svc.write(entries, [])))
     # vector writes in chunks [10,10,5]
     assert vec.calls == [10, 10, 5]
     # graph nodes also chunked
@@ -102,11 +102,10 @@ def test_enqueue_flush_on_bytes_threshold(event_loop=None):
     # two entries each ~150 bytes -> should flush on second enqueue
     e1 = [_new_entry(1, text_len=150)]
     e2 = [_new_entry(2, text_len=150)]
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(_aw(svc.enqueue_write(e1)))
+    asyncio.run(_aw(svc.enqueue_write(e1)))
     # not flushed yet (under bytes threshold)
     assert len(svc._batch_entries) == 1
-    loop.run_until_complete(_aw(svc.enqueue_write(e2)))
+    asyncio.run(_aw(svc.enqueue_write(e2)))
     # flushed and cleared
     assert len(svc._batch_entries) == 0
     # vector writes called once with combined entries (chunking handled inside write)

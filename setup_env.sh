@@ -34,91 +34,37 @@ source .venv/bin/activate
 # 检查Python版本
 echo "🐍 Python 版本: $(python --version)"
 
-# 安装核心依赖
-echo "📥 安装核心依赖..."
-uv pip install \
-    requests \
-    neo4j \
-    python-dotenv \
-    pydantic \
-    fastapi \
-    uvicorn \
-    PyYAML \
-    aiofiles \
-    numpy
-
-echo "📥 安装Web和LLM依赖..."
-uv pip install \
-    google-generativeai \
-    litellm
-
-echo "📥 安装数据处理依赖..."
-uv pip install \
-    scikit-learn \
-    pandas \
-    scipy
-
-echo "📥 安装可视化依赖..."
-uv pip install \
-    plotly>=6.3.0 \
-    seaborn>=0.13.2
-
-echo "📥 安装计算机视觉依赖..."
-uv pip install \
-    opencv-python \
-    Pillow
-
-echo "📥 安装视频处理依赖..."
-uv pip install \
-    moviepy \
-    pydub
-
-echo "📥 安装聚类算法..."
-uv pip install \
-    hdbscan
+# 安装项目依赖（从 pyproject.toml）
+echo "📥 安装项目核心依赖（从 pyproject.toml）..."
+uv sync
 
 # 检测硬件并选择合适的PyTorch版本
 echo "🔍 检测硬件环境..."
 if command -v nvidia-smi &> /dev/null; then
     echo "🎮 检测到NVIDIA GPU，安装CUDA版本PyTorch..."
-    uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+    echo "   注意：PyTorch CUDA 版本需要手动安装（因为需要指定 index-url）："
+    echo "   uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118"
+    echo "   或使用: uv add --index-url https://download.pytorch.org/whl/cu118 torch torchvision torchaudio"
 elif [[ "$OSTYPE" == "darwin"* ]] && [[ $(uname -m) == "arm64" ]]; then
-    echo "🍎 检测到Apple Silicon，安装MPS版本PyTorch..."
-    uv pip install torch torchvision torchaudio
+    echo "🍎 检测到Apple Silicon，安装 PyTorch 可选依赖..."
+    uv sync --extra torch
 else
-    echo "💻 安装CPU版本PyTorch..."
-    uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+    echo "💻 检测到CPU环境，安装 PyTorch 可选依赖..."
+    echo "   注意：CPU 版本 PyTorch 需要手动安装（因为需要指定 index-url）："
+    echo "   uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu"
+    echo "   或使用: uv add --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio"
 fi
 
-# 安装系统监控依赖
-echo "⚡ 安装系统监控依赖..."
-uv pip install \
-    psutil>=5.9.0
-
-# 安装Jupyter环境
-echo "📓 安装Jupyter环境..."
-uv pip install \
-    jupyter>=1.0.0 \
-    ipykernel>=6.0.0 \
-    ipywidgets>=8.0.0
-
-# 安装数据库连接依赖
-echo "🗄️ 安装数据库连接依赖..."
-uv pip install \
-    qdrant-client>=1.14.3
-
-# 安装搜索算法依赖
-echo "🔍 安装搜索算法依赖..."
-uv pip install \
-    rank-bm25>=0.2.2
-
-# 安装开发工具
-echo "🛠️ 安装开发工具..."
-uv pip install \
-    pytest \
-    pytest-asyncio \
-    black \
-    ruff
+# 安装可选依赖（如果需要）
+echo ""
+echo "📦 可选依赖安装说明："
+echo "   - 开发工具: uv sync --extra dev"
+echo "   - PyTorch 生态系统: uv sync --extra torch"
+echo "   - 性能分析工具: uv sync --extra benchmark"
+echo "   - 文档生成: uv sync --extra docs"
+echo ""
+echo "   注意：所有依赖（包括 psutil, jupyter, qdrant-client 等）"
+echo "   已通过 'uv sync' 从 pyproject.toml 自动安装"
 
 # 验证安装
 echo "🧪 验证环境配置..."
@@ -191,6 +137,13 @@ try:
     print('✅ Qdrant Client: 可用')
 except ImportError:
     print('❌ Qdrant Client 未安装')
+
+try:
+    import hydra
+    import omegaconf
+    print('✅ Hydra/OmegaConf: 可用')
+except ImportError:
+    print('❌ Hydra/OmegaConf 未安装')
 "
 
 echo ""
@@ -198,15 +151,21 @@ echo "🎉 环境配置完成！"
 echo ""
 echo "📋 使用说明："
 echo "1. 激活环境: source .venv/bin/activate"
-echo "2. 运行测试: pytest"
-echo "3. 代码格式化: black . && ruff check ."
-echo "4. 启动服务: uvicorn MOYAN_Agent_Infra.modules.control_agent.api.server:create_app --host 0.0.0.0 --port 8000"
+echo "2. 运行测试: uv run pytest"
+echo "3. 代码格式化: uv run black . && uv run ruff check ."
+echo "4. 启动服务: uv run uvicorn modules.memory.api.server:app --host 0.0.0.0 --port 8000"
 echo ""
 echo "📁 项目结构："
 echo "   modules/memory/          - 记忆模块"
 echo "   modules/control_agent/   - 控制代理"
 echo "   modules/memorization_agent/ - 记忆化代理"
 echo ""
-echo "⚡ UV 缓存管理："
-echo "   查看缓存: du -sh ~/.cache/uv/"
-echo "   清理缓存: uv cache clean"
+echo "⚡ UV 依赖管理（重要）："
+echo "   - 添加依赖: uv add <package>"
+echo "   - 移除依赖: uv remove <package>"
+echo "   - 同步依赖: uv sync"
+echo "   - 运行脚本: uv run <script.py>"
+echo "   - 查看缓存: du -sh ~/.cache/uv/"
+echo "   - 清理缓存: uv cache clean"
+echo ""
+echo "⚠️  注意：本项目使用 uv 作为包管理器，不要使用 pip！"

@@ -12,6 +12,9 @@ from typing import Dict, Any, List, Optional, Tuple
 from contextlib import contextmanager
 import os
 import logging
+import hashlib
+import re
+from datetime import datetime, timezone
 
 from modules.memorization_agent.application.videograph_to_memory import VideoGraphMapper
 from modules.memorization_agent.adapters.memory_adapter import MemoryAdapter
@@ -53,6 +56,28 @@ def _ensure_videograph(ctx: Dict[str, Any]):
         vg = vg_mod.VideoGraph()
         ctx["vg"] = vg
     return vg
+
+
+def _slugify(value: str) -> str:
+    value = (value or "").lower()
+    value = re.sub(r"[^a-z0-9]+", "-", value)
+    value = value.strip("-")
+    return value or "unknown"
+
+
+def _stable_event_id(*parts: Any) -> str:
+    raw = "|".join(str(p) for p in parts if p is not None)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"event_{digest}"
+
+
+def _seconds_to_datetime(sec: Optional[float]) -> Optional[datetime]:
+    if sec is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(sec), tz=timezone.utc)
+    except Exception:
+        return None
 
 
 def _segments_from_ctx(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -289,6 +314,8 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
     if slice_duration <= 0:
         slice_duration = duration if duration > 0 else 30.0
 
+    # stable source id for downstream graph mapping
+    source_id = os.path.basename(vp)
     segments: list[dict[str, Any]] = []
     if frames and effective_fps:
         frames_per_segment = max(int(effective_fps * slice_duration), 1)
@@ -296,9 +323,12 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
             end = min(len(frames), start + frames_per_segment)
             start_time = start / effective_fps
             end_time = min(duration, end / effective_fps)
+            idx = len(segments)
             segments.append(
                 {
-                    "index": len(segments),
+                    "index": idx,
+                    "segment_id": f"{source_id}#{idx}",
+                    "source_id": source_id,
                     "start": round(start_time, 3),
                     "end": round(end_time, 3),
                     "frame_start": start,
@@ -310,6 +340,8 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         segments.append(
             {
                 "index": 0,
+                "segment_id": f"{source_id}#0",
+                "source_id": source_id,
                 "start": 0.0,
                 "end": duration,
                 "frame_start": 0,
@@ -372,6 +404,7 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "segments": segments,
         "total_duration": duration,
         "sample_fps": effective_fps,
+        "source_id": source_id,
     }
     ctx["slice"] = out
     return out
@@ -507,6 +540,54 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     semantic_nodes: List[Dict[str, Any]] = []
     rctx = ctx.get("routing_ctx", {}) or {}
 
+    # Bridge: convert face clusters to detections/clusters for downstream graph write
+    try:
+        face_dets: List[Dict[str, Any]] = []
+        clusters: Dict[str, Dict[str, Any]] = {}
+        for faces in id2faces.values():
+            for i, face in enumerate(faces):
+                try:
+                    raw_cid = face.get("cluster_id")
+                    try:
+                        cid_int = int(raw_cid) if raw_cid is not None else None
+                    except Exception:
+                        cid_int = None
+                    # cluster id -1 / None 表示未聚类，跳过
+                    if cid_int is None or cid_int < 0:
+                        continue
+                    fid = int(face.get("frame_id", -1))
+                    bbox = face.get("bounding_box")
+                    seg_info = _clip_for_frame(segments, fid) if fid >= 0 else None
+                    clip_id = seg_info[0] if seg_info else None
+                    seg_id = seg_info[1].get("segment_id") if seg_info else None
+                    # 使用 matched_node 优先作为实体 ID，保持稳定；否则回退 cluster_id
+                    matched = face.get("matched_node")
+                    ent_key = f"face_{matched}" if matched is not None else f"cluster_{cid_int}"
+                    det_id = f"face_{ent_key}_{i}"
+                    det = {
+                        "id": det_id,
+                        "clip_id": clip_id,
+                        "segment_id": seg_id,
+                        "bbox": bbox,
+                        "timestamp": (fid / sample_fps) if (fid >= 0 and sample_fps > 0) else None,
+                        "score": float(face.get("extra_data", {}).get("face_detection_score", 0.0)),
+                        "model": "face_cluster",
+                        "version": "v1",
+                        "subtype": "face",
+                    }
+                    face_dets.append(det)
+                    clusters.setdefault(ent_key, {"id": ent_key, "type": "PERSON", "evidence_ids": []})
+                    clusters[ent_key]["evidence_ids"].append(det_id)
+                except Exception:
+                    continue
+        if face_dets:
+            dets = ctx.setdefault("detections", {})
+            dets["face"] = face_dets
+        if clusters:
+            ctx["clusters"] = list(clusters.values())
+    except Exception:
+        pass
+
     def _register_semantic(label: str, meta: Dict[str, Any]) -> None:
         metadata = dict(meta)
         contents = metadata.pop("contents", None)
@@ -610,6 +691,14 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 meta["frame_id"] = frame_id
             _register_semantic(str(label), meta)
 
+    # bridge: expose object detections for downstream graph write if not already present
+    try:
+        dets = ctx.setdefault("detections", {})
+        if "object" not in dets and objects_result.get("detections"):
+            dets["object"] = list(objects_result.get("detections") or [])
+    except Exception:
+        pass
+
     scenes_result: Dict[str, Any] = {}
     enable_scenes = rctx.get("enable_scene")
     if enable_scenes is None:
@@ -669,6 +758,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 except Exception:
                     pass
                 scenes_result = {}
+        scene_label_store = ctx.setdefault("scene_labels", []) if scenes_result.get("scenes") else None
         for scene in scenes_result.get("scenes", []) or []:
             label = scene.get("label")
             if not label:
@@ -682,6 +772,14 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             if clip_id is not None:
                 meta["clip_id"] = int(clip_id)
             _register_semantic(str(label), meta)
+            if scene_label_store is not None:
+                scene_label_store.append(
+                    {
+                        "clip_id": int(clip_id) if clip_id is not None else None,
+                        "label": str(label),
+                        "score": float(scene.get("score", 0.0)),
+                    }
+                )
 
     # Segment-level clip_image aggregation + representative thumbnails (K<=3)
     try:
@@ -1628,6 +1726,13 @@ def step_semantic(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def step_write_memory(ctx: Dict[str, Any]) -> Any:
+    """Write video graph outputs to Memory Service (vector + graph).
+
+    Extended to emit Graph v0.1 nodes/edges when available:
+    - MediaSegment + NEXT_SEGMENT from slicing info
+    - Evidence + CONTAINS_EVIDENCE from detection results (faces/objects/voice/ocr)
+    - Entity + BELONGS_TO_ENTITY from clustering
+    """
     vg = ctx.get("vg")
     mapper = VideoGraphMapper()
     # derive three keys from routing_ctx
@@ -1799,6 +1904,361 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     entries, edges = mapper.map(vg, defaults=defaults)
     mapped_entries_count = len(entries)
     mapped_edges_count = len(edges)
+
+    # --- Graph v0.1 assembly ---
+    try:
+        from modules.memory.contracts.graph_models import (
+            MediaSegment as GMediaSegment,
+            Evidence as GEvidence,
+            Entity as GEntity,
+            Event as GEvent,
+            Place as GPlace,
+            GraphEdge as GEdge,
+            GraphUpsertRequest,
+            TimeSlice as GTimeSlice,
+        )
+        graph_segments: list[GMediaSegment] = []
+        graph_evidences: list[GEvidence] = []
+        graph_entities: list[GEntity] = []
+        graph_events: list[GEvent] = []
+        graph_places: list[GPlace] = []
+        graph_edges: list[GEdge] = []
+        graph_time_slices: list[GTimeSlice] = []
+        edge_keys: set[tuple[str, str, str]] = set()
+
+        def _add_graph_edge(src: str, dst: str, rel: str) -> None:
+            key = (src, dst, rel)
+            if key in edge_keys:
+                return
+            graph_edges.append(
+                GEdge(
+                    src_id=src,
+                    dst_id=dst,
+                    rel_type=rel,
+                    tenant_id=tenant_id,
+                )
+            )
+            edge_keys.add(key)
+
+        # Derive tenant from routing_ctx; if absent, skip graph write
+        tenant_id = (rctx.get("tenant_id") or rctx.get("user_id") or rctx.get("memory_domain"))
+
+        # MediaSegment from slicing metadata in ctx
+        slices = _segments_from_ctx(ctx)
+        slice_source = (ctx.get("slice") or {}).get("source_id") or (ctx.get("video_path") or "unknown")
+        clip_to_segment_id: Dict[int, str] = {}
+        segment_meta_by_id: Dict[str, Dict[str, Any]] = {}
+        detections_map: Dict[str, Dict[str, Any]] = {}
+        for det_type, arr in (ctx.get("detections") or {}).items():
+            if not isinstance(arr, list):
+                continue
+            for item in arr or []:
+                det_id = item.get("id") or item.get("uuid")
+                if det_id:
+                    detections_map[str(det_id)] = item
+        for idx, sl in enumerate(slices):
+            try:
+                seg_id = str(sl.get("segment_id") or sl.get("id") or f"seg_{idx}")
+                src_id = str(sl.get("source_id") or slice_source)
+                start = float(sl.get("start"))
+                end = float(sl.get("end"))
+                graph_segments.append(
+                    GMediaSegment(
+                        id=seg_id,
+                        tenant_id=tenant_id,
+                        source_id=src_id,
+                        t_media_start=start,
+                        t_media_end=end,
+                        has_physical_time=False,
+                        time_origin="media",
+                        modality="video",
+                    )
+                )
+                try:
+                    clip_idx = int(sl.get("index", idx))
+                    clip_to_segment_id[clip_idx] = seg_id
+                except Exception:
+                    pass
+                segment_meta_by_id[seg_id] = sl
+                if idx > 0:
+                    _add_graph_edge(graph_segments[idx - 1].id, seg_id, "NEXT_SEGMENT")
+            except Exception:
+                continue
+
+        # Evidence from detections
+        dets = ctx.get("detections") or {}
+        evidence_to_segment: Dict[str, str] = {}
+        for det_type, arr in dets.items():
+            if not isinstance(arr, list):
+                continue
+            for i, item in enumerate(arr):
+                try:
+                    ev_id = str(item.get("id") or item.get("uuid") or f"{det_type}_{i}")
+                    # map clip_id -> segment_id if present
+                    seg_ref = item.get("segment_id")
+                    if seg_ref is None and slices and item.get("clip_id") is not None:
+                        try:
+                            seg_entry = slices[int(item.get("clip_id"))]
+                            seg_ref = seg_entry.get("segment_id") or seg_entry.get("id")
+                        except Exception:
+                            seg_ref = None
+                    ev_obj = GEvidence(
+                        id=ev_id,
+                        tenant_id=tenant_id,
+                        source_id=str(slice_source),
+                        algorithm=str(item.get("model") or det_type or "detector"),
+                        algorithm_version=str(item.get("version") or "v1"),
+                        confidence=float(item.get("score") or item.get("confidence") or 1.0),
+                        bbox=str(item.get("bbox")) if item.get("bbox") is not None else None,
+                        offset_in_segment=float(item.get("timestamp")) if item.get("timestamp") is not None else None,
+                        text=str(item.get("text")) if item.get("text") is not None else None,
+                        utterance_id=str(item.get("utterance_id")) if item.get("utterance_id") is not None else None,
+                        subtype=det_type,
+                    )
+                    graph_evidences.append(ev_obj)
+                    if seg_ref:
+                        _add_graph_edge(str(seg_ref), ev_id, "CONTAINS_EVIDENCE")
+                        evidence_to_segment[ev_id] = str(seg_ref)
+                except Exception:
+                    continue
+
+        # Entities from clustering
+        clusters = ctx.get("clusters") or []
+        entity_clip_map: Dict[str, set[int]] = {}
+        clip_to_entities: Dict[int, set[str]] = {}
+        for j, c in enumerate(clusters):
+            try:
+                ent_id = str(c.get("id") or c.get("entity_id") or f"entity_{j}")
+                graph_entities.append(
+                    GEntity(
+                        id=ent_id,
+                        tenant_id=tenant_id,
+                        type=str(c.get("type") or "PERSON"),
+                        cluster_label=str(c.get("label")) if c.get("label") else None,
+                        manual_name=str(c.get("name")) if c.get("name") else None,
+                    )
+                )
+                entity_clips: set[int] = set()
+                for ev_ref in c.get("evidence_ids") or []:
+                    try:
+                        # BELONGS_TO_ENTITY edge with confidence
+                        _add_graph_edge(str(ev_ref), ent_id, "BELONGS_TO_ENTITY")
+                        # SUPPORTED_BY edge with additional fields (check dedup first)
+                        key_supported = (ent_id, str(ev_ref), "SUPPORTED_BY")
+                        if key_supported not in edge_keys:
+                            graph_edges.append(
+                                GEdge(
+                                    src_id=ent_id,
+                                    dst_id=str(ev_ref),
+                                    rel_type="SUPPORTED_BY",
+                                    tenant_id=tenant_id,
+                                    src_type="Entity",
+                                    dst_type="Evidence",
+                                    layer="fact",
+                                    role="primary",
+                                )
+                            )
+                            edge_keys.add(key_supported)
+                        # Local clip_id processing
+                        det_meta = detections_map.get(str(ev_ref))
+                        if det_meta and det_meta.get("clip_id") is not None:
+                            try:
+                                entity_clips.add(int(det_meta["clip_id"]))
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+                entity_clip_map[ent_id] = entity_clips
+                for clip_idx in entity_clips:
+                    clip_to_entities.setdefault(clip_idx, set()).add(ent_id)
+            except Exception:
+                continue
+
+        # Places derived from scene classification
+        scene_labels = ctx.get("scene_labels") or []
+        clip_to_place: Dict[int, str] = {}
+        place_seen: set[str] = set()
+        for scene in scene_labels:
+            try:
+                label = str(scene.get("label") or "").strip()
+                if not label:
+                    continue
+                clip_val = scene.get("clip_id")
+                if clip_val is None:
+                    continue
+                clip_idx = int(clip_val)
+                slug = _slugify(label)
+                place_id = f"{tenant_id or 'tenant'}::{slug}"
+                if place_id not in place_seen:
+                    graph_places.append(
+                        GPlace(
+                            id=place_id,
+                            tenant_id=tenant_id,
+                            name=label,
+                        )
+                    )
+                    place_seen.add(place_id)
+                clip_to_place.setdefault(clip_idx, place_id)
+            except Exception:
+                continue
+
+        # Events from semantic_objects with SUMMARIZES / INVOLVES / OCCURS_AT edges
+        semantic_objects = ctx.get("semantic_objects") or []
+        for obj in semantic_objects:
+            try:
+                text = str(obj.get("text") or "").strip()
+                if not text:
+                    continue
+                clip_val = obj.get("clip_id")
+                clip_idx = None
+                if clip_val is not None:
+                    try:
+                        clip_idx = int(clip_val)
+                    except Exception:
+                        clip_idx = None
+                event_id = obj.get("id")
+                if not event_id:
+                    event_id = _stable_event_id(tenant_id, slice_source, clip_idx, obj.get("start"), obj.get("timestamp"), text)
+                start_sec = obj.get("start")
+                if start_sec is None and obj.get("timestamp") is not None:
+                    start_sec = obj.get("timestamp")
+                end_sec = obj.get("end")
+                graph_events.append(
+                    GEvent(
+                        id=event_id,
+                        tenant_id=tenant_id,
+                        summary=text,
+                        t_abs_start=_seconds_to_datetime(start_sec),
+                        t_abs_end=_seconds_to_datetime(end_sec),
+                        time_origin="media",
+                        importance=obj.get("importance"),
+                        source=obj.get("time_source"),
+                    )
+                )
+                if clip_idx is not None:
+                    seg_id = clip_to_segment_id.get(clip_idx)
+                    if seg_id:
+                        _add_graph_edge(event_id, seg_id, "SUMMARIZES")
+                    for ent_id in clip_to_entities.get(clip_idx, set()):
+                        _add_graph_edge(event_id, ent_id, "INVOLVES")
+                    place_id = clip_to_place.get(clip_idx)
+                    if place_id:
+                        _add_graph_edge(event_id, place_id, "OCCURS_AT")
+            except Exception:
+                continue
+
+        # TimeSlice wrapper per source (v0.2) + COVERS_SEGMENT edges
+        if graph_segments:
+            try:
+                ts_start = min(s.t_media_start for s in graph_segments)
+                ts_end = max(s.t_media_end for s in graph_segments)
+                ts_id = f"{slice_source}#ts_all"
+                graph_time_slices.append(
+                    GTimeSlice(
+                        id=ts_id,
+                        tenant_id=tenant_id,
+                        kind="media",
+                        t_media_start=ts_start,
+                        t_media_end=ts_end,
+                        time_origin="media",
+                    )
+                )
+                for seg in graph_segments:
+                    graph_edges.append(
+                        GEdge(
+                            src_id=ts_id,
+                            dst_id=seg.id,
+                            rel_type="COVERS_SEGMENT",
+                            tenant_id=tenant_id,
+                            src_type="TimeSlice",
+                            dst_type="MediaSegment",
+                            layer="fact",
+                        )
+                    )
+            except Exception:
+                pass
+
+        # CO_OCCURS_WITH (segment-level) as semantic layer
+        try:
+            seg_to_entities: Dict[str, set[str]] = {}
+            for edge in graph_edges:
+                if edge.rel_type != "BELONGS_TO_ENTITY":
+                    continue
+                ev_id = edge.src_id
+                seg_id = evidence_to_segment.get(ev_id)
+                if not seg_id:
+                    continue
+                seg_to_entities.setdefault(seg_id, set()).add(edge.dst_id)
+            co_edges = set()
+            for ents in seg_to_entities.values():
+                ents_list = sorted(ents)
+                for idx, eid in enumerate(ents_list):
+                    for eid2 in ents_list[idx + 1 :]:
+                        key = (eid, eid2)
+                        if key in co_edges:
+                            continue
+                        co_edges.add(key)
+                        graph_edges.append(
+                            GEdge(
+                                src_id=eid,
+                                dst_id=eid2,
+                                rel_type="CO_OCCURS_WITH",
+                                tenant_id=tenant_id,
+                                layer="semantic",
+                                kind="segment",
+                                weight=1.0,
+                            )
+                        )
+        except Exception:
+            pass
+
+        # Only attempt graph write when tenant_id exists and there is content
+        if tenant_id and (
+            graph_segments
+            or graph_evidences
+            or graph_entities
+            or graph_events
+            or graph_places
+            or graph_edges
+            or graph_time_slices
+        ):
+            try:
+                from modules.memory import GraphUpsertRequest as _Req
+                req = _Req(
+                    segments=graph_segments,
+                    evidences=graph_evidences,
+                    entities=graph_entities,
+                    events=graph_events,
+                    places=graph_places,
+                    time_slices=graph_time_slices,
+                    edges=graph_edges,
+                )
+                # Best-effort: call memory graph if available in ctx
+                mem_client = ctx.get("memory_client")
+                if mem_client and hasattr(mem_client, "graph_upsert_v0"):
+                    await mem_client.graph_upsert_v0(req, tenant_id=tenant_id)
+                else:
+                    # Fallback: call public HTTP API if app_url provided
+                    api_base = (ctx.get("memory_api_url") or "").rstrip("/")
+                    if api_base:
+                        try:
+                            import httpx
+                        except Exception:
+                            httpx = None  # type: ignore
+                        if httpx:
+                            url = f"{api_base}/graph/v0/upsert"
+                            headers = {}
+                            if ctx.get("memory_api_token"):
+                                headers["X-API-Token"] = str(ctx.get("memory_api_token"))
+                            # only fall back to explicit tenant when auth disabled
+                            if ctx.get("memory_api_tenant"):
+                                headers["X-Tenant-ID"] = str(ctx.get("memory_api_tenant"))
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                await client.post(url, json=req.model_dump(), headers=headers)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
     # 🔧 创建semantic_objects（供Inspector使用）
     # 从所有episodic节点（包括已填充的）创建时间序列数据

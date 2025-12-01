@@ -67,6 +67,28 @@ def test_embedding_provider_connectivity_or_fallback():
 
     is_ci = bool(os.getenv("CI") or os.getenv("REQUIRE_EMBEDDING_CONNECTIVITY"))
 
+    # Local provider: insist on real model when可用，否则跳过并提示缺依赖
+    if provider == "local":
+        from pathlib import Path
+        local_path = Path(str(emb_cfg.get("local_path") or emb_cfg.get("model") or ""))
+        deps_ok = False
+        try:
+            import sentence_transformers  # type: ignore  # noqa: F401
+            deps_ok = True
+        except Exception:
+            try:
+                import transformers  # type: ignore  # noqa: F401
+                deps_ok = True
+            except Exception:
+                deps_ok = False
+        if local_path.exists() and not deps_ok:
+            pytest.skip("Local embedding provider configured but sentence-transformers/transformers not installed; install to run real embedding test.")
+        # if deps exist, require non-hash embedding
+        baseline = _hash_embed(text, dim)
+        diff = sum(abs(a - b) for a, b in zip(vec, baseline))
+        assert diff > 1e-3, "Local embedding provider should return non-hash vectors; check local model load."
+        return
+
     # If credentials are present (or CI requires connectivity), expect a non-hash vector
     if _has_provider_credentials(provider):
         baseline = _hash_embed(text, dim)

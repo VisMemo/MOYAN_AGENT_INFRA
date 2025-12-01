@@ -1,0 +1,43 @@
+import os
+from pathlib import Path
+
+from modules.memory.application.config import load_memory_config
+
+
+def test_hydra_loader_env_and_overrides(monkeypatch):
+    # 保证 env 展开仍生效
+    monkeypatch.setenv("QDRANT_HOST", "qdrant.local")
+    monkeypatch.setenv("QDRANT_PORT", "6333")
+    # 使用 Hydra 路径并覆盖一个值
+    cfg = load_memory_config(
+        use_hydra=True,
+        overrides=["memory.search.ann.default_topk=99"],
+    )
+    assert cfg["memory"]["vector_store"]["host"] == "qdrant.local"
+    assert str(cfg["memory"]["vector_store"]["port"]) == "6333"
+    assert cfg["memory"]["search"]["ann"]["default_topk"] == 99
+
+
+def test_hydra_flag_default(monkeypatch):
+    monkeypatch.delenv("USE_HYDRA_CONFIG", raising=False)
+    cfg_plain = load_memory_config(use_hydra=False)
+    cfg_hydra = load_memory_config(use_hydra=True, overrides=None)
+    # Hydra 路径不应破坏基础结构
+    assert cfg_plain.get("memory")
+    assert cfg_plain["memory"].keys() == cfg_hydra["memory"].keys()
+
+
+def test_hydra_loader_custom_path(monkeypatch, tmp_path: Path):
+    # 创建临时配置并验证覆盖逻辑
+    content = """
+    memory:
+      search:
+        ann:
+          default_topk: 5
+    """
+    cfg_file = tmp_path / "memory.config.yaml"
+    cfg_file.write_text(content, encoding="utf-8")
+    cfg = load_memory_config(
+        path=str(cfg_file), use_hydra=True, overrides=["memory.search.ann.default_topk=7"]
+    )
+    assert cfg["memory"]["search"]["ann"]["default_topk"] == 7

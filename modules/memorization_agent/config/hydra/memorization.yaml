@@ -1,0 +1,182 @@
+watcher:
+  paths:
+    - "/Users/zhaoxiang/Downloads"
+    - "./Experiment/input_videos"
+  patterns: ["*.mp4", "*.mov", "*.mkv"]
+  ignore: ["*.partial", "*.tmp", ".*.swp"]
+  stability_window_sec: 5
+  dedup_cache_size: 1000
+  state_file: ".state/memorization_watcher.json"
+  state_save_interval_sec: 5
+
+routing:
+  default_user: ["performance_test_user"]
+  rules:
+    - if_path_prefix: "/Users/zhaoxiang/Downloads"
+      memory_domain: "system_validation"
+      user_id_append: ["performance_test_user"]
+    - if_path_prefix: "./Experiment/input_videos/work"
+      memory_domain: "work"
+      user_id_append: ["alice"]
+    - if_path_prefix: "./Experiment/input_videos/home"
+      memory_domain: "home"
+
+pipeline:
+  concurrency: 2
+  parallel_videos: 1
+  max_retries: 2
+  backoff_base_ms: 200
+  backoff_max_ms: 1500
+  queue_maxsize: 64
+  rate_limit_per_sec: 0
+  step_timeout_ms: 60000
+  cache_dir: ".cache/memorization"
+  artifacts_dir: ".artifacts/memorization"
+  fps: 0.5
+  streaming:
+    enable_frame_dedup: false
+    similarity_threshold: 5
+    max_frames_in_memory: 3000
+    drop_video_b64: true
+    frames_dir: .artifacts/memorization/frames
+    clip_resize_px: 256
+    face_resize_px: 640
+    jpeg_quality_clip: 80
+    jpeg_quality_face: 85
+  vision:
+    face_stride: 1
+    face_max_frames_per_segment: 0
+  co_occurs:
+    time_window_s: 12.0
+    entity_overlap_only: false
+    max_pairs_per_clip: 20
+  enable_ocr: true
+  enable_object: true
+  enable_scene: true
+  enable_diarization: true
+  asr:
+    mode: local
+    model_size: modules/memorization_agent/ops/models/faster-whisper-base
+    device: auto
+    max_segment_s: 15
+    rtf_threshold: 0.9
+    fallback_model: tiny
+  thumbnails:
+    ttl_seconds: 2592000
+    max_files: 20000
+    max_bytes: 2147483648
+    width: 256
+    jpeg_quality: 80
+    storage:
+      kind: fs
+      fs:
+        root_dir: ".artifacts/memorization/thumbnails"
+  aggregation:
+    sample_cap: 12
+  objects:
+    model: yolov8n.pt
+    conf: 0.35
+    iou: 0.45
+    max_frames: 400
+    labels: ["person", "man", "woman", "couch", "sofa", "tv", "remote", "bottle", "cup"]
+  scene:
+    clip_model: ViT-B/32
+    pretrained: laion2b_s34b_b79k
+    labels: ["living room", "kitchen", "bedroom", "bathroom", "dining room", "office", "outdoor"]
+    max_frames: 200
+    top_k: 1
+  zero_shot:
+    enabled: true
+    top_k: 1
+    min_score: 0.25
+    labels:
+      - indoor
+      - living room
+      - kitchen
+      - bedroom
+      - office
+      - person
+      - dialogue
+      - conversation
+      - speaking
+      - speech
+      - face
+      - portrait
+      - close-up
+      - closeup
+      - action
+      - movement
+      - running
+      - walking
+      - long shot
+      - wide shot
+      - long_shot
+      - wide
+      - 室内
+      - 客厅
+      - 厨房
+      - 卧室
+      - 办公室
+      - 对话
+      - 交谈
+      - 讲话
+      - 演讲
+      - 人脸
+      - 肖像
+      - 近景
+      - 特写
+      - 动作
+      - 移动
+      - 奔跑
+      - 走路
+      - 行走
+      - 远景
+      - 全景
+      - 长镜头
+    prompt_template: "a photo of a {label}"
+  llm_semantic:
+    enable: true
+    provider: m3_style
+    max_concurrent: 15
+    max_samples_per_type: 3
+    max_text_len: 300
+    attach_frames: 2
+    include_tag_summaries: true
+    include_samples: true
+    include_allowed_tags: true
+    prompt_profile: rich_context
+    equivalence_min_conf: 0.0
+    fallback_from_tags: true
+    batch:
+      mode: multi
+      batches: 15
+      images_per_batch: 30
+      overlap_ratio: 0.0
+  semantic:
+    bilingual_duplicate: true
+  merge_policy:
+    auto_apply_update: false
+    auto_apply_reinforce: false
+    mode: rule
+  sampling_log:
+    enabled: false
+    path: ".logs/memorization_agent.jsonl"
+    sample_rate: 0.1
+    max_bytes: 5000000
+    masking:
+      mask_face_tags: true
+      mask_voice_tags: true
+      mask_text: false
+      max_len: 64
+
+memory:
+  mode: local
+  base_url: ${oc.env:MEMA_MEMORY_BASE_URL,"http://127.0.0.1:8000"}
+  dedup_enabled: false
+  batch:
+    enabled: true
+    max_items: 100
+  validation:
+    queries: ["人物对话", "living room", "couch tv remote", "人物", "对话"]
+    vector_topk: 20
+    graph_topk: 20

@@ -50,12 +50,13 @@ def test_image_precomputed_vectors_are_preferred_when_present():
         "host": "127.0.0.1",
         "port": 6333,
         "collections": {"image": "cimg"},
-        "embedding": {"image": {"dim": 2}},
+        "embedding": {"image": {"dim": 2}, "clip_image": {"dim": 2}},
     })
     # monkeypatch session to avoid real HTTP
     s.session = _FakeSession(cap)
     # force embedder to return [9,9] while entry carries different vectors; we expect precomputed to be used
     s.embed_image = lambda _: [9.0, 9.0]  # type: ignore
+    s.embed_clip_image = lambda _: [9.0, 9.0]  # type: ignore
     e = MemoryEntry(kind="semantic", modality="image", contents=["data:image/jpeg;base64,/9j/"], vectors={"image": [1.0, 2.0]}, metadata={})
     asyncio.run(s.upsert_vectors([e]))
     pts = cap.get("payload", {}).get("points", [])

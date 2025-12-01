@@ -32,7 +32,7 @@ def test_qdrant_upsert_error_logs_and_raises(caplog):
     e = MemoryEntry(kind="semantic", modality="text", contents=["hello"], metadata={})
     try:
         import asyncio
-        asyncio.get_event_loop().run_until_complete(store.upsert_vectors([e]))
+        asyncio.run(store.upsert_vectors([e]))
     except RuntimeError:
         pass
     logs = [rec for rec in caplog.records if rec.msg == "qdrant.upsert.error"]
@@ -45,9 +45,8 @@ def test_qdrant_search_error_logs_and_degrades(caplog):
     store.session = _FailSession()
     caplog.set_level(logging.ERROR)
     import asyncio
-    out = asyncio.get_event_loop().run_until_complete(store.search_vectors("q", {"modality": ["text"]}, 5, None))
+    out = asyncio.run(store.search_vectors("q", {"modality": ["text"]}, 5, None))
     assert isinstance(out, list)
     # not necessarily error-level if retries not exhausted, but our session raises -> error logged
     logs = [rec for rec in caplog.records if rec.msg in {"qdrant.search.error", "qdrant.search.http_error"}]
     assert logs, "expected qdrant.search error log"
-

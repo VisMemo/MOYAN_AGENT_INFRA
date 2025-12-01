@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
+import logging
+import time
 from fastapi import FastAPI, HTTPException, Request
 try:
     from dotenv import load_dotenv  # type: ignore
@@ -16,17 +18,27 @@ except Exception:
     # dotenv not installed or no .env present; skip silently
     pass
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
+from modules.memory.application.graph_service import GraphService, GraphValidationError
 from modules.memory.application.config import load_memory_config
-from modules.memory.application.metrics import get_metrics, as_prometheus_text
+from modules.memory.application.metrics import (
+    get_metrics,
+    as_prometheus_text,
+    record_graph_request,
+    add_graph_latency,
+)
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
+from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.infra.qdrant_store import QdrantStore
+from modules.memory.infra.neo4j_store import Neo4jStore
+from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
 from urllib.parse import urlparse, urlunparse
 
+logger = logging.getLogger(__name__)
 
 def _as_int(val: Any, default: int) -> int:
     try:
@@ -136,6 +148,22 @@ def _auth_settings() -> dict:
     cfg = load_memory_config()
     api = ((cfg.get("memory", {}) or {}).get("api", {}) or {})
     auth = (api.get("auth") or {}) if isinstance(api.get("auth"), dict) else {}
+    token_map = {}
+    try:
+        tokens_cfg = auth.get("tokens") or []
+        if isinstance(tokens_cfg, dict):
+            # allow {token: tenant_id} shorthand
+            token_map = {str(k): str(v) for k, v in tokens_cfg.items()}
+        elif isinstance(tokens_cfg, list):
+            for item in tokens_cfg:
+                if not isinstance(item, dict):
+                    continue
+                tok = item.get("token")
+                ten = item.get("tenant_id")
+                if tok and ten:
+                    token_map[str(tok)] = str(ten)
+    except Exception:
+        token_map = {}
     # env overrides
     try:
         env_enabled = str(os.getenv("MEMORY_API_AUTH_ENABLED", "")).lower()
@@ -145,10 +173,14 @@ def _auth_settings() -> dict:
         pass
     if os.getenv("MEMORY_API_TOKEN"):
         auth["token"] = os.getenv("MEMORY_API_TOKEN")
+    if os.getenv("MEMORY_API_TENANT_ID"):
+        auth["tenant_id"] = os.getenv("MEMORY_API_TENANT_ID")
     return {
         "enabled": bool(auth.get("enabled", False)),
         "header": str(auth.get("header", "X-API-Token")),
         "token": str(auth.get("token", "")),
+        "tenant_id": str(auth.get("tenant_id", "")),
+        "token_map": token_map,
     }
 
 
@@ -161,12 +193,99 @@ def _require_auth(request: Request) -> None:
     if not expected:
         raise HTTPException(status_code=401, detail="auth enabled but no token configured")
     got = request.headers.get(header)
-    if not got or got != expected:
-        raise HTTPException(status_code=401, detail="unauthorized")
+    token_map = s.get("token_map") or {}
+    # Allow if token matches single-token config OR exists in token_map
+    if got == expected:
+        return
+    if got and got in token_map:
+        return
+    raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def _resolve_tenant(request: Request) -> str:
+    """Resolve tenant from auth config/token; fallback to header when auth disabled."""
+
+    s = _auth_settings()
+    header = s.get("header") or "X-API-Token"
+    if s.get("enabled"):
+        got = request.headers.get(header)
+        token_map = s.get("token_map") or {}
+        if got:
+            if token_map and got in token_map:
+                return token_map[got]
+            # single-token mode: use configured tenant_id if token matches
+            if got == (s.get("token") or ""):
+                tenant = s.get("tenant_id") or ""
+                if tenant:
+                    return tenant
+        raise HTTPException(status_code=401, detail="unauthorized or tenant_not_mapped")
+
+    # auth disabled: accept explicit tenant header (development only)
+    tenant = request.headers.get("X-Tenant-ID") or request.headers.get("x-tenant-id")
+    if not tenant:
+        raise HTTPException(status_code=400, detail="missing X-Tenant-ID header")
+    return tenant
+
+
+def _inject_tenant(body: Any, tenant_id: str) -> GraphUpsertRequest:
+    """Force all nodes/edges to carry the caller tenant_id to prevent cross-tenant writes.
+
+    Accepts dict or GraphUpsertRequest for flexibility; returns validated model.
+    """
+
+    try:
+        data = body.model_dump() if hasattr(body, "model_dump") else dict(body)
+    except Exception:
+        raise HTTPException(status_code=422, detail="invalid_graph_payload")
+
+    for seq_name in ("segments", "evidences", "entities", "events", "places", "time_slices", "edges"):
+        items = data.get(seq_name) or []
+        new_items = []
+        for item in items:
+            if not isinstance(item, dict):
+                try:
+                    item = dict(item)
+                except Exception:
+                    continue
+            item["tenant_id"] = tenant_id
+            new_items.append(item)
+        data[seq_name] = new_items
+    # Pending equivs
+    peq_items = data.get("pending_equivs") or []
+    new_peq = []
+    for item in peq_items:
+        if not isinstance(item, dict):
+            try:
+                item = dict(item)
+            except Exception:
+                continue
+        item["tenant_id"] = tenant_id
+        new_peq.append(item)
+    data["pending_equivs"] = new_peq
+    try:
+        return GraphUpsertRequest.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _graph_status_from_code(code: int) -> str:
+    if 400 <= code < 500:
+        return "client_error"
+    if code >= 500:
+        return "server_error"
+    return "ok"
+
+
+def _record_graph_metrics(endpoint: str, started_at: float, status: str = "ok") -> None:
+    duration_ms = int((time.perf_counter() - started_at) * 1000)
+    record_graph_request(endpoint, status)
+    add_graph_latency(endpoint, duration_ms)
 
 
 # Initialize service and runtime config
 svc = create_service()
+graph_svc = GraphService(svc.graph)
+equiv_store = EquivStore(graph_svc.store)
 rtconf.load_overrides()
 
 
@@ -602,6 +721,426 @@ async def set_ann_params(body: AnnParamsBody):
     rtconf.set_ann_params(default_modalities=body.default_modalities, default_all_modalities=body.default_all_modalities)
     rtconf.save_overrides()
     return {"ok": True, "override": rtconf.get_ann_override()}
+
+
+# ---- Graph v0.1 endpoints ----
+class GraphUpsertBody(GraphUpsertRequest):
+    """Graph upsert body without requiring tenant_id from client."""
+
+    model_config = ConfigDict(extra="allow")
+
+
+
+@app.post("/graph/v0/upsert")
+async def graph_upsert(body: GraphUpsertBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    try:
+        req_model = _inject_tenant(body, tenant_id)
+        await graph_svc.upsert(req_model)
+        return {"ok": True}
+    except GraphValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:  # pragma: no cover - runtime safety net
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class PendingEquivBody(BaseModel):
+    pending_equivs: List[PendingEquiv]
+
+
+@app.post("/graph/v0/admin/equiv/pending")
+async def graph_equiv_pending(body: PendingEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    try:
+        items = [pe.model_copy(update={"tenant_id": tenant_id}) for pe in body.pending_equivs]
+        equiv_store.upsert_pending(tenant_id=tenant_id, records=items)
+        return {"ok": True, "count": len(items)}
+    except Exception as exc:  # pragma: no cover
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/graph/v0/admin/equiv/pending")
+async def graph_equiv_list(request: Request, status: str = "pending", limit: int = 200):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    items = equiv_store.list_pending(tenant_id=tenant_id, status=status, limit=limit)
+    return {"items": items}
+
+
+class ApproveEquivBody(BaseModel):
+    pending_id: str
+    reviewer: Optional[str] = None
+
+
+@app.post("/graph/v0/admin/equiv/approve")
+async def graph_equiv_approve(body: ApproveEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = equiv_store.approve(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
+    if res.get("merged", 0) == 0:
+        raise HTTPException(status_code=404, detail="pending_equiv_not_found")
+    return {"ok": True, "merged": res.get("merged", 0)}
+
+
+class RejectEquivBody(BaseModel):
+    pending_id: str
+    reviewer: Optional[str] = None
+
+
+@app.post("/graph/v0/admin/equiv/reject")
+async def graph_equiv_reject(body: RejectEquivBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = equiv_store.reject(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
+    if res.get("updated", 0) == 0:
+        raise HTTPException(status_code=404, detail="pending_equiv_not_found")
+    return {"ok": True, "updated": res.get("updated", 0)}
+
+
+class CleanupTTLBody(BaseModel):
+    buffer_hours: float = 24.0
+    limit: int = 500
+    dry_run: bool = False
+
+
+@app.post("/graph/v0/admin/ttl/cleanup")
+async def graph_ttl_cleanup(body: CleanupTTLBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    res = await graph_svc.store.cleanup_expired(
+        tenant_id=tenant_id,
+        buffer_hours=body.buffer_hours,
+        limit=body.limit,
+        dry_run=body.dry_run,
+    )
+    return {"ok": True, "deleted": res}
+
+
+@app.get("/graph/v0/admin/export_srot")
+async def graph_export_srot(
+    request: Request,
+    rel: Optional[str] = None,
+    min_confidence: Optional[float] = None,
+    limit: int = 1000,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    rels = [r.strip() for r in rel.split(",")] if rel else None
+    items = await graph_svc.store.export_srot(
+        tenant_id=tenant_id,
+        rel_types=rels,
+        min_confidence=min_confidence,
+        limit=limit,
+    )
+    return {"items": items}
+
+
+@app.get("/graph/v0/segments")
+async def graph_list_segments(
+    request: Request,
+    source_id: Optional[str] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    modality: Optional[str] = None,
+    limit: int = 200,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_segments(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            start=start,
+            end=end,
+            modality=modality,
+            limit=limit,
+        )
+        _record_graph_metrics("segments.list", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("segments.list", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("segments.list", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/entities/{entity_id}/timeline")
+async def graph_entity_timeline(request: Request, entity_id: str, limit: int = 200):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.entity_timeline(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            limit=bounded_limit,
+        )
+        logger.info(
+            "graph.entity.timeline",
+            extra={
+                "event": "graph.entity.timeline",
+                "tenant_id": tenant_id,
+                "entity_id": entity_id,
+                "limit": bounded_limit,
+                "count": len(res),
+                "status": "ok",
+            },
+        )
+        _record_graph_metrics("entity.timeline", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("entity.timeline", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("entity.timeline", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/events")
+async def graph_list_events(
+    request: Request,
+    segment_id: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    place_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    relation: Optional[str] = None,  # NEXT_EVENT|CAUSES|CO_OCCURS_WITH
+    layer: Optional[str] = None,  # fact|semantic|hypothesis
+    status: Optional[str] = None,  # candidate|accepted|rejected
+    limit: int = 100,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            segment_id=segment_id,
+            entity_id=entity_id,
+            place_id=place_id,
+            source_id=source_id,
+            relation=relation,
+            layer=layer,
+            status=status,
+            limit=bounded_limit,
+        )
+        logger.info(
+            "graph.events.list",
+            extra={
+                "event": "graph.events.list",
+                "tenant_id": tenant_id,
+                "segment_id": segment_id,
+                "entity_id": entity_id,
+                "place_id": place_id,
+                "source_id": source_id,
+                "limit": bounded_limit,
+                "count": len(res),
+                "status": "ok",
+            },
+        )
+        _record_graph_metrics("events.list", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("events.list", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("events.list", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/places")
+async def graph_list_places(
+    request: Request,
+    name: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    covers_timeslice: Optional[str] = None,
+    limit: int = 100,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_places(
+            tenant_id=tenant_id,
+            name=name,
+            segment_id=segment_id,
+            covers_timeslice=covers_timeslice,
+            limit=bounded_limit,
+        )
+        logger.info(
+            "graph.places.list",
+            extra={
+                "event": "graph.places.list",
+                "tenant_id": tenant_id,
+                "place_name": name,
+                "segment_id": segment_id,
+                "limit": bounded_limit,
+                "count": len(res),
+                "status": "ok",
+            },
+        )
+        _record_graph_metrics("places.list", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("places.list", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("places.list", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/events/{event_id}")
+async def graph_get_event(request: Request, event_id: str):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.event_detail(tenant_id=tenant_id, event_id=event_id)
+        if not data:
+            _record_graph_metrics("events.detail", started, "not_found")
+            raise HTTPException(status_code=404, detail="event_not_found")
+        _record_graph_metrics("events.detail", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("events.detail", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("events.detail", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/places/{place_id}")
+async def graph_get_place(request: Request, place_id: str):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.place_detail(tenant_id=tenant_id, place_id=place_id)
+        if not data:
+            _record_graph_metrics("places.detail", started, "not_found")
+            raise HTTPException(status_code=404, detail="place_not_found")
+        _record_graph_metrics("places.detail", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("places.detail", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("places.detail", started, "server_error")
+        raise
+
+
+# ---- Graph admin helpers ----
+class BuildEventRelationsBody(BaseModel):
+    source_id: Optional[str] = None
+    place_id: Optional[str] = None
+    limit: int = 1000
+    create_causes: bool = True
+
+
+@app.post("/graph/v0/admin/build_event_relations")
+async def graph_build_event_relations(body: BuildEventRelationsBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.build_event_relations(
+            tenant_id=tenant_id,
+            source_id=body.source_id,
+            place_id=body.place_id,
+            limit=body.limit,
+            create_causes=body.create_causes,
+        )
+        _record_graph_metrics("admin.event_relations", started)
+        return {"result": res}
+    except Exception:
+        _record_graph_metrics("admin.event_relations", started, "server_error")
+        raise
+
+
+class BuildTimeSlicesBody(BaseModel):
+    window_seconds: float = 3600.0
+    source_id: Optional[str] = None
+    modality: Optional[str] = None
+    modes: Optional[List[str]] = None  # e.g., ["media_window","day","hour"]
+
+
+@app.post("/graph/v0/admin/build_timeslices")
+async def graph_build_timeslices(body: BuildTimeSlicesBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.build_time_slices_from_segments(
+            tenant_id=tenant_id,
+            window_seconds=body.window_seconds,
+            source_id=body.source_id,
+            modality=body.modality,
+            modes=body.modes,
+        )
+        _record_graph_metrics("admin.timeslices", started)
+        return {"result": res}
+    except Exception:
+        _record_graph_metrics("admin.timeslices", started, "server_error")
+        raise
+
+
+class BuildCooccursBody(BaseModel):
+    min_weight: float = 1.0
+
+
+@app.post("/graph/v0/admin/build_cooccurs")
+async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.build_cooccurs_from_timeslices(
+            tenant_id=tenant_id,
+            min_weight=body.min_weight,
+        )
+        _record_graph_metrics("admin.cooccurs", started)
+        return {"result": res}
+    except Exception:
+        _record_graph_metrics("admin.cooccurs", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/timeslices")
+async def graph_list_timeslices(
+    request: Request,
+    kind: Optional[str] = None,
+    covers_segment: Optional[str] = None,
+    covers_event: Optional[str] = None,
+    limit: int = 200,
+):
+    _require_auth(request)
+    tenant_id = _resolve_tenant(request)
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_time_slices(
+            tenant_id=tenant_id,
+            kind=kind,
+            covers_segment=covers_segment,
+            covers_event=covers_event,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.list", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.list", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.list", started, "server_error")
+        raise
 
 
 # ---- Qdrant modality weights hot-config ----

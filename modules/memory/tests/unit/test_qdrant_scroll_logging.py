@@ -24,7 +24,7 @@ def test_scroll_http_error_logs(caplog):
     store.session = _FailSession("http")
     caplog.set_level(logging.WARNING)
     import asyncio
-    out = asyncio.get_event_loop().run_until_complete(store.fetch_text_corpus({}, limit=10))
+    out = asyncio.run(store.fetch_text_corpus({}, limit=10))
     assert out == []
     msgs = [r.msg for r in caplog.records]
     assert "qdrant.scroll.http_error" in msgs
@@ -36,8 +36,7 @@ def test_scroll_exception_logs(caplog):
     store.session = _FailSession("raise")
     caplog.set_level(logging.ERROR)
     import asyncio
-    out = asyncio.get_event_loop().run_until_complete(store.fetch_text_corpus({}, limit=10))
+    out = asyncio.run(store.fetch_text_corpus({}, limit=10))
     assert out == []
     msgs = [r.msg for r in caplog.records]
     assert "qdrant.scroll.error" in msgs
-

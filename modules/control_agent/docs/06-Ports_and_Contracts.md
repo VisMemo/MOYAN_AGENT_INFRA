@@ -5,6 +5,8 @@
 - LLMPort: `chat(messages: List[Dict], tools: Optional[List[Dict]], response_format: Optional[Dict]) -> Dict`
 - DevicePort: `execute(Action) -> DeviceResult`, `execute_many(List[Action]) -> List[DeviceResult]`, `get_status`, `list_devices`
 - MemoryPort: `search(query, topk, filters, ...) -> SearchResult`, `write/update/delete/link`
+- Memory Graph API（通过 MemoryPort 暴露）：`graph_upsert_v0(GraphUpsertRequest)`、`graph_list_events(...)`、`graph_list_places(...)`、`graph_event_detail(...)`、`graph_place_detail(...)`。所有调用需显式传入 `tenant_id`，遵循 Graph v0.1 schema。
+- Graph Schema / 实战指南：详见 `modules/memory/docs/graph_v0_usage.md`（HTTP API 调用示例）与 `/docs/时空知识记忆系统构建理论/3. Schema 层/TKG-Graph-v0.1.md`（结构定义）。这两份文档描述了 MediaSegment/Evidence/Entity 等节点字段、端点路径及租户治理要求，是下文 `GraphUpsertRequest` 的权威来源。
 
 ## 6.2 DTO（核心模型）
 

@@ -1,0 +1,1318 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.11.9, pytest-9.0.1, pluggy-1.6.0 -- /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/.venv/bin/python3
+cachedir: .pytest_cache
+rootdir: /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA
+configfile: pytest.ini (WARNING: ignoring pytest config in pyproject.toml!)
+plugins: anyio-4.12.0, asyncio-1.3.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 145 items
+
+modules/memorization_agent/tests/integration/test_e2e_multimodal_pipeline.py::test_e2e_multimodal_semantic_and_write FAILED [  0%]
+modules/memorization_agent/tests/integration/test_e2e_write_and_memory_ready.py::test_e2e_write_publishes_memory_ready PASSED [  1%]
+modules/memorization_agent/tests/integration/test_gemini_semantic_enhancement.py::test_gemini_semantic_enhancement PASSED [  2%]
+modules/memorization_agent/tests/test_llm_scene_description_enabled.py::test_llm_scene_description_config_opened PASSED [  2%]
+modules/memorization_agent/tests/test_llm_scene_description_enabled.py::test_step_semantic_enhance_path_works_with_fake_provider PASSED [  3%]
+modules/memorization_agent/tests/unit/test_asr_adaptive.py::test_asr_adaptive_hybrid FAILED [  4%]
+modules/memorization_agent/tests/unit/test_asr_local.py::test_asr_local_returns_segments_even_without_whisper PASSED [  4%]
+modules/memorization_agent/tests/unit/test_asr_modes.py::test_asr_mode_off_returns_empty PASSED [  5%]
+modules/memorization_agent/tests/unit/test_asr_modes.py::test_asr_mode_hybrid_returns_placeholder_segments PASSED [  6%]
+modules/memorization_agent/tests/unit/test_asr_modes.py::test_asr_mode_local_raises_when_dependency_missing PASSED [  6%]
+modules/memorization_agent/tests/unit/test_backpressure_rate_limits.py::test_offer_queue_full_with_rate_limit PASSED [  7%]
+modules/memorization_agent/tests/unit/test_backpressure_rate_limits.py::test_rate_limit_spacing PASSED [  8%]
+modules/memorization_agent/tests/unit/test_config_manager.py::test_config_priority_routing_ctx PASSED [  8%]
+modules/memorization_agent/tests/unit/test_config_manager.py::test_environment_variable_override PASSED [  9%]
+modules/memorization_agent/tests/unit/test_config_manager.py::test_type_safe_getters PASSED [ 10%]
+modules/memorization_agent/tests/unit/test_config_manager.py::test_missing_config_returns_default PASSED [ 11%]
+modules/memorization_agent/tests/unit/test_config_manager.py::test_list_config_parsing PASSED [ 11%]
+modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py::test_profiles_are_valid FAILED [ 12%]
+modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py::test_invalid_unknown_key_detected PASSED [ 13%]
+modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py::test_http_mode_requires_base_url PASSED [ 13%]
+modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py::test_type_mismatch_detected PASSED [ 14%]
+modules/memorization_agent/tests/unit/test_config_routing_ctx_mapping.py::test_build_routing_ctx_injects_llm_semantic_and_keys PASSED [ 15%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_save_and_load_pickle PASSED [ 15%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_save_and_load_json PASSED [ 16%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_auto_naming PASSED [ 17%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_list_contexts PASSED [ 17%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_delete_context PASSED [ 18%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_exclude_keys PASSED [ 19%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_include_keys PASSED [ 20%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_convenience_functions PASSED [ 20%]
+modules/memorization_agent/tests/unit/test_context_persistence.py::test_videograph_serialization PASSED [ 21%]
+modules/memorization_agent/tests/unit/test_cooccurs_gating.py::test_cooccurs_gating_by_time_and_cap PASSED [ 22%]
+modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py::test_hot_reload_cooccurs_params FAILED [ 22%]
+modules/memorization_agent/tests/unit/test_cooccurs_without_clip.py::test_cooccurs_groups_nodes_without_clip PASSED [ 23%]
+modules/memorization_agent/tests/unit/test_dedup_includes_source.py::test_merge_in_batch_respects_source_for_same_text PASSED [ 24%]
+modules/memorization_agent/tests/unit/test_episodic_default_source.py::test_episodic_without_source_gets_default_episodic PASSED [ 24%]
+modules/memorization_agent/tests/unit/test_episodic_default_source.py::test_episodic_with_source_preserves_given_source PASSED [ 25%]
+modules/memorization_agent/tests/unit/test_episodic_not_deduped.py::test_merge_in_batch_keeps_distinct_episodic_by_time_and_clip PASSED [ 26%]
+modules/memorization_agent/tests/unit/test_episodic_text_fill_from_structured_sem.py::test_episodic_contents_filled_from_structured_semantic PASSED [ 26%]
+modules/memorization_agent/tests/unit/test_exception_handling_audio_vision_logging.py::test_audio_operator_logs_and_degrades PASSED [ 27%]
+modules/memorization_agent/tests/unit/test_exception_handling_audio_vision_logging.py::test_vision_faces_logs_and_degrades PASSED [ 28%]
+modules/memorization_agent/tests/unit/test_exception_handling_pipeline.py::test_step_slice_raises_slicing_error_on_double_failure PASSED [ 28%]
+modules/memorization_agent/tests/unit/test_extra_id_stability.py::test_tmp_extra_id_stable_and_order_invariant PASSED [ 29%]
+modules/memorization_agent/tests/unit/test_face_cluster_min_size_config.py::test_cluster_min_size_from_processing_config FAILED [ 30%]
+modules/memorization_agent/tests/unit/test_gemini_json_parsing.py::TestGeminiJSONParsing::test_parse_markdown_fenced_json PASSED [ 31%]
+modules/memorization_agent/tests/unit/test_gemini_json_parsing.py::TestGeminiJSONParsing::test_parse_semantic_timeline_response PASSED [ 31%]
+modules/memorization_agent/tests/unit/test_gemini_json_parsing.py::TestGeminiJSONParsing::test_parse_plain_json PASSED [ 32%]
+modules/memorization_agent/tests/unit/test_gemini_json_parsing.py::TestGeminiJSONParsing::test_parse_json_with_extra_text PASSED [ 33%]
+modules/memorization_agent/tests/unit/test_image_hash_utils.py::test_average_hash_and_distance FAILED [ 33%]
+modules/memorization_agent/tests/unit/test_imports.py::test_imports_smoke PASSED [ 34%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_from_config PASSED [ 35%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_override_from_routing_ctx PASSED [ 35%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_invalid_value_fallback PASSED [ 36%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_negative_value PASSED [ 37%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_zero_value PASSED [ 37%]
+modules/memorization_agent/tests/unit/test_llm_concurrent_config.py::test_concurrent_large_value PASSED [ 38%]
+modules/memorization_agent/tests/unit/test_llm_merge_decider_pipeline.py::test_llm_decider_suggestions_applied_and_update_sent PASSED [ 39%]
+modules/memorization_agent/tests/unit/test_llm_provider_allowed_tags.py::test_equivalence_pairs_not_in_allowed_tags_are_dropped FAILED [ 40%]
+modules/memorization_agent/tests/unit/test_llm_provider_config_toggles.py::test_attach_frames_configured_over_env FAILED [ 40%]
+modules/memorization_agent/tests/unit/test_llm_provider_config_toggles.py::test_include_samples_and_tag_summaries_toggles PASSED [ 41%]
+modules/memorization_agent/tests/unit/test_llm_provider_context_samples.py::test_context_samples_injected_into_prompt PASSED [ 42%]
+modules/memorization_agent/tests/unit/test_llm_provider_equivalence_min_conf.py::test_equivalence_min_conf_filters_pairs PASSED [ 42%]
+modules/memorization_agent/tests/unit/test_llm_provider_injection.py::test_semantic_enhance_injection PASSED [ 43%]
+modules/memorization_agent/tests/unit/test_llm_provider_logging.py::test_llm_provider_logs_error_and_degrades PASSED [ 44%]
+modules/memorization_agent/tests/unit/test_llm_provider_m3style.py::test_m3style_provider_with_fake_adapter PASSED [ 44%]
+modules/memorization_agent/tests/unit/test_llm_provider_m3style_structured.py::test_m3style_structured_output PASSED [ 45%]
+modules/memorization_agent/tests/unit/test_llm_provider_media_attach.py::test_media_attachments_injected_when_enabled FAILED [ 46%]
+modules/memorization_agent/tests/unit/test_llm_provider_media_fallback.py::test_provider_fallbacks_without_media_when_adapter_raises PASSED [ 46%]
+modules/memorization_agent/tests/unit/test_llm_provider_param_limits.py::test_param_limits_for_samples_and_length FAILED [ 47%]
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_strict_json FAILED [ 48%]
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_rich_context FAILED [ 48%]
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_equivalence_focus FAILED [ 49%]
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_tag_stats.py::test_prompt_contains_tag_stats_and_order FAILED [ 50%]
+modules/memorization_agent/tests/unit/test_llm_provider_samples_order_limit.py::test_samples_are_time_sorted_and_limited FAILED [ 51%]
+modules/memorization_agent/tests/unit/test_llm_provider_samples_order_without_ts_stable.py::test_samples_without_ts_are_stably_sorted_by_nid FAILED [ 51%]
+modules/memorization_agent/tests/unit/test_llm_provider_schema.py::test_m3style_provider_validate_structured_normalizes_and_filters FAILED [ 52%]
+modules/memorization_agent/tests/unit/test_llm_provider_schema.py::test_m3style_provider_structured_limits_lengths PASSED [ 53%]
+modules/memorization_agent/tests/unit/test_llm_provider_schema_v2_accepts.py::test_structured_v2_schema_is_accepted_and_normalized PASSED [ 53%]
+modules/memorization_agent/tests/unit/test_llm_provider_text_denoise.py::test_denoise_and_truncate_in_prompt FAILED [ 54%]
+modules/memorization_agent/tests/unit/test_mapper_merge_batch.py::test_merge_in_batch_dedup_entries_and_edges PASSED [ 55%]
+modules/memorization_agent/tests/unit/test_mapper_merge_with_existing.py::test_merge_with_existing_folds_ids_and_rewrites_edges PASSED [ 55%]
+modules/memorization_agent/tests/unit/test_mapper_merge_with_existing_updates.py::test_merge_with_existing_collects_metadata_updates PASSED [ 56%]
+modules/memorization_agent/tests/unit/test_mapper_temporal_fallback.py::test_temporal_fallback_builds_edges_within_clip PASSED [ 57%]
+modules/memorization_agent/tests/unit/test_mapper_vectors_passthrough.py::test_vectors_passthrough_image_and_audio FAILED [ 57%]
+modules/memorization_agent/tests/unit/test_memory_adapter_http_reliability.py::test_http_write_retries_and_idempotency PASSED [ 58%]
+modules/memorization_agent/tests/unit/test_merge_decider_rules.py::test_decider_add_when_no_candidate PASSED [ 59%]
+modules/memorization_agent/tests/unit/test_merge_decider_rules.py::test_decider_update_for_high_similarity PASSED [ 60%]
+modules/memorization_agent/tests/unit/test_merge_decider_rules.py::test_decider_reinforce_for_mid_similarity PASSED [ 60%]
+modules/memorization_agent/tests/unit/test_metrics_agent_export.py::test_metrics_export_text PASSED [ 61%]
+modules/memorization_agent/tests/unit/test_objects_semantic_describes.py::test_objects_semantic_nodes_and_describes_edges FAILED [ 62%]
+modules/memorization_agent/tests/unit/test_occurs_at_built_for_episodic.py::test_occurs_at_built_for_episodic PASSED [ 62%]
+modules/memorization_agent/tests/unit/test_operator_registry.py::test_vision_operator_plugin_invoked_and_overrides_default PASSED [ 63%]
+modules/memorization_agent/tests/unit/test_operator_registry.py::test_audio_operator_plugin_invoked_and_overrides_default PASSED [ 64%]
+modules/memorization_agent/tests/unit/test_ops_imports_and_config.py::test_processing_config_exists_and_keys PASSED [ 64%]
+modules/memorization_agent/tests/unit/test_ops_imports_and_config.py::test_ops_prompts_and_chat_api_import PASSED [ 65%]
+modules/memorization_agent/tests/unit/test_ops_imports_and_config.py::test_import_voice_processing_if_deps_present PASSED [ 66%]
+modules/memorization_agent/tests/unit/test_ops_imports_and_config.py::test_import_face_processing_if_deps_present SKIPPED [ 66%]
+modules/memorization_agent/tests/unit/test_orchestrator.py::test_orchestrator_pipeline_with_retries PASSED [ 67%]
+modules/memorization_agent/tests/unit/test_orchestrator_cancellation.py::test_orchestrator_cancel_run PASSED [ 68%]
+modules/memorization_agent/tests/unit/test_orchestrator_dag.py::test_orchestrator_dag_parallel_order PASSED [ 68%]
+modules/memorization_agent/tests/unit/test_orchestrator_exception_metrics.py::test_orchestrator_exception_metrics PASSED [ 69%]
+modules/memorization_agent/tests/unit/test_orchestrator_logging.py::test_orchestrator_step_error_logging FAILED [ 70%]
+modules/memorization_agent/tests/unit/test_orchestrator_sampling_log.py::test_orchestrator_sampling_log PASSED [ 71%]
+modules/memorization_agent/tests/unit/test_pipeline_applied_versions.py::test_step_write_memory_records_applied_versions PASSED [ 71%]
+modules/memorization_agent/tests/unit/test_pipeline_auto_apply_update.py::test_auto_apply_update_folds_and_updates PASSED [ 72%]
+modules/memorization_agent/tests/unit/test_pipeline_existing_index_backfill.py::test_step_write_memory_builds_existing_index_and_backfills_source FAILED [ 73%]
+modules/memorization_agent/tests/unit/test_processing_config_slice_duration.py::test_processing_config_contains_slice_duration PASSED [ 73%]
+modules/memorization_agent/tests/unit/test_processing_config_unified.py::test_get_processing_config_unified_source PASSED [ 74%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_load_existing_prompt PASSED [ 75%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_fallback_prompt PASSED [ 75%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_unknown_profile_fallback PASSED [ 76%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_list_available_profiles PASSED [ 77%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_empty_prompt_file PASSED [ 77%]
+modules/memorization_agent/tests/unit/test_prompt_loader.py::test_backwards_compatibility PASSED [ 78%]
+modules/memorization_agent/tests/unit/test_sampling_log_masking.py::test_sampling_logger_masks PASSED [ 79%]
+modules/memorization_agent/tests/unit/test_scope_in_metadata.py::test_mapper_injects_memory_scope_into_metadata PASSED [ 80%]
+modules/memorization_agent/tests/unit/test_semantic_batched_timeline.py::test_batched_timeline_maps_to_semantic_objects FAILED [ 80%]
+modules/memorization_agent/tests/unit/test_step_audio_backfill_voice.py::test_step_audio_backfills_voice_metadata FAILED [ 81%]
+modules/memorization_agent/tests/unit/test_step_fusion_event_sequence.py::test_step_fusion_populates_event_sequence_by_clip PASSED [ 82%]
+modules/memorization_agent/tests/unit/test_step_fusion_said_by_mapping.py::test_step_fusion_links_voice_to_episodic PASSED [ 82%]
+modules/memorization_agent/tests/unit/test_step_slice_streaming.py::test_step_slice_applies_dedup_and_cap FAILED [ 83%]
+modules/memorization_agent/tests/unit/test_step_write_memory_extra_edges.py::test_extra_edges_are_built_before_merge PASSED [ 84%]
+modules/memorization_agent/tests/unit/test_step_write_memory_semantics.py::test_step_write_memory_prefers_llm_semantics_over_fallback PASSED [ 84%]
+modules/memorization_agent/tests/unit/test_thumbnail_retention_integration.py::test_thumbnail_retention_applies PASSED [ 85%]
+modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py::test_thumbnails_and_segment_clip_vector_written FAILED [ 86%]
+modules/memorization_agent/tests/unit/test_trace_timeline.py::test_trace_id_and_timeline_in_summary_and_sampling_log PASSED [ 86%]
+modules/memorization_agent/tests/unit/test_videograph_character_injection.py::test_img_voice_nodes_receive_character_id_from_vg_mapping PASSED [ 87%]
+modules/memorization_agent/tests/unit/test_videograph_clip_image_vector.py::test_mapper_image_nodes_have_clip_image_vectors PASSED [ 88%]
+modules/memorization_agent/tests/unit/test_videograph_config_defaults.py::test_videograph_uses_processing_config_defaults PASSED [ 88%]
+modules/memorization_agent/tests/unit/test_videograph_embedding_limits.py::test_add_img_node_respects_max_embeddings PASSED [ 89%]
+modules/memorization_agent/tests/unit/test_videograph_embedding_limits.py::test_update_node_applies_sampling_for_voice PASSED [ 90%]
+modules/memorization_agent/tests/unit/test_videograph_image_audio_embedding.py::test_mapper_image_and_audio_vectors_generated_when_missing FAILED [ 91%]
+modules/memorization_agent/tests/unit/test_videograph_mapper.py::test_mapper_text_img_voice_temporal PASSED [ 91%]
+modules/memorization_agent/tests/unit/test_videograph_mapper_device_executed.py::test_device_entity_and_executed_edge PASSED [ 92%]
+modules/memorization_agent/tests/unit/test_videograph_mapper_edge_ids.py::test_mapper_assigns_stable_ids_and_maps_edges PASSED [ 93%]
+modules/memorization_agent/tests/unit/test_videograph_mapper_extended.py::test_extended_relations_describes_located_cooccurs PASSED [ 93%]
+modules/memorization_agent/tests/unit/test_videograph_metadata_preserve.py::test_mapper_preserves_node_metadata_source_and_times PASSED [ 94%]
+modules/memorization_agent/tests/unit/test_videograph_text_embedding.py::test_mapper_text_nodes_have_real_or_fallback_vectors PASSED [ 95%]
+modules/memorization_agent/tests/unit/test_videograph_voice_bytes_similarity.py::test_voice_similarity_handles_bytes_embeddings PASSED [ 95%]
+modules/memorization_agent/tests/unit/test_voice_face_cooccurrence.py::test_voice_face_cooccurrence_generates_character_mapping FAILED [ 96%]
+modules/memorization_agent/tests/unit/test_watcher.py::test_watcher_stability_and_ignore PASSED [ 97%]
+modules/memorization_agent/tests/unit/test_watcher_persist_state.py::test_watcher_persist_state PASSED [ 97%]
+modules/memorization_agent/tests/unit/test_watcher_seen_persist_stability.py::test_watcher_seen_persist_stability PASSED [ 98%]
+modules/memorization_agent/tests/unit/test_watcher_task_id_sha256.py::test_watcher_task_id_is_sha256_like PASSED [ 99%]
+modules/memorization_agent/tests/unit/test_write_memory_with_vectors.py::test_step_write_memory_attaches_vectors FAILED [100%]
+
+=================================== FAILURES ===================================
+____________________ test_e2e_multimodal_semantic_and_write ____________________
+
+    @pytest.mark.integration
+    def test_e2e_multimodal_semantic_and_write():
+        cfg = OrchestratorConfig(concurrency=1, max_retries=1, backoff_base_ms=1, backoff_max_ms=2, summary_sample=1.0)
+        orch = Orchestrator(cfg)
+    
+        # routing context: enable LLM semantic (m3_style), and local memory mode (adapter will be injected below)
+        routing_ctx = {
+            "enable_llm_semantic": True,
+            "llm_provider_name": "m3_style",
+            "user_id": ["subject_1"],
+            "memory_domain": "work",
+            "run_id": "session-001",
+            "memory_mode": "local",
+        }
+    
+        # Prepare dummy memory adapter and provider
+        dummy_mem = DummyMemoryAdapter()
+        dummy_llm = M3StyleLLMProvider(adapter=DummyAdapter())
+    
+        def probe(ctx):
+            ctx["meta"] = {"fps": 30, "duration": 1.0}
+            return ctx["meta"]
+    
+        def slice_fn(ctx):
+            ctx["slice"] = {"video_b64": "BASE64_VIDEO", "frames": ["BASE64_A", "BASE64_B"], "audio_b64": None}
+            return ctx["slice"]
+    
+        def vision(ctx):
+            # minimal VG placeholder (no heavy imports)
+            class _VG:
+                def __init__(self):
+                    self.nodes = {}
+                    self.edges = []
+            ctx["vg"] = _VG()
+            ctx["vision"] = {}
+            return ctx["vision"]
+    
+        def audio(ctx):
+            ctx["audio"] = {}
+            return {}
+    
+        def semantic_enhance(ctx):
+            ctx["llm_provider"] = dummy_llm
+            return steps.step_semantic_enhance(ctx)
+    
+        def fusion(ctx):
+            return steps.step_fusion(ctx)
+    
+        def build_graph(ctx):
+            return steps.step_build_graph(ctx)
+    
+        async def write_memory(ctx):
+            # inject dummy memory adapter to avoid network
+            ctx["memory_adapter"] = dummy_mem
+            return await steps.step_write_memory(ctx)
+    
+        def report(ctx):
+            return steps.step_report(ctx)
+    
+        orch.define_dag([
+            ("probe", probe, []),
+            ("slice", slice_fn, ["probe"]),
+            ("vision", vision, ["slice"]),
+            ("audio", audio, ["slice"]),
+            ("semantic_enhance", semantic_enhance, ["vision", "audio"]),
+            ("fusion", fusion, ["vision", "audio"]),
+            ("build_graph", build_graph, ["fusion", "semantic_enhance"]),
+            ("write_memory", write_memory, ["build_graph"]),
+            ("report", report, ["write_memory"]),
+        ])
+    
+        res = asyncio.run(orch.process_video("/tmp/dummy.mp4", routing_ctx=routing_ctx))
+        assert res["ok"] is True
+        # entries written should include at least the semantic memory from LLM
+        assert len(dummy_mem.entries) >= 1
+        # confirm media attachments passed to adapter in user message
+        msgs = dummy_llm._adapter.last_messages  # type: ignore[attr-defined]
+        user = [m for m in msgs if m.get("role") == "user"][0]
+        media = user.get("media") or []
+>       assert len(media) == 2
+E       assert 0 == 2
+E        +  where 0 = len([])
+
+modules/memorization_agent/tests/integration/test_e2e_multimodal_pipeline.py:127: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] routing_ctx keys: ['enable_llm_semantic', 'llm_provider_name', 'user_id', 'memory_domain', 'run_id', 'memory_mode']
+[LLM semantic] enable_llm_semantic=True
+[LLM semantic] llm_provider_name=m3_style
+[LLM semantic] llm_semantic config=None
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=2, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=1, semantic=1, equivalence=0
+📝 语义描述: 1 条；样例: this is a short fact
+[BRIDGE] 找到 1 条语义描述，尝试映射到episodic节点
+[BRIDGE] 填充了 0 个episodic节点的文本内容
+[DEBUG] Before merge check: existing_index type=<class 'NoneType'>, is_dict=False, bool=N/A
+___________________________ test_asr_adaptive_hybrid ___________________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x12e83f350>
+
+    def test_asr_adaptive_hybrid(monkeypatch):
+        import modules.memorization_agent.ops.voice_processing as vp
+    
+        calls: List[str] = []
+    
+        def fake_transcribe(audio_b64: bytes, *, language=None, model_size: str = "small", device: str = "auto", max_segment_s: float = 15.0, strict: bool = False) -> List[Dict[str, Any]]:  # type: ignore[no-redef]
+            calls.append(model_size)
+            # slow for 'slow', fast for others
+            if model_size == "slow":
+                time.sleep(0.05)  # 50ms
+            # always return one segment 0..1s
+            return [{"start_time": "00:00", "end_time": "00:01", "asr": "ok"}]
+    
+        monkeypatch.setattr(vp, "transcribe_audio_b64", fake_transcribe)
+    
+        audio_b64 = _make_wav_b64_ms(100)  # 100ms duration
+        rctx = {
+            "asr": {
+                "mode": "hybrid",
+                "model_size": "slow",
+                "fallback_model": "fast",
+                "device": "auto",
+                "max_segment_s": 15,
+                "rtf_threshold": 0.1,  # 50ms/100ms = 0.5 > 0.1 triggers adapt
+            }
+        }
+>       segs, used = vp.asr_transcribe_with_adapt(audio_b64, rctx=rctx)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'modules.memorization_agent.ops.voice_processing' has no attribute 'asr_transcribe_with_adapt'
+
+modules/memorization_agent/tests/unit/test_asr_adaptive.py:44: AttributeError
+___________________________ test_profiles_are_valid ____________________________
+
+config_dir = PosixPath('/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/config')
+
+    def test_profiles_are_valid(config_dir):
+        ok_dev, errs_dev = validate_config_file(str(config_dir / "profile.dev.yaml"))
+        ok_prod, errs_prod = validate_config_file(str(config_dir / "profile.prod.yaml"))
+        assert ok_dev, f"dev profile invalid: {errs_dev}"
+>       assert ok_prod, f"prod profile invalid: {errs_prod}"
+E       AssertionError: prod profile invalid: ['unknown_key: pipeline.semantic', 'unknown_key: pipeline.llm_semantic.fallback_from_tags']
+E       assert False
+
+modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py:15: AssertionError
+_______________________ test_hot_reload_cooccurs_params ________________________
+
+    def test_hot_reload_cooccurs_params():
+        vg = _VG()
+        mapper = VideoGraphMapper()
+    
+        # default: window=3s, overlap_only=false, max_pairs=20 → expect edges between (1,2) and (1,3?) (time window filters out 1-3)
+        entries, edges = mapper.map(vg, defaults={})
+        co = [e for e in edges if isinstance(e, Edge) and e.rel_type == "co_occurs"]
+>       assert len(co) == 1
+E       AssertionError: assert 3 == 1
+E        +  where 3 = len([Edge(src_id='tmp-vg-1', dst_id='tmp-vg-2', rel_type='co_occurs', weight=1.0), Edge(src_id='tmp-vg-1', dst_id='tmp-vg-3', rel_type='co_occurs', weight=1.0), Edge(src_id='tmp-vg-2', dst_id='tmp-vg-3', rel_type='co_occurs', weight=1.0)])
+
+modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py:31: AssertionError
+_________________ test_cluster_min_size_from_processing_config _________________
+
+    def test_cluster_min_size_from_processing_config():
+        called = {"min_size": None}
+        _install_stubbed_ops_modules(called)
+    
+        # import after stubbing
+        from modules.memorization_agent.ops import face_processing as fp
+    
+        faces = [_F(i) for i in range(5)]
+>       _ = fp.cluster_face(faces)
+            ^^^^^^^^^^^^^^^
+E       AttributeError: 'types.SimpleNamespace' object has no attribute 'cluster_face'
+
+modules/memorization_agent/tests/unit/test_face_cluster_min_size_config.py:55: AttributeError
+________________________ test_average_hash_and_distance ________________________
+
+    def test_average_hash_and_distance():
+        red = _img_b64((255, 0, 0))
+        red2 = _img_b64((254, 0, 0))
+        blue = _img_b64((0, 0, 255))
+        h1 = average_hash_b64(red)
+        h2 = average_hash_b64(red2)
+        h3 = average_hash_b64(blue)
+        assert isinstance(h1, str) and isinstance(h2, str) and isinstance(h3, str)
+        # red and near-red should be similar, blue should be far
+        assert is_similar(h1, h2, threshold=5)
+>       assert hamming_distance(h1, h3) > 5
+E       AssertionError: assert 0 > 5
+E        +  where 0 = hamming_distance('ffffffffffffffff', 'ffffffffffffffff')
+
+modules/memorization_agent/tests/unit/test_image_hash_utils.py:28: AssertionError
+____________ test_equivalence_pairs_not_in_allowed_tags_are_dropped ____________
+
+    def test_equivalence_pairs_not_in_allowed_tags_are_dropped():
+        # VG allows face_1, voice_2, face_9
+        vg = FakeVG()
+        payload = {
+            "episodic": ["ok"],
+            "semantic": [],
+            "equivalence": [["face_1", "Alice"], ["voice_2", "Bob"], ["face_100", "Charlie"], ["x", "y"]],
+        }
+        p = M3StyleLLMProvider(adapter=FakeAdapter(payload))
+        out = p.generate_structured({"vg": vg, "slice": {"frames": [1, 2]}})
+        # face_100 被过滤，只保留 face_1 / voice_2
+>       assert out["equivalence"] == [["face_1", "Alice"], ["voice_2", "Bob"]]
+E       AssertionError: assert [] == [['face_1', '...ce_2', 'Bob']]
+E         
+E         Right contains 2 more items, first extra item: ['face_1', 'Alice']
+E         
+E         Full diff:
+E         + []
+E         - [
+E         -     [...
+E         
+E         ...Full output truncated (8 lines hidden), use '-vv' to show
+
+modules/memorization_agent/tests/unit/test_llm_provider_allowed_tags.py:40: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=2, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] adapter error with media: assert False
+ +  where False = any(<generator object FakeAdapter.generate.<locals>.<genexpr> at 0x148b217e0>)
+____________________ test_attach_frames_configured_over_env ____________________
+
+    def test_attach_frames_configured_over_env():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        frames = ["F1", "F2", "F3", "F4", "F5"]
+        ctx = {"slice": {"frames": frames}, "routing_ctx": {"llm_semantic": {"attach_frames": 3}}}
+        _ = p.generate_structured(ctx)
+        media = (adapter.last_user or {}).get("media") or []
+>       assert len(media) == 3
+E       assert 0 == 3
+E        +  where 0 = len([])
+
+modules/memorization_agent/tests/unit/test_llm_provider_config_toggles.py:25: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=5, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+_________________ test_media_attachments_injected_when_enabled _________________
+
+    def test_media_attachments_injected_when_enabled():
+        prov = M3StyleLLMProvider(adapter=DummyAdapter())
+        frames = ["BASE64_A", "BASE64_B"]
+        out = prov.generate_structured({"vg": None, "slice": {"frames": frames}})
+        # inspect last messages in adapter
+        msgs = prov._adapter.last_messages  # type: ignore[attr-defined]
+        # find user message
+        user = [m for m in msgs if m.get("role") == "user"][0]
+        media = user.get("media") or []
+>       assert len(media) == 2
+E       assert 0 == 2
+E        +  where 0 = len([])
+
+modules/memorization_agent/tests/unit/test_llm_provider_media_attach.py:27: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=2, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+___________________ test_param_limits_for_samples_and_length ___________________
+
+    def test_param_limits_for_samples_and_length():
+        adapter = CaptureAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        vg = VGMany()
+        ctx = {
+            "vg": vg,
+            "slice": {"frames": [1]},
+            "routing_ctx": {"llm_semantic": {"max_samples_per_type": 2, "max_text_len": 6}},
+        }
+        _ = p.generate_structured(ctx)
+        content = adapter.last_user_content or ""
+        # 仅保留最多 2 条
+        assert content.count("episodic clip=") <= 2
+        assert content.count("semantic clip=") <= 2
+        # 文本被截断（样本里 E1/E2/S1/S2 只有前 6 字符注入）
+>       assert "E1" in content and "E10" not in content
+E       assert ('E1' in [{'text': '只输出严格 JSON，键为 facts（中文短句，1-5 条）。描述画面中的场景、人物、动作或物体组合，禁止提及帧数、ASR 数量或 ID 列表。\n示例: {"facts":["客厅内两人坐在黑色沙发上交谈。","桌面上放着打开的笔记本电脑。"]}。\n不要输出任何解释或额外文本。', 'type': 'text'}, {'text': 'allowed_tags=[]', 'type': 'text'}])
+
+modules/memorization_agent/tests/unit/test_llm_provider_param_limits.py:48: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+_______________________ test_prompt_profile_strict_json ________________________
+
+    def test_prompt_profile_strict_json():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "strict_json"}}}
+        _ = p.generate_structured(ctx)
+        sys = (adapter.last_sys or {}).get("content") or ""
+>       assert "Profile: strict_json" in sys
+E       AssertionError: assert 'Profile: strict_json' in ''
+
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py:29: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+_______________________ test_prompt_profile_rich_context _______________________
+
+    def test_prompt_profile_rich_context():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "rich_context"}}}
+        _ = p.generate_structured(ctx)
+        sys = (adapter.last_sys or {}).get("content") or ""
+>       assert "Profile: rich_context" in sys
+E       AssertionError: assert 'Profile: rich_context' in ''
+
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py:38: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+____________________ test_prompt_profile_equivalence_focus _____________________
+
+    def test_prompt_profile_equivalence_focus():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "equivalence_focus"}}}
+        _ = p.generate_structured(ctx)
+        sys = (adapter.last_sys or {}).get("content") or ""
+>       assert "Profile: equivalence_focus" in sys
+E       AssertionError: assert 'Profile: equivalence_focus' in ''
+
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py:47: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+___________________ test_prompt_contains_tag_stats_and_order ___________________
+
+    def test_prompt_contains_tag_stats_and_order():
+        adapter = CapturingAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        vg = VGWithEmb()
+        out = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
+        # 检查 user prompt 包含 tag_stats
+        content = adapter.last_user_content or ""
+>       assert "tag_stats={" in content
+E       assert 'tag_stats={' in [{'text': '只输出严格 JSON，键为 facts（中文短句，1-5 条）。描述画面中的场景、人物、动作或物体组合，禁止提及帧数、ASR 数量或 ID 列表。\n示例: {"facts":["客厅内两人坐在黑色沙发上交谈。","桌面上放着打开的笔记本电脑。"]}。\n不要输出任何解释或额外文本。', 'type': 'text'}, {'text': "allowed_tags=['face_1', 'voice_2', 'face_7']", 'type': 'text'}]
+
+modules/memorization_agent/tests/unit/test_llm_provider_prompt_tag_stats.py:43: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=2
+___________________ test_samples_are_time_sorted_and_limited ___________________
+
+    def test_samples_are_time_sorted_and_limited():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        vg = VGOrder()
+        _ = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
+    
+        content = adapter.last_user_content or ""
+        # 仅保留最多 3 条（统计关键词出现次数）
+        assert content.count("episodic clip=") <= 3
+        assert content.count("semantic clip=") <= 3
+    
+        # 验证按时间戳排序（A@10, B@20, C@30）且包含 clip 标识（通过位置索引比较）
+>       a = content.find("'[episodic clip=c1 t=10] A'")
+            ^^^^^^^^^^^^
+E       AttributeError: 'list' object has no attribute 'find'
+
+modules/memorization_agent/tests/unit/test_llm_provider_samples_order_limit.py:56: AttributeError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+_______________ test_samples_without_ts_are_stably_sorted_by_nid _______________
+
+    def test_samples_without_ts_are_stably_sorted_by_nid():
+        adapter = CatchAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        vg = VGNoTS()
+        _ = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
+    
+        content = adapter.last_user_content or ""
+        # episodic order should follow nid ascending: 3,4,5
+>       i3 = content.find("'[episodic] E3'")
+             ^^^^^^^^^^^^
+E       AttributeError: 'list' object has no attribute 'find'
+
+modules/memorization_agent/tests/unit/test_llm_provider_samples_order_without_ts_stable.py:46: AttributeError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+_______ test_m3style_provider_validate_structured_normalizes_and_filters _______
+
+    def test_m3style_provider_validate_structured_normalizes_and_filters():
+        payload = {
+            "episodic": ["  A happens  ", "", "B happens"],
+            "semantic": ["  Person X likes pizza  ", 123, ""],
+            "equivalence": [["FACE_10", "Alice"], ["character_Bob", "voice_2"], ["bad", "pair"], ["voice_3", " "]],
+            "extra": "ignored",
+        }
+        prov = M3StyleLLMProvider(adapter=FakeAdapter(payload))
+        out = prov.generate_structured({})
+        assert out["episodic"] == ["A happens", "B happens"]
+>       assert out["semantic"] == ["Person X likes pizza"]
+E       AssertionError: assert ['Person X li...pizza', '123'] == ['Person X likes pizza']
+E         
+E         Left contains one more item: '123'
+E         
+E         Full diff:
+E           [
+E               'Person X likes pizza',
+E         +     '123',
+E           ]
+
+modules/memorization_agent/tests/unit/test_llm_provider_schema.py:29: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=0, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=2, semantic=2, equivalence=2
+_____________________ test_denoise_and_truncate_in_prompt ______________________
+
+    def test_denoise_and_truncate_in_prompt():
+        adapter = CaptureAdapter()
+        p = M3StyleLLMProvider(adapter=adapter)
+        vg = VGNoise()
+        _ = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
+        content = adapter.last_user_content or ""
+        # 仅检查样本片段中不包含换行/制表符与过长重复
+>       start = content.find("episodic_samples=")
+                ^^^^^^^^^^^^
+E       AttributeError: 'list' object has no attribute 'find'
+
+modules/memorization_agent/tests/unit/test_llm_provider_text_denoise.py:41: AttributeError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=1, images_per_batch=12
+[LLM semantic] Will use SINGLE path
+[LLM semantic] Using SINGLE path (non-batch mode)
+[LLM semantic] Single path result: episodic=0, semantic=0, equivalence=0
+___________________ test_vectors_passthrough_image_and_audio ___________________
+
+    @pytest.mark.asyncio
+    async def test_vectors_passthrough_image_and_audio():
+        # image node with list-of-floats embeddings
+        img_emb = [0.1, 0.2, 0.3, 0.4]
+        n_img = _Node("img", contents=["<face_1>"], embeddings=[img_emb])
+    
+        # audio node with bytes embeddings (packed float32)
+        aud_vec = [0.5, 0.6, 0.7]
+        aud_bytes = struct.pack(f"<{len(aud_vec)}f", *aud_vec)
+        n_aud = _Node("voice", contents=["hello"], embeddings=[aud_bytes])
+    
+        vg = _VG({0: n_img, 1: n_aud})
+    
+        mapper = VideoGraphMapper()
+        entries, edges = mapper.map(vg, defaults={"user_id": ["u1"], "memory_domain": "home", "run_id": "r1"})
+    
+        # Expect two entries with vectors attached
+        mods = {e.modality: e for e in entries if e.modality in ("image", "audio")}
+        assert "image" in mods and "audio" in mods
+    
+        e_img = mods["image"]
+        assert isinstance(e_img.vectors, dict)
+>       assert "image" in e_img.vectors
+E       AssertionError: assert 'image' in {'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3, 0.4]}
+E        +  where {'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3, 0.4]} = MemoryEntry(id=tmp-vg-0, kind=semantic, modality=image, primary='<face_1>...', contents_len=1).vectors
+
+modules/memorization_agent/tests/unit/test_mapper_vectors_passthrough.py:45: AssertionError
+_______________ test_objects_semantic_nodes_and_describes_edges ________________
+
+    def test_objects_semantic_nodes_and_describes_edges():
+        clear_operators()
+        register_operator("objects", _fake_objects_operator)
+    
+        # minimal ctx with one segment [0,10] covering frames [0..3]
+        ctx = {
+            "video_path": "/tmp/x.mp4",
+            "routing_ctx": {},
+            "slice": {
+                "frames": ["f0", "f1", "f2", "f3"],
+                "segments": [
+                    {"index": 0, "start": 0.0, "end": 10.0, "frame_start": 0, "frame_end": 3, "frame_count": 4}
+                ],
+            },
+        }
+        steps.step_vision(ctx)
+        steps.step_fusion(ctx)
+    
+        vg = ctx.get("vg")
+        entries, edges = VideoGraphMapper().map(vg, defaults={"user_id": ["u"], "memory_domain": "test", "run_id": "r"})
+    
+        # ensure a semantic text entry with contents == "sofa" exists
+        labels = [e.contents[0] for e in entries if e.modality == "text" and e.kind == "semantic" and e.contents]
+>       assert "sofa" in labels
+E       AssertionError: assert 'sofa' in ['couch']
+
+modules/memorization_agent/tests/unit/test_objects_semantic_describes.py:36: AssertionError
+----------------------------- Captured stdout call -----------------------------
+🔎 语义标签 Top-15: couch(1)
+------------------------------ Captured log call -------------------------------
+ERROR    modules.memorization_agent.application.pipeline_steps:pipeline_steps.py:494 mema.vision.faces.error
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 99, in _suppress_native_output
+    yield
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 483, in step_vision
+    id2faces = face_processing.process_faces(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/tests/unit/test_exception_handling_audio_vision_logging.py", line 30, in _boom
+    raise RuntimeError("faces failed")
+RuntimeError: faces failed
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 482, in step_vision
+    with _suppress_native_output():
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/contextlib.py", line 194, in __exit__
+    raise RuntimeError("generator didn't stop after throw()")
+RuntimeError: generator didn't stop after throw()
+ERROR    root:pipeline_steps.py:509 mema.vision.faces.error
+ERROR    modules.memorization_agent.application.pipeline_steps:pipeline_steps.py:717 mema.vision.scene.error
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 714, in step_vision
+    scenes_result = clip_scene_operator(ctx) or {}
+                    ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/scene_classify_clip.py", line 118, in clip_scene_operator
+    model, preprocess, tokenizer = _get_clip(model_name, pretrained)
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/scene_classify_clip.py", line 65, in _get_clip
+    import open_clip  # type: ignore
+    ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'open_clip'
+ERROR    root:pipeline_steps.py:732 mema.vision.scene.error
+_____________________ test_orchestrator_step_error_logging _____________________
+
+caplog = <_pytest.logging.LogCaptureFixture object at 0x15ddc9c50>
+
+    def test_orchestrator_step_error_logging(caplog):
+        from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
+    
+        def _boom_probe(vp: str):
+            raise RuntimeError("probe failed")
+    
+        # dummy steps won't be called due to probe failure
+        o = Orchestrator(OrchestratorConfig(max_retries=2, backoff_base_ms=1, backoff_max_ms=2))
+        o.set_steps(
+            probe=_boom_probe,
+            slice_fn=lambda vp, meta: {},
+            vision=lambda ctx: {},
+            audio=lambda ctx: {},
+            fusion=lambda v, a: {},
+            build_graph=lambda f: {},
+            write_memory=lambda vg: (True, {}),
+            report=lambda s: s,
+        )
+        caplog.set_level(logging.ERROR)
+>       loop = asyncio.get_event_loop()
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+
+modules/memorization_agent/tests/unit/test_orchestrator_logging.py:26: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <asyncio.unix_events._UnixDefaultEventLoopPolicy object at 0x12e790b90>
+
+    def get_event_loop(self):
+        """Get the event loop for the current context.
+    
+        Returns an instance of EventLoop or raises an exception.
+        """
+        if (self._local._loop is None and
+                not self._local._set_called and
+                threading.current_thread() is threading.main_thread()):
+            self.set_event_loop(self.new_event_loop())
+    
+        if self._local._loop is None:
+>           raise RuntimeError('There is no current event loop in thread %r.'
+                               % threading.current_thread().name)
+E           RuntimeError: There is no current event loop in thread 'MainThread'.
+
+/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/asyncio/events.py:681: RuntimeError
+______ test_step_write_memory_builds_existing_index_and_backfills_source _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x15dde6890>
+
+    def test_step_write_memory_builds_existing_index_and_backfills_source(monkeypatch):
+        # Stub out heavy VideoGraphMapper.map to avoid model loading
+        class DummyMapper:
+            @staticmethod
+            def map(vg, defaults=None):  # noqa: ARG001
+                return [], []
+    
+            @staticmethod
+            def merge_in_batch(entries, edges):
+                return entries, edges
+    
+            @staticmethod
+            def merge_with_existing(entries, edges, index):  # noqa: ARG001
+                return entries, edges, {}
+    
+            @staticmethod
+            def merge_with_existing_collect_updates(entries, edges, index):
+                """Mock: filter out entries matching index, return patches for matched."""
+                kept = []
+                id_fold = {}
+                patches = {}
+    
+                def _norm_users(uids):
+                    if isinstance(uids, list):
+                        return tuple(sorted([str(x) for x in uids]))
+                    return (str(uids),) if uids is not None else tuple()
+    
+                for e in entries:
+                    # Build key matching pipeline_steps._dedup_key_local format
+                    md = e.metadata or {}
+                    dom = md.get("memory_domain")
+                    run = md.get("run_id")
+                    ukey = _norm_users(md.get("user_id"))
+                    src = (md.get("source") or "").strip().lower()
+                    if e.modality == "text" and e.contents:
+                        norm = str(e.contents[0]).strip().lower()
+                        k = (e.kind, e.modality, norm, dom, run, ukey, src)
+                    else:
+                        k = (e.kind, e.modality, tuple(e.contents or []), dom, run, ukey, src)
+    
+                    print(f"[DUMMY] Checking entry key: {k}")
+                    print(f"[DUMMY] Key in index: {k in index}")
+    
+                    # Try exact match first, then without source (for old entries missing source)
+                    matched_target = None
+                    if k in index:
+                        matched_target = index[k]
+                    else:
+                        k_no_src = k[:-1]
+                        print(f"[DUMMY] Trying key without source: {k_no_src}")
+                        if k_no_src in index:
+                            matched_target = index[k_no_src]
+                            print(f"[DUMMY] Matched via key without source!")
+    
+                    if matched_target:
+                        # Entry matches existing -> fold and generate patch
+                        if e.id:
+                            id_fold[e.id] = matched_target
+                        # Generate metadata patch from new entry
+                        if e.metadata:
+                            patch_md = {}
+                            for key in ("source", "timestamp", "clip_id"):
+                                if e.metadata.get(key) is not None:
+                                    patch_md[key] = e.metadata[key]
+                            if patch_md:
+                                patches[matched_target] = {"metadata": patch_md}
+                                print(f"[DUMMY] Generated patch for {matched_target}: {patch_md}")
+                    else:
+                        kept.append(e)
+                # Rewrite edges
+                new_edges = []
+                for ed in edges:
+                    src = id_fold.get(ed.src_id, ed.src_id)
+                    dst = id_fold.get(ed.dst_id, ed.dst_id)
+                    new_edges.append(type(ed)(src_id=src, dst_id=dst, rel_type=ed.rel_type, weight=ed.weight))
+                return kept, new_edges, id_fold, patches
+    
+            _dedup_key = staticmethod(lambda e: (e.kind, e.modality, tuple(e.contents)))
+    
+        monkeypatch.setattr(steps, "VideoGraphMapper", DummyMapper)
+        # Existing entry with keywords injected in contents and missing source
+        old = MemoryEntry(
+            id="old1",
+            kind="semantic",
+            modality="text",
+            contents=["hello world kitchen long_shot"],
+            metadata={
+                "user_id": ["u1"],
+                "memory_domain": "work",
+                "run_id": "r1",
+                "keywords_injected": True,
+                "keywords": ["kitchen", "long_shot"],
+            },
+        )
+    
+        # Minimal VG context; ASR memory present with source intended to be 'asr'
+        ctx: Dict[str, Any] = {
+            "vg": None,
+            "routing_ctx": {
+                "user_id": ["u1"],
+                "memory_domain": "work",
+                "run_id": "r1",
+                # 注意：这里不启用 auto_apply_update，验证 metadata_backfill 默认自动应用
+                "merge_policy": {},
+            },
+            # no existing_index provided -> pipeline should build one from existing_entries
+            "existing_entries": [old],
+            "asr_memories": [{"text": "hello world", "timestamp": 0.0, "clip_id": 1}],
+            "memory_adapter": DummyAdapter(),
+        }
+    
+>       ok, out = asyncio.get_event_loop().run_until_complete(steps.step_write_memory(ctx))
+                  ^^^^^^^^^^^^^^^^^^^^^^^^
+
+modules/memorization_agent/tests/unit/test_pipeline_existing_index_backfill.py:138: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <asyncio.unix_events._UnixDefaultEventLoopPolicy object at 0x12e790b90>
+
+    def get_event_loop(self):
+        """Get the event loop for the current context.
+    
+        Returns an instance of EventLoop or raises an exception.
+        """
+        if (self._local._loop is None and
+                not self._local._set_called and
+                threading.current_thread() is threading.main_thread()):
+            self.set_event_loop(self.new_event_loop())
+    
+        if self._local._loop is None:
+>           raise RuntimeError('There is no current event loop in thread %r.'
+                               % threading.current_thread().name)
+E           RuntimeError: There is no current event loop in thread 'MainThread'.
+
+/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/asyncio/events.py:681: RuntimeError
+________________ test_batched_timeline_maps_to_semantic_objects ________________
+
+    @pytest.mark.asyncio
+    async def test_batched_timeline_maps_to_semantic_objects():
+        # ctx with frames and segments (4 frames to trigger batching since images_per_batch=3)
+        ctx: Dict[str, Any] = {
+            "routing_ctx": {
+                "enable_llm_semantic": True,
+                "llm_semantic": {
+                    "prompt_profile": "rich_context",
+                    "batch": {"mode": "multi", "batches": 1, "images_per_batch": 3},
+                },
+            },
+            "slice": {
+                "frames": ["f0", "f1", "f2", "f3"],
+                "sample_fps": 1.0,
+                "segments": [
+                    {"index": 0, "frame_start": 0, "frame_end": 3, "start": 0.0, "end": 4.0}
+                ],
+            },
+        }
+        # Inject provider with fake adapter
+        prov = M3StyleLLMProvider(adapter=FakeGeminiAdapter())
+        ctx["llm_provider"] = prov
+    
+        # run semantic enhance
+        steps.step_semantic_enhance(ctx)
+    
+        # step_write_memory should consume semantic_objects
+        # inject dummy memory adapter to capture entries
+        class DummyMemoryAdapter:
+            async def write(self, entries, edges):
+                self.entries = list(entries)
+                return {"version": "v", "count": len(entries)}
+            async def link(self, *a, **k):
+                return {"ok": True}
+            async def update(self, *a, **k):
+                return {"ok": True}
+    
+        ctx["memory_adapter"] = DummyMemoryAdapter()
+        ok, res = await steps.step_write_memory(ctx)
+        assert ok is True
+        # verify semantic_objects exists and has time mapping
+        objs = ctx.get("semantic_objects")
+>       assert isinstance(objs, list) and len(objs) >= 1
+E       assert (False)
+E        +  where False = isinstance(None, list)
+
+modules/memorization_agent/tests/unit/test_semantic_batched_timeline.py:67: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[LLM semantic] routing_ctx keys: ['enable_llm_semantic', 'llm_semantic']
+[LLM semantic] enable_llm_semantic=True
+[LLM semantic] llm_provider_name=None
+[LLM semantic] llm_semantic config={'prompt_profile': 'rich_context', 'batch': {'mode': 'multi', 'batches': 1, 'images_per_batch': 3}}
+[LLM semantic] generate_structured() CALLED, adapter=True
+[LLM semantic] Batch decision: mode=multi, total_frames=4, images_per_batch=3
+[LLM semantic] Will use BATCH path
+[LLM semantic] batch 0/1: parsed 1 events, success=False, errors=2, retries=4
+  - event0: 人物在客厅交谈
+📝 语义描述: 1 条；样例: 人物在客厅交谈
+[DEBUG] Before merge check: existing_index type=<class 'NoneType'>, is_dict=False, bool=N/A
+___________________ test_step_audio_backfills_voice_metadata ___________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x15ddafa50>
+
+    def test_step_audio_backfills_voice_metadata(monkeypatch):
+>       asyncio.get_event_loop().run_until_complete(_run_step_audio_with_stub(monkeypatch))
+        ^^^^^^^^^^^^^^^^^^^^^^^^
+
+modules/memorization_agent/tests/unit/test_step_audio_backfill_voice.py:49: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <asyncio.unix_events._UnixDefaultEventLoopPolicy object at 0x12e790b90>
+
+    def get_event_loop(self):
+        """Get the event loop for the current context.
+    
+        Returns an instance of EventLoop or raises an exception.
+        """
+        if (self._local._loop is None and
+                not self._local._set_called and
+                threading.current_thread() is threading.main_thread()):
+            self.set_event_loop(self.new_event_loop())
+    
+        if self._local._loop is None:
+>           raise RuntimeError('There is no current event loop in thread %r.'
+                               % threading.current_thread().name)
+E           RuntimeError: There is no current event loop in thread 'MainThread'.
+
+/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/asyncio/events.py:681: RuntimeError
+____________________ test_step_slice_applies_dedup_and_cap _____________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x15ddcf610>
+
+    def test_step_slice_applies_dedup_and_cap(monkeypatch):
+        # fabricate many frames with repeated colors to trigger dedup
+        frames = []
+        for i in range(50):
+            frames.append(_mk_b64_img((255, 0, 0)))
+        for i in range(50):
+            frames.append(_mk_b64_img((0, 255, 0)))
+        for i in range(50):
+            frames.append(_mk_b64_img((0, 0, 255)))
+    
+        audio_b64 = base64.b64encode(b"WAV").decode("utf-8")
+        video_b64 = base64.b64encode(b"MP4").decode("utf-8")
+    
+        def fake_process_video_clip(vp: str, fps: float):  # type: ignore[no-redef]
+            return video_b64.encode("utf-8"), frames, audio_b64.encode("utf-8")
+    
+        from modules.memorization_agent.ops import video_processing as vpmod
+        monkeypatch.setattr(vpmod, "process_video_clip", fake_process_video_clip)
+    
+        ctx: Dict[str, Any] = {
+            "video_path": "dummy.mp4",
+            "routing_ctx": {"fps": 1.0},
+            "meta": {"duration": 150.0},
+        }
+        out = step_slice(ctx)
+        assert out["frames"]
+        # dedup: expect << 150 frames (three colors collapse)
+>       assert len(out["frames"]) < 150
+E       AssertionError: assert 150 < 150
+E        +  where 150 = len(['.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', '.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', '.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', '.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', '.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', '.artifacts/memorization/frames/face/40c48b4663dc97765d95ddb20ed28a8131440db5b138d516bbcb676cb7501d83.jpg', ...])
+
+modules/memorization_agent/tests/unit/test_step_slice_streaming.py:46: AssertionError
+_______________ test_thumbnails_and_segment_clip_vector_written ________________
+
+tmp_path = PosixPath('/private/var/folders/_9/ch_rf2cn1cn4g708l22r_5tm0000gn/T/pytest-of-zhaoxiang/pytest-5/test_thumbnails_and_segment_cl0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x15ddcfa10>
+
+    def test_thumbnails_and_segment_clip_vector_written(tmp_path, monkeypatch):
+        # ensure artifacts dir uses tmp
+        art_dir = tmp_path / "artifacts"
+        os.makedirs(art_dir, exist_ok=True)
+        ctx = _mk_ctx_with_frames(12)
+        ctx["orchestrator_config"]["artifacts_dir"] = str(art_dir)
+    
+        # run vision to produce segment_clip_image + thumbnails
+        step_vision(ctx)
+        seg_vec = ctx.get("segment_clip_image")
+        seg_thumbs = ctx.get("segment_thumbnails")
+        assert isinstance(seg_vec, dict) and 0 in seg_vec
+        assert isinstance(seg_thumbs, dict) and 0 in seg_thumbs and len(seg_thumbs[0]) >= 1
+        # thumbnail file exists
+        assert os.path.exists(seg_thumbs[0][0])
+    
+        # stub memory adapter to avoid network
+        class _FakeAdapter:
+            async def write(self, entries, edges):
+                return {"version": "v1", "count": len(entries)}
+            async def link(self, *args, **kwargs):
+                return {"ok": True}
+            async def update(self, *args, **kwargs):
+                return {"ok": True, "version": "v2"}
+    
+        ctx["memory_adapter"] = _FakeAdapter()
+    
+        # step_write_memory should include one image entry with vectors.clip_image
+>       res = asyncio.get_event_loop().run_until_complete(step_write_memory(ctx))
+              ^^^^^^^^^^^^^^^^^^^^^^^^
+
+modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py:65: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <asyncio.unix_events._UnixDefaultEventLoopPolicy object at 0x12e790b90>
+
+    def get_event_loop(self):
+        """Get the event loop for the current context.
+    
+        Returns an instance of EventLoop or raises an exception.
+        """
+        if (self._local._loop is None and
+                not self._local._set_called and
+                threading.current_thread() is threading.main_thread()):
+            self.set_event_loop(self.new_event_loop())
+    
+        if self._local._loop is None:
+>           raise RuntimeError('There is no current event loop in thread %r.'
+                               % threading.current_thread().name)
+E           RuntimeError: There is no current event loop in thread 'MainThread'.
+
+/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/asyncio/events.py:681: RuntimeError
+------------------------------ Captured log call -------------------------------
+ERROR    modules.memorization_agent.application.pipeline_steps:pipeline_steps.py:494 mema.vision.faces.error
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 99, in _suppress_native_output
+    yield
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 483, in step_vision
+    id2faces = face_processing.process_faces(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/tests/unit/test_exception_handling_audio_vision_logging.py", line 30, in _boom
+    raise RuntimeError("faces failed")
+RuntimeError: faces failed
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 482, in step_vision
+    with _suppress_native_output():
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/contextlib.py", line 194, in __exit__
+    raise RuntimeError("generator didn't stop after throw()")
+RuntimeError: generator didn't stop after throw()
+ERROR    root:pipeline_steps.py:509 mema.vision.faces.error
+ERROR    modules.memorization_agent.application.pipeline_steps:pipeline_steps.py:627 mema.vision.objects.error
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/object_detection_yolo.py", line 41, in _get_model
+    from ultralytics import YOLO  # type: ignore
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'ultralytics'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 624, in step_vision
+    objects_result = yolo_objects_operator(ctx) or {}
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/object_detection_yolo.py", line 74, in yolo_objects_operator
+    model = _get_model(str(ocfg.get("model") or os.getenv("MEMA_YOLO_MODEL", "yolov8n.pt")))
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/object_detection_yolo.py", line 43, in _get_model
+    raise RuntimeError(
+RuntimeError: ultralytics is not installed. Please install with 'pip install ultralytics opencv-python'
+ERROR    root:pipeline_steps.py:642 mema.vision.objects.error
+ERROR    modules.memorization_agent.application.pipeline_steps:pipeline_steps.py:717 mema.vision.scene.error
+Traceback (most recent call last):
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py", line 714, in step_vision
+    scenes_result = clip_scene_operator(ctx) or {}
+                    ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/scene_classify_clip.py", line 118, in clip_scene_operator
+    model, preprocess, tokenizer = _get_clip(model_name, pretrained)
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/ops/scene_classify_clip.py", line 65, in _get_clip
+    import open_clip  # type: ignore
+    ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'open_clip'
+ERROR    root:pipeline_steps.py:732 mema.vision.scene.error
+__________ test_mapper_image_and_audio_vectors_generated_when_missing __________
+
+    def test_mapper_image_and_audio_vectors_generated_when_missing():
+        img_dim, aud_dim = _dims_from_config()
+    
+        vg = _VG()
+        # image node without embeddings but with contents (not necessarily real base64; embedder will fallback)
+        vg.nodes[1] = _VGNode(1, "img", contents=["fake_image_payload_base64_or_text"])
+        # voice node without embeddings but with ASR contents
+        vg.nodes[2] = _VGNode(2, "voice", contents=["hello world audio text"])
+    
+        mapper = VideoGraphMapper()
+        entries, _ = mapper.map(vg, defaults={"user_id": ["u"], "memory_domain": "g", "run_id": "r"})
+    
+        img_entries = [e for e in entries if e.modality == "image"]
+        aud_entries = [e for e in entries if e.modality == "audio"]
+    
+        assert img_entries and aud_entries
+    
+        ivec = (img_entries[0].vectors or {}).get("image")
+        avec = (aud_entries[0].vectors or {}).get("audio")
+    
+>       assert isinstance(ivec, list) and len(ivec) == img_dim
+E       assert (False)
+E        +  where False = isinstance(None, list)
+
+modules/memorization_agent/tests/unit/test_videograph_image_audio_embedding.py:57: AssertionError
+___________ test_voice_face_cooccurrence_generates_character_mapping ___________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x15de42110>
+
+    def test_voice_face_cooccurrence_generates_character_mapping(monkeypatch):
+        # minimal ctx with segments
+        ctx = {
+            "routing_ctx": {"user_id": ["u"], "memory_domain": "g", "run_id": "r"},
+            "slice": {"segments": [
+                {"index": 0, "start": 0.0, "end": 5.0, "frame_start": 0, "frame_end": 9, "frame_count": 10},
+            ]}
+        }
+        # prepare vg and faces/audios
+        from modules.memorization_agent.ops import videograph as vg_mod
+        vg = vg_mod.VideoGraph()
+        ctx["vg"] = vg
+        # add a face node id=1 (simulate matched_node=1 appearing in frame range)
+        face_node = vg_mod.VideoGraph.Node(1, 'img')
+        face_node.metadata = {"contents": ["f"]}
+        vg.nodes[1] = face_node
+        # step_fusion expects vision/audio dicts
+        ctx["vision"] = {"id2faces": {1: [{"matched_node": 1, "frame_id": 2, "extra_data": {"face_detection_score": 1.0, "face_quality_score": 1.0}}]}, "semantic_nodes": []}
+        ctx["audio"] = {"id2audios": {2: [{"matched_node": 2, "start_time": "00:00", "end_time": "00:03", "asr": "hi"}]}}
+    
+        # run fusion to build vf counts
+        step_fusion(ctx)
+        assert ctx.get("voice_face_counts")
+    
+        # stub memory adapter for write
+        class _FakeAdapter:
+            async def write(self, entries, edges):
+                return {"version": "v1", "count": len(entries)}
+            async def link(self, *args, **kwargs):
+                return {"ok": True}
+            async def update(self, *args, **kwargs):
+                return {"ok": True, "version": "v2"}
+    
+        ctx["memory_adapter"] = _FakeAdapter()
+        # ensure vision/audio context present for write step
+>       res = asyncio.get_event_loop().run_until_complete(step_write_memory(ctx))
+              ^^^^^^^^^^^^^^^^^^^^^^^^
+
+modules/memorization_agent/tests/unit/test_voice_face_cooccurrence.py:43: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <asyncio.unix_events._UnixDefaultEventLoopPolicy object at 0x12e790b90>
+
+    def get_event_loop(self):
+        """Get the event loop for the current context.
+    
+        Returns an instance of EventLoop or raises an exception.
+        """
+        if (self._local._loop is None and
+                not self._local._set_called and
+                threading.current_thread() is threading.main_thread()):
+            self.set_event_loop(self.new_event_loop())
+    
+        if self._local._loop is None:
+>           raise RuntimeError('There is no current event loop in thread %r.'
+                               % threading.current_thread().name)
+E           RuntimeError: There is no current event loop in thread 'MainThread'.
+
+/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/asyncio/events.py:681: RuntimeError
+___________________ test_step_write_memory_attaches_vectors ____________________
+
+    @pytest.mark.asyncio
+    async def test_step_write_memory_attaches_vectors():
+        ctx: Dict[str, Any] = {
+            "video_path": "/tmp/dummy.mp4",
+            "vg": _VG(),
+            "routing_ctx": {"user_id": ["u"], "memory_domain": "home", "run_id": "r"},
+            # inject dummy adapter to avoid real backend
+            "memory_adapter": DummyMemoryAdapter(),
+        }
+        ok, summary = await steps.step_write_memory(ctx)
+        assert ok is True
+        dm: DummyMemoryAdapter = ctx["memory_adapter"]  # type: ignore
+        # Ensure at least one image and one audio entry carry vectors
+        mods = {e.modality: e for e in dm.entries if e.modality in ("image", "audio")}
+        assert "image" in mods and "audio" in mods
+>       assert isinstance(mods["image"].vectors, dict) and "image" in mods["image"].vectors
+E       AssertionError: assert (True and 'image' in {'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3]})
+E        +  where True = isinstance({'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3]}, dict)
+E        +    where {'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3]} = MemoryEntry(id=tmp-vg-0, kind=semantic, modality=image, primary='data:image/jpeg;base64,/9j/AAAA...', contents_len=1).vectors
+E        +  and   {'clip_image': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ...], 'face': [0.1, 0.2, 0.3]} = MemoryEntry(id=tmp-vg-0, kind=semantic, modality=image, primary='data:image/jpeg;base64,/9j/AAAA...', contents_len=1).vectors
+
+modules/memorization_agent/tests/unit/test_write_memory_with_vectors.py:57: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[DEBUG] Before merge check: existing_index type=<class 'NoneType'>, is_dict=False, bool=N/A
+=============================== warnings summary ===============================
+modules/memory/api/server.py:727
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memory/api/server.py:727: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class GraphUpsertBody(GraphUpsertRequest):
+
+modules/memorization_agent/tests/integration/test_e2e_multimodal_pipeline.py:48
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/tests/integration/test_e2e_multimodal_pipeline.py:48: PytestUnknownMarkWarning: Unknown pytest.mark.integration - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    @pytest.mark.integration
+
+.venv/lib/python3.11/site-packages/pydub/utils.py:14
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/.venv/lib/python3.11/site-packages/pydub/utils.py:14: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13
+    import audioop
+
+modules/memorization_agent/tests/integration/test_gemini_semantic_enhancement.py::test_gemini_semantic_enhancement
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/.venv/lib/python3.11/site-packages/litellm/types/llms/anthropic.py:531: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class AnthropicResponseContentBlockToolUse(BaseModel):
+
+modules/memorization_agent/tests/unit/test_objects_semantic_describes.py::test_objects_semantic_nodes_and_describes_edges
+modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py::test_thumbnails_and_segment_clip_vector_written
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py:900: RuntimeWarning: divide by zero encountered in matmul
+    sims = (T @ v).tolist()
+
+modules/memorization_agent/tests/unit/test_objects_semantic_describes.py::test_objects_semantic_nodes_and_describes_edges
+modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py::test_thumbnails_and_segment_clip_vector_written
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py:900: RuntimeWarning: overflow encountered in matmul
+    sims = (T @ v).tolist()
+
+modules/memorization_agent/tests/unit/test_objects_semantic_describes.py::test_objects_semantic_nodes_and_describes_edges
+modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py::test_thumbnails_and_segment_clip_vector_written
+  /Users/zhaoxiang/Library/CloudStorage/OneDrive-个人/MR.Z  所有资料/MOYAN/MOYAN_AGENT_INFRA/modules/memorization_agent/application/pipeline_steps.py:900: RuntimeWarning: invalid value encountered in matmul
+    sims = (T @ v).tolist()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED modules/memorization_agent/tests/integration/test_e2e_multimodal_pipeline.py::test_e2e_multimodal_semantic_and_write
+FAILED modules/memorization_agent/tests/unit/test_asr_adaptive.py::test_asr_adaptive_hybrid
+FAILED modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py::test_profiles_are_valid
+FAILED modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py::test_hot_reload_cooccurs_params
+FAILED modules/memorization_agent/tests/unit/test_face_cluster_min_size_config.py::test_cluster_min_size_from_processing_config
+FAILED modules/memorization_agent/tests/unit/test_image_hash_utils.py::test_average_hash_and_distance
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_allowed_tags.py::test_equivalence_pairs_not_in_allowed_tags_are_dropped
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_config_toggles.py::test_attach_frames_configured_over_env
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_media_attach.py::test_media_attachments_injected_when_enabled
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_param_limits.py::test_param_limits_for_samples_and_length
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_strict_json
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_rich_context
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_prompt_profile.py::test_prompt_profile_equivalence_focus
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_prompt_tag_stats.py::test_prompt_contains_tag_stats_and_order
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_samples_order_limit.py::test_samples_are_time_sorted_and_limited
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_samples_order_without_ts_stable.py::test_samples_without_ts_are_stably_sorted_by_nid
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_schema.py::test_m3style_provider_validate_structured_normalizes_and_filters
+FAILED modules/memorization_agent/tests/unit/test_llm_provider_text_denoise.py::test_denoise_and_truncate_in_prompt
+FAILED modules/memorization_agent/tests/unit/test_mapper_vectors_passthrough.py::test_vectors_passthrough_image_and_audio
+FAILED modules/memorization_agent/tests/unit/test_objects_semantic_describes.py::test_objects_semantic_nodes_and_describes_edges
+FAILED modules/memorization_agent/tests/unit/test_orchestrator_logging.py::test_orchestrator_step_error_logging
+FAILED modules/memorization_agent/tests/unit/test_pipeline_existing_index_backfill.py::test_step_write_memory_builds_existing_index_and_backfills_source
+FAILED modules/memorization_agent/tests/unit/test_semantic_batched_timeline.py::test_batched_timeline_maps_to_semantic_objects
+FAILED modules/memorization_agent/tests/unit/test_step_audio_backfill_voice.py::test_step_audio_backfills_voice_metadata
+FAILED modules/memorization_agent/tests/unit/test_step_slice_streaming.py::test_step_slice_applies_dedup_and_cap
+FAILED modules/memorization_agent/tests/unit/test_thumbnails_and_aggregated_clip.py::test_thumbnails_and_segment_clip_vector_written
+FAILED modules/memorization_agent/tests/unit/test_videograph_image_audio_embedding.py::test_mapper_image_and_audio_vectors_generated_when_missing
+FAILED modules/memorization_agent/tests/unit/test_voice_face_cooccurrence.py::test_voice_face_cooccurrence_generates_character_mapping
+FAILED modules/memorization_agent/tests/unit/test_write_memory_with_vectors.py::test_step_write_memory_attaches_vectors
+============ 29 failed, 115 passed, 1 skipped, 10 warnings in 9.20s ============

@@ -21,6 +21,10 @@ import yaml
 import json
 import warnings
 
+from hydra import compose, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
+from omegaconf import OmegaConf
+
 os.environ.setdefault("ALBUMENTATIONS_DISABLE_VERSION_CHECK", "1")
 os.environ.setdefault("ORT_LOGGING_LEVEL", "ERROR")
 os.environ.setdefault("INSIGHTFACE_SUPPRESS_VERBOSE", "1")
@@ -41,24 +45,83 @@ _PROC_CFG_CACHE: Dict[str, Any] | None = None
 DEFAULT_CONFIG_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "config", "memorization.config.yaml")
 )
+HYDRA_CONFIG_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "config", "hydra")
+)
 
 
-def load_memorization_config(path: str | None = None) -> Dict[str, Any]:
-    p = path or DEFAULT_CONFIG_PATH
-    if not os.path.exists(p):
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_yaml_with_env(path: str) -> Dict[str, Any]:
+    if not os.path.exists(path):
+        return {}
+    raw = open(path, "r", encoding="utf-8").read()
+    expanded = os.path.expandvars(raw)
+    data = yaml.safe_load(expanded) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _apply_overrides(base: Dict[str, Any], overrides: List[str] | None) -> Dict[str, Any]:
+    if not overrides:
+        return base
+    try:
+        base_conf = OmegaConf.create(base)
+        override_conf = OmegaConf.from_dotlist(list(overrides))
+        merged = OmegaConf.merge(base_conf, override_conf)
+        return OmegaConf.to_container(merged, resolve=False)  # type: ignore[return-value]
+    except Exception:
+        return base
+
+
+def _load_hydra_config(overrides: List[str] | None = None) -> Dict[str, Any]:
+    if not os.path.isdir(HYDRA_CONFIG_DIR):
         return {}
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            raw = f.read()
-        raw = os.path.expandvars(raw)
-        data = yaml.safe_load(raw) or {}
-        if not isinstance(data, dict):
-            return {}
-        # basic defaults
-        data.setdefault("pipeline", {})
-        data.setdefault("routing", {})
-        data.setdefault("memory", {})
-        return data
+        gh = GlobalHydra.instance()
+        if gh.is_initialized():
+            gh.clear()
+        with initialize_config_dir(HYDRA_CONFIG_DIR, version_base=None):
+            cfg = compose(config_name="defaults", overrides=list(overrides or []))
+        return OmegaConf.to_container(cfg, resolve=True)  # type: ignore[return-value]
+    except Exception:
+        return {}
+
+
+def _ensure_defaults(data: Dict[str, Any]) -> Dict[str, Any]:
+    data.setdefault("pipeline", {})
+    data.setdefault("routing", {})
+    data.setdefault("memory", {})
+    return data
+
+
+def load_memorization_config(
+    path: str | None = None,
+    overrides: List[str] | None = None,
+    use_hydra: bool | None = None,
+) -> Dict[str, Any]:
+    """Load memorization config (Hydra optional) as plain dict.
+
+    - `USE_HYDRA_CONFIG=1` 或 `use_hydra=True` 启用 Hydra compose from `config/hydra`.
+    - 失败回退到原始 YAML + env 展开；始终返回 dict。
+    """
+
+    p = path or DEFAULT_CONFIG_PATH
+    hydra_enabled = use_hydra if use_hydra is not None else _env_flag("USE_HYDRA_CONFIG")
+    try:
+        if hydra_enabled:
+            hydra_cfg = _load_hydra_config(overrides)
+            if hydra_cfg:
+                return _ensure_defaults(hydra_cfg)
+        base = _load_yaml_with_env(p)
+        base = _ensure_defaults(base)
+        if hydra_enabled:
+            return _apply_overrides(base, overrides)
+        return base
     except Exception:
         return {}
 

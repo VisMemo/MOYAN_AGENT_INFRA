@@ -8,6 +8,7 @@ from modules.memory.contracts.memory_models import (
     SearchResult,
     Version,
 )
+from modules.memory.contracts.graph_models import GraphUpsertRequest
 
 
 class MemoryPort(Protocol):
@@ -46,3 +47,34 @@ class MemoryPort(Protocol):
 
     async def link(self, src_id: str, dst_id: str, rel_type: str, *, weight: Optional[float] = None) -> bool:
         """Create/update/delete relations in Neo4j (MERGE/DELETE)."""
+
+    async def graph_upsert_v0(self, body: GraphUpsertRequest) -> None:
+        """Write MediaSegment/Evidence/Entity/Event/Place batches into Graph v0.1."""
+
+    async def graph_list_events(
+        self,
+        *,
+        tenant_id: str,
+        segment_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        place_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Query events filtered by segment/entity/place/source."""
+
+    async def graph_list_places(
+        self,
+        *,
+        tenant_id: str,
+        name: Optional[str] = None,
+        segment_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Query places with fuzzy name/segment filters."""
+
+    async def graph_event_detail(self, *, tenant_id: str, event_id: str) -> dict:
+        """Fetch an event with linked segments/entities/places."""
+
+    async def graph_place_detail(self, *, tenant_id: str, place_id: str) -> dict:
+        """Fetch a place with linked events/segments."""

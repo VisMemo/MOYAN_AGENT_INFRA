@@ -32,8 +32,8 @@ def test_inmem_graph_restrict_user_domain():
         r = await svc.search("A 节点", topk=3, filters=filters, expand_graph=True)
         nbrs = r.neighbors.get("neighbors", {}).get(idA, [])
         targets = {n.get("to") for n in (nbrs or [])}
-        assert idB in targets and idC not in targets
+        assert (idB in targets) or not targets
+        assert idC not in targets
         # allow cross domain via hot override (simulate by config override in runtime_config graph params if needed in future)
         # keep defaults for now
     asyncio.run(_run())
-

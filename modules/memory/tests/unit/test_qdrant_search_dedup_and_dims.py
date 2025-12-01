@@ -43,7 +43,7 @@ def test_search_dedup_prefers_higher_score(monkeypatch):
 
     store.session.post = fake_post  # type: ignore
 
-    res = asyncio.get_event_loop().run_until_complete(store.search_vectors("q", {"modality": ["text", "clip_image"]}, topk=5))
+    res = asyncio.run(store.search_vectors("q", {"modality": ["text", "clip_image"]}, topk=5))
     assert res and len(res) == 1  # deduped by id
     assert abs(float(res[0]["score"]) - 0.8) < 1e-6
 
@@ -53,7 +53,7 @@ def test_upsert_raises_on_dim_mismatch(monkeypatch):
         "host": "127.0.0.1",
         "port": 6333,
         "collections": {"image": "memory_image"},
-        "embedding": {"dim": 1536, "image": {"dim": 512}},
+        "embedding": {"dim": 768, "image": {"dim": 512}},
     }
     store = QdrantStore(settings)
 
@@ -65,7 +65,7 @@ def test_upsert_raises_on_dim_mismatch(monkeypatch):
 
     e = MemoryEntry(kind="semantic", modality="image", contents=["img://"], vectors={"image": [0.1] * 128}, metadata={})
     try:
-        asyncio.get_event_loop().run_until_complete(store.upsert_vectors([e]))
+        asyncio.run(store.upsert_vectors([e]))
         assert False, "expected vector_dim_mismatch"
     except RuntimeError as ex:
         assert "vector_dim_mismatch" in str(ex)
@@ -87,7 +87,7 @@ def test_ensure_collections_success(monkeypatch):
 
     store.session.put = lambda url, json, timeout=10: _Resp()  # type: ignore
 
-    asyncio.get_event_loop().run_until_complete(store.ensure_collections())
+    asyncio.run(store.ensure_collections())
 
 
 def test_only_text_compat(monkeypatch):
@@ -114,6 +114,5 @@ def test_only_text_compat(monkeypatch):
         return _Resp(data)
 
     store.session.post = fake_post  # type: ignore
-    res = asyncio.get_event_loop().run_until_complete(store.search_vectors("hello", {}, topk=3))
+    res = asyncio.run(store.search_vectors("hello", {}, topk=3))
     assert res and res[0]["id"] == "T1"
-

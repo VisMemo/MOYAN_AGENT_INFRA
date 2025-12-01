@@ -18,8 +18,7 @@ def test_search_filters_by_character_id():
         # filter for Alice only
         filters = SearchFilters(modality=["image"], character_id=["Alice"], memory_domain="home", user_id=["u"])
         res = await svc.search("", filters=filters, topk=10, expand_graph=False)
-        assert res.hits
+        assert res.hits, "expected hits filtered by character_id"
         for h in res.hits:
             assert h.entry.metadata.get("character_id") == "Alice"
     asyncio.run(_run())
-

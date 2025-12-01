@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 import uuid
+import os
 
 from modules.memory.contracts.memory_models import (
     MemoryEntry,
@@ -16,7 +17,12 @@ from modules.memory.domain.governance import (
     default_ttl_seconds,
 )
 from modules.memory.domain.dedup import should_merge, merge_entries
-from modules.memory.application.config import load_memory_config, get_search_weights, get_graph_settings
+from modules.memory.application.config import (
+    load_memory_config,
+    get_search_weights,
+    get_graph_settings,
+    SEARCH_TOPK_HARD_LIMIT,
+)
 from modules.memory.application import runtime_config as rtconf
 from typing import Callable, Optional, Dict, Any
 from modules.memory.application.metrics import inc, add_latency_ms
@@ -108,6 +114,11 @@ class MemoryService:
         self._w_beta = w.get("beta_bm25", 0.2)
         self._w_gamma = w.get("gamma_graph", 0.15)
         self._w_delta = w.get("delta_recency", 0.05)
+        # Load persisted runtime overrides once per instance (ensures test isolation)
+        try:
+            rtconf.load_overrides()
+        except Exception:
+            pass
         # simple in-memory cache for last written entries
         self._cache: dict[str, MemoryEntry] = {}
         # Configuration cache to avoid repeated disk I/O
@@ -122,6 +133,14 @@ class MemoryService:
         self._search_cache: "OrderedDict[str, tuple[float, SearchResult]]" = OrderedDict()
         # Thread-safe lock for search cache operations
         self._search_cache_lock = threading.RLock()
+        # Touch/refresh control for graph nodes
+        self._touch_min_interval_s: float = float(os.getenv("GRAPH_TOUCH_MIN_INTERVAL_S", 30.0))
+        self._touch_max_batch: int = int(os.getenv("GRAPH_TOUCH_MAX_BATCH", 64))
+        self._touch_extend_seconds: float = float(os.getenv("GRAPH_TOUCH_EXTEND_SECONDS", 0) or 0.0)
+        self._touch_last: dict[str, float] = {}
+        self._touch_last_max: int = 2048
+        self._touch_lock = threading.RLock()
+        self._graph_touch_tenant: Optional[str] = os.getenv("GRAPH_TOUCH_TENANT_ID")
         # Relation base weights for graph contribution (lowercase rel names)
         self._rel_base_weights: dict[str, float] = {
             "temporal_next": 0.8,
@@ -364,6 +383,7 @@ class MemoryService:
         expand_graph: bool = True,
         threshold: Optional[float] = None,
         scope: Optional[str] = None,
+        graph_params: Optional[Dict[str, Any]] = None,
     ) -> SearchResult:
         """ANN → graph neighborhood expansion → re-rank → hints.
 
@@ -373,6 +393,15 @@ class MemoryService:
         - Hints: include evidence and brief explanation
         """
         t0 = time.perf_counter()
+        # clamp topk 到安全上限，防止单次请求拉取过多结果
+        try:
+            topk = int(topk or 10)
+        except Exception:
+            topk = 10
+        if topk < 1:
+            topk = 1
+        if topk > SEARCH_TOPK_HARD_LIMIT:
+            topk = SEARCH_TOPK_HARD_LIMIT
         # hot reload weights from config on each search (使用缓存避免重复磁盘I/O)
         try:
             cfg = self._get_cached_config()  # 使用缓存的配置
@@ -386,6 +415,9 @@ class MemoryService:
             self._w_beta = w.get("beta_bm25", self._w_beta)
             self._w_gamma = w.get("gamma_graph", self._w_gamma)
             self._w_delta = w.get("delta_recency", self._w_delta)
+            self._w_user_boost = w.get("user_boost", getattr(self, "_w_user_boost", 0.0))
+            self._w_domain_boost = w.get("domain_boost", getattr(self, "_w_domain_boost", 0.0))
+            self._w_session_boost = w.get("session_boost", getattr(self, "_w_session_boost", 0.0))
         except Exception:
             pass
         # Default threshold from config if not provided by caller
@@ -543,6 +575,7 @@ class MemoryService:
                 "allow_cross_domain": False,
                 "allow_cross_scope": False,
             }
+        # merge runtime override + explicit graph_params
         try:
             govr = rtconf.get_graph_params_override()
             if govr.get("rel_whitelist") is not None:
@@ -559,8 +592,27 @@ class MemoryService:
                 cfg_g["allow_cross_user"] = bool(govr.get("allow_cross_user"))
             if govr.get("allow_cross_domain") is not None:
                 cfg_g["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+            if govr.get("allow_cross_scope") is not None:
+                cfg_g["allow_cross_scope"] = bool(govr.get("allow_cross_scope"))
         except Exception:
             pass
+        if graph_params and isinstance(graph_params, dict):
+            if graph_params.get("rel_whitelist") is not None:
+                cfg_g["rel_whitelist"] = list(graph_params.get("rel_whitelist") or [])
+            if graph_params.get("max_hops") is not None:
+                cfg_g["max_hops"] = int(graph_params.get("max_hops"))
+            if graph_params.get("neighbor_cap_per_seed") is not None:
+                cfg_g["neighbor_cap_per_seed"] = int(graph_params.get("neighbor_cap_per_seed"))
+            if graph_params.get("restrict_to_user") is not None:
+                cfg_g["restrict_to_user"] = bool(graph_params.get("restrict_to_user"))
+            if graph_params.get("restrict_to_domain") is not None:
+                cfg_g["restrict_to_domain"] = bool(graph_params.get("restrict_to_domain"))
+            if graph_params.get("allow_cross_user") is not None:
+                cfg_g["allow_cross_user"] = bool(graph_params.get("allow_cross_user"))
+            if graph_params.get("allow_cross_domain") is not None:
+                cfg_g["allow_cross_domain"] = bool(graph_params.get("allow_cross_domain"))
+            if graph_params.get("allow_cross_scope") is not None:
+                cfg_g["allow_cross_scope"] = bool(graph_params.get("allow_cross_scope"))
         # effective restrictions reflect allow_cross_* toggles
         gsig = {
             "expand": bool(expand_graph and cfg_g.get("expand", True)),
@@ -605,6 +657,19 @@ class MemoryService:
                 applied_scope = sc
                 applied_filters = f
                 break
+        # fallback: if session scope with run_id had no hits, retry without run_id (domain/user)
+        if (not vec_results) and req_run is not None and attempts:
+            f_fb = dict(residue)
+            if req_user:
+                f_fb["user_id"] = list(req_user)
+                f_fb["user_match"] = user_match
+            if req_dom is not None:
+                f_fb["memory_domain"] = req_dom
+            vec_results = await self.vectors.search_vectors(q, f_fb, topk, threshold)
+            trace_attempts.append({"scope": "session_fallback", "filters": f_fb, "vec_hits": len(vec_results) if isinstance(vec_results, list) else 0})
+            if vec_results:
+                applied_scope = "domain"
+                applied_filters = f_fb
         # if still empty, preserve last attempted filters (if any)
         if applied_scope is None and attempts:
             applied_scope = attempts[-1][0]
@@ -714,6 +779,30 @@ class MemoryService:
                 gcfg["restrict_to_scope"] = bool(govr.get("restrict_to_scope"))
             if govr.get("allow_cross_scope") is not None:
                 gcfg["allow_cross_scope"] = bool(govr.get("allow_cross_scope"))
+            # request-level graph_params override (highest priority)
+            if graph_params and isinstance(graph_params, dict):
+                if graph_params.get("rel_whitelist") is not None:
+                    gcfg["rel_whitelist"] = list(graph_params.get("rel_whitelist") or [])
+                if graph_params.get("max_hops") is not None:
+                    try:
+                        gcfg["max_hops"] = int(graph_params.get("max_hops"))
+                    except Exception:
+                        pass
+                if graph_params.get("neighbor_cap_per_seed") is not None:
+                    try:
+                        gcfg["neighbor_cap_per_seed"] = int(graph_params.get("neighbor_cap_per_seed"))
+                    except Exception:
+                        pass
+                if graph_params.get("restrict_to_user") is not None:
+                    gcfg["restrict_to_user"] = bool(graph_params.get("restrict_to_user"))
+                if graph_params.get("restrict_to_domain") is not None:
+                    gcfg["restrict_to_domain"] = bool(graph_params.get("restrict_to_domain"))
+                if graph_params.get("allow_cross_user") is not None:
+                    gcfg["allow_cross_user"] = bool(graph_params.get("allow_cross_user"))
+                if graph_params.get("allow_cross_domain") is not None:
+                    gcfg["allow_cross_domain"] = bool(graph_params.get("allow_cross_domain"))
+                if graph_params.get("allow_cross_scope") is not None:
+                    gcfg["allow_cross_scope"] = bool(graph_params.get("allow_cross_scope"))
             # optional: relation base weights override from config
             try:
                 rbw = gcfg.get("rel_base_weights") or {}
@@ -832,6 +921,21 @@ class MemoryService:
                 + float(self._w_gamma) * gscore
                 + float(self._w_delta) * float(rec_score)
             )
+            try:
+                md = getattr(me, "metadata", {}) or {}
+                if fdict.get("user_id"):
+                    try:
+                        uids = set(str(x) for x in (md.get("user_id") or [])) if md.get("user_id") is not None else set()
+                        if uids.intersection(set(str(x) for x in fdict.get("user_id") or [])):
+                            score += float(getattr(self, "_w_user_boost", 0.0))
+                    except Exception:
+                        pass
+                if fdict.get("memory_domain") is not None and md.get("memory_domain") == fdict.get("memory_domain"):
+                    score += float(getattr(self, "_w_domain_boost", 0.0))
+                if fdict.get("run_id") is not None and md.get("run_id") == fdict.get("run_id"):
+                    score += float(getattr(self, "_w_session_boost", 0.0))
+            except Exception:
+                pass
             hits_combined.append({"id": rid, "score": score, "entry": me, "v": vscore, "b": bscore, "g": gscore, "rec": rec_score})
 
         hits_combined.sort(key=lambda x: x["score"], reverse=True)
@@ -878,6 +982,18 @@ class MemoryService:
             "attempts": trace_attempts,
         }
         result = SearchResult(hits=hits, neighbors=neighbors or {}, hints=hints, trace=trace)
+        # Touch nodes to extend freshness (best-effort, non-blocking)
+        try:
+            node_ids: list[str] = []
+            for h in hits:
+                hid = h.get("id")
+                if hid:
+                    node_ids.append(hid)
+            tenant = self._graph_touch_tenant
+            if node_ids and tenant:
+                asyncio.create_task(self._touch_nodes(node_ids, tenant_id=tenant))
+        except Exception:
+            pass
         # sampling log (structured)
         try:
             if getattr(self, "_sampling_enabled", False) and self._search_sampler is not None:
@@ -915,6 +1031,114 @@ class MemoryService:
             except Exception:
                 pass
         return result
+
+    def set_graph_tenant(self, tenant_id: Optional[str]) -> None:
+        """Configure tenant id for graph touch/reinforce operations."""
+        self._graph_touch_tenant = tenant_id
+
+    def _filter_touch_ids(self, node_ids: list[str]) -> list[str]:
+        if not node_ids:
+            return []
+        now = time.monotonic()
+        allowed: list[str] = []
+        with self._touch_lock:
+            for nid in node_ids:
+                last = self._touch_last.get(nid)
+                if last is not None and now - last < self._touch_min_interval_s:
+                    continue
+                allowed.append(nid)
+                self._touch_last[nid] = now
+                if len(allowed) >= self._touch_max_batch:
+                    break
+            # avoid unbounded cache growth
+            if len(self._touch_last) > self._touch_last_max:
+                # drop oldest entries beyond capacity
+                to_drop = len(self._touch_last) - self._touch_last_max
+                for nid, _ in sorted(self._touch_last.items(), key=lambda kv: kv[1])[:to_drop]:
+                    self._touch_last.pop(nid, None)
+        return allowed
+
+    async def _touch_nodes(self, node_ids: list[str], *, tenant_id: str) -> None:
+        ids = self._filter_touch_ids(node_ids)
+        if not ids or not hasattr(self.graph, "touch"):
+            return
+        extend = self._touch_extend_seconds if self._touch_extend_seconds > 0 else None
+        try:
+            await self.graph.touch(tenant_id=tenant_id, node_ids=ids, extend_seconds=extend)  # type: ignore[attr-defined]
+        except Exception:
+            # Best-effort: swallow errors to keep search responsive
+            pass
+
+    # ---- v0.6: Retrieval helpers focused on L1/L2 场景 ----
+
+    async def list_places_by_time_range(
+        self,
+        *,
+        query: str = "",
+        filters: Optional[SearchFilters] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        topk_search: int = 200,
+    ) -> Dict[str, Any]:
+        """Return distinct 'places' (from metadata.entities) within a time range.
+
+        对标清单 L1：「某个时间范围内我去了哪些地方？」的最小实现版本：
+        - 使用 search() + time_range 过滤，限定为 episodic 文本记忆；
+        - 从 metadata.entities 中提取地点标签（例如 room:/place:/loc: 前缀），去重并统计频次；
+        - 返回 {places: [{id, count}], trace:{...}} 结构，供上层 API 或 LLM 使用。
+        """
+        fdict: Dict[str, Any] = {}
+        if isinstance(filters, SearchFilters):
+            fdict = filters.model_dump(exclude_none=True)
+        # 限定为文本 / episodic 记忆（对“去过哪里”的近似）
+        if "modality" not in fdict or not fdict.get("modality"):
+            fdict["modality"] = ["text"]
+        if "memory_type" not in fdict or not fdict.get("memory_type"):
+            fdict["memory_type"] = ["episodic"]
+        # 合并时间范围
+        if start_time is not None or end_time is not None:
+            rng: Dict[str, Any] = {}
+            if start_time is not None:
+                rng["gte"] = float(start_time)
+            if end_time is not None:
+                rng["lte"] = float(end_time)
+            if rng:
+                fdict["time_range"] = rng
+        try:
+            sfilters = SearchFilters.model_validate(fdict)
+        except Exception:
+            sfilters = None
+        res = await self.search(
+            query or "",
+            topk=topk_search,
+            filters=sfilters,
+            expand_graph=False,
+            threshold=0.0,
+        )
+        # 聚合地点标签
+        counts: Dict[str, int] = {}
+        for h in res.hits or []:
+            e = h.entry
+            ents = e.metadata.get("entities") or []
+            try:
+                for ent in ents:
+                    sval = str(ent)
+                    # 简单前缀约定：视 room:/place:/loc: 为地点标签；否则仍可记录为“泛实体”
+                    if sval:
+                        counts[sval] = counts.get(sval, 0) + 1
+            except Exception:
+                continue
+        places = [{"id": pid, "count": cnt} for pid, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        return {
+            "places": places,
+            "trace": {
+                "query": query,
+                "filters": fdict,
+                "start_time": start_time,
+                "end_time": end_time,
+                "hits": len(res.hits or []),
+            },
+        }
 
     async def object_search(
         self,
@@ -1283,11 +1507,11 @@ class MemoryService:
                 cfg = self._get_cached_config()  # 使用缓存的配置
                 emb = (cfg.get("memory", {}) or {}).get("vector_store", {}).get("embedding", {}) or {}
                 if mod == "text":
-                    return int(emb.get("dim") or 1536)
+                    return int(emb.get("dim") or 768)
                 if mod == "image":
                     return int(((emb.get("image") or {}).get("dim") or 512))
                 if mod == "audio":
-                    return int(((emb.get("audio") or {}).get("dim") or 256))
+                    return int(((emb.get("audio") or {}).get("dim") or 192))
             except Exception:
                 pass
             return 0
@@ -1796,7 +2020,8 @@ class MemoryService:
             topk=topk_search,
             filters=search_filters,
             expand_graph=True,
-            threshold=None,
+            # timeline 摘要允许得分为0的事件参与，避免默认阈值截断
+            threshold=0.0,
         )
         # Collect episodic hits
         episodic: list[dict[str, Any]] = []

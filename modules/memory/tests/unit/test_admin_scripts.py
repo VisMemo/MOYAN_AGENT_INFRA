@@ -23,7 +23,9 @@ def test_qdrant_verify_plan_from_config():
     assert kinds == {"text", "image", "audio"}
     # Verify default names and dims as in config
     by_name = {p["collection"]: p for p in plan}
-    assert "memory_text" in by_name and by_name["memory_text"]["expected_dim"] in (1536,)
+    # text: jina-embeddings-v2-base-zh (dim=768)
+    assert "memory_text" in by_name and by_name["memory_text"]["expected_dim"] in (768,)
+    # image/clip default 512
     assert "memory_image" in by_name and by_name["memory_image"]["expected_dim"] in (512,)
     # audio dim aligned to ERes2NetV2: 192
     assert "memory_audio" in by_name and by_name["memory_audio"]["expected_dim"] in (192,)

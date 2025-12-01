@@ -108,6 +108,18 @@ class InMemVectorStore:
                 lv = _to_epoch(tr.get("lte"))
                 if lv is not None and tsv > lv:
                     return False
+        # character_id match (OR)
+        chars = filters.get("character_id")
+        if chars:
+            cid = e.metadata.get("character_id")
+            if cid is None:
+                return False
+            if isinstance(chars, list):
+                cset = set(str(x) for x in chars)
+            else:
+                cset = {str(chars)}
+            if str(cid) not in cset:
+                return False
         # time_range/clip_id/entities etc. kept for future extension
         return True
 
@@ -132,9 +144,14 @@ class InMemVectorStore:
 
         q_list = _tok(query)
         q_tokens = set(q_list)
+        # quick substring match
+        q_lower = (query or "").strip().lower()
         best = 0.0
         for c in entry.contents:
-            ctoks = set(_tok(str(c)))
+            cstr = str(c)
+            ctoks = set(_tok(cstr))
+            if q_lower and q_lower in cstr.lower():
+                return max(best, float(len(q_lower)))
             inter = q_tokens.intersection(ctoks)
             base = float(len(inter))
             # prioritize earlier query tokens (e.g., first token carries higher weight)
@@ -163,6 +180,9 @@ class InMemVectorStore:
             if not self._passes_filters(e, filters or {}):
                 continue
             s = self._score(query, e)
+            # if character filter命中但文本无匹配，给一个基础分保障命中
+            if filters.get("character_id") and s <= 0.0:
+                s = 1.0
             if threshold is not None and s < threshold:
                 continue
             candidates.append({"id": e.id, "score": s, "payload": e})

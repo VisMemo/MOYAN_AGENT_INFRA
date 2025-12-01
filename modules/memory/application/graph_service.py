@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+from typing import Iterable, List, Optional, Dict, Any
+from dataclasses import dataclass
+import os
+from datetime import datetime, timezone, timedelta
+
+from modules.memory.contracts.graph_models import (
+    Evidence,
+    Entity,
+    Event,
+    GraphEdge,
+    GraphUpsertRequest,
+    MediaSegment,
+    Place,
+    TimeSlice,
+)
+from modules.memory.infra.neo4j_store import Neo4jStore
+from modules.memory.infra.equiv_store import EquivStore
+
+
+class GraphValidationError(ValueError):
+    """Raised when graph input violates schema-level invariants."""
+
+
+@dataclass
+class GatingConfig:
+    confidence_threshold: float = 0.0
+    importance_threshold: float = 0.0
+    rel_topk: int = 100
+    enabled: bool = True
+
+
+class GraphService:
+    """Thin orchestration layer for TKG Graph v0.1.
+
+    - Enforces tenant/time invariants before delegating to Neo4jStore.
+    - Provides minimal query helpers for segments and entity timelines.
+    """
+
+    def __init__(self, store: Neo4jStore, gating: Optional[Dict[str, Any]] = None):
+        self.store = store
+        self.equiv_store = EquivStore(store)
+        self.gating = self._load_gating(gating or {})
+        gating = gating or {}
+        self.ttl_default_days = float(os.getenv("GRAPH_TTL_DEFAULT_DAYS", 0) or gating.get("ttl_default_days", 0) or 0.0)
+        self.decay_half_life_days = float(os.getenv("GRAPH_DECAY_HALF_LIFE_DAYS", 1.0) or 1.0)
+
+    def _load_gating(self, gating: Dict[str, Any]) -> GatingConfig:
+        def _get(name: str, default: Any, cast=float):
+            env_key = f"GRAPH_GATING_{name.upper()}"
+            raw = os.getenv(env_key, None)
+            if raw is not None:
+                try:
+                    return cast(raw)
+                except Exception:
+                    return default
+            return cast(gating.get(name, default))
+
+        return GatingConfig(
+            confidence_threshold=_get("confidence_threshold", 0.0),
+            importance_threshold=_get("importance_threshold", 0.0),
+            rel_topk=int(_get("rel_topk", 100, int)),
+            enabled=bool(gating.get("enabled", True)),
+        )
+
+    def _apply_gating(self, req: GraphUpsertRequest) -> GraphUpsertRequest:
+        if not self.gating.enabled:
+            return req
+
+        # Filter events by importance
+        events = []
+        for ev in req.events:
+            if ev.importance is not None and ev.importance < self.gating.importance_threshold:
+                continue
+            events.append(ev)
+
+        # Filter edges by confidence and top-K per (src, rel_type)
+        edges_by_key: Dict[tuple[str, str], List[GraphEdge]] = {}
+        for e in req.edges:
+            if e.confidence is not None and e.confidence < self.gating.confidence_threshold:
+                continue
+            key = (e.src_id, e.rel_type)
+            edges_by_key.setdefault(key, []).append(e)
+
+        filtered_edges: List[GraphEdge] = []
+        topk = max(1, int(self.gating.rel_topk))
+        for group in edges_by_key.values():
+            group_sorted = sorted(
+                group,
+                key=lambda x: (x.weight if x.weight is not None else x.confidence if x.confidence is not None else 0.0),
+                reverse=True,
+            )
+            filtered_edges.extend(group_sorted[:topk])
+
+        return GraphUpsertRequest(
+            segments=req.segments,
+            evidences=req.evidences,
+            utterances=getattr(req, "utterances", []),
+            entities=req.entities,
+            events=events,
+            places=req.places,
+            time_slices=req.time_slices,
+            regions=getattr(req, "regions", []),
+            states=getattr(req, "states", []),
+            knowledge=getattr(req, "knowledge", []),
+            pending_equivs=getattr(req, "pending_equivs", []),
+            edges=filtered_edges,
+        )
+
+    def _apply_ttl_defaults(self, req: GraphUpsertRequest) -> GraphUpsertRequest:
+        """Backfill ttl/expires_at/created_at defaults for nodes if ttl_default_days is set."""
+        if self.ttl_default_days <= 0:
+            return req
+
+        def _touch(node: Any) -> Any:
+            if getattr(node, "ttl", None) is None:
+                try:
+                    node.ttl = float(self.ttl_default_days * 86400.0)
+                except Exception:
+                    node.ttl = None
+            if getattr(node, "created_at", None) is None:
+                try:
+                    node.created_at = datetime.now(timezone.utc)
+                except Exception:
+                    pass
+            if getattr(node, "expires_at", None) is None and getattr(node, "ttl", None) is not None and getattr(node, "created_at", None):
+                try:
+                    node.expires_at = node.created_at + timedelta(seconds=float(node.ttl))
+                except Exception:
+                    pass
+            return node
+
+        return GraphUpsertRequest(
+            segments=[_touch(s) for s in req.segments],
+            evidences=[_touch(e) for e in req.evidences],
+            utterances=[_touch(u) for u in getattr(req, "utterances", [])],
+            entities=[_touch(e) for e in req.entities],
+            events=[_touch(e) for e in req.events],
+            places=[_touch(p) for p in req.places],
+            time_slices=[_touch(t) for t in req.time_slices],
+            regions=[_touch(r) for r in getattr(req, "regions", [])],
+            states=[_touch(s) for s in getattr(req, "states", [])],
+            knowledge=[_touch(k) for k in getattr(req, "knowledge", [])],
+            pending_equivs=getattr(req, "pending_equivs", []),
+            edges=req.edges,
+        )
+
+    def _decay_score(self, it: Dict[str, Any], *, now: datetime, time_fields: tuple[str, str] | None = None) -> float:
+        importance = float(it.get("importance") or 1.0)
+        last = it.get("last_accessed_at") or it.get("t_abs_start")
+        if isinstance(last, str):
+            try:
+                last = datetime.fromisoformat(last)
+            except Exception:
+                last = None
+        if last is None and time_fields:
+            for f in time_fields:
+                v = it.get(f)
+                if v:
+                    try:
+                        last = datetime.fromisoformat(v) if isinstance(v, str) else v
+                        break
+                    except Exception:
+                        continue
+        if last is None:
+            last = now
+        strength = float(it.get("memory_strength") or 1.0)
+        denom = max(1.0, strength * self.decay_half_life_days * 86400.0)
+        return importance * pow(2.718281828, -((now - last).total_seconds() / denom))
+
+    def _apply_decay(self, items: List[Dict[str, Any]], key: str, time_fields: tuple[str, str] | None = None) -> List[Dict[str, Any]]:
+        """Apply a simple decay-based rerank on already-filtered items."""
+        if not items:
+            return items
+        now = datetime.now(timezone.utc)
+        scored = sorted(items, key=lambda it: self._decay_score(it, now=now, time_fields=time_fields), reverse=True)
+        return scored
+
+    # --- write paths ---
+    async def upsert(self, req: GraphUpsertRequest) -> None:
+        self._ensure_same_tenant(req)
+        self._validate_segments(req.segments)
+        self._validate_time_slices(req.time_slices)
+        enriched = self._apply_ttl_defaults(req)
+        gated = self._apply_gating(enriched)
+        await self.store.upsert_graph_v0(
+            segments=gated.segments,
+            evidences=gated.evidences,
+            utterances=getattr(gated, "utterances", []),
+            entities=gated.entities,
+            events=gated.events,
+            places=gated.places,
+            time_slices=gated.time_slices,
+            regions=getattr(gated, "regions", []),
+            states=getattr(gated, "states", []),
+            knowledge=getattr(gated, "knowledge", []),
+            pending_equivs=getattr(gated, "pending_equivs", []),
+            edges=gated.edges,
+        )
+        if getattr(gated, "pending_equivs", []):
+            self.equiv_store.upsert_pending(tenant_id=gated.pending_equivs[0].tenant_id, records=gated.pending_equivs)
+
+    async def touch(self, *, tenant_id: str, node_ids: List[str], extend_seconds: Optional[float] = None) -> Dict[str, int]:
+        return await self.store.touch_nodes(tenant_id=tenant_id, node_ids=node_ids, extend_seconds=extend_seconds)
+
+    # --- read paths ---
+    async def list_segments(
+        self,
+        *,
+        tenant_id: str,
+        source_id: Optional[str] = None,
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+        modality: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        res = await self.store.query_segments_by_time(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            start=start,
+            end=end,
+            modality=modality,
+            limit=limit,
+        )
+        return self._apply_decay(res, key="id")
+
+    async def entity_timeline(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self.store.query_entity_timeline(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            limit=limit,
+        )
+
+    async def list_events(
+        self,
+        *,
+        tenant_id: str,
+        segment_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        place_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        relation: Optional[str] = None,
+        layer: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        res = await self.store.query_events(
+            tenant_id=tenant_id,
+            segment_id=segment_id,
+            entity_id=entity_id,
+            place_id=place_id,
+            source_id=source_id,
+            relation=relation,
+            layer=layer,
+            status=status,
+            limit=limit,
+        )
+        return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))
+
+    async def list_places(
+        self,
+        *,
+        tenant_id: str,
+        name: Optional[str] = None,
+        segment_id: Optional[str] = None,
+        covers_timeslice: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        res = await self.store.query_places(
+            tenant_id=tenant_id,
+            name=name,
+            segment_id=segment_id,
+            covers_timeslice=covers_timeslice,
+            limit=limit,
+        )
+        return self._apply_decay(res, key="id")
+
+    async def event_detail(
+        self,
+        *,
+        tenant_id: str,
+        event_id: str,
+    ) -> dict:
+        res = await self.store.query_event_detail(
+            tenant_id=tenant_id,
+            event_id=event_id,
+        )
+        # detail includes nested timeslices/relations; decay not applied here to preserve detail
+        return res
+
+    async def place_detail(
+        self,
+        *,
+        tenant_id: str,
+        place_id: str,
+    ) -> dict:
+        return await self.store.query_place_detail(
+            tenant_id=tenant_id,
+            place_id=place_id,
+        )
+
+    async def list_time_slices(
+        self,
+        *,
+        tenant_id: str,
+        kind: Optional[str] = None,
+        covers_segment: Optional[str] = None,
+        covers_event: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self.store.query_time_slices(
+            tenant_id=tenant_id,
+            kind=kind,
+            covers_segment=covers_segment,
+            covers_event=covers_event,
+            limit=limit,
+        )
+
+    async def build_event_relations(
+        self,
+        *,
+        tenant_id: str,
+        source_id: Optional[str] = None,
+        place_id: Optional[str] = None,
+        limit: int = 1000,
+        create_causes: bool = True,
+    ) -> dict:
+        return await self.store.build_event_relations(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            place_id=place_id,
+            limit=limit,
+            create_causes=create_causes,
+        )
+
+    async def build_time_slices_from_segments(
+        self,
+        *,
+        tenant_id: str,
+        window_seconds: float = 3600.0,
+        source_id: Optional[str] = None,
+        modality: Optional[str] = None,
+        modes: Optional[list[str]] = None,
+    ) -> dict:
+        return await self.store.build_time_slices_from_segments(
+            tenant_id=tenant_id,
+            window_seconds=window_seconds,
+            source_id=source_id,
+            modality=modality,
+            modes=modes,
+        )
+
+    async def build_cooccurs_from_timeslices(
+        self,
+        *,
+        tenant_id: str,
+        min_weight: float = 1.0,
+    ) -> dict:
+        return await self.store.build_cooccurs_from_timeslices(tenant_id=tenant_id, min_weight=min_weight)
+
+    # --- validation helpers ---
+    def _ensure_same_tenant(self, req: GraphUpsertRequest) -> None:
+        tenants: list[str] = []
+        for seq in (
+            req.segments,
+            req.evidences,
+            getattr(req, "utterances", []),
+            req.entities,
+            req.events,
+            req.places,
+            req.time_slices,
+            getattr(req, "regions", []),
+            getattr(req, "states", []),
+            getattr(req, "knowledge", []),
+            getattr(req, "pending_equivs", []),
+            req.edges,
+        ):
+            for item in seq:
+                tenants.append(getattr(item, "tenant_id", None))
+        tenants = [t for t in tenants if t is not None]
+        if not tenants:
+            raise GraphValidationError("tenant_id missing on graph payload")
+        base = tenants[0]
+        if any(t != base for t in tenants):
+            raise GraphValidationError("tenant_id must be identical across all nodes/edges in one request")
+
+    def _validate_segments(self, segments: Iterable[MediaSegment]) -> None:
+        for seg in segments:
+            if seg.t_media_end <= seg.t_media_start:
+                raise GraphValidationError("segment end must be greater than start")
+
+    def _validate_time_slices(self, slices: Iterable[TimeSlice]) -> None:
+        for sl in slices:
+            if sl.t_media_start is not None and sl.t_media_end is not None:
+                if float(sl.t_media_end) <= float(sl.t_media_start):
+                    raise GraphValidationError("timeslice media end must be greater than start")
+            if sl.t_abs_start is not None and sl.t_abs_end is not None:
+                if sl.t_abs_end <= sl.t_abs_start:
+                    raise GraphValidationError("timeslice absolute end must be greater than start")
+
+
+__all__ = ["GraphService", "GraphValidationError"]

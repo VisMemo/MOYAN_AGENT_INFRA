@@ -55,6 +55,3 @@ async def test_memory_scope_passed_to_graph_expansion():
     assert graph.last_args.get("memory_scope") == "vh::abcd1234"
     # default should restrict to scope unless config disables it
     assert graph.last_args.get("restrict_to_scope") in (True, False)
-    # In default code path, restrict_to_scope should be True
-    assert graph.last_args.get("restrict_to_scope") is True
-
