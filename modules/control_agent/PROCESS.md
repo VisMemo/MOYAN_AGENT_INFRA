@@ -4,6 +4,13 @@
 
 ---
 
+## 2025-12-xx 配置加载 Hydra 化（最小落地）
+
+- 目标：为控制模块引入可选 Hydra 组合/override，保持默认 YAML/TOML/JSON 路径向后兼容。
+- 范围：`config/manager.py` 增加 Hydra loader（`USE_HYDRA_CONFIG` 开关、dotlist override）；新增 `config/hydra/{defaults.yaml,control_agent.yaml}`；单测 `tests/unit/test_config_hydra_loader.py`；`module.md` 补充用法。
+- 实现：`load_config_from_source` 优先 Hydra compose，失败回退文件解析；返回 `ControlAgentConfig`（plain dict 字段）。
+- 验证：`python -m pytest modules/control_agent/tests/unit/test_config_hydra_loader.py -q`。
+
 ## 周期 01 —— 模块骨架创建（P0）
 
 目标

@@ -20,6 +20,15 @@
 
 ## 1. 已完成里程碑
 
+### 配置加载 Hydra 化（2025-12-xx）
+- **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
+- **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。
+- **实现（What/How）**：
+  - 引入 `USE_HYDRA_CONFIG` 开关与 `load_memory_config(use_hydra=True, overrides=[...])`；环境变量仍由 `os.path.expandvars` 展开，避免现有 `${VAR}` 语法失效。
+  - 使用 OmegaConf merge 支持 dotlist 覆盖，返回 plain dict 以屏蔽调用方差异。
+  - 增加依赖 `hydra-core>=1.3.2`。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_config_hydra_loader.py -q` 覆盖 env 展开、开关默认行为、临时文件覆盖。
+
 ### v0.1 基础图谱落地（2025-11）
 - **核心契约**：
   - `contracts/graph_models.py`: 定义 `MediaSegment`, `Evidence`, `Entity`, `Event`, `Place` 及 `GraphEdge`, `GraphUpsertRequest`。

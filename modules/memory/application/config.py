@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Iterable, List
 import os
 from pathlib import Path
 import yaml
+
+from hydra import compose, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
+from omegaconf import OmegaConf
 
 try:
     from dotenv import load_dotenv  # type: ignore
@@ -21,6 +25,7 @@ except Exception:
 DEFAULT_CONFIG_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "config", "memory.config.yaml")
 )
+HYDRA_CONFIG_DIR = Path(__file__).resolve().parents[1] / "config" / "hydra"
 
 # ---- Hard safety limits for search/graph expansion（v0.6 防护层）----
 # 通过环境变量可在部署时调整上限；调用方不能绕过这些硬限制。
@@ -29,17 +34,88 @@ GRAPH_MAX_HOPS_HARD_LIMIT: int = int(os.getenv("MEMORY_GRAPH_MAX_HOPS_HARD_LIMIT
 GRAPH_NEIGHBOR_CAP_HARD_LIMIT: int = int(os.getenv("MEMORY_GRAPH_NEIGHBOR_CAP_HARD_LIMIT", "64"))
 
 
-def load_memory_config(path: str | None = None) -> Dict[str, Any]:
-    p = path or DEFAULT_CONFIG_PATH
-    if not os.path.exists(p):
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_yaml_with_env(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    expanded = os.path.expandvars(raw)
+    data = yaml.safe_load(expanded) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _apply_overrides(base: Dict[str, Any], overrides: Iterable[str] | None) -> Dict[str, Any]:
+    """Merge dotlist overrides (Hydra style) on top of base config.
+
+    - Allows runtime overrides without changing YAML.
+    - Keeps return type as plain dict for downstream compatibility.
+    - Uses `resolve=False` to avoid blowing up on unresolved ${VAR} placeholders
+      (consistent with历史行为：未设置的 env 留空字符串/占位符）。
+    """
+
+    if not overrides:
+        return base
+    try:
+        base_conf = OmegaConf.create(base)
+        override_conf = OmegaConf.from_dotlist(list(overrides))
+        merged = OmegaConf.merge(base_conf, override_conf)
+        return OmegaConf.to_container(merged, resolve=False)  # type: ignore[return-value]
+    except Exception:
+        # 回退：如果 Hydra 解析失败，保留原配置，避免影响调用方。
+        return base
+
+
+def _load_hydra_config(overrides: List[str] | None = None) -> Dict[str, Any]:
+    """Load config via Hydra compose from `config/hydra` directory.
+
+    - Uses defaults.yaml (-> memory) as entrypoint.
+    - Clears global Hydra state to allow repeated calls in tests.
+    - Returns plain dict; env values resolved via `${oc.env:VAR,default}`.
+    """
+
+    overrides = overrides or []
+    if not HYDRA_CONFIG_DIR.exists():
         return {}
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            raw = f.read()
-        # 环境变量展开，例如 ${VAR}
-        raw = os.path.expandvars(raw)
-        data = yaml.safe_load(raw) or {}
-        return data if isinstance(data, dict) else {}
+        gh = GlobalHydra.instance()
+        if gh.is_initialized():
+            gh.clear()
+        with initialize_config_dir(str(HYDRA_CONFIG_DIR), version_base=None):
+            cfg = compose(config_name="defaults", overrides=list(overrides))
+        return OmegaConf.to_container(cfg, resolve=True)  # type: ignore[return-value]
+    except Exception:
+        return {}
+
+
+def load_memory_config(
+    path: str | None = None,
+    overrides: List[str] | None = None,
+    use_hydra: bool | None = None,
+) -> Dict[str, Any]:
+    """Load memory config with optional Hydra-style overrides.
+
+    - `USE_HYDRA_CONFIG=1` 或显式 `use_hydra=True` 时启用 Hydra (OmegaConf) 合并逻辑。
+    - 默认行为保持向后兼容：直接读取 YAML + os.environ 展开。
+    - 始终返回普通 dict，避免调用方感知配置实现方式。
+    """
+
+    p = Path(path or DEFAULT_CONFIG_PATH)
+    hydra_enabled = use_hydra if use_hydra is not None else _env_flag("USE_HYDRA_CONFIG")
+    try:
+        if hydra_enabled:
+            hydra_cfg = _load_hydra_config(overrides)
+            if hydra_cfg:
+                return hydra_cfg
+        base = _load_yaml_with_env(p)
+        if hydra_enabled:
+            return _apply_overrides(base, overrides)
+        return base
     except Exception:
         return {}
 
