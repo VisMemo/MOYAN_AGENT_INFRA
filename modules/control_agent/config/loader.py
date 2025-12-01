@@ -22,6 +22,10 @@ class ControlAgentConfig:
     mode_policy_overrides: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     execution: Dict[str, Any] = field(default_factory=dict)
     observability: Dict[str, Any] = field(default_factory=dict)
+    memory: Dict[str, Any] = field(default_factory=dict)
+    cal_gateway: Dict[str, Any] = field(default_factory=dict)
+    risk_policy: Dict[str, Any] = field(default_factory=dict)
+    security: Dict[str, Any] = field(default_factory=dict)
 
 
 def load_config(data: Optional[Dict[str, Any]]) -> ControlAgentConfig:
@@ -35,6 +39,10 @@ def load_config(data: Optional[Dict[str, Any]]) -> ControlAgentConfig:
         mode_policy_overrides=data.get("mode_policy_overrides", {}),
         execution=data.get("execution", {}),
         observability=data.get("observability", {}),
+        memory=data.get("memory", {}),
+        cal_gateway=data.get("cal_gateway", {}),
+        risk_policy=data.get("risk_policy", {}),
+        security=data.get("security", {}),
     )
 
 
@@ -104,4 +112,3 @@ def select_llm_profile_from_config(route: str, cfg: ControlAgentConfig) -> LLMPr
     if route == "tool":
         return LLMProfile(model="gpt-4o", temperature=0.2, max_output_tokens=1024, response_format="json", tool_choice="auto")
     return LLMProfile(model="gpt-4.1", temperature=0.1, max_output_tokens=2048, response_format="json", tool_choice="auto", reasoning=True)
-

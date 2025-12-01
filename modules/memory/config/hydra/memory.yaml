@@ -1,0 +1,142 @@
+memory:
+  vector_store:
+    kind: qdrant
+    host: ${oc.env:QDRANT_HOST,""}
+    port: ${oc.env:QDRANT_PORT,6333}
+    collections:
+      text: memory_text
+      image: memory_image
+      audio: memory_audio
+      clip_image: memory_clip_image
+      face: memory_face
+    embedding:
+      provider: local
+      model: jina-embeddings-v2-base-zh
+      local_path: modules/memorization_agent/ops/models/jina-embeddings-v2-base-zh
+      dim: 768
+      normalize: true
+      batch_size: 32
+      distance: cosine
+      image:
+        provider: clip
+        model: ViT-B/32
+        dim: 512
+      clip_image:
+        provider: clip
+        model: ViT-B/32
+        dim: 512
+      audio:
+        provider: eres2net
+        model: eres2netv2
+        dim: 192
+      face:
+        dim: 512
+    search:
+      modality_weights:
+        text: 1.0
+        clip_image: 0.85
+
+  graph_store:
+    kind: neo4j
+    uri: ${oc.env:NEO4J_URI,""}
+    user: ${oc.env:NEO4J_USER,""}
+    password: ${oc.env:NEO4J_PASSWORD,""}
+
+  decider:
+    enabled: true
+    provider: ${oc.env:LLM_PROVIDER,""}
+    timeout_ms: 8000
+    fallback: heuristic
+
+  llm:
+    text:
+      provider: glm
+      model: glm-4.6
+    multimodal:
+      provider: gemini
+      model: "gemini-2.5-flash-lite"
+      required: true
+      mapping_strategy: none
+
+  governance:
+    ttl:
+      episodic_default_seconds: 86400
+      semantic_default_seconds: 0
+    importance:
+      text_boost: 0.1
+      ctrl_boost: 0.1
+    pinned:
+      enabled: true
+      rules: []
+    per_domain_ttl:
+      work: "30d"
+      home: "90d"
+      system: "7d"
+    importance_overrides:
+      work: 0.1
+
+  search:
+    character_expansion:
+      enabled: true
+      max_variants: 100
+      aggregation: max
+    ann:
+      default_topk: 10
+      threshold: 0.1
+      default_modalities: [text, clip_image]
+      default_all_modalities: false
+    scoping:
+      default_scope: global
+      user_match_mode: any
+      require_user: false
+      fallback_order: [global, session, domain, user]
+    graph:
+      expand: true
+      max_hops: 3
+      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE]
+      min_weight: 1.0
+      neighbor_cap_per_seed: 10
+      hop1_boost: 1.0
+      hop2_boost: 0.5
+      restrict_to_user: true
+      restrict_to_domain: true
+      allow_cross_user: false
+      allow_cross_domain: false
+    cache:
+      enabled: true
+      ttl_seconds: 60
+      max_entries: 256
+    sampling:
+      enabled: false
+      rate: 0.05
+    rerank:
+      alpha_vector: 0.35
+      beta_bm25: 0.50
+      gamma_graph: 0.15
+      delta_recency: 0.05
+      user_boost: 0.0
+      domain_boost: 0.15
+      session_boost: 0.0
+
+  events:
+    publish_memory_ready: true
+
+  api:
+    auth:
+      enabled: false
+      header: X-API-Token
+      token: ${oc.env:MEMORY_API_TOKEN,""}
+
+  write:
+    batch:
+      enabled: false
+      max_items: 50
+
+  reliability:
+    retries:
+      max_attempts: 2
+      backoff_base_ms: 100
+      backoff_max_ms: 1000
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown_seconds: 30

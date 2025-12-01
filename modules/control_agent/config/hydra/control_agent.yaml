@@ -1,0 +1,68 @@
+router:
+  default_route: tool
+
+session:
+  history_cap: 8
+
+tail:
+  simple_tail_history_n: 2
+  tool_tail_history_n: 4
+  complex_tail_history_n: 8
+
+retrieval:
+  enabled: true
+  topk: 8
+
+llm_profiles:
+  simple:
+    model: gpt-4o-mini
+    temperature: 0.2
+    max_output_tokens: 512
+    response_format: json
+    tool_choice: none
+  tool:
+    model: gpt-4o
+    temperature: 0.2
+    max_output_tokens: 1024
+    response_format: json
+    tool_choice: auto
+  complex:
+    model: gpt-4.1
+    temperature: 0.1
+    max_output_tokens: 2048
+    response_format: json
+    tool_choice: auto
+    reasoning: true
+
+mode_policy_overrides: {}
+
+execution:
+  max_parallel_per_layer: 4
+  idempotency:
+    window_seconds: 300
+
+observability:
+  metrics_enabled: true
+  tracing:
+    enabled: false
+
+risk_policy:
+  security_devices_pattern: lock|door|alarm
+  unusual_time_start: "23:00"
+  unusual_time_end: "06:00"
+  critical_always_confirm: true
+
+memory:
+  service_url: ${oc.env:CONTROL_MEMORY_URL,"http://localhost:9000"}
+  default_topk: 8
+  cache_enabled: true
+
+cal_gateway:
+  service_url: ${oc.env:CONTROL_CAL_URL,"http://localhost:9010"}
+  timeout_seconds: 5
+  retry_max_attempts: 2
+
+security:
+  api_token_required: false
+  rbac:
+    enabled: false
