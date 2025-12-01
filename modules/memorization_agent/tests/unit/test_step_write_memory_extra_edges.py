@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Dict, List
 
-import pytest
-
 from modules.memorization_agent.application import pipeline_steps as steps
 
 
@@ -40,8 +38,7 @@ class CaptureAdapter:
         return {"version": "v2"}
 
 
-@pytest.mark.asyncio
-async def test_extra_edges_are_built_before_merge() -> None:
+def test_extra_edges_are_built_before_merge() -> None:
     ctx: Dict[str, Any] = {
         "vg": _VG(),
         "routing_ctx": {"user_id": ["u"], "memory_domain": "d", "run_id": "r", "enable_llm_semantic": True},
@@ -59,7 +56,7 @@ async def test_extra_edges_are_built_before_merge() -> None:
         "segment_clip_image": {1: [0.01, 0.02]},
     }
 
-    ok, _ = await steps.step_write_memory(ctx)
+    ok, _ = asyncio.run(steps.step_write_memory(ctx))
     assert ok is True
     ad: CaptureAdapter = ctx["memory_adapter"]  # type: ignore
 
