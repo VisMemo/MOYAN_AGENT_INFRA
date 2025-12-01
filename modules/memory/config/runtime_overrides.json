@@ -1,13 +1,20 @@
 {
   "rerank": {
-    "alpha_vector": 0.1,
-    "beta_bm25": 0.2,
-    "gamma_graph": 0.3,
-    "delta_recency": 0.4
+    "alpha_vector": 0.29500000000000004,
+    "beta_bm25": 0.29500000000000004,
+    "gamma_graph": 0.29500000000000004,
+    "delta_recency": 0.11499999999999988
   },
   "graph": {
     "rel_whitelist": [
-      "EQUIVALENCE"
+      "APPEARS_IN",
+      "SAID_BY",
+      "LOCATED_IN",
+      "DESCRIBES",
+      "TEMPORAL_NEXT",
+      "EQUIVALENCE",
+      "EXECUTED",
+      "CO_OCCURS"
     ],
     "max_hops": 2,
     "neighbor_cap_per_seed": 9,

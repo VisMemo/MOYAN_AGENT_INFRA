@@ -25,7 +25,6 @@ def test_neo4j_merge_nodes_edges_logs_error(caplog):
     store._driver = _BadDriver()  # type: ignore[attr-defined]
     caplog.set_level(logging.ERROR)
     e = MemoryEntry(kind="semantic", modality="text", contents=["x"], metadata={})
-    asyncio.get_event_loop().run_until_complete(store.merge_nodes_edges([e], None))
+    asyncio.run(store.merge_nodes_edges([e], None))
     logs = [rec for rec in caplog.records if rec.msg == "neo4j.merge_nodes_edges.error"]
     assert logs, "expected neo4j.merge_nodes_edges.error log"
-

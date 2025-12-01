@@ -39,7 +39,7 @@ def plan_checks_from_config(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     # text
     checks.append({
         "collection": cols.get("text", "memory_text"),
-        "expected_dim": int(emb.get("dim", 1536)),
+        "expected_dim": int(emb.get("dim", 768)),
         "expected_distance": str(emb.get("distance", "cosine")),
         "modality": "text",
     })
@@ -55,7 +55,7 @@ def plan_checks_from_config(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     a = (emb.get("audio", {}) or {})
     checks.append({
         "collection": cols.get("audio", "memory_audio"),
-        "expected_dim": int(a.get("dim", 256)),
+        "expected_dim": int(a.get("dim", 192)),
         "expected_distance": str(emb.get("distance", "cosine")),
         "modality": "audio",
     })
@@ -120,4 +120,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

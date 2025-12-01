@@ -18,7 +18,7 @@ except Exception:
     # dotenv not installed or no .env present; skip silently
     pass
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
 from modules.memory.application.config import load_memory_config
@@ -727,8 +727,7 @@ async def set_ann_params(body: AnnParamsBody):
 class GraphUpsertBody(GraphUpsertRequest):
     """Graph upsert body without requiring tenant_id from client."""
 
-    class Config:
-        extra = "allow"
+    model_config = ConfigDict(extra="allow")
 
 
 

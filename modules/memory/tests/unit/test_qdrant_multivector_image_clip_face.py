@@ -17,7 +17,7 @@ def test_upsert_image_entry_sends_face_and_clip_image_vectors(monkeypatch):
             "face": "memory_face",
         },
         "embedding": {
-            "dim": 1536,
+            "dim": 768,
             "image": {"dim": 512},
             "clip_image": {"dim": 512},
             "face": {"dim": 512},
@@ -28,6 +28,11 @@ def test_upsert_image_entry_sends_face_and_clip_image_vectors(monkeypatch):
     captured = {"puts": []}
 
     class _Resp:
+        def raise_for_status(self):
+            return None
+
+    class _Resp:
+        status_code = 200
         def raise_for_status(self):
             return None
 
@@ -52,7 +57,7 @@ def test_upsert_image_entry_sends_face_and_clip_image_vectors(monkeypatch):
 
     asyncio.run(store.upsert_vectors([e]))
 
-    # Should have produced two PUTs: one to face collection and one to clip_image
+    # Should have produced at least two PUTs: one to face collection and one to clip_image
     urls = [p["url"] for p in captured["puts"]]
     assert any("/collections/memory_face/points" in u for u in urls)
     assert any("/collections/memory_clip_image/points" in u for u in urls)
@@ -64,4 +69,3 @@ def test_upsert_image_entry_sends_face_and_clip_image_vectors(monkeypatch):
     cvec = ci_payloads[0]["json"]["points"][0]["vector"]
     assert isinstance(fvec, list) and len(fvec) == 512
     assert isinstance(cvec, list) and len(cvec) == 512
-

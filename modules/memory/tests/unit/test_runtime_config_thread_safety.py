@@ -11,11 +11,13 @@ def test_rerank_weights_concurrent_set_and_get():
     allowed = {"alpha_vector", "beta_bm25", "gamma_graph", "delta_recency", "user_boost", "domain_boost", "session_boost"}
 
     def _writer(idx: int):
+        # keep weights summing to 1.0 to satisfy validation
+        base = 0.2 + 0.005 * idx
         w = {
-            "alpha_vector": 0.1 + 0.01 * idx,
-            "beta_bm25": 0.2 + 0.01 * idx,
-            "gamma_graph": 0.3 + 0.01 * idx,
-            "delta_recency": 0.4 + 0.01 * idx,
+            "alpha_vector": base,
+            "beta_bm25": base,
+            "gamma_graph": base,
+            "delta_recency": 1.0 - 3 * base,
         }
         rc.set_rerank_weights(w)
 
@@ -75,4 +77,3 @@ def test_graph_params_concurrent_updates_and_reads():
     for t in threads:
         t.join()
     assert reads, "no reads captured"
-

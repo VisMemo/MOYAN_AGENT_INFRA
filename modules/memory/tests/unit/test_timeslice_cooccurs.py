@@ -44,8 +44,8 @@ def test_build_time_slices_from_segments_creates_windows_and_edges():
     store = Neo4jStore({})
     store._driver = _DriverTS(calls, seg_rows)  # type: ignore[attr-defined]
 
-    res = asyncio.run(store.build_time_slices_from_segments(tenant_id="t1", window_seconds=3600.0))
-    # Two slices, two covers
+    res = asyncio.run(store.build_time_slices_from_segments(tenant_id="t1", window_seconds=3600.0, modes=["media_window"]))
+    # Expect two slices, two covers for provided segments
     assert res["timeslices"] == 2
     assert res["edges"] == 2
     cyphers = "\n".join(call["cypher"] for call in calls)

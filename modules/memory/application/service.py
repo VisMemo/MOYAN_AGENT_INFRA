@@ -109,6 +109,11 @@ class MemoryService:
         self._w_beta = w.get("beta_bm25", 0.2)
         self._w_gamma = w.get("gamma_graph", 0.15)
         self._w_delta = w.get("delta_recency", 0.05)
+        # Load persisted runtime overrides once per instance (ensures test isolation)
+        try:
+            rtconf.load_overrides()
+        except Exception:
+            pass
         # simple in-memory cache for last written entries
         self._cache: dict[str, MemoryEntry] = {}
         # Configuration cache to avoid repeated disk I/O
@@ -373,6 +378,7 @@ class MemoryService:
         expand_graph: bool = True,
         threshold: Optional[float] = None,
         scope: Optional[str] = None,
+        graph_params: Optional[Dict[str, Any]] = None,
     ) -> SearchResult:
         """ANN → graph neighborhood expansion → re-rank → hints.
 
@@ -395,6 +401,9 @@ class MemoryService:
             self._w_beta = w.get("beta_bm25", self._w_beta)
             self._w_gamma = w.get("gamma_graph", self._w_gamma)
             self._w_delta = w.get("delta_recency", self._w_delta)
+            self._w_user_boost = w.get("user_boost", getattr(self, "_w_user_boost", 0.0))
+            self._w_domain_boost = w.get("domain_boost", getattr(self, "_w_domain_boost", 0.0))
+            self._w_session_boost = w.get("session_boost", getattr(self, "_w_session_boost", 0.0))
         except Exception:
             pass
         # Default threshold from config if not provided by caller
@@ -552,6 +561,7 @@ class MemoryService:
                 "allow_cross_domain": False,
                 "allow_cross_scope": False,
             }
+        # merge runtime override + explicit graph_params
         try:
             govr = rtconf.get_graph_params_override()
             if govr.get("rel_whitelist") is not None:
@@ -568,8 +578,27 @@ class MemoryService:
                 cfg_g["allow_cross_user"] = bool(govr.get("allow_cross_user"))
             if govr.get("allow_cross_domain") is not None:
                 cfg_g["allow_cross_domain"] = bool(govr.get("allow_cross_domain"))
+            if govr.get("allow_cross_scope") is not None:
+                cfg_g["allow_cross_scope"] = bool(govr.get("allow_cross_scope"))
         except Exception:
             pass
+        if graph_params and isinstance(graph_params, dict):
+            if graph_params.get("rel_whitelist") is not None:
+                cfg_g["rel_whitelist"] = list(graph_params.get("rel_whitelist") or [])
+            if graph_params.get("max_hops") is not None:
+                cfg_g["max_hops"] = int(graph_params.get("max_hops"))
+            if graph_params.get("neighbor_cap_per_seed") is not None:
+                cfg_g["neighbor_cap_per_seed"] = int(graph_params.get("neighbor_cap_per_seed"))
+            if graph_params.get("restrict_to_user") is not None:
+                cfg_g["restrict_to_user"] = bool(graph_params.get("restrict_to_user"))
+            if graph_params.get("restrict_to_domain") is not None:
+                cfg_g["restrict_to_domain"] = bool(graph_params.get("restrict_to_domain"))
+            if graph_params.get("allow_cross_user") is not None:
+                cfg_g["allow_cross_user"] = bool(graph_params.get("allow_cross_user"))
+            if graph_params.get("allow_cross_domain") is not None:
+                cfg_g["allow_cross_domain"] = bool(graph_params.get("allow_cross_domain"))
+            if graph_params.get("allow_cross_scope") is not None:
+                cfg_g["allow_cross_scope"] = bool(graph_params.get("allow_cross_scope"))
         # effective restrictions reflect allow_cross_* toggles
         gsig = {
             "expand": bool(expand_graph and cfg_g.get("expand", True)),
@@ -614,6 +643,19 @@ class MemoryService:
                 applied_scope = sc
                 applied_filters = f
                 break
+        # fallback: if session scope with run_id had no hits, retry without run_id (domain/user)
+        if (not vec_results) and req_run is not None and attempts:
+            f_fb = dict(residue)
+            if req_user:
+                f_fb["user_id"] = list(req_user)
+                f_fb["user_match"] = user_match
+            if req_dom is not None:
+                f_fb["memory_domain"] = req_dom
+            vec_results = await self.vectors.search_vectors(q, f_fb, topk, threshold)
+            trace_attempts.append({"scope": "session_fallback", "filters": f_fb, "vec_hits": len(vec_results) if isinstance(vec_results, list) else 0})
+            if vec_results:
+                applied_scope = "domain"
+                applied_filters = f_fb
         # if still empty, preserve last attempted filters (if any)
         if applied_scope is None and attempts:
             applied_scope = attempts[-1][0]
@@ -723,6 +765,30 @@ class MemoryService:
                 gcfg["restrict_to_scope"] = bool(govr.get("restrict_to_scope"))
             if govr.get("allow_cross_scope") is not None:
                 gcfg["allow_cross_scope"] = bool(govr.get("allow_cross_scope"))
+            # request-level graph_params override (highest priority)
+            if graph_params and isinstance(graph_params, dict):
+                if graph_params.get("rel_whitelist") is not None:
+                    gcfg["rel_whitelist"] = list(graph_params.get("rel_whitelist") or [])
+                if graph_params.get("max_hops") is not None:
+                    try:
+                        gcfg["max_hops"] = int(graph_params.get("max_hops"))
+                    except Exception:
+                        pass
+                if graph_params.get("neighbor_cap_per_seed") is not None:
+                    try:
+                        gcfg["neighbor_cap_per_seed"] = int(graph_params.get("neighbor_cap_per_seed"))
+                    except Exception:
+                        pass
+                if graph_params.get("restrict_to_user") is not None:
+                    gcfg["restrict_to_user"] = bool(graph_params.get("restrict_to_user"))
+                if graph_params.get("restrict_to_domain") is not None:
+                    gcfg["restrict_to_domain"] = bool(graph_params.get("restrict_to_domain"))
+                if graph_params.get("allow_cross_user") is not None:
+                    gcfg["allow_cross_user"] = bool(graph_params.get("allow_cross_user"))
+                if graph_params.get("allow_cross_domain") is not None:
+                    gcfg["allow_cross_domain"] = bool(graph_params.get("allow_cross_domain"))
+                if graph_params.get("allow_cross_scope") is not None:
+                    gcfg["allow_cross_scope"] = bool(graph_params.get("allow_cross_scope"))
             # optional: relation base weights override from config
             try:
                 rbw = gcfg.get("rel_base_weights") or {}
@@ -841,6 +907,21 @@ class MemoryService:
                 + float(self._w_gamma) * gscore
                 + float(self._w_delta) * float(rec_score)
             )
+            try:
+                md = getattr(me, "metadata", {}) or {}
+                if fdict.get("user_id"):
+                    try:
+                        uids = set(str(x) for x in (md.get("user_id") or [])) if md.get("user_id") is not None else set()
+                        if uids.intersection(set(str(x) for x in fdict.get("user_id") or [])):
+                            score += float(getattr(self, "_w_user_boost", 0.0))
+                    except Exception:
+                        pass
+                if fdict.get("memory_domain") is not None and md.get("memory_domain") == fdict.get("memory_domain"):
+                    score += float(getattr(self, "_w_domain_boost", 0.0))
+                if fdict.get("run_id") is not None and md.get("run_id") == fdict.get("run_id"):
+                    score += float(getattr(self, "_w_session_boost", 0.0))
+            except Exception:
+                pass
             hits_combined.append({"id": rid, "score": score, "entry": me, "v": vscore, "b": bscore, "g": gscore, "rec": rec_score})
 
         hits_combined.sort(key=lambda x: x["score"], reverse=True)
@@ -1341,11 +1422,11 @@ class MemoryService:
                 cfg = self._get_cached_config()  # 使用缓存的配置
                 emb = (cfg.get("memory", {}) or {}).get("vector_store", {}).get("embedding", {}) or {}
                 if mod == "text":
-                    return int(emb.get("dim") or 1536)
+                    return int(emb.get("dim") or 768)
                 if mod == "image":
                     return int(((emb.get("image") or {}).get("dim") or 512))
                 if mod == "audio":
-                    return int(((emb.get("audio") or {}).get("dim") or 256))
+                    return int(((emb.get("audio") or {}).get("dim") or 192))
             except Exception:
                 pass
             return 0

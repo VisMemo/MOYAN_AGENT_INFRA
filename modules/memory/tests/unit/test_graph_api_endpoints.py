@@ -329,12 +329,10 @@ def test_admin_build_timeslices(monkeypatch):
         json={"window_seconds": 1800, "source_id": "src", "modality": "video"},
     )
     assert resp.status_code == 200
-    assert stub.last_build_timeslices_args == {
-        "tenant_id": "tenant-j",
-        "window_seconds": 1800.0,
-        "source_id": "src",
-        "modality": "video",
-    }
+    assert stub.last_build_timeslices_args["tenant_id"] == "tenant-j"
+    assert stub.last_build_timeslices_args["window_seconds"] == 1800.0
+    assert stub.last_build_timeslices_args["source_id"] == "src"
+    assert stub.last_build_timeslices_args["modality"] == "video"
 
 
 def test_admin_build_cooccurs(monkeypatch):

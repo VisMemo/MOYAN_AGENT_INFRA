@@ -11,8 +11,8 @@ from modules.memory.application.fact_extractor_mem0 import build_fact_extractor_
 def test_llm_fact_extractor_real_call_if_configured():
     async def _run():
         extractor = build_fact_extractor_from_env()
-        if extractor is None:
-            pytest.skip("LLM not configured in environment; skipping real-call integration test")
+        if extractor is None or os.getenv("RUN_LLM_INTEGRATION") not in {"1", "true", "TRUE"}:
+            pytest.skip("LLM not configured or RUN_LLM_INTEGRATION!=1; skipping real-call integration test")
         try:
             facts = extractor([
                 {"role": "user", "content": "我不喜欢恐怖电影，我更喜欢科幻电影"},

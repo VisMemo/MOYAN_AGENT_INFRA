@@ -87,4 +87,3 @@ def test_qdrant_modality_filter_text_only(monkeypatch):
     assert any("/collections/memory_text/points/search" in u for u in calls)
     assert not any("/collections/memory_image/points/search" in u for u in calls)
     assert not any("/collections/memory_audio/points/search" in u for u in calls)
-

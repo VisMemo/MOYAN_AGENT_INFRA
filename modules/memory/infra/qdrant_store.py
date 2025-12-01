@@ -217,9 +217,9 @@ class QdrantStore:
 
         # fold should into filter
         if should and must:
-            return {"must": must, "should": should}
+            return {"must": must, "should": should, "minimum_should_match": 1}
         if should and not must:
-            return {"should": should}
+            return {"should": should, "minimum_should_match": 1}
         return {"must": must} if must else None
 
 
@@ -229,10 +229,10 @@ class QdrantStore:
         # helper: expected dims per modality
         emb_cfg = self.settings.get("embedding", {}) or {}
         exp_dims = {
-            "text": int(emb_cfg.get("dim") or 1536),
+            "text": int(emb_cfg.get("dim") or 768),
             "image": int(((emb_cfg.get("image") or {}).get("dim") or 512)),
             "clip_image": int(((emb_cfg.get("clip_image") or {}).get("dim") or ((emb_cfg.get("image") or {}).get("dim") or 512))),
-            "audio": int(((emb_cfg.get("audio") or {}).get("dim") or 256)),
+            "audio": int(((emb_cfg.get("audio") or {}).get("dim") or 192)),
             "face": int(((emb_cfg.get("face") or {}).get("dim") or 512)),
         }
 
@@ -768,7 +768,7 @@ class QdrantStore:
                 raise RuntimeError(f"qdrant create collection {coll} failed: {r.status_code}")
 
         emb = self.settings.get("embedding", {}) or {}
-        txt_dim = int(emb.get("dim") or 1536)
+        txt_dim = int(emb.get("dim") or 768)
         dist = (emb.get("distance") or "cosine").lower()
         if self.collections.get("text"):
             _create(self.collections["text"], txt_dim, dist)
@@ -793,7 +793,7 @@ class QdrantStore:
         """Ensure required dims exist for enabled collections to avoid silent mismatches.
 
         Rules:
-        - text.dim must exist (defaults to 1536 if missing)
+        - text.dim must exist (defaults to 768 if missing)
         - if 'clip_image' collection is configured, embedding.clip_image.dim must be provided explicitly
         - if 'face' collection is configured, embedding.face.dim must be provided explicitly
         """

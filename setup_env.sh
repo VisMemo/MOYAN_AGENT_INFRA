@@ -112,6 +112,13 @@ echo "🔍 安装搜索算法依赖..."
 uv pip install \
     rank-bm25>=0.2.2
 
+# 安装本地嵌入/多模态依赖（用于使用 modules/memorization_agent/ops/models 本地模型）
+echo "🧠 安装本地嵌入模型依赖..."
+uv pip install \
+    sentence-transformers==2.7.0 \
+    transformers==4.39.3 \
+    tokenizers==0.15.2
+
 # 安装开发工具
 echo "🛠️ 安装开发工具..."
 uv pip install \

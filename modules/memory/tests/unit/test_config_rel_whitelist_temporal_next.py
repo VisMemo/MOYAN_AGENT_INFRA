@@ -9,5 +9,5 @@ def test_graph_rel_whitelist_contains_temporal_next(config_dir):
 
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     rels = (((data.get("memory", {}) or {}).get("search", {}) or {}).get("graph", {}) or {}).get("rel_whitelist", [])
-    assert "temporal_next" in rels
-
+    rels_lower = {str(r).lower() for r in rels}
+    assert "temporal_next" in rels_lower
