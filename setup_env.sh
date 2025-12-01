@@ -137,6 +137,13 @@ try:
     print('✅ Qdrant Client: 可用')
 except ImportError:
     print('❌ Qdrant Client 未安装')
+
+try:
+    import hydra
+    import omegaconf
+    print('✅ Hydra/OmegaConf: 可用')
+except ImportError:
+    print('❌ Hydra/OmegaConf 未安装')
 "
 
 echo ""
