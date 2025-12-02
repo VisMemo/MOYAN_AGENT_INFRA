@@ -1,0 +1,2 @@
+{"event_id": "e1", "timestamp": "2024-05-01T08:00:00Z", "text": "Alice went to Paris for a conference.", "participants": ["alice"], "relations": [], "states": {"location": "Paris"}, "tenant_id": "sample", "user_id": "user-1"}
+{"event_id": "e2", "timestamp": "2024-05-02T09:30:00Z", "text": "After returning home to Berlin, Alice worked remotely for the whole day.", "participants": ["alice"], "relations": [], "states": {"work_mode": "remote"}, "tenant_id": "sample", "user_id": "user-1"}

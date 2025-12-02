@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any, Dict, Iterable, List, Tuple
+
+from benchmark.adapters.base import Query
+
+
+def _normalize_text(text: str | None) -> str:
+    if not text:
+        return ""
+    return " ".join(text.lower().strip().split())
+
+
+def _precision_recall_f1(pred_tokens: List[str], gold_tokens: List[str]) -> Tuple[float, float, float]:
+    if not gold_tokens:
+        return (1.0, 1.0, 1.0) if not pred_tokens else (0.0, 0.0, 0.0)
+    common = set(pred_tokens) & set(gold_tokens)
+    precision = len(common) / len(pred_tokens) if pred_tokens else 0.0
+    recall = len(common) / len(gold_tokens)
+    f1 = 0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall)
+    return precision, recall, f1
+
+
+def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, Any]) -> Dict[str, float]:
+    """Compute lightweight offline metrics to avoid external LLM calls.
+
+    Supported metrics:
+    - exact_match: predicted answer matches expected_answer (case-insensitive)
+    - f1: token-level F1 between predicted answer and expected_answer
+    - support_recall: fraction of gold_event_ids retrieved in candidates
+    - has_answer: 1 if adapter returns non-empty answer
+    """
+
+    metrics: Dict[str, float] = {}
+    expected_answer = None
+    metadata = query.metadata or {}
+    if isinstance(metadata, dict):
+        expected_answer = metadata.get("expected_answer") or metadata.get("answer")
+
+    predicted_answer = answer.get("answer") if isinstance(answer, dict) else None
+    normalized_pred = _normalize_text(str(predicted_answer) if predicted_answer is not None else "")
+    normalized_gold = _normalize_text(str(expected_answer) if expected_answer is not None else "")
+
+    if normalized_gold:
+        metrics["exact_match"] = 1.0 if normalized_pred == normalized_gold else 0.0
+        precision, recall, f1 = _precision_recall_f1(
+            normalized_pred.split(), normalized_gold.split()
+        )
+        metrics["f1"] = f1
+        metrics["precision"] = precision
+        metrics["recall"] = recall
+    metrics["has_answer"] = 1.0 if normalized_pred else 0.0
+
+    gold_event_ids = []
+    if isinstance(metadata, dict):
+        gold_event_ids = metadata.get("gold_event_ids") or []
+    if gold_event_ids:
+        retrieved_ids = [
+            candidate.get("event_id")
+            for candidate in retrieval.get("candidates", [])
+            if isinstance(candidate, dict)
+        ]
+        hits = sum(1 for ev_id in gold_event_ids if ev_id in retrieved_ids)
+        metrics["support_recall"] = hits / len(gold_event_ids)
+
+    return metrics
+
+
+def aggregate_metrics(records: Iterable[Dict[str, float]]) -> Dict[str, float]:
+    aggregates: Dict[str, float] = {}
+    buckets: Dict[str, List[float]] = defaultdict(list)
+    for record in records:
+        for key, value in record.items():
+            buckets[key].append(value)
+    for key, values in buckets.items():
+        aggregates[key] = sum(values) / len(values) if values else 0.0
+    return aggregates
+

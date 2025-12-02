@@ -1,0 +1,56 @@
+{
+  "benchmarks": [
+    {
+      "name": "locomo_L2",
+      "dataset_path": "benchmark/datasets/processed/locomo_train.jsonl",
+      "queries_path": "benchmark/datasets/processed/locomo_queries.jsonl",
+      "tasks": ["L2"]
+    }
+  ],
+  "systems": [
+    {
+      "name": "moyan_live",
+      "adapter": "moyan_adapter",
+      "options": {
+        "base_url": "http://localhost:8000",
+        "api_key": "${MOYAN_API_KEY}",
+        "tenant_id": "benchmark",
+        "timeout": 30.0
+      }
+    },
+    {
+      "name": "mem0_live",
+      "adapter": "mem0_adapter",
+      "options": {
+        "base_url": "http://localhost:9090",
+        "api_key": "${MEM0_API_KEY}",
+        "ingest_path": "/memories",
+        "search_path": "/search",
+        "timeout": 30.0
+      }
+    },
+    {
+      "name": "zep_live",
+      "adapter": "zep_adapter",
+      "options": {
+        "base_url": "http://localhost:8001",
+        "api_key": "${ZEP_API_KEY}",
+        "ingest_path": "/api/v1/memories",
+        "search_path": "/api/v1/search",
+        "timeout": 30.0
+      }
+    }
+  ],
+  "judge": {
+    "offline": true,
+    "model": null,
+    "max_tokens": 0,
+    "temperature": 0
+  },
+  "output": {
+    "dir": "benchmark/outputs/live",
+    "save_retrieval": true,
+    "save_answers": true,
+    "save_metrics": true
+  }
+}
