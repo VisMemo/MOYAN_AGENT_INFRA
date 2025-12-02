@@ -13,13 +13,12 @@ def test_qdrant_filter_user_any_domain_run():
     })
     assert flt is not None
     must = flt.get("must", [])
-    # user_id any 模式现在在 Qdrant 层收紧为单 user MUST，用于确保隔离；
-    # 具体“any/all”的多 user 语义交由上层 scope 组合处理。
+    should = flt.get("should", [])
     assert {"key": "metadata.memory_domain", "match": {"value": "work"}} in must
     assert {"key": "metadata.run_id", "match": {"value": "r1"}} in must
-    assert {"key": "metadata.user_id", "match": {"value": "alice"}} in must
-    # 不再使用 should / minimum_should_match，以避免 400 且防止 user_id=None 泄漏
-    assert not flt.get("should")
+    # any 语义：两个 user_id 都应该在 should（OR）
+    assert {"key": "metadata.user_id", "match": {"value": "alice"}} in should
+    assert {"key": "metadata.user_id", "match": {"value": "bob"}} in should
     assert "minimum_should_match" not in flt
 
 

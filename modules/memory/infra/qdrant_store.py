@@ -149,9 +149,8 @@ class QdrantStore:
             must.append({"key": "metadata.tenant_id", "match": {"value": tenant_id}})
 
         # user_id (array) with match mode any/all; 我们在 metadata.user_id 中存储。
-        # 为了保证隔离，实际下推到 Qdrant 时统一用 MUST（仅取第一个 user_id）：
         # - mode=all: 所有 id 作为 MUST；
-        # - mode=any: 只取第一个 id 作为 MUST（多 user 场景交由上层 scope 决策）。
+        # - mode=any: OR 语义，使用 should（Qdrant 原生支持，无需 minimum_should_match）。
         user_ids = filters.get("user_id")
         if isinstance(user_ids, list) and user_ids:
             mode = str(filters.get("user_match") or "any").lower()
@@ -160,8 +159,8 @@ class QdrantStore:
                 for uid in user_ids:
                     must.append({"key": "metadata.user_id", "match": {"value": uid}})
             else:
-                # any: 强制收紧为第一个 user_id 的 MUST，避免 should 语义与 Qdrant 不一致。
-                must.append({"key": "metadata.user_id", "match": {"value": user_ids[0]}})
+                # any: OR 语义，保留全部 user_id
+                should.extend([{"key": "metadata.user_id", "match": {"value": uid}} for uid in user_ids])
         # memory_domain exact
         dom = filters.get("memory_domain")
         if dom is not None:
