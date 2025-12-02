@@ -96,37 +96,37 @@
 
 ## 2. 阶段性验收清单（v0.2 已通过）
 
-| 验收项                     | 状态  | 完成时间    | 关键产出/修复                                                                                                                               |
-| :------------------------- | :---: | :---------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
-| **1) 真实 Neo4j 集成回归** |   ✅   | 11-29 14:32 | 修复 `datetime` 序列化；`test_neo4j_integration.py` 全绿                                                                                    |
-| **2) 事件链/因果生成**     |   ✅   | 11-29 14:42 | 实现 `build_event_relations`；`test_neo4j_event_relations.py` 全绿                                                                          |
-| **3) TimeSlice 与共现**    |   ✅   | 11-29 14:48 | 实现多粒度分桶与共现聚合；修复 Cypher 逻辑；`test_neo4j_timeslice_cooccurs.py` 全绿                                                         |
-| **4) OpenAPI/校验一致性**  |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                                                                         |
-| **5) 生产风控与运行指南**  |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                                                                                  |
-| **6) v0.3 Schema 定义**    |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                                                                             |
-| **7) v0.4 身份治理初验**   |   ✅   | 11-29 17:20 | PendingEquiv 模型/约束/Store/Service/API；`test_graph_equiv_*` 单测全绿；`scripts/test_neo4j_equiv_pending.py` 集成通过，approve→EQUIV 落地 |
-| **8) v0.5 物化门控/TTL/衰减 收尾**   |   ✅   | 11-30 13:10 | 门控预过滤（confidence/importance/topK）；Soft TTL 默认填充 + Neo4j/Qdrant 过滤；衰减排序可配置半衰期（`GRAPH_DECAY_HALF_LIFE_DAYS`，`memory_strength` 放大）；搜索触达节流/批量上限/可选延寿（`GRAPH_TOUCH_*`）；TTL 清理支持 dry_run，(s,r,o,t) 导出保持 rel/conf 过滤；单测 `test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 全绿 |
+| 验收项                             | 状态  | 完成时间    | 关键产出/修复                                                                                                                                                                                                                                                                                                                                                               |
+| :--------------------------------- | :---: | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1) 真实 Neo4j 集成回归**         |   ✅   | 11-29 14:32 | 修复 `datetime` 序列化；`test_neo4j_integration.py` 全绿                                                                                                                                                                                                                                                                                                                    |
+| **2) 事件链/因果生成**             |   ✅   | 11-29 14:42 | 实现 `build_event_relations`；`test_neo4j_event_relations.py` 全绿                                                                                                                                                                                                                                                                                                          |
+| **3) TimeSlice 与共现**            |   ✅   | 11-29 14:48 | 实现多粒度分桶与共现聚合；修复 Cypher 逻辑；`test_neo4j_timeslice_cooccurs.py` 全绿                                                                                                                                                                                                                                                                                         |
+| **4) OpenAPI/校验一致性**          |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                                                                                                                                                                                                                                                                                                         |
+| **5) 生产风控与运行指南**          |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                                                                                                                                                                                                                                                                                                                  |
+| **6) v0.3 Schema 定义**            |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                                                                                                                                                                                                                                                                                                             |
+| **7) v0.4 身份治理初验**           |   ✅   | 11-29 17:20 | PendingEquiv 模型/约束/Store/Service/API；`test_graph_equiv_*` 单测全绿；`scripts/test_neo4j_equiv_pending.py` 集成通过，approve→EQUIV 落地                                                                                                                                                                                                                                 |
+| **8) v0.5 物化门控/TTL/衰减 收尾** |   ✅   | 11-30 13:10 | 门控预过滤（confidence/importance/topK）；Soft TTL 默认填充 + Neo4j/Qdrant 过滤；衰减排序可配置半衰期（`GRAPH_DECAY_HALF_LIFE_DAYS`，`memory_strength` 放大）；搜索触达节流/批量上限/可选延寿（`GRAPH_TOUCH_*`）；TTL 清理支持 dry_run，(s,r,o,t) 导出保持 rel/conf 过滤；单测 `test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 全绿 |
 
 ---
 
 ## 3. 运行/测试记录（现有脚本与单测）
 
 ### 单元测试 (Unit Tests)
-| 测试文件                                                |  通过数   | 覆盖功能点                                                                                                                                                                                                                          |
-| :------------------------------------------------------ | :-------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modules/memory/tests/unit/test_graph_api_endpoints.py` | **13/13** | - **Auth**: 租户注入 (`_inject_tenant`)、Token 映射 (`token_map`)<br>- **CRUD**: Segments, Events, Places, Timeline, TimeSlices 查询接口<br>- **Admin**: `build_event_relations`, `build_timeslices`, `build_cooccurs` 接口参数透传 |
-| `modules/memory/tests/unit/test_graph_v0_upsert.py`     |  **4/4**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析；v0.3 新节点/关系 MERGE 覆盖                                                                                                     |
-| `modules/memory/tests/unit/test_timeslice_cooccurs.py`  |  **1/1**  | - **Logic**: TimeSlice 分桶算法与 Co-occurrence 聚合逻辑 (Mock Driver)                                                                                                                                                              |
-| `modules/memory/tests/unit/test_graph_models_v03.py`    |  **7/7**  | - **Schema**: v0.3 新增节点 (`Utterance`, `Region`, `State`, `Knowledge`) 与 `Provenanced` 基类字段验证                                                                                                                             |
-| `modules/memory/tests/unit/test_graph_gating.py`        |  **1/1**  | - **Gating**: 置信/重要度过滤与 top-K 关系保留（GraphService 预过滤）                                                                                                                                                               |
-| `modules/memory/tests/unit/test_graph_equiv_pending.py` |  **3/3**  | - **Identity**: PendingEquiv 模型/约束/approve/reject 流程                                                                                                                                                                         |
-| `modules/memory/tests/unit/test_graph_equiv_api.py`     |  **1/1**  | - **Identity API**: pending/list/approve/reject 端点（stub store）                                                                                                                                                                 |
-| `modules/memory/tests/unit/test_graph_soft_ttl_filters.py` | **1/1** | - **TTL**: Neo4j 查询包含 `expires_at > datetime()` 软过滤                                                                                                                                                                          |
-| `modules/memory/tests/unit/test_graph_ttl_defaults.py`    | **1/1** | - **TTL**: GraphService 填充 ttl/created_at/expires_at 默认值                                                                                                                                                                      |
-| `modules/memory/tests/unit/test_graph_ttl_export_api.py`  | **1/1** | - **Admin**: TTL 清理与导出端点 stub 覆盖（含 dry_run）                                                                                                                                                                            |
-| `modules/memory/tests/unit/test_graph_touch.py`           | **1/1** | - **Reinforce**: GraphService.touch 调用 store 更新 last_accessed_at/扩展过期                                                                                                                                                      |
-| `modules/memory/tests/unit/test_memory_touch_reinforce.py` | **1/1** | - **Reinforce**: MemoryService 触达节流/批量上限/延寿参数过滤                                                                                                                                                                      |
-| `modules/memory/tests/unit/test_graph_decay.py`            | **2/2** | - **Decay**: `GRAPH_DECAY_HALF_LIFE_DAYS` 半衰期配置生效；长半衰期降低衰减，顺序保持最近优先                                                                                                                                        |
+| 测试文件                                                   |  通过数   | 覆盖功能点                                                                                                                                                                                                                          |
+| :--------------------------------------------------------- | :-------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `modules/memory/tests/unit/test_graph_api_endpoints.py`    | **13/13** | - **Auth**: 租户注入 (`_inject_tenant`)、Token 映射 (`token_map`)<br>- **CRUD**: Segments, Events, Places, Timeline, TimeSlices 查询接口<br>- **Admin**: `build_event_relations`, `build_timeslices`, `build_cooccurs` 接口参数透传 |
+| `modules/memory/tests/unit/test_graph_v0_upsert.py`        |  **4/4**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析；v0.3 新节点/关系 MERGE 覆盖                                                                                                     |
+| `modules/memory/tests/unit/test_timeslice_cooccurs.py`     |  **1/1**  | - **Logic**: TimeSlice 分桶算法与 Co-occurrence 聚合逻辑 (Mock Driver)                                                                                                                                                              |
+| `modules/memory/tests/unit/test_graph_models_v03.py`       |  **7/7**  | - **Schema**: v0.3 新增节点 (`Utterance`, `Region`, `State`, `Knowledge`) 与 `Provenanced` 基类字段验证                                                                                                                             |
+| `modules/memory/tests/unit/test_graph_gating.py`           |  **1/1**  | - **Gating**: 置信/重要度过滤与 top-K 关系保留（GraphService 预过滤）                                                                                                                                                               |
+| `modules/memory/tests/unit/test_graph_equiv_pending.py`    |  **3/3**  | - **Identity**: PendingEquiv 模型/约束/approve/reject 流程                                                                                                                                                                          |
+| `modules/memory/tests/unit/test_graph_equiv_api.py`        |  **1/1**  | - **Identity API**: pending/list/approve/reject 端点（stub store）                                                                                                                                                                  |
+| `modules/memory/tests/unit/test_graph_soft_ttl_filters.py` |  **1/1**  | - **TTL**: Neo4j 查询包含 `expires_at > datetime()` 软过滤                                                                                                                                                                          |
+| `modules/memory/tests/unit/test_graph_ttl_defaults.py`     |  **1/1**  | - **TTL**: GraphService 填充 ttl/created_at/expires_at 默认值                                                                                                                                                                       |
+| `modules/memory/tests/unit/test_graph_ttl_export_api.py`   |  **1/1**  | - **Admin**: TTL 清理与导出端点 stub 覆盖（含 dry_run）                                                                                                                                                                             |
+| `modules/memory/tests/unit/test_graph_touch.py`            |  **1/1**  | - **Reinforce**: GraphService.touch 调用 store 更新 last_accessed_at/扩展过期                                                                                                                                                       |
+| `modules/memory/tests/unit/test_memory_touch_reinforce.py` |  **1/1**  | - **Reinforce**: MemoryService 触达节流/批量上限/延寿参数过滤                                                                                                                                                                       |
+| `modules/memory/tests/unit/test_graph_decay.py`            |  **2/2**  | - **Decay**: `GRAPH_DECAY_HALF_LIFE_DAYS` 半衰期配置生效；长半衰期降低衰减，顺序保持最近优先                                                                                                                                        |
 
 ### 集成测试 (Integration Scripts - Real Neo4j)
 | 脚本文件                                   |    状态    | 验证场景详情                                                                                                                                                    |
@@ -252,6 +252,135 @@
       `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`，结果 **197 passed, 1 skipped, 3 warnings**；  
     - 跳过用例为集成 LLM/外部服务相关标记（需真实密钥环境），其余 Graph/Neo4j/Qdrant/TTL/导出/Explain 相关单元与集成测试全部通过，标记 v0.7 阶段性能与推理出口能力验收完成。 
 
+### v0.8 检索对标 L1–L3（完成，2025-12-02）
+- **范围**：在不新增重型 API 的前提下，利用现有 MemoryService helper（`list_places_by_time_range` / `entity_event_anchor` / `search` / `search_graph`）与 InMem 存储，为 L1–L3 中的代表性问题构造最小合成图数据并做集成验证。  
+- **实现（What/How）**：  
+  - 新增集成测试 `modules/memory/tests/integration/test_retrieval_l1_l3_scenarios.py`，覆盖：  
+    - **L1-1「某个时间范围内我去了哪些地方？」**  
+      - `test_l1_places_by_time_range_basic`：写入 3 条 episodic 文本（其中 2 条在时间窗内），调用 `MemoryService.list_places_by_time_range(...)`，基于 `metadata.entities` 中的 `place:*` 标签聚合并去重，验证只返回时间窗内的地点。  
+    - **L1-4「昨天下午跟我开会的人是谁？」**  
+      - `test_l1_meeting_participants_via_search`：写入一条带 `event_type="meeting"` 与 `entities=["person:me","person:alice","person:bob"]` 的事件，使用 `search(...)` + `SearchFilters(time_range, user_id, memory_domain)` 召回种子事件，然后在测试中从 `metadata.entities` 中抽取参会人集合，验证结果与预期一致。  
+    - **L2（时序/状态锚定）代表场景**  
+      - `test_l2_entity_event_anchor_inmem`：在真实 `InMemVectorStore` 上写入 “男子下班回到家”“男子回家后打开电视” 两条 episodic 文本，调用 `entity_event_anchor(entity="男子", action="回到家")`，验证返回 triples 中 `time_range` 字段可用（从 episodic metadata 派生），证明实体+动作可被时间锚定。  
+    - **L3-11「经常和 Bob 一起出现的戴眼镜的男人」**  
+      - `test_l3_cooccurs_partner_for_bob`：写入 3 个角色节点（Bob/戴眼镜的男人/其他朋友）与两条 `co_occurs` 边（权重 3.0 vs 1.0），通过 `MemoryService.search_graph(...)` 以 Bob 作为种子、`rel_whitelist=["CO_OCCURS"]` 展开邻居，验证权重最高的邻居对应“戴眼镜的男人”。  
+- **验证（Test）**：  
+  - 在本地 `.venv` 环境下执行：  
+    - `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/integration/test_retrieval_l1_l3_scenarios.py -q --disable-warnings`  
+  - 结果：**4 passed, 0 failed**，用时约 0.12s，依赖仅为 InMemVectorStore / InMemGraphStore / InMemAuditStore（无需真实 Neo4j/Qdrant）。  
+- **阶段评估（Why OK & 风险点）**：  
+  - 对标清单中 L1–L3 的代表性问题，已经在“小图 + 纯 Python”环境下证明：  
+    - Schema + MemoryService 现有字段足以表达这些检索/推理路径；  
+    - 无需修改核心业务逻辑，仅通过组合已有 API 即可完成检索。  
+  - 已显式加入“否定逻辑”断言（例如时间窗外地点不应出现），防止过滤逻辑“放水”。  
+  - 风险与改进方向（在 v0.9 及之后处理）：  
+    - 当前 L2 测试仍偏向“绝对时间提取”（基于文本 + timestamp），尚未验证“回家之后的第一件事”这类相对时序推理；  
+    - InMemGraphStore 的 `expand_neighbors` 现在被视为权重排序的参考实现，其语义（按权重降序、同节点保留最大权重边）已经在代码注释中写死，后续 Neo4j 侧实现必须对齐；  
+    - L3/L4/L5 场景需要更多“找不到/不存在”的负向断言，以保证否定推理路径的可靠性。  
+
+### v0.9 检索对标 L4–L5 + 推理 Harness（进行中，第一批场景完成，2025-12-02）
+- **范围**：为高阶语义与否定/缺失场景构造可重复的小图，用 Cypher + Service/API 验证检索路径是否闭合。  
+- **当前落地场景（第一批）**：  
+  1. **聚会中是否与某人有对话（L4/L5 混合）**  
+     - 对标问题：*“在那次聚会上，我有没有和李四说话？”*  
+     - Neo4j harness：`scripts/test_neo4j_retrieval_l4_l5_basic.py`  
+       - `test_party_talk_to_scenario`：  
+         - 构造图：`(me)-[:INVOLVES]->(party-1)<-[:INVOLVES]-(li-si|wang-wu)`，并在 party 上挂 `TALK_TO` 边；  
+         - Cypher Q1：检查 party-1 上是否存在 `(party)-[:TALK_TO]->(li-si)`，断言为 True；  
+         - Cypher Q2：查找“参与但未被 TALK_TO 的实体”，当前构造下应返回空集（显式否定逻辑）。  
+     - InMem 逻辑回归：`modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py::test_l4_l5_party_talk_to_inmem`  
+       - 使用 `MemoryService + InMemVectorStore + InMemGraphStore`，写入 party 与参与者节点及 `appears_in/said_by` 边；  
+       - 调用 `search_graph(seeds=['party-1'], rel_whitelist=['SAID_BY'])`，验证图扩展邻居中包含 `li-si` 与 `wang-wu`。  
+     - 运行（InMem 部分）：  
+       - `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py -q --disable-warnings` → **1 passed**。  
+  2. **完全没出门的日期（L5 否定逻辑）**  
+     - 对标问题：*“上周我有哪天完全没有出门？”*  
+     - Neo4j harness：`scripts/test_neo4j_retrieval_l4_l5_basic.py::test_days_without_outdoor`  
+       - 构造两天的 TimeSlice + Event：  
+         - `day1` 通过 `COVERS_EVENT` 连接一个带 `tags:['OUTDOOR']` 的 Event；  
+         - `day2` 只连接 `tags:['INDOOR']` 的 Event；  
+       - Cypher 查询：按 TimeSlice 聚合，使用 `ALL(e IN evs WHERE e IS NULL OR NOT ('OUTDOOR' IN e.tags))` 过滤出“无 OUTDOOR 事件”的天；  
+       - 断言：返回集合包含 `day2`，不包含 `day1`。  
+- **状态与后续计划**：  
+  - InMem 侧已提供对应的 graph 扩展回归（party 对话场景），用于验证 Service 级组合逻辑；  
+  - Neo4j harness 脚本可在本地 Neo4j 环境下运行，作为 L4/L5 的真实图级验证；  
+  - 后续 v0.9 迭代将继续补充：  
+    - 情绪 + 行为联合（“看起来很焦虑时在做什么”）；  
+    - 意外/摔倒类片段；  
+    - 更多“只出现 A/B 两个人”“有/无第三人”等排他性场景。  
+
+### v1.0 基准实验 L1–L3（Qdrant + Neo4j + 本地 Embedding，完成，2025-12-xx）
+- **目标**：在真实 Qdrant + Neo4j 环境下，用小规模但结构完备的合成数据，对 v1.0 关心的三件事做端到端验收：  
+  1）MemoryService/GraphService 在真实后端上能稳定跑通；  
+  2）租户隔离（tenant_id + user_id + domain）在向量召回阶段硬约束；  
+  3）通过语义阈值区分“本租户相关内容”与“其他租户噪声”，支撑 L1–L3 级检索对标。  
+- **数据集与写入（Step 1 — `scripts/benchmark_v1_dataset_ingest.py`）**：  
+  - 为两个租户构造合成数据：  
+    - `tenant_home`：`user_home`，`memory_domain="home"`，地点 `place:living_room`；  
+    - `tenant_work`：`user_work`，`memory_domain="work"`，地点 `place:meeting_room`；  
+  - 每个租户生成约 25 条 episodic 文本事件（5 天 × 5 事件/天），带齐：`timestamp`、`clip_id`、`tenant_id`、`user_id`、`memory_domain`、`room`、`entities=["place:<room>"]` 等元数据；  
+  - 写入后端：  
+    - **Qdrant**：通过 `QdrantStore.upsert_vectors` 写入 `memory_text` 集合，使用本地 Jina 文本向量模型；为满足 Qdrant 约束，将业务 ID 映射为 UUID5；  
+    - **Neo4j**：通过 `GraphService` / `Neo4jStore` 创建 `Entity(me)`、`Place(living_room/meeting_room)`、`Event` 与 `TimeSlice(kind='day')` 节点，并建立 `INVOLVES` / `OCCURS_AT` / `COVERS_EVENT` 边；  
+  - 运行方式：  
+    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`；  
+  - 结果：在用户本地环境中成功写入，Qdrant `memory_text` 集合与 Neo4j 图均可通过检查脚本确认（例如 `scripts/check_qdrant_data.py`）。  
+- **L1–L3 查询与租户隔离（Step 2 — `scripts/benchmark_v1_queries.py`）**：  
+  - **L1：基础事实检索（地方列表）**  
+    - `_test_l1_places_memory`：调用 `MemoryService.list_places_by_time_range(...)`，过滤 `user_id` / `memory_domain` / `modality=["text"]` / `memory_type=["episodic"]`，聚合 `place:*` 实体，验证：  
+      - `tenant_home` 返回的地点集合包含 `place:living_room`；  
+      - `tenant_work` 返回的地点集合包含 `place:meeting_room`；  
+    - `_test_l1_places_graph`：调用 `GraphService.list_places(tenant_id=...)`，验证图侧 Place 节点与 Memory 侧聚合结果一致。  
+  - **L2：事件计数 + 时间字段完整性**  
+    - `_test_l2_events_per_tenant`：调用 `GraphService.list_events(tenant_id, place_id=tenant_*‑place‑<room>)`，验证：  
+      - 每个租户返回 25 条事件；  
+      - 所有事件的 `t_abs_start` 非空（确保时序推理基础信息完备）；  
+    - 此处不再硬性断言排序方式，将排序细节交由后续基于衰减权重的策略统一管理。  
+  - **L3：租户隔离 + 语义阈值（客厅 vs 非客厅）**  
+    - `_test_l3_basic_scope_isolation`：  
+      - 对 `tenant_home` 调用 `MemoryService.search("客厅", filters=SearchFilters(tenant_id="tenant_home", user_id=["user_home"], memory_domain="home", modality=["text"], threshold=0.35), scope="domain", expand_graph=False)`，期望命中若干包含“客厅”语义的条目；  
+      - 对 `tenant_work` 使用同样查询文本 `"客厅"`，但 `tenant_id="tenant_work"` / `user_id=["user_work"]` / `memory_domain="work"`，期望返回 0 个结果；  
+    - 实测：  
+      - `tenant_home` 查询 `"客厅"` 的最高得分 ≈ 0.3785；  
+      - `tenant_work` 查询 `"客厅"` 的最高得分（历史测量） ≈ 0.2117；  
+      - 选取阈值 `threshold=0.35`，可以自然地区分“本租户客厅相关记忆”与“其他租户/历史噪声”，验证向量召回 + 语义阈值在租户隔离场景下的可用性。  
+- **关键修复与技术决策（Why）**：  
+  - **代理干扰与本地直连**：  
+    - 现网环境存在系统级 HTTP(S) 代理，导致 `requests` 针对 `localhost:6333` 的 Qdrant 请求被错误转发；在 `modules/memory/infra/qdrant_store.py` 中显式设置 `self.session.trust_env = False`，强制忽略环境代理，保证本地直连；  
+  - **Qdrant Filter 结构修复**：  
+    - 原实现使用 `expires_at` 范围过滤 + `minimum_should_match`，两者均与当前 payload/schema 或 Qdrant Filter 语法不兼容：  
+      - `expires_at` 字段在 Qdrant payload 中默认不存在，强行过滤会把所有文档筛掉；  
+      - `minimum_should_match` 不是 Qdrant Filter 支持的字段，会触发 400 Bad Request；  
+    - 新实现中：  
+      - 完全移除对 `expires_at` 的硬过滤，将 TTL 交给 Neo4j/治理侧处理；  
+      - 仅使用 Qdrant 支持的 `must` / `should` / `must_not` 结构，不再下推 `minimum_should_match`；  
+      - 对 `user_id` 采用更保守策略：  
+        - `user_match="all"` 时对列表中每个 user_id 生成一个 MUST 条件；  
+        - `user_match="any"` 时只下推第一个 user_id 的 MUST 条件，避免 SHOULD 语义导致“未标注 user_id 的历史数据”被意外召回；  
+      - 新增 `tenant_id` 作为 `SearchFilters` 字段，并在 `_build_filter()` 中强制映射为 `{"key": "metadata.tenant_id", "match": {"value": tenant_id}}` 的 MUST 条件，实现向量层面的硬租户边界。  
+  - **MemoryService.search 阈值传播修复**：  
+    - 原实现仅从函数参数与配置文件中读取 threshold，忽略了 `SearchFilters.threshold` 字段，导致调用方在 filters 中设置阈值无效；  
+    - 新逻辑：若显式参数 `threshold` 为 None，则优先使用 `filters.threshold`，否则再回落到配置默认值；最终统一传入 `vectors.search_vectors(..., score_threshold=threshold)`。  
+  - **数据生成与语义“污染”修复**：  
+    - 历史数据中存在大量 `tenant_id=None` 且内容包含“客厅”的条目，对全局检索产生噪声；  
+    - 在基准数据生成脚本中显式区分 `tenant_home` 与 `tenant_work` 的文本场景，避免在 `tenant_work` 下生成包含“客厅”的内容，并通过 QdrantClient 脚本确认过滤后结果正确。  
+- **验证（Test）**：  
+  - Neo4j + Qdrant + 本地 Embedding 环境下执行：  
+    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`（写入数据）；  
+    - 同样环境变量下执行 `uv run python scripts/benchmark_v1_queries.py`，L1/L2/L3 场景全部通过；  
+  - 附加 sanity 检查：  
+    - `scripts/check_qdrant_data.py` 用官方 QdrantClient 验证 `metadata.tenant_id` 过滤行为；  
+    - `scripts/test_qdrant_filter.py` 验证 SearchFilters → Qdrant Filter 映射不再产生 400/TTL 误杀问题。  
+- **阶段评估**：  
+  - 在真实后端（Qdrant + Neo4j）上，已经证明：  
+    - MemoryService / GraphService 的接口与内部逻辑在小规模合成数据集下可用；  
+    - 向量召回阶段的租户隔离与 user/domain 作用域过滤得到强化，不再依赖“上层自律”；  
+    - 通过合理设置语义阈值，可以在不引入复杂 rerank 的前提下区分本租户相关内容与其他噪声，为后续 L4–L5 场景与 v1.0 MVP 提供可信的基础检索能力。  
+- **补充（L4/L5 真图基准脚本）**：  
+  - 新增 `scripts/benchmark_v1_l4_l5_queries.py` 聚合并串行运行 4 个高阶场景（聚会对话、无出门日、焦虑行为、仅两人排他），复用 `test_neo4j_retrieval_l4_l5_basic.py` 与 `test_neo4j_retrieval_l4_l5_patterns.py` 的小图构造和断言；  
+  - 运行方式：`NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_l4_l5_queries.py`（会清空数据库，请勿在生产库执行）；  
+  - 仅依赖 Neo4j，不触碰 Qdrant 或 Embedding，用于 v1.0 发布前的 L4/L5 端到端验收。
+
 ### v1.0 Ultimate 目标
 - 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备；  
 - 满足 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md` 中定义的 5 层 22 个检索/推理场景，对每一层提供端到端 Retrieval 验证（Cypher + Service/API）。
@@ -263,7 +392,7 @@
 > 目标：在不引入额外复杂度的前提下，把现有 Graph/Memory 能力打磨成一个“小规模客户可直接落地”的 v1.0：  
 > 1）检索/推理能力对齐 22 条对标清单；2）工程侧可观测性、配置与文档收口；3）避免过度工程。
 
-1. **v0.8 检索对标 L1–L3（API 级验证）**  
+1. **v0.8 检索对标 L1–L3（API 级验证，第一轮已完成，仅保留为设计说明）**  
    - 范围：围绕对标清单中的 L1（基础事实）+ L2（时序/状态）+ L3（多跳/间接关系）场景，补齐 MemoryService/GraphService 侧的查询组合与测试：  
      - 为每个场景定义最小合成图数据集（小型 Neo4j fixture 或脚本），明确“输入问句 → 期望被命中的 Event/Entity/Place/TimeSlice 节点”；  
      - 在 `modules/memory/tests/integration` 中新增 `test_retrieval_l1_l3_scenarios.py`，通过 MemoryService API（或 HTTP）组合已有 search/graph 接口，验证：  

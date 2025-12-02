@@ -102,8 +102,14 @@ class InMemGraphStore:
     ) -> Dict[str, Any]:
         """Return neighbors per seed up to max_hops (BFS), with simple cap.
 
-        - hop=1: direct neighbors (both directions)
-        - hop>1: expand on frontier, avoid revisiting; aggregate by node taking max weight seen
+        语义约定（需要与 Neo4jStore.expand_neighbors 行为保持一致）：
+        - hop=1: 双向邻居（src/dst 都视为可达）
+        - hop>1: 在 BFS frontier 上继续展开，同时避免重复访问
+        - 对同一 target 节点，如存在多条边，仅保留 weight 最大的一条，并记录最小 hop
+        - 最终 neighbors 列表按 weight 降序排序（等权重时保持插入顺序），然后截断到 neighbor_cap_per_seed
+
+        任何针对权重/排序的行为变更，都必须同步更新 Neo4j 侧实现与相关测试，
+        否则 InMem 与真实后端之间的推理结果将出现偏差。
         """
         rels = {r.lower() for r in (rel_whitelist or [])}
         edges = self._edge_rels_lower()
