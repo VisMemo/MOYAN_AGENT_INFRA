@@ -7,16 +7,16 @@
 
 benchmarks:
   - name: locomo_l2l3
-    dataset_path: "../data/locomo/locomo_lifelog.jsonl"   # 经过 lifelog_converter 转换后的事件 JSONL
-    queries_path: "../data/locomo/locomo_queries.jsonl"   # 标准化 Query 列表
+    dataset_path: "../benchmark/data/locomo/converted/events.jsonl"   # 经过 lifelog_converter 转换后的事件 JSONL
+    queries_path: "../benchmark/data/locomo/converted/queries.jsonl"   # 标准化 Query 列表
     tasks: ["L2", "L3"]
   - name: longmemeval_l5
-    dataset_path: "../data/longmemeval/longmemeval_lifelog.jsonl"
-    queries_path: "../data/longmemeval/longmemeval_queries.jsonl"
+    dataset_path: "../benchmark/data/longmemeval/converted/events.jsonl"
+    queries_path: "../benchmark/data/longmemeval/converted/queries.jsonl"
     tasks: ["L5"]
   - name: lifelog_bench_internal
-    dataset_path: "../data/lifelog_bench_v1/events.jsonl"
-    queries_path: "../data/lifelog_bench_v1/queries.jsonl"
+    dataset_path: "../benchmark/data/lifelog/converted/events.jsonl"
+    queries_path: "../benchmark/data/lifelog/converted/queries.jsonl"
     tasks: ["L1", "L2", "L3", "L4", "L5"]
 
 systems:
@@ -39,7 +39,7 @@ judge:
   temperature: 0.0
 
 output:
-  dir: "../benchmark_outputs"
+  dir: "../benchmark/reports"
   save_retrieval: true
   save_answers: true
   save_metrics: true
