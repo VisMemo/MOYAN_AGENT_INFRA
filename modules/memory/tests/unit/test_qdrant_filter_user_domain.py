@@ -12,12 +12,14 @@ def test_qdrant_filter_user_any_domain_run():
         "run_id": "r1",
     })
     assert flt is not None
-    assert {"key": "metadata.memory_domain", "match": {"value": "work"}} in flt.get("must", [])
-    assert {"key": "metadata.run_id", "match": {"value": "r1"}} in flt.get("must", [])
+    must = flt.get("must", [])
     should = flt.get("should", [])
+    assert {"key": "metadata.memory_domain", "match": {"value": "work"}} in must
+    assert {"key": "metadata.run_id", "match": {"value": "r1"}} in must
+    # any 语义：两个 user_id 都应该在 should（OR）
     assert {"key": "metadata.user_id", "match": {"value": "alice"}} in should
     assert {"key": "metadata.user_id", "match": {"value": "bob"}} in should
-    assert flt.get("minimum_should_match") == 1
+    assert "minimum_should_match" not in flt
 
 
 def test_qdrant_filter_user_all():
@@ -31,4 +33,3 @@ def test_qdrant_filter_user_all():
     assert {"key": "metadata.user_id", "match": {"value": "alice"}} in must
     assert {"key": "metadata.user_id", "match": {"value": "bob"}} in must
     assert "should" not in flt or not flt.get("should")
-

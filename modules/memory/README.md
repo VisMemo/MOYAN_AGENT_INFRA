@@ -32,3 +32,17 @@ Graph v0.1（TKG-Graph-v0.1 对齐）
 
 可观测性
 - `/metrics_prom` 导出 Prometheus 文本指标；审计记录支持版本回滚；运行时热配置支持权重与图域参数调整。
+- 详细监控与告警建议见：`modules/memory/observability/README.md`。
+
+---
+
+## v1.0 接口与配置冻结面
+
+为便于上层使用与后续演进治理，Memory 模块在 v1.0 阶段约定：
+
+- 稳定 Python API：`MemoryService.search/write/update/delete` 及 GraphService 的基础查询/Explain 方法；  
+- 稳定 HTTP API：`/search` `/write` `/update` `/delete` `/graph/v0/*` `/health` `/metrics_prom`；  
+- 稳定配置键：`modules/memory/config/memory.config.yaml` 中的 `memory.vector_store` / `graph_store` / `governance` / `search` / `reliability` / `api.auth` / `write.batch` 等主键。
+
+> 破坏性变更将通过新增版本化路径/方法/配置键承载（例如 `/graph/v1/*`），而不是修改现有契约。  
+> 详细接口与配置说明见：`modules/memory/docs/API_QUICKSTART_v1.md`。

@@ -420,6 +420,19 @@ class MemoryService:
             self._w_session_boost = w.get("session_boost", getattr(self, "_w_session_boost", 0.0))
         except Exception:
             pass
+        # 先使用 filters.threshold（如果提供），否则回落到显式参数/配置默认值
+        try:
+            if threshold is None and isinstance(filters, SearchFilters):
+                fthr = filters.threshold
+                if fthr is not None and str(fthr).strip() != "" and not str(fthr).strip().startswith("${"):
+                    threshold = float(fthr)
+        except Exception:
+            # ignore and continue to config lookup
+            pass
+        # Priority: explicit arg > filters.threshold > config default
+        if threshold is None and filters is not None and filters.threshold is not None:
+            threshold = filters.threshold
+
         # Default threshold from config if not provided by caller
         try:
             if threshold is None:

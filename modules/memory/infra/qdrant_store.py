@@ -103,19 +103,17 @@ class QdrantStore:
         self._mod_weights = neww
 
     def _build_filter(self, filters: Dict[str, Any]) -> Dict[str, Any] | None:
-        def _or(key: str, values: list) -> Dict[str, Any]:
-            # Qdrant does not support minimum_should_match; return only a should-group
-            return {"should": [{"key": key, "match": {"value": v}} for v in values]}
+        """构造 Qdrant 兼容的过滤条件。
+
+        设计约束：
+        - 仅使用 Qdrant Filter 支持的顶层字段：must / should / must_not；
+        - 不再使用 minimum_should_match（Qdrant 不支持，会触发 400）；
+        - Soft TTL 由上层治理（ttl/created_at）负责，这里不再对 expires_at 做硬过滤，
+          以避免因为缺失字段导致所有文档被意外过滤掉。
+        """
 
         must: list[Dict[str, Any]] = []
         should: list[Dict[str, Any]] = []
-
-        # Soft TTL: expires_at > now if present
-        try:
-            now_iso = datetime.utcnow().isoformat() + "Z"
-            must.append({"key": "expires_at", "range": {"gt": now_iso}})
-        except Exception:
-            pass
 
         # modality (AND across dimensions, OR within dimension)
         mods = filters.get("modality")
@@ -145,7 +143,14 @@ class QdrantStore:
             # be tolerant to single string and coerce to list semantics
             must.append({"key": "metadata.source", "match": {"value": srcs}})
 
-        # user_id (array) with match mode any/all; we store in metadata.user_id
+        # tenant_id: 硬租户边界，直接映射到 metadata.tenant_id（若提供）
+        tenant_id = filters.get("tenant_id")
+        if tenant_id is not None:
+            must.append({"key": "metadata.tenant_id", "match": {"value": tenant_id}})
+
+        # user_id (array) with match mode any/all; 我们在 metadata.user_id 中存储。
+        # - mode=all: 所有 id 作为 MUST；
+        # - mode=any: OR 语义，使用 should（Qdrant 原生支持，无需 minimum_should_match）。
         user_ids = filters.get("user_id")
         if isinstance(user_ids, list) and user_ids:
             mode = str(filters.get("user_match") or "any").lower()
@@ -154,7 +159,7 @@ class QdrantStore:
                 for uid in user_ids:
                     must.append({"key": "metadata.user_id", "match": {"value": uid}})
             else:
-                # any: OR across user ids
+                # any: OR 语义，保留全部 user_id
                 should.extend([{"key": "metadata.user_id", "match": {"value": uid}} for uid in user_ids])
         # memory_domain exact
         dom = filters.get("memory_domain")
@@ -215,11 +220,11 @@ class QdrantStore:
         if about and isinstance(about, list):
             should.extend([{"key": "metadata.memory_about", "match": {"value": a}} for a in about])
 
-        # fold should into filter
+        # fold should into filter（Qdrant Filter 仅支持 must/should/must_not）
         if should and must:
-            return {"must": must, "should": should, "minimum_should_match": 1}
+            return {"must": must, "should": should}
         if should and not must:
-            return {"should": should, "minimum_should_match": 1}
+            return {"should": should}
         return {"must": must} if must else None
 
 
@@ -581,6 +586,7 @@ class QdrantStore:
                             "status": "warn",
                             "code": (resp.status_code if resp is not None else None),
                             "collection": coll,
+                            "body": (resp.text[:500] if resp is not None else ""),  # 增加响应体
                         },
                     )
                     import logging as _rootlog
