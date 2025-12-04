@@ -17,7 +17,11 @@ import re
 import time
 from datetime import datetime, timezone
 
-from modules.memorization_agent.adapters import AudioExtractor, VisionExtractor
+from modules.memorization_agent.adapters import (
+    AudioExtractor,
+    VisionExtractor,
+    VisionExtractionResult,
+)
 from modules.memorization_agent.application.videograph_to_memory import VideoGraphMapper
 from modules.memorization_agent.adapters.memory_adapter import MemoryAdapter
 from modules.memorization_agent.application.llm_provider import LLMProvider, DefaultLLMProvider, M3StyleLLMProvider
@@ -123,21 +127,18 @@ def _parse_timecode(tc: Optional[str]) -> Optional[float]:
 @contextmanager
 def _suppress_native_output():
     import os as _os
+    devnull = open(_os.devnull, 'w')
+    old_out, old_err = _os.dup(1), _os.dup(2)
+    _os.dup2(devnull.fileno(), 1)
+    _os.dup2(devnull.fileno(), 2)
     try:
-        devnull = open(_os.devnull, 'w')
-        old_out, old_err = _os.dup(1), _os.dup(2)
-        _os.dup2(devnull.fileno(), 1)
-        _os.dup2(devnull.fileno(), 2)
-        try:
-            yield
-        finally:
-            _os.dup2(old_out, 1)
-            _os.dup2(old_err, 2)
-            _os.close(old_out)
-            _os.close(old_err)
-            devnull.close()
-    except Exception:
         yield
+    finally:
+        _os.dup2(old_out, 1)
+        _os.dup2(old_err, 2)
+        _os.close(old_out)
+        _os.close(old_err)
+        devnull.close()
 
 
 def step_probe(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -535,15 +536,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             )
         except Exception:
             pass
-        face_result = VisionExtractor().detect_faces(
-            vg=vg,
-            frames=[],
-            segments=segments,
-            cache_path=save_path,
-            sample_fps=sample_fps,
-            stride=face_stride,
-            max_frames_per_segment=face_max_per_seg,
-        )
+        face_result = VisionExtractionResult()
 
     id2faces = face_result.id2faces
     dets = ctx.setdefault("detections", {})
