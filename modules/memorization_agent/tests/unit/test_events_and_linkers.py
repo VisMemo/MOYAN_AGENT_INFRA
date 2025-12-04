@@ -26,6 +26,32 @@ def test_build_temporal_edges_prefers_sequence():
     assert any(e.src_id == "e1" and e.dst_id == "e2" and e.rel_type == "temporal_next" for e in edges)
 
 
+class DummyVGNoSequence:
+    def __init__(self):
+        self.event_sequence_by_clip = {}
+
+
+def test_build_temporal_edges_emits_after_on_cross_clip_fallback():
+    vg = DummyVGNoSequence()
+    node_id_to_entry_id = {1: "e1", 2: "e2"}
+    node_id_to_clip = {1: 0, 2: 1}
+    entries = [
+        MemoryEntry(id="e1", kind="episodic", modality="text", contents=["c1"], metadata={"timestamp": 0.0, "clip_id": 0}),
+        MemoryEntry(id="e2", kind="episodic", modality="text", contents=["c2"], metadata={"timestamp": 0.0, "clip_id": 1}),
+    ]
+
+    edges, count = build_temporal_edges(
+        videograph=vg,
+        node_id_to_entry_id=node_id_to_entry_id,
+        node_id_to_clip=node_id_to_clip,
+        entries=entries,
+    )
+
+    assert count == 1
+    assert any(e.rel_type == "temporal_next" for e in edges)
+    assert any(e.rel_type == "after" for e in edges)
+
+
 def test_semantic_linkers_emit_edges():
     vg = DummyVG()
     loc_edges = build_located_in_edges(

@@ -78,15 +78,47 @@ def build_graph_upsert(
 
     seg_models = [_to_contract_segment(s) for s in segments]
 
+    all_evidence_ids = {ev.id for ev in evidences}
+
     evidences = [ev for ev in evidences if float(getattr(ev, "confidence", 0.0)) >= confidence_threshold]
     evidences.sort(key=lambda e: float(getattr(e, "confidence", 0.0)), reverse=True)
     if evidence_top_k is not None:
         evidences = evidences[: evidence_top_k]
 
+    kept_evidence_ids = {ev.id for ev in evidences}
     ev_models = [_to_contract_evidence(ev) for ev in evidences]
-    ent_models = [_to_contract_entity(ent) for ent in entities]
 
-    pending_models = [_to_contract_pending(p) for p in pending_equivs]
+    filtered_entities: list[GraphEntity] = []
+    for ent in entities:
+        filtered_entities.append(
+            GraphEntity(
+                id=ent.id,
+                type=ent.type,
+                evidence_ids=tuple(eid for eid in ent.evidence_ids if eid in kept_evidence_ids),
+                label=ent.label,
+                name=ent.name,
+            )
+        )
+
+    ent_models = [_to_contract_entity(ent) for ent in filtered_entities]
+
+    pending_filtered: list[GraphPendingEquiv] = []
+    for p in pending_equivs:
+        if p.evidence_id and p.evidence_id not in kept_evidence_ids:
+            continue
+        pending_filtered.append(p)
+    pending_models = [_to_contract_pending(p) for p in pending_filtered]
+
+    pruned_edges: list[ContractEdge] = []
+    removed_ev_ids = (all_evidence_ids - kept_evidence_ids) | {
+        ev_id for ent in entities for ev_id in ent.evidence_ids if ev_id not in kept_evidence_ids
+    }
+    for edge in edges:
+        src_id = getattr(edge, "src_id", None)
+        dst_id = getattr(edge, "dst_id", None)
+        if src_id in removed_ev_ids or dst_id in removed_ev_ids:
+            continue
+        pruned_edges.append(edge)
 
     return GraphUpsertRequest(
         segments=seg_models,
@@ -94,7 +126,7 @@ def build_graph_upsert(
         entities=ent_models,
         events=list(events),
         places=list(places),
-        edges=list(edges),
+        edges=pruned_edges,
         pending_equivs=pending_models,
     )
 
