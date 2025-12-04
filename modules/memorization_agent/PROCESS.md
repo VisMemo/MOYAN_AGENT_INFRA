@@ -2,6 +2,39 @@
 
 本模块遵循“代码实现 → 测试验证 → 文档记录”的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-04 P0 路由上下文与头传递（Graph Builder 阶段1）
+
+- 目标
+  - 在开始处理前以纯函数构建路由上下文，统一生成 `tenant_id/user_id[]/memory_domain/run_id/trace_id` 与可复用的 HTTP 头，满足三键贯穿记忆写入的要求。
+  - 为 Memory HTTP 适配器自动附加路由头，避免遗漏导致的多租户隔离失效。
+- 代码实现
+  - 新增 `application/services/routing.py`，提供 `build_routing_context`（返回 `RoutingContext`）、`build_routing_headers`，复用旧的配置推导逻辑并补充 `tenant_id/trace_id/routing_headers`。
+  - `application/config.py` 中的 `build_routing_ctx` 改为调用上述服务，保持旧入口兼容。
+  - `adapters/memory_adapter.py` 支持 `set_routing_headers`，在 HTTP 请求中默认注入路由头；流水线写入阶段调用该方法以绑定当前 `routing_ctx`。
+  - `docs/04-Pipeline.md` 增加路由上下文与头传递的时序图，明确接口契约。
+- 测试验证
+  - 先写单测后实现：
+    - `tests/unit/test_routing_context_builder.py::test_build_routing_context_builds_headers_and_trace`
+    - `tests/unit/test_memory_adapter_http_reliability.py::test_http_write_attaches_routing_headers`
+  - 运行：`python -m pytest modules/memorization_agent/tests/unit/test_routing_context_builder.py modules/memorization_agent/tests/unit/test_memory_adapter_http_reliability.py modules/memorization_agent/tests/unit/test_config_routing_ctx_mapping.py -q`
+- 评估
+  - 路由上下文生成与头传递闭环落地，未破坏旧接口；Memory 写入/链接/更新均附带三键头，为后续 Graph Builder 阶段提供可靠基础。
+
+## 2025-12-05 P0 媒体探测与时间骨架（Graph Builder 阶段2）
+
+- 目标
+  - 将 probe 与场景/镜头检测结果规整为稳定的时间轴骨架，生成可复用的 `MediaSegment` 节点与 `NEXT_SEGMENT` 边，为后续证据/事件挂载提供锚点。
+  - 保证重试/并行运行时段 id 稳定，过滤异常片段，提供最小化的测试夹具覆盖两段视频的骨架生成。
+- 代码实现
+  - 新增 `adapters/media_probe.py`，定义 `MediaProbeAdapter` 及 `MediaSegmentRecord/MediaBackbone/BackboneEdge` 数据结构，包含时间码解析、去重、排序、稳定 id 生成与边构建。
+  - 在 `adapters/__init__.py` 导出新适配器及数据结构，保持模块入口一致性。
+  - 更新 `docs/Graph_Builder_TODOs.md` 勾选阶段 1/2 完成项。
+- 测试验证
+  - 先写单测后实现：`tests/unit/test_media_probe_adapter.py` 覆盖顺序/边构建/去重/模态解析/稳定 id。
+  - 运行：`python -m pytest modules/memorization_agent/tests/unit/test_media_probe_adapter.py -q`。
+- 评估
+  - 时间骨架生成具备最小闭环能力，保证段 id 与 `NEXT_SEGMENT` 边的确定性，并为后续证据提取与图写入阶段提供稳定输入。
+
 ## 2025-11-02 P0 修复：ASR/Scene/Objects 记忆丢失与误合并
 
 ## 2025-12-xx 配置加载 Hydra 化（最小落地）
