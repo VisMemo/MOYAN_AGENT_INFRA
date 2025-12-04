@@ -1,0 +1,27 @@
+{
+  "benchmarks": [
+    {
+      "name": "Synthetic_L3_L5",
+      "dataset_path": "benchmark/datasets/lifelog_bench_v1/events_synth.jsonl",
+      "queries_path": "benchmark/datasets/lifelog_bench_v1/queries_synth.jsonl"
+    }
+  ],
+  "systems": [
+    {
+      "name": "moyan_live",
+      "adapter": "moyan_adapter",
+      "options": {
+        "base_url": "http://localhost:8000",
+        "api_key": "${MOYAN_API_KEY}",
+        "tenant_id": "lifelog_bench_v1",
+        "timeout": 120.0
+      }
+    }
+  ],
+  "output": {
+    "dir": "benchmark/outputs/synth_moyan",
+    "save_retrieval": true,
+    "save_answers": true,
+    "save_metrics": true
+  }
+}

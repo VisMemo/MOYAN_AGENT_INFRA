@@ -123,7 +123,11 @@ def _build_openai_sdk_embedder(
         return None
 
     def _embed(text: str) -> List[float]:
-        payload = {"model": model_name, "input": text}
+        # 显式指定 dimensions 参数，确保返回正确维度的向量
+        # DashScope text-embedding-v4 默认返回 1024 维，需要明确指定
+        payload: Dict[str, Any] = {"model": model_name, "input": text}
+        if dim and dim > 0:
+            payload["dimensions"] = dim
         vec: List[float] = []
 
         if client is not None:
@@ -253,6 +257,27 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
         ]
         api_key = _sanitize_placeholder(next((v for v in api_key_candidates if v), None))
         mdl = model or "text-embedding-v2"
+        fn = _build_openai_sdk_embedder(mdl, api_base=api_base, api_key=api_key, dim=dim)
+        if fn is not None:
+            return fn
+
+    # OpenRouter：走 OpenAI SDK 兼容模式（路由到 OpenAI embedding 等）
+    if provider in {"openrouter", "open_router"}:
+        api_base = _sanitize_placeholder(
+            cfg.get("api_base")
+            or os.getenv("OPENROUTER_EMBEDDING_API_BASE")
+            or os.getenv("OPENROUTER_BASE_URL")
+        )
+        if not api_base:
+            api_base = "https://openrouter.ai/api/v1"
+        api_key_candidates = [
+            cfg.get("api_key"),
+            os.getenv("OPENROUTER_EMBEDDING_API_KEY"),
+            os.getenv("OPENROUTER_API_KEY"),
+        ]
+        api_key = _sanitize_placeholder(next((v for v in api_key_candidates if v), None))
+        # OpenRouter 支持的 embedding 模型，默认使用 OpenAI text-embedding-3-large
+        mdl = model or os.getenv("OPENROUTER_EMBEDDING_MODEL") or "openai/text-embedding-3-large"
         fn = _build_openai_sdk_embedder(mdl, api_base=api_base, api_key=api_key, dim=dim)
         if fn is not None:
             return fn
@@ -474,6 +499,18 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
         ]
         api_key = _sanitize_placeholder(next((v for v in api_key_candidates if v), None))
         mdl = (settings or {}).get("model") or "text-embedding-v2"
+        fn = _build_openai_sdk_embedder(mdl, api_base=api_base, api_key=api_key, dim=dim)
+        if fn is not None:
+            chosen = fn
+    elif provider in {"openrouter", "open_router"}:
+        api_base = _sanitize_placeholder((settings or {}).get("api_base") or os.getenv("OPENROUTER_EMBEDDING_API_BASE") or os.getenv("OPENROUTER_BASE_URL")) or "https://openrouter.ai/api/v1"
+        api_key_candidates = [
+            (settings or {}).get("api_key"),
+            os.getenv("OPENROUTER_EMBEDDING_API_KEY"),
+            os.getenv("OPENROUTER_API_KEY"),
+        ]
+        api_key = _sanitize_placeholder(next((v for v in api_key_candidates if v), None))
+        mdl = (settings or {}).get("model") or os.getenv("OPENROUTER_EMBEDDING_MODEL") or "openai/text-embedding-3-large"
         fn = _build_openai_sdk_embedder(mdl, api_base=api_base, api_key=api_key, dim=dim)
         if fn is not None:
             chosen = fn

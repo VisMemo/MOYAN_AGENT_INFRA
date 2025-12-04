@@ -1,0 +1,57 @@
+{
+  "name": "moyan_advantage_benchmark",
+  "description": "MOYAN 结构性优势测试套件 - 专注于 TKG 架构在时序推理和负向逻辑方面的优势",
+  "version": "1.0.0",
+  
+  "systems": [
+    {
+      "name": "moyan",
+      "adapter": "moyan_adapter",
+      "options": {
+        "base_url": "http://localhost:8000",
+        "user_id": "benchmark_user",
+        "timeout": 30
+      }
+    }
+  ],
+  
+  "benchmarks": [
+    {
+      "name": "moyan_advantage_l2_l5",
+      "description": "L2-L5 难度测试：时序推理、多跳推理、否定逻辑",
+      "dataset_path": "benchmark/sample_data/moyan_advantage_events.jsonl",
+      "queries_path": "benchmark/sample_data/moyan_advantage_queries.jsonl",
+      "task_distribution": {
+        "L2_temporal": 5,
+        "L3_multi_hop": 4,
+        "L4_comparative": 4,
+        "L5_negative": 4
+      }
+    }
+  ],
+  
+  "judge": {
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "temperature": 0.0,
+    "comment": "API key from OPENAI_API_KEY env var"
+  },
+  
+  "output": {
+    "dir": "benchmark_outputs/moyan_advantage",
+    "plot_metrics": [
+      "f1",
+      "support_recall",
+      "j_factuality_mean",
+      "j_temporality_mean",
+      "j_composite_mean"
+    ],
+    "formats": ["json", "csv", "png"]
+  },
+  
+  "metadata": {
+    "created": "2025-01-17",
+    "author": "MOYAN Benchmark Team",
+    "purpose": "Demonstrate MOYAN's structural advantages over vector-only memory systems"
+  }
+}

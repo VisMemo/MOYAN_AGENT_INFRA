@@ -1,0 +1,17 @@
+{"id": "L2_temporal_01", "text": "3月1日我回家后做的第一件事是什么？", "task": "L2", "metadata": {"expected_answer": "锁门", "gold_event_ids": ["ev008"], "category": "temporal_ordering", "requires_next_event": true}}
+{"id": "L2_temporal_02", "text": "3月1日我去公司之前最后在哪里？", "task": "L2", "metadata": {"expected_answer": "地铁", "gold_event_ids": ["ev002"], "category": "temporal_ordering", "requires_next_event": true}}
+{"id": "L2_temporal_03", "text": "3月1日我和Alice第一次见面是在哪里？", "task": "L2", "metadata": {"expected_answer": "公司", "gold_event_ids": ["ev003"], "category": "temporal_first_occurrence"}}
+{"id": "L2_state_01", "text": "3月1日晚上我回家后锁门了吗？", "task": "L2", "metadata": {"expected_answer": "是的，锁门了", "gold_event_ids": ["ev008"], "category": "state_verification"}}
+{"id": "L2_state_02", "text": "3月2日我有出门吗？", "task": "L2", "metadata": {"expected_answer": "没有", "gold_event_ids": ["ev011", "ev012", "ev013", "ev014", "ev015"], "category": "state_aggregation", "negative_logic": true}}
+{"id": "L3_multihop_01", "text": "我和Bob是怎么认识的？我们第一次一起做什么？", "task": "L3", "metadata": {"expected_answer": "我们第一次在项目会议上一起开会", "gold_event_ids": ["ev004"], "category": "multi_hop_relation"}}
+{"id": "L3_multihop_02", "text": "经常和Alice一起出现的那个人是谁？", "task": "L3", "metadata": {"expected_answer": "Bob（都在3月1日的会议上）", "gold_event_ids": ["ev004"], "category": "co_occurrence_pattern"}}
+{"id": "L3_multihop_03", "text": "3月1日我和哪些人说过话？", "task": "L3", "metadata": {"expected_answer": "Alice、Bob、Charlie、David", "gold_event_ids": ["ev003", "ev004", "ev006", "ev009"], "category": "relation_aggregation"}}
+{"id": "L5_negative_01", "text": "这三天里我有哪天完全没有出门？", "task": "L5", "metadata": {"expected_answer": "3月2日", "gold_event_ids": [], "category": "negative_logic", "negative_logic": true}}
+{"id": "L5_negative_02", "text": "3月1日我有没有和Eve说话？", "task": "L5", "metadata": {"expected_answer": "没有", "gold_event_ids": [], "category": "negative_existence", "negative_logic": true}}
+{"id": "L5_negative_03", "text": "这三天里我有哪天是一个人吃的午饭？", "task": "L5", "metadata": {"expected_answer": "3月1日和3月2日", "gold_event_ids": ["ev005", "ev012"], "category": "state_filter"}}
+{"id": "L5_negative_04", "text": "3月3日我有没有开会？", "task": "L5", "metadata": {"expected_answer": "没有", "gold_event_ids": [], "category": "negative_existence", "negative_logic": true}}
+{"id": "L5_counterfactual_01", "text": "如果3月2日我出门了，我可能会去哪里？", "task": "L5", "metadata": {"expected_answer": "无法确定/无对应事件", "gold_event_ids": [], "category": "counterfactual", "requires_abstention": true}}
+{"id": "L1_basic_01", "text": "3月1日我在哪里开的项目会议？", "task": "L1", "metadata": {"expected_answer": "会议室A", "gold_event_ids": ["ev004"], "category": "basic_retrieval"}}
+{"id": "L1_basic_02", "text": "3月3日我和谁一起吃的午饭？", "task": "L1", "metadata": {"expected_answer": "Frank", "gold_event_ids": ["ev019"], "category": "basic_retrieval"}}
+{"id": "L4_semantic_01", "text": "这三天里我什么时候在锻炼身体？", "task": "L4", "metadata": {"expected_answer": "3月3日上午10点在健身房", "gold_event_ids": ["ev017"], "category": "semantic_generalization"}}
+{"id": "L4_semantic_02", "text": "我独处的时间段有哪些？", "task": "L4", "metadata": {"expected_answer": "3月1日吃午饭时、3月2日大部分时间、3月3日健身时等", "gold_event_ids": ["ev005", "ev011", "ev012", "ev014", "ev017"], "category": "semantic_aggregation"}}

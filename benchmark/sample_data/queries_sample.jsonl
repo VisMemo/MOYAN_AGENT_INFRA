@@ -1,0 +1,2 @@
+{"id": "q1", "text": "Where did Alice go for the conference?", "task": "L2", "metadata": {"expected_answer": "alice went to paris for a conference.", "gold_event_ids": ["e1"]}}
+{"id": "q2", "text": "After she returned home, how did Alice work?", "task": "L5", "metadata": {"expected_answer": "after returning home to berlin, alice worked remotely for the whole day.", "gold_event_ids": ["e2"]}}

@@ -1,0 +1,13 @@
+benchmark,adapter,metric,value
+LoCoMo_Mini_Test,moyan_live,exact_match,0.0
+LoCoMo_Mini_Test,moyan_live,f1,0.003216675244467319
+LoCoMo_Mini_Test,moyan_live,precision,0.0016903409090909091
+LoCoMo_Mini_Test,moyan_live,recall,0.03333333333333333
+LoCoMo_Mini_Test,moyan_live,has_answer,1.0
+LoCoMo_Mini_Test,moyan_live,support_recall,0.1
+LoCoMo_Mini_Test,moyan_live,latency_ms,109.26800430097501
+LoCoMo_Mini_Test,moyan_live,j_completeness_mean,0.0
+LoCoMo_Mini_Test,moyan_live,j_factuality_mean,0.5
+LoCoMo_Mini_Test,moyan_live,j_overall_mean,3.25
+LoCoMo_Mini_Test,moyan_live,j_reasoning_mean,3.0
+LoCoMo_Mini_Test,moyan_live,j_temporality_mean,10.0

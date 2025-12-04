@@ -1,0 +1,26 @@
+{
+    "benchmarks": [
+        {
+            "name": "LoCoMo_Full_Offline",
+            "dataset_path": "benchmark/datasets/converted/locomo_events.jsonl",
+            "queries_path": "benchmark/datasets/converted/locomo_queries.jsonl"
+        }
+    ],
+    "systems": [
+        {
+            "name": "moyan_live",
+            "adapter": "moyan_adapter",
+            "options": {
+                "base_url": "http://localhost:8000",
+                "tenant_id": null,
+                "timeout": 120.0
+            }
+        }
+    ],
+    "output": {
+        "dir": "benchmark/outputs/locomo_full_offline",
+        "save_retrieval": true,
+        "save_answers": false,
+        "save_metrics": true
+    }
+}

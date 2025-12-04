@@ -1,0 +1,20 @@
+{
+  "benchmarks": [
+    {
+      "name": "lifelog_bench_v1_mini",
+      "dataset_path": "benchmark/datasets/lifelog_bench_v1/events_mini.jsonl",
+      "queries_path": "benchmark/datasets/lifelog_bench_v1/queries_mini.jsonl"
+    }
+  ],
+  "systems": [
+    {
+      "name": "local",
+      "adapter": "local_adapter",
+      "options": {}
+    }
+  ],
+  "output": {
+    "dir": "benchmark_outputs/lifelog_bench_v1_mini",
+    "plot_metrics": ["exact_match", "f1"]
+  }
+}

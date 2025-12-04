@@ -12,6 +12,8 @@ class Query:
     text: str
     task: str  # L1/L2/L3/L4/L5
     metadata: Dict[str, Any] | None = None
+    filters: Dict[str, Any] | None = None
+    top_k: int | None = None
 
 
 class BenchmarkAdapter(Protocol):
