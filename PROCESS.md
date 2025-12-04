@@ -1,0 +1,21 @@
+# PROCESS
+
+## 2025-12-03 Cycle: Identify non-UI improvement priorities
+- **Work**: Reframed `docs/memory_improvement_priorities.md` into a prioritized, action-oriented hardening plan (identity/tenancy, edge reliability, and operational runbooks/test coverage).
+- **Rationale**: Clarifies the single biggest non-UI gap and provides concrete next steps teams can adopt for production readiness.
+- **Tests**: Not run (documentation-only change).
+
+## 2025-12-04 Cycle: Commit to a 4-week hardening plan
+- **Work**: Added a dated 4-week delivery plan and “definition of done” for memory hardening (auth defaults, ingress templates, signed mutations, throttling, circuit breakers, runbooks, and auth-on integration tests).
+- **Rationale**: Converts abstract priorities into time-bound deliverables with acceptance criteria so implementation can start without further planning cycles.
+- **Tests**: Not run (documentation-only change).
+
+## 2025-12-05 Cycle: Begin hardening implementation
+- **Work**: Added a production config profile that enables token auth + per-tenant throttling, introduced FastAPI middleware for request-size caps and mutation rate limits, and published a hardened Nginx ingress template (TLS, CORS, per-token rate/connection guards).
+- **Rationale**: Start delivering Week 1 hardening items by enforcing edge protections and providing a default production posture that teams can deploy without bespoke tuning.
+- **Tests**: `python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
+
+## 2025-12-06 Cycle: Auth, signing, and breaker completion
+- **Work**: Completed Week 2-3 hardening: added JWKS/JWT tenant claim enforcement, required signatures for mutations/admin/config writes, introduced per-tenant rate-limit configs, and layered search/timeline timeouts with circuit breakers. Updated configs/documentation and added targeted security tests.
+- **Rationale**: Moves the memory service to a default-on secure posture for multi-tenant deployments, preventing unsigned writes and isolating noisy high-cost routes before they degrade the service.
+- **Tests**: `python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`

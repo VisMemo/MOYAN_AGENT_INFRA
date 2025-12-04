@@ -157,6 +157,26 @@ memory:
       enabled: false                 # 开启后需携带固定 Token
       header: X-API-Token            # 请求头名称
       token: ${MEMORY_API_TOKEN}     # Token（建议来自环境变量）
+      tenant_id: ${MEMORY_API_TENANT_ID}  # 单租户模式的租户标识（可选）
+      jwt:
+        jwks_url: ${MEMORY_API_JWKS_URL}      # OIDC/OAuth2 JWKS 端点
+        audience: ${MEMORY_API_JWT_AUD}
+        issuer: ${MEMORY_API_JWT_ISS}
+        tenant_claim: tenant_id
+        jwks_cache_seconds: 300
+      signing:
+        required: false                   # 生产建议 true：写/删/连边等必须携带签名
+        header: X-Signature
+        timestamp_header: X-Signature-Ts
+        max_skew_seconds: 300
+        default_secret: ${MEMORY_API_SIGNING_SECRET}
+        secrets: {}                       # 可选：每租户独立密钥 {tenant_id: secret}
+    limits:
+      rate_limit_enabled: false          # 默认关闭速率限制，生产建议开启
+      requests_per_minute: 0             # 每租户每分钟请求数（0 表示不开启）
+      burst: 30                          # 允许的突发额度（令牌桶上限）
+      high_cost_timeout_seconds: 15      # 搜索/时间线等高开销路径的超时（秒）
+      max_request_bytes: 10485760        # 请求体大小上限（10MB），保护边界
 
   # ---- Write batching ----
   # 说明：写入批处理，累积到阈值后一次落库，削峰填谷。

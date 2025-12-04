@@ -30,14 +30,15 @@ dependencies = [
   "ultralytics>=8.0.0",
   "Pillow>=10.4.0",
   "openai>=1.30.0",
-  # 视频音频处理 
+  # 视频音频处理
   "moviepy>=1.0.3",
   "pydub>=0.25.1",
-  # 聚类算法 
+  # 聚类算法
   "hdbscan>=0.8.29",
   # 异步支持
   "aiofiles>=23.0.0",
   "onnxruntime",
+  "pyjwt>=2.10.1",
 ]
 
 [project.optional-dependencies]

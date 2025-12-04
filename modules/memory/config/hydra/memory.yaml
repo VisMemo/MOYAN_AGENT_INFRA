@@ -126,6 +126,26 @@ memory:
       enabled: false
       header: X-API-Token
       token: ${oc.env:MEMORY_API_TOKEN,""}
+      tenant_id: ${oc.env:MEMORY_API_TENANT_ID,""}
+      jwt:
+        jwks_url: ${oc.env:MEMORY_API_JWKS_URL,""}
+        audience: ${oc.env:MEMORY_API_JWT_AUD,""}
+        issuer: ${oc.env:MEMORY_API_JWT_ISS,""}
+        tenant_claim: tenant_id
+        jwks_cache_seconds: 300
+      signing:
+        required: false
+        header: X-Signature
+        timestamp_header: X-Signature-Ts
+        max_skew_seconds: 300
+        default_secret: ${oc.env:MEMORY_API_SIGNING_SECRET,""}
+        secrets: {}
+    limits:
+      rate_limit_enabled: false
+      requests_per_minute: 0
+      burst: 30
+      high_cost_timeout_seconds: 15
+      max_request_bytes: 10485760
 
   write:
     batch:
