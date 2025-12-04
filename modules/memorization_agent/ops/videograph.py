@@ -22,7 +22,6 @@ import struct
 
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.cluster import DBSCAN
 import matplotlib.pyplot as plt
 import base64
 from io import BytesIO
@@ -164,22 +163,43 @@ class VideoGraph:
         return np.mean(similarities)
     
     def _cluster_semantic_nodes(self, nodes, threshold=0.9):
-        # cluster the nodes using cosine similarity
-        # return a list of clusters, each cluster is a list of node ids
-        # each node id is a string
-        
-        # calculate pairwise cosine similarities between all nodes
-        embeddings = [self.nodes[node_id].embeddings[0] for node_id in nodes]
+        # Delegated to domain.identity for immutable clustering semantics
+        try:
+            from modules.memorization_agent.domain.identity import cluster_semantic_nodes
+            from modules.memorization_agent.domain.models import GraphEvidence
 
-        similarities = cosine_similarity(embeddings)
-        
-        # Convert similarity matrix to distance matrix
-        distances = 1 - similarities
-        distances[distances < 0] = 0
-
-        dbscan_model = DBSCAN(eps=(1 - threshold), min_samples=1, metric='precomputed')
-        clusters = dbscan_model.fit_predict(distances)
-        return clusters
+            evidences = []
+            for node_id in nodes:
+                node = self.nodes.get(node_id)
+                if not node:
+                    continue
+                emb = None
+                try:
+                    emb = tuple(node.embeddings[0]) if node.embeddings else None
+                except Exception:
+                    emb = None
+                text = None
+                try:
+                    text = (node.metadata.get("contents") or [None])[0]
+                except Exception:
+                    text = None
+                evidences.append(
+                    GraphEvidence(
+                        id=str(node_id),
+                        segment_id=None,
+                        source_id="videograph",
+                        algorithm="semantic_cluster",
+                        algorithm_version="v1",
+                        confidence=1.0,
+                        modality="text",
+                        embedding=tuple(emb) if emb is not None else None,
+                        text=str(text) if text is not None else None,
+                        subtype="semantic",
+                    )
+                )
+            return cluster_semantic_nodes(evidences, threshold=threshold)
+        except Exception:
+            return [i for i, _ in enumerate(nodes)]
 
     # ---- Node/edge modification & search (minimal set used by ops.*) ----
 

@@ -16,6 +16,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
+from modules.memorization_agent.adapters import AudioExtractor, VisionExtractor
 from modules.memorization_agent.application.videograph_to_memory import VideoGraphMapper
 from modules.memorization_agent.adapters.memory_adapter import MemoryAdapter
 from modules.memorization_agent.application.llm_provider import LLMProvider, DefaultLLMProvider, M3StyleLLMProvider
@@ -26,15 +27,16 @@ from modules.memorization_agent.application.operators import get_operator
 from modules.memorization_agent.application.merge_llm_decider import LLMMergeDecider
 from modules.memorization_agent.application.config import get_processing_config
 from modules.memorization_agent.application.vg_access import iter_nodes as vg_iter_nodes, iter_edges as vg_iter_edges
+from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memory.application import runtime_config as rtconf
 from modules.memory import MemoryEntry
 from modules.memory.application.config import load_memory_config
 from modules.memorization_agent.application.config import load_memorization_config
-from shared.infra.blob_store import enforce_retention
+from modules.shared.infra.blob_store import enforce_retention
 from modules.memory.application.embedding_adapter import build_image_embedding_from_settings
-from shared.infra.blob_store import save_bytes, ensure_dir
-from shared.infra.blob_store import build_blob_store, FSBlobStore
-from shared.lib.image_hash import average_hash_b64, is_similar
+from modules.shared.infra.blob_store import save_bytes, ensure_dir
+from modules.shared.infra.blob_store import build_blob_store, FSBlobStore
+from modules.shared.lib.image_hash import average_hash_b64, is_similar
 from .errors import SlicingError
 
 logger = logging.getLogger(__name__)
@@ -476,6 +478,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     # Prefer explicit face-sized frames if available
     frames = (ctx.get("slice") or {}).get("frames_face") or (ctx.get("slice") or {}).get("frames") or []
+    segments = _segments_from_ctx(ctx)
+    sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
     if not frames:
         ctx["vision"] = {"id2faces": {}, "semantic_nodes": []}
         return ctx["vision"]
@@ -493,24 +497,20 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
 
-    from modules.memorization_agent.ops import face_processing
-
-    # Vision tuning from config (stride/limits)
     mema_cfg = load_memorization_config()
     vision_cfg = ((mema_cfg.get("pipeline") or {}).get("vision") or {})
     face_stride = int(vision_cfg.get("face_stride", 1))
     face_max_per_seg = int(vision_cfg.get("face_max_frames_per_segment", 0))
-    segs_for_faces = _segments_from_ctx(ctx)
 
-    # suppress native outputs from onnxruntime/insightface during heavy init
+    extractor = VisionExtractor()
     try:
         with _suppress_native_output():
-            id2faces = face_processing.process_faces(
-                vg,
-                frames,
-                save_path,
-                preprocessing=[],
-                segments=segs_for_faces,
+            face_result = extractor.detect_faces(
+                vg=vg,
+                frames=frames,
+                segments=segments,
+                cache_path=save_path,
+                sample_fps=sample_fps,
                 stride=face_stride,
                 max_frames_per_segment=face_max_per_seg,
             )
@@ -529,64 +529,26 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             )
         except Exception:
             pass
-        try:
-            import logging as _rootlog
-            _rootlog.error("mema.vision.faces.error")
-        except Exception:
-            pass
-        id2faces = {}
-    segments = _segments_from_ctx(ctx)
-    sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
+        face_result = VisionExtractor().detect_faces(
+            vg=vg,
+            frames=[],
+            segments=segments,
+            cache_path=save_path,
+            sample_fps=sample_fps,
+            stride=face_stride,
+            max_frames_per_segment=face_max_per_seg,
+        )
+
+    id2faces = face_result.id2faces
+    dets = ctx.setdefault("detections", {})
+    for det_type, arr in (face_result.detections or {}).items():
+        dets.setdefault(det_type, [])
+        dets[det_type].extend(arr)
+    if face_result.clusters:
+        ctx["clusters"] = face_result.clusters
+    evidence_accum: List[Any] = list(face_result.evidences)
     semantic_nodes: List[Dict[str, Any]] = []
     rctx = ctx.get("routing_ctx", {}) or {}
-
-    # Bridge: convert face clusters to detections/clusters for downstream graph write
-    try:
-        face_dets: List[Dict[str, Any]] = []
-        clusters: Dict[str, Dict[str, Any]] = {}
-        for faces in id2faces.values():
-            for i, face in enumerate(faces):
-                try:
-                    raw_cid = face.get("cluster_id")
-                    try:
-                        cid_int = int(raw_cid) if raw_cid is not None else None
-                    except Exception:
-                        cid_int = None
-                    # cluster id -1 / None 表示未聚类，跳过
-                    if cid_int is None or cid_int < 0:
-                        continue
-                    fid = int(face.get("frame_id", -1))
-                    bbox = face.get("bounding_box")
-                    seg_info = _clip_for_frame(segments, fid) if fid >= 0 else None
-                    clip_id = seg_info[0] if seg_info else None
-                    seg_id = seg_info[1].get("segment_id") if seg_info else None
-                    # 使用 matched_node 优先作为实体 ID，保持稳定；否则回退 cluster_id
-                    matched = face.get("matched_node")
-                    ent_key = f"face_{matched}" if matched is not None else f"cluster_{cid_int}"
-                    det_id = f"face_{ent_key}_{i}"
-                    det = {
-                        "id": det_id,
-                        "clip_id": clip_id,
-                        "segment_id": seg_id,
-                        "bbox": bbox,
-                        "timestamp": (fid / sample_fps) if (fid >= 0 and sample_fps > 0) else None,
-                        "score": float(face.get("extra_data", {}).get("face_detection_score", 0.0)),
-                        "model": "face_cluster",
-                        "version": "v1",
-                        "subtype": "face",
-                    }
-                    face_dets.append(det)
-                    clusters.setdefault(ent_key, {"id": ent_key, "type": "PERSON", "evidence_ids": []})
-                    clusters[ent_key]["evidence_ids"].append(det_id)
-                except Exception:
-                    continue
-        if face_dets:
-            dets = ctx.setdefault("detections", {})
-            dets["face"] = face_dets
-        if clusters:
-            ctx["clusters"] = list(clusters.values())
-    except Exception:
-        pass
 
     def _register_semantic(label: str, meta: Dict[str, Any]) -> None:
         metadata = dict(meta)
@@ -613,14 +575,18 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     enable_objects = rctx.get("enable_object")
     if enable_objects is None:
         enable_objects = True
+    object_detection_output: Dict[str, List[Dict[str, Any]]] = {}
+    source_id = (ctx.get("slice") or {}).get("source_id") or (ctx.get("video_path") or "unknown")
     if bool(enable_objects):
         try:
             obj_op = get_operator("objects")
         except Exception:
             obj_op = None
+        extractor_for_objects = extractor
         if callable(obj_op):
             try:
                 objects_result = obj_op(ctx) or {}
+                extractor_for_objects = VisionExtractor(object_detector=lambda _ctx: objects_result)
             except Exception as e:
                 try:
                     logger.error(
@@ -636,38 +602,16 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     )
                 except Exception:
                     pass
-                try:
-                    import logging as _rootlog
-                    _rootlog.error("mema.vision.objects.error")
-                except Exception:
-                    pass
                 objects_result = {}
-        else:
-            try:
-                from modules.memorization_agent.ops.object_detection_yolo import yolo_objects_operator
-
-                objects_result = yolo_objects_operator(ctx) or {}
-            except Exception as e:
-                try:
-                    logger.error(
-                        "mema.vision.objects.error",
-                        extra={
-                            "event": "mema.vision.objects.error",
-                            "entity": "vision",
-                            "verb": "objects",
-                            "status": "error",
-                            "reason": str(e),
-                        },
-                        exc_info=True,
-                    )
-                except Exception:
-                    pass
-                try:
-                    import logging as _rootlog
-                    _rootlog.error("mema.vision.objects.error")
-                except Exception:
-                    pass
-                objects_result = {}
+        object_result = extractor_for_objects.detect_objects(
+            ctx=ctx,
+            segments=segments,
+            sample_fps=sample_fps,
+            source_id=source_id,
+        )
+        object_detection_output = object_result.detections
+        evidence_accum.extend(object_result.evidences)
+        objects_result = {"detections": object_result.detections.get("object", [])}
         for det in objects_result.get("detections", []) or []:
             label = det.get("label")
             if not label:
@@ -675,9 +619,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             frame_id = int(det.get("frame_id", -1))
             clip_info = _clip_for_frame(segments, frame_id) if frame_id >= 0 else None
             clip_id = clip_info[0] if clip_info else None
-            timestamp = None
-            if frame_id >= 0 and sample_fps > 0:
-                timestamp = frame_id / sample_fps
+            timestamp = det.get("timestamp")
             meta = {
                 "contents": [str(label)],
                 "score": float(det.get("score", 0.0)),
@@ -691,11 +633,10 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 meta["frame_id"] = frame_id
             _register_semantic(str(label), meta)
 
-    # bridge: expose object detections for downstream graph write if not already present
     try:
         dets = ctx.setdefault("detections", {})
-        if "object" not in dets and objects_result.get("detections"):
-            dets["object"] = list(objects_result.get("detections") or [])
+        if "object" not in dets and object_detection_output.get("object"):
+            dets["object"] = list(object_detection_output.get("object") or [])
     except Exception:
         pass
 
@@ -972,6 +913,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         pass
 
+    if evidence_accum:
+        ctx.setdefault("evidences", []).extend(evidence_accum)
     vision_out = {"id2faces": id2faces, "semantic_nodes": semantic_nodes}
     # Debug: 打印语义标签与场景的概要（帮助定位检索词是否与图谱一致）
     try:
@@ -1065,23 +1008,24 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     # Allow test/dry-run override to avoid heavy deps
     vp_override = ctx.get("voice_processing_override")
-    if not callable(vp_override):
-        from modules.memorization_agent.ops import voice_processing  # local import to avoid import-time deps
-        vp_override = voice_processing.process_voices
+    extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
 
     vg = _ensure_videograph(ctx)
     cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
     os.makedirs(cache_dir, exist_ok=True)
     save_path = os.path.join(cache_dir, "audios.json")
     try:
-        id2audios = vp_override(
-            vg,
-            audio_b64,
-            ctx.get("slice", {}).get("video_b64"),
-            save_path,
-            preprocessing=[],
-            rctx=rctx,
+        audio_result = extractor.extract(
+            vg=vg,
+            audio_b64=audio_b64,
+            video_b64=ctx.get("slice", {}).get("video_b64"),
+            cache_path=save_path,
+            segments=_segments_from_ctx(ctx),
+            routing_ctx=rctx,
         )
+        id2audios = audio_result.id2audios
+        if audio_result.evidences:
+            ctx.setdefault("evidences", []).extend(audio_result.evidences)
     except Exception as e:
         try:
             logger.error(
@@ -2909,6 +2853,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     mode = str(rctx.get("memory_mode", "local"))
     base = rctx.get("memory_base_url")
     adapter = ctx.get("memory_adapter") or MemoryAdapter(mode=mode, base_url=base)
+    adapter.set_routing_headers(build_routing_headers(rctx))
+    ctx["memory_adapter"] = adapter
 
     applied_versions: list[str] = []
     if isinstance(existing_entries, list) and existing_entries:

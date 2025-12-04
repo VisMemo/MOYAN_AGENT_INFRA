@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Sequence
+
+from modules.memorization_agent.domain.models import GraphEvidence
+
+
+def _parse_timecode(tc: str | None) -> float | None:
+    if not tc:
+        return None
+    try:
+        parts = tc.split(":")
+        if len(parts) == 2:
+            minutes = float(parts[0])
+            seconds = float(parts[1])
+            return minutes * 60.0 + seconds
+        if len(parts) == 3:
+            hours = float(parts[0])
+            minutes = float(parts[1])
+            seconds = float(parts[2])
+            return hours * 3600.0 + minutes * 60.0 + seconds
+    except Exception:
+        return None
+    return None
+
+
+@dataclass
+class AudioExtractionResult:
+    id2audios: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    evidences: List[GraphEvidence] = field(default_factory=list)
+
+    def to_context(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"id2audios": self.id2audios}
+        if self.evidences:
+            out["evidences"] = self.evidences
+        return out
+
+
+class AudioExtractor:
+    """Thin wrapper over ops.voice_processing that yields immutable evidences."""
+
+    def __init__(self, voice_processor=None) -> None:
+        if voice_processor is None:
+            from modules.memorization_agent.ops import voice_processing as _vp
+
+            voice_processor = _vp.process_voices
+        self._voice_processor = voice_processor
+
+    def extract(
+        self,
+        *,
+        vg: Any,
+        audio_b64: bytes | str,
+        video_b64: bytes | str | None,
+        cache_path: str,
+        segments: Sequence[Mapping[str, Any]],
+        routing_ctx: Mapping[str, Any] | None = None,
+    ) -> AudioExtractionResult:
+        try:
+            id2audios = self._voice_processor(
+                vg,
+                audio_b64,
+                video_b64,
+                cache_path,
+                preprocessing=[],
+                rctx=dict(routing_ctx or {}),
+            )
+        except Exception:
+            id2audios = {}
+
+        evidences: list[GraphEvidence] = []
+        for voice_id, entries in (id2audios or {}).items():
+            for idx, item in enumerate(entries or []):
+                start_sec = _parse_timecode(item.get("start_time"))
+                seg_id = None
+                for seg in segments:
+                    try:
+                        s = float(seg.get("start", 0.0))
+                        e = float(seg.get("end", s))
+                        if start_sec is not None and s <= start_sec <= e:
+                            seg_id = seg.get("segment_id") or seg.get("id")
+                            break
+                    except Exception:
+                        continue
+                evidences.append(
+                    GraphEvidence(
+                        id=f"voice_{voice_id}_{idx}",
+                        segment_id=seg_id,
+                        source_id=str(seg_id or "unknown"),
+                        algorithm="voice_processing",
+                        algorithm_version="v1",
+                        confidence=float(item.get("score") or 0.0),
+                        modality="audio",
+                        embedding=None,
+                        bbox=None,
+                        offset_in_segment=start_sec,
+                        text=item.get("asr"),
+                        subtype="voice",
+                    )
+                )
+
+        return AudioExtractionResult(id2audios=id2audios or {}, evidences=evidences)
+
+
+__all__ = ["AudioExtractor", "AudioExtractionResult"]
