@@ -5,7 +5,7 @@ import io
 
 from PIL import Image  # type: ignore
 
-from shared.lib.image_hash import average_hash, average_hash_b64, hamming_distance, is_similar
+from modules.shared.lib.image_hash import average_hash, average_hash_b64, hamming_distance, is_similar
 
 
 def _img_b64(color: tuple[int, int, int] = (255, 0, 0), size: tuple[int, int] = (16, 16)) -> str:

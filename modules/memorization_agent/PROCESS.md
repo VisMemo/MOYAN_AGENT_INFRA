@@ -2,6 +2,70 @@
 
 本模块遵循“代码实现 → 测试验证 → 文档记录”的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-04 P0 路由上下文与头传递（Graph Builder 阶段1）
+
+- 目标
+  - 在开始处理前以纯函数构建路由上下文，统一生成 `tenant_id/user_id[]/memory_domain/run_id/trace_id` 与可复用的 HTTP 头，满足三键贯穿记忆写入的要求。
+  - 为 Memory HTTP 适配器自动附加路由头，避免遗漏导致的多租户隔离失效。
+- 代码实现
+  - 新增 `application/services/routing.py`，提供 `build_routing_context`（返回 `RoutingContext`）、`build_routing_headers`，复用旧的配置推导逻辑并补充 `tenant_id/trace_id/routing_headers`。
+  - `application/config.py` 中的 `build_routing_ctx` 改为调用上述服务，保持旧入口兼容。
+  - `adapters/memory_adapter.py` 支持 `set_routing_headers`，在 HTTP 请求中默认注入路由头；流水线写入阶段调用该方法以绑定当前 `routing_ctx`。
+  - `docs/04-Pipeline.md` 增加路由上下文与头传递的时序图，明确接口契约。
+- 测试验证
+  - 先写单测后实现：
+    - `tests/unit/test_routing_context_builder.py::test_build_routing_context_builds_headers_and_trace`
+    - `tests/unit/test_memory_adapter_http_reliability.py::test_http_write_attaches_routing_headers`
+  - 运行：`python -m pytest modules/memorization_agent/tests/unit/test_routing_context_builder.py modules/memorization_agent/tests/unit/test_memory_adapter_http_reliability.py modules/memorization_agent/tests/unit/test_config_routing_ctx_mapping.py -q`
+- 评估
+  - 路由上下文生成与头传递闭环落地，未破坏旧接口；Memory 写入/链接/更新均附带三键头，为后续 Graph Builder 阶段提供可靠基础。
+
+## 2025-12-05 P0 媒体探测与时间骨架（Graph Builder 阶段2）
+
+- 目标
+  - 将 probe 与场景/镜头检测结果规整为稳定的时间轴骨架，生成可复用的 `MediaSegment` 节点与 `NEXT_SEGMENT` 边，为后续证据/事件挂载提供锚点。
+  - 保证重试/并行运行时段 id 稳定，过滤异常片段，提供最小化的测试夹具覆盖两段视频的骨架生成。
+- 代码实现
+  - 新增 `adapters/media_probe.py`，定义 `MediaProbeAdapter` 及 `MediaSegmentRecord/MediaBackbone/BackboneEdge` 数据结构，包含时间码解析、去重、排序、稳定 id 生成与边构建。
+  - 在 `adapters/__init__.py` 导出新适配器及数据结构，保持模块入口一致性。
+  - 更新 `docs/Graph_Builder_TODOs.md` 勾选阶段 1/2 完成项。
+- 测试验证
+  - 先写单测后实现：`tests/unit/test_media_probe_adapter.py` 覆盖顺序/边构建/去重/模态解析/稳定 id。
+  - 运行：`python -m pytest modules/memorization_agent/tests/unit/test_media_probe_adapter.py -q`。
+- 评估
+  - 时间骨架生成具备最小闭环能力，保证段 id 与 `NEXT_SEGMENT` 边的确定性，并为后续证据提取与图写入阶段提供稳定输入。
+
+## 2025-12-06 P0 图写入 Fuzz 覆盖与提取器健壮性（Graph Builder 阶段3-6 验证）
+
+- 目标
+  - 为多模态证据提取与图写入补充“脏输入”下的契约回归测试，覆盖随机片段/检测/文本组合并验证最终 GraphUpsertRequest 与 Memory 契约兼容。
+  - 使用 property-based/fuzz 测试验证 VisionExtractor 对缺失字段/异常帧的鲁棒性，避免 Stage 3 重复踩坑。
+- 代码实现
+  - 引入 `hypothesis` 测试依赖，用于随机生成检测/片段输入。
+  - 新增 `tests/property/test_vision_extractor_fuzz.py`，对人脸/目标检测结果的缺省/异常字段做 10 轮 property-based 覆盖，验证不会产生崩溃且证据时间戳可用。
+  - 新增 `tests/integration/test_graph_upsert_payload_fuzz.py`，构造随机媒体片段与检测，确保 `step_write_memory` 产出的 `GraphUpsertRequest` 可通过 Pydantic 校验且时间轴边仍存在。
+- 测试验证
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/property/test_vision_extractor_fuzz.py -q`
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/integration/test_graph_upsert_payload_fuzz.py -q`
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/integration/test_graph_upsert_payload.py -q`
+
+## 2025-12-07 P0 可观测性与回放闭环（Graph Builder 阶段6-7）
+
+- 目标
+  - 补齐图写入链路的头部/幂等性保护与重试指标，避免跨租户写入缺少治理信号。
+  - 为各阶段引入结构化日志与 Prometheus 指标，并将核心产物落盘以支持离线回放。
+- 代码实现
+  - `application/services/observability.py` 新增 `stage_span/log_stage/persist_stage_artifact`，统一阶段日志、指标与 run 级产物目录。
+  - `pipeline_steps.py` 在 `step_build_graph/step_write_memory` 记录阶段指标与 graph_upsert 产物；GraphUpsert 请求落盘并计入节点/边计数。
+  - `adapters/memory_adapter.py` 在 HTTP 写入路径添加幂等头兜底、重试延时指标与熔断告警日志。
+  - `ops/replay_graph_builder.py` 提供离线回放加载器，校验 graph_upsert JSON 产物。
+- 测试验证
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_observability.py -q`
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_memory_adapter_metrics.py -q`
+  - `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_replay_graph_builder.py -q`
+- 评估
+  - Graph Builder 各阶段具备基础可观测性（日志/指标），HTTP 写入路径附带幂等键与指标，run 级产物可被回放脚本复现，满足阶段性验收。
+
 ## 2025-11-02 P0 修复：ASR/Scene/Objects 记忆丢失与误合并
 
 ## 2025-12-xx 配置加载 Hydra 化（最小落地）
@@ -494,3 +558,49 @@ if not entries:
 **测试状态**：✅ 全部通过
 **文档状态**：✅ 完整记录
 **工程方法**：钱学森系统工程思想 + Linus Torvalds代码哲学
+
+---
+
+### 2025-12-04 阶段进展（阶段3-4整理）
+
+**本轮目标**：
+- 兑现"先写测试"约定，为证据提取/身份聚合/时间语义抽取补齐单元测试与集成用例。
+- 避免重复造轮子：提取 ops 层算子，通过适配器暴露不可变 `GraphEvidence`，并将时序/位置语义从 `VideoGraphMapper` 抽离到 service 层。
+
+**变更摘要**：
+1. 新增 `VisionExtractor`、`AudioExtractor` 作为 ops 包装器，直接调用 `face_processing` / `object_detection_yolo` / `voice_processing`，生成不可变证据并回写 pipeline 上下文。
+2. 引入领域模型 `GraphEvidence`/`GraphEntity`/`GraphPendingEquiv` 与 `domain.identity` 聚类工具，替换 `ops.videograph._cluster_semantic_nodes` 内联逻辑。
+3. 抽取 `build_temporal_edges`、`build_located_in_edges`、`build_executed_edges` 服务，`VideoGraphMapper` 仅负责协调，减少巨型函数责任。
+4. 新增图写入集成测试：从最小化 `VideoGraph` + 检测产物构造 `GraphUpsertRequest`，用 `model_validate` 校验契约。
+
+**测试**：
+- ✅ `pytest modules/memorization_agent/tests/unit/test_adapters_extractors.py -q`
+- ✅ `pytest modules/memorization_agent/tests/unit/test_domain_identity.py -q`
+- ✅ `pytest modules/memorization_agent/tests/unit/test_events_and_linkers.py -q`
+- ✅ `pytest modules/memorization_agent/tests/integration/test_graph_upsert_payload.py -q`
+
+**备注**：
+- 证据模型使用冻结 dataclass 强制不可变，禁止后续阶段随意修改置信度。
+- 时序/空间语义已迁移至 `application/services`，为后续 VideoGraphMapper 去耦做铺垫。
+
+### 2025-12-05 阶段进展（阶段4-6部分）
+
+**本轮目标**：
+- 将身份对齐从 VideoGraph scratchpad 过渡到不可变领域模型，补齐 voice↔face 的 pending equivalence 产物。
+- 向服务层补充事件合成与语义边生成，开始收敛 GraphUpsert 装配入口。
+- 用契约校验和 JSON Schema 保障 pending_equiv 提案的有效性。
+
+**变更摘要**：
+1. `domain.identity.build_entities` 现在自动根据同段落、时间对齐及 speaker/cluster 提示生成 cross-modal `pending_equivs`；添加 `pending_equiv.schema.json` 及 round-trip 校验用例。
+2. 在 `application/services/events.py` 中新增轻量事件合成器与 `NEXT_EVENT` 连接器，输出 `SUMMARIZES`/`INVOLVES`/`OCCURS_AT` 语义边。
+3. 新建 `application/services/graph_writer.py`，以阈值与 top-K 策略组装 `GraphUpsertRequest`（含 pending_equivs），并以集成测试校验 Memory 契约。
+
+**测试**：
+- ✅ `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_domain_identity.py -q`
+- ✅ `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_event_synthesizer.py -q`
+- ✅ `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/unit/test_pending_equiv_schema.py -q`
+- ✅ `PYTHONPATH=. uv run python -m pytest modules/memorization_agent/tests/integration/test_graph_writer_builder.py -q`
+
+**备注**：
+- pending_equiv 生成保持证据不可变，仅引用 voice 证据 ID，并保留置信度最小值作为建议强度。
+- 事件合成器以段内文本证据聚合摘要，后续可替换为更强的 LLM/多模态融合逻辑。
