@@ -9,3 +9,8 @@
 - **Work**: Added a dated 4-week delivery plan and “definition of done” for memory hardening (auth defaults, ingress templates, signed mutations, throttling, circuit breakers, runbooks, and auth-on integration tests).
 - **Rationale**: Converts abstract priorities into time-bound deliverables with acceptance criteria so implementation can start without further planning cycles.
 - **Tests**: Not run (documentation-only change).
+
+## 2025-12-05 Cycle: Begin hardening implementation
+- **Work**: Added a production config profile that enables token auth + per-tenant throttling, introduced FastAPI middleware for request-size caps and mutation rate limits, and published a hardened Nginx ingress template (TLS, CORS, per-token rate/connection guards).
+- **Rationale**: Start delivering Week 1 hardening items by enforcing edge protections and providing a default production posture that teams can deploy without bespoke tuning.
+- **Tests**: `python -m pytest modules/memory/tests/unit/test_api_limits.py -q`

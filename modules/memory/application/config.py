@@ -105,6 +105,10 @@ def load_memory_config(
     - 始终返回普通 dict，避免调用方感知配置实现方式。
     """
 
+    profile = os.getenv("MEMORY_CONFIG_PROFILE")
+    if path is None and profile:
+        candidate = Path(DEFAULT_CONFIG_PATH).with_name(f"memory.config.{profile}.yaml")
+        path = str(candidate) if candidate.exists() else None
     p = Path(path or DEFAULT_CONFIG_PATH)
     hydra_enabled = use_hydra if use_hydra is not None else _env_flag("USE_HYDRA_CONFIG")
     try:

@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import logging
 import time
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 try:
     from dotenv import load_dotenv  # type: ignore
     import os as _os
@@ -17,7 +18,6 @@ try:
 except Exception:
     # dotenv not installed or no .env present; skip silently
     pass
-from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
@@ -38,6 +38,10 @@ from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
 from urllib.parse import urlparse, urlunparse
+
+MAX_REQUEST_BYTES_FALLBACK = 10 * 1024 * 1024  # 10 MiB
+RATE_LIMIT_BURST_FALLBACK = 30
+RATE_LIMIT_PER_MINUTE_FALLBACK = 0
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,32 @@ def _normalize_neo4j_uri(raw_uri: str, *, default_host: str = "127.0.0.1", defau
         final = f"bolt://{default_host}:{default_port}"
         info.update({"scheme": "bolt", "host": default_host, "port": str(default_port), "error": "normalize_failed"})
         return final, info
+
+
+class TenantRateLimiter:
+    """Simple token-bucket rate limiter keyed by tenant token/header.
+
+    - Refills continuously based on requests_per_minute.
+    - Burst controls max tokens (0 == no burst; all requests denied when rate also 0).
+    """
+
+    def __init__(self, requests_per_minute: int, burst: int) -> None:
+        self.requests_per_minute = max(0, requests_per_minute)
+        self.burst = max(0, burst)
+        self._buckets: Dict[str, Tuple[float, float]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = time.perf_counter()
+        last, tokens = self._buckets.get(key, (now, float(self.burst)))
+        # refill tokens based on elapsed time
+        if self.requests_per_minute > 0:
+            refill_rate_per_sec = self.requests_per_minute / 60.0
+            tokens = min(self.burst, tokens + (now - last) * refill_rate_per_sec)
+        self._buckets[key] = (now, tokens)
+        if tokens < 1.0:
+            return False
+        self._buckets[key] = (now, tokens - 1.0)
+        return True
 
 
 def create_service() -> MemoryService:
@@ -185,6 +215,43 @@ def _auth_settings() -> dict:
     }
 
 
+def _api_limits() -> dict:
+    cfg = load_memory_config()
+    api = ((cfg.get("memory", {}) or {}).get("api", {}) or {})
+    limits = (api.get("limits") or {}) if isinstance(api.get("limits"), dict) else {}
+    env_bytes = os.getenv("MEMORY_API_MAX_REQUEST_BYTES")
+    env_rate = os.getenv("MEMORY_API_RATE_LIMIT_PER_MINUTE")
+    env_burst = os.getenv("MEMORY_API_RATE_LIMIT_BURST")
+    enabled_env = os.getenv("MEMORY_API_RATE_LIMIT_ENABLED")
+    try:
+        max_bytes = int(env_bytes) if env_bytes not in (None, "", "${MEMORY_API_MAX_REQUEST_BYTES}") else int(
+            limits.get("max_request_bytes", MAX_REQUEST_BYTES_FALLBACK)
+        )
+    except Exception:
+        max_bytes = MAX_REQUEST_BYTES_FALLBACK
+    try:
+        per_min = int(env_rate) if env_rate not in (None, "", "${MEMORY_API_RATE_LIMIT_PER_MINUTE}") else int(
+            limits.get("requests_per_minute", RATE_LIMIT_PER_MINUTE_FALLBACK)
+        )
+    except Exception:
+        per_min = RATE_LIMIT_PER_MINUTE_FALLBACK
+    try:
+        burst = int(env_burst) if env_burst not in (None, "", "${MEMORY_API_RATE_LIMIT_BURST}") else int(
+            limits.get("burst", RATE_LIMIT_BURST_FALLBACK)
+        )
+    except Exception:
+        burst = RATE_LIMIT_BURST_FALLBACK
+    enabled = bool(limits.get("rate_limit_enabled", False))
+    if enabled_env:
+        enabled = str(enabled_env).lower() in {"1", "true", "yes", "on"}
+    return {
+        "max_request_bytes": max(0, max_bytes),
+        "requests_per_minute": max(0, per_min),
+        "burst": max(0, burst),
+        "rate_limit_enabled": enabled,
+    }
+
+
 def _require_auth(request: Request) -> None:
     s = _auth_settings()
     if not s.get("enabled"):
@@ -269,6 +336,85 @@ def _inject_tenant(body: Any, tenant_id: str) -> GraphUpsertRequest:
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+def _content_length(request: Request) -> int:
+    try:
+        return int(request.headers.get("content-length", "0"))
+    except Exception:
+        return 0
+
+
+def _resolve_rate_limit_key(request: Request) -> str:
+    """Best-effort tenant key for throttling without enforcing auth in middleware."""
+
+    settings = _auth_settings()
+    header = settings.get("header") or "X-API-Token"
+    token_map = settings.get("token_map") or {}
+    token = request.headers.get(header, "")
+    if token and token in token_map:
+        return token_map[token]
+    if token and token == (settings.get("token") or "") and settings.get("tenant_id"):
+        return settings["tenant_id"]
+    tenant = request.headers.get("X-Tenant-ID") or request.headers.get("x-tenant-id")
+    if tenant:
+        return str(tenant)
+    client_host = getattr(request.client, "host", "") or "anonymous"
+    return f"anon:{client_host}"
+
+
+API_LIMITS = _api_limits()
+MAX_REQUEST_BYTES = API_LIMITS.get("max_request_bytes", MAX_REQUEST_BYTES_FALLBACK)
+RATE_LIMITER: Optional[TenantRateLimiter] = None
+if API_LIMITS.get("rate_limit_enabled"):
+    RATE_LIMITER = TenantRateLimiter(
+        API_LIMITS.get("requests_per_minute", RATE_LIMIT_PER_MINUTE_FALLBACK),
+        API_LIMITS.get("burst", RATE_LIMIT_BURST_FALLBACK),
+    )
+
+_LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
+_MUTATION_PATHS = {
+    "/write",
+    "/update",
+    "/delete",
+    "/link",
+    "/rollback",
+    "/batch_delete",
+    "/batch_link",
+    "/graph/v0/upsert",
+    "/graph/v0/admin/equiv/pending",
+    "/graph/v0/admin/equiv/approve",
+    "/graph/v0/admin/equiv/reject",
+}
+
+
+async def _ensure_request_size(request: Request) -> Optional[PlainTextResponse]:
+    if MAX_REQUEST_BYTES <= 0:
+        return None
+    if request.method.upper() not in {"POST", "PUT", "PATCH"}:
+        return None
+    if request.url.path in _LIMIT_SKIP_PATHS:
+        return None
+    content_len = _content_length(request)
+    if content_len > MAX_REQUEST_BYTES:
+        return PlainTextResponse("request entity too large", status_code=413)
+    if content_len == 0:
+        body = await request.body()
+        if len(body) > MAX_REQUEST_BYTES:
+            return PlainTextResponse("request entity too large", status_code=413)
+        request._body = body  # allow downstream reuse
+    return None
+
+
+async def _maybe_rate_limit(request: Request) -> Optional[PlainTextResponse]:
+    if RATE_LIMITER is None:
+        return None
+    if request.url.path not in _MUTATION_PATHS:
+        return None
+    key = _resolve_rate_limit_key(request)
+    if RATE_LIMITER.allow(key):
+        return None
+    return PlainTextResponse("rate limit exceeded", status_code=429)
+
+
 def _graph_status_from_code(code: int) -> str:
     if 400 <= code < 500:
         return "client_error"
@@ -309,6 +455,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="MOYAN Memory Service", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def enforce_api_limits(request: Request, call_next):
+    size_resp = await _ensure_request_size(request)
+    if size_resp is not None:
+        return size_resp
+    rate_resp = await _maybe_rate_limit(request)
+    if rate_resp is not None:
+        return rate_resp
+    return await call_next(request)
 
 
 class SearchBody(BaseModel):

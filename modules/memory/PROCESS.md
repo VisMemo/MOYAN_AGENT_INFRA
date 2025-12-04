@@ -20,6 +20,16 @@
 
 ## 1. 已完成里程碑
 
+### 安全与边界防护（2025-12-05）
+- **范围**：`api/server.py` 增加请求体大小限制与按租户令牌桶限流中间件；`config/memory.config.production.yaml` 提供生产姿态；`config/ingress/nginx.production.conf` 提供带 TLS/CORS/速率限制的边界模板；`tests/unit/test_api_limits.py` 验证防护逻辑；`application/config.py` 支持 `MEMORY_CONFIG_PROFILE` 选择配置文件。
+- **决策（Why）**：落实 Week 1 “默认安全姿态” 交付项，在应用层阻断超大 payload 与滥用突发流量，为多租户部署准备默认启用的鉴权+节流配置。
+- **实现（What/How）**：
+  - 新增请求体大小检查（Content-Length 优先，缺失则读取一次 body）以及突发/持续速率的令牌桶限流，对写/删/连边/图 admin 等敏感端点生效；
+  - 引入 `MEMORY_CONFIG_PROFILE=production`，默认打开 token 鉴权、速率限制与 10MB 请求上限；
+  - 提供 Nginx ingress 示例，涵盖 TLS、CORS 白名单、per-token 速率+连接限制及结构化访问日志；
+  - 单测覆盖超限 413 与限流 429 行为。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
+
 ### 配置加载 Hydra 化（2025-12-xx）
 - **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
 - **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。

@@ -126,6 +126,12 @@ memory:
       enabled: false
       header: X-API-Token
       token: ${oc.env:MEMORY_API_TOKEN,""}
+      tenant_id: ${oc.env:MEMORY_API_TENANT_ID,""}
+    limits:
+      rate_limit_enabled: false
+      requests_per_minute: 0
+      burst: 30
+      max_request_bytes: 10485760
 
   write:
     batch:
