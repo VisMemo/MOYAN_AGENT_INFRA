@@ -93,10 +93,14 @@ def build_temporal_edges(
                     src_id = node_id_to_entry_id[nid_a]
                     dst_id = node_id_to_entry_id[nid_b]
                     k1 = (src_id, dst_id, "temporal_next")
+                    k_after = (src_id, dst_id, "after")
                     if k1 not in used:
                         edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="temporal_next", weight=1.0))
                         used.add(k1)
                         temporal_edge_count += 1
+                    if k_after not in used:
+                        edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="after", weight=0.5))
+                        used.add(k_after)
     return edges, temporal_edge_count
 
 

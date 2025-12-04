@@ -604,3 +604,16 @@ if not entries:
 **备注**：
 - pending_equiv 生成保持证据不可变，仅引用 voice 证据 ID，并保留置信度最小值作为建议强度。
 - 事件合成器以段内文本证据聚合摘要，后续可替换为更强的 LLM/多模态融合逻辑。
+
+### 2025-12-06 修正（图写入对齐与时间关系回退）
+
+**目标**：
+- 确保 GraphUpsert 过滤证据后，实体、边与 pending_equiv 的引用保持一致，避免下游引用缺失节点。
+- 恢复无序时间轴的 `after` 边回退，保持与早期 VideoGraphMapper 相同的弱时序语义。
+
+**变更摘要**：
+1. `services/graph_writer.build_graph_upsert` 现在在 top-K/阈值过滤后重写实体的 `evidence_ids`，并剔除引用已被丢弃证据的边与 pending_equiv。
+2. `services/events.build_temporal_edges` 在跨剪辑回退路径中重新生成 `after` 边，强化顺序提示。
+
+**测试**：
+- ✅ `PYTHONPATH=. uv run pytest modules/memorization_agent/tests/integration/test_graph_writer_builder.py modules/memorization_agent/tests/unit/test_events_and_linkers.py -q`
