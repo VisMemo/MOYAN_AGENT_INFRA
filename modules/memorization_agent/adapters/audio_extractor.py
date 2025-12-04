@@ -57,17 +57,14 @@ class AudioExtractor:
         segments: Sequence[Mapping[str, Any]],
         routing_ctx: Mapping[str, Any] | None = None,
     ) -> AudioExtractionResult:
-        try:
-            id2audios = self._voice_processor(
-                vg,
-                audio_b64,
-                video_b64,
-                cache_path,
-                preprocessing=[],
-                rctx=dict(routing_ctx or {}),
-            )
-        except Exception:
-            id2audios = {}
+        id2audios = self._voice_processor(
+            vg,
+            audio_b64,
+            video_b64,
+            cache_path,
+            preprocessing=[],
+            rctx=dict(routing_ctx or {}),
+        )
 
         evidences: list[GraphEvidence] = []
         for voice_id, entries in (id2audios or {}).items():

@@ -67,18 +67,15 @@ class VisionExtractor:
         stride: int,
         max_frames_per_segment: int,
     ) -> VisionExtractionResult:
-        try:
-            id2faces = self._face_detector(
-                vg,
-                frames,
-                cache_path,
-                preprocessing=[],
-                segments=segments,
-                stride=stride,
-                max_frames_per_segment=max_frames_per_segment,
-            )
-        except Exception:
-            id2faces = {}
+        id2faces = self._face_detector(
+            vg,
+            frames,
+            cache_path,
+            preprocessing=[],
+            segments=segments,
+            stride=stride,
+            max_frames_per_segment=max_frames_per_segment,
+        )
 
         face_dets: list[dict[str, Any]] = []
         clusters: dict[str, dict[str, Any]] = {}
