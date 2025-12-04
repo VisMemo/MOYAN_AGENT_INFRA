@@ -26,15 +26,16 @@ from modules.memorization_agent.application.operators import get_operator
 from modules.memorization_agent.application.merge_llm_decider import LLMMergeDecider
 from modules.memorization_agent.application.config import get_processing_config
 from modules.memorization_agent.application.vg_access import iter_nodes as vg_iter_nodes, iter_edges as vg_iter_edges
+from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memory.application import runtime_config as rtconf
 from modules.memory import MemoryEntry
 from modules.memory.application.config import load_memory_config
 from modules.memorization_agent.application.config import load_memorization_config
-from shared.infra.blob_store import enforce_retention
+from modules.shared.infra.blob_store import enforce_retention
 from modules.memory.application.embedding_adapter import build_image_embedding_from_settings
-from shared.infra.blob_store import save_bytes, ensure_dir
-from shared.infra.blob_store import build_blob_store, FSBlobStore
-from shared.lib.image_hash import average_hash_b64, is_similar
+from modules.shared.infra.blob_store import save_bytes, ensure_dir
+from modules.shared.infra.blob_store import build_blob_store, FSBlobStore
+from modules.shared.lib.image_hash import average_hash_b64, is_similar
 from .errors import SlicingError
 
 logger = logging.getLogger(__name__)
@@ -2909,6 +2910,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     mode = str(rctx.get("memory_mode", "local"))
     base = rctx.get("memory_base_url")
     adapter = ctx.get("memory_adapter") or MemoryAdapter(mode=mode, base_url=base)
+    adapter.set_routing_headers(build_routing_headers(rctx))
+    ctx["memory_adapter"] = adapter
 
     applied_versions: list[str] = []
     if isinstance(existing_entries, list) and existing_entries:

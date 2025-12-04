@@ -80,3 +80,34 @@ def test_http_write_retries_and_idempotency(monkeypatch):
     assert res.get("version") == "v"
     # idempotency key present in headers
     assert "Idempotency-Key" in client.headers
+
+
+def test_http_write_attaches_routing_headers(monkeypatch):
+    fake_httpx = types.SimpleNamespace()
+    captured_headers = {}
+
+    def _client_factory(timeout: int, headers: Dict[str, str]):
+        captured_headers.update(headers)
+        return _FakeClient(timeout, headers)
+
+    fake_httpx.AsyncClient = _client_factory  # type: ignore[attr-defined]
+    monkeypatch.setitem(__import__("sys").modules, "httpx", fake_httpx)
+
+    adapter = MemoryAdapter(mode="http", base_url="http://unit.test")
+    adapter.set_routing_headers(
+        {"X-Tenant-ID": "t-1", "X-Run-ID": "r-1", "X-User-ID": "u-1,u-2"}
+    )
+
+    entry = MemoryEntry(
+        kind="semantic",
+        modality="text",
+        contents=["hello"],
+        metadata={"run_id": "r-1"},
+    )
+
+    asyncio.run(adapter.write([entry], []))
+
+    assert captured_headers["X-Tenant-ID"] == "t-1"
+    assert captured_headers["X-Run-ID"] == "r-1"
+    assert captured_headers["X-User-ID"] == "u-1,u-2"
+    assert "Idempotency-Key" in captured_headers

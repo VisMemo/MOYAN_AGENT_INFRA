@@ -5,7 +5,7 @@ Thin adapter to use Memory SDK/Service.
 Wire up in later cycles; placeholder for interface stability.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 
 try:
     import anyio
@@ -24,6 +24,7 @@ class MemoryAdapter:
         self._cb_open_until = {"write": 0.0, "link": 0.0, "update": 0.0}
         self._cb_threshold = 5
         self._cb_reset_timeout = 10.0  # seconds
+        self._routing_headers: Dict[str, str] = {}
         try:
             import os as _os
             self._token = _os.getenv("MEMORY_API_TOKEN")
@@ -33,9 +34,17 @@ class MemoryAdapter:
             self._token_header = "X-API-Token"
 
     def _headers(self) -> dict:
+        hdrs: Dict[str, str] = {}
         if self._token:
-            return {self._token_header: self._token}
-        return {}
+            hdrs[self._token_header] = self._token
+        if self._routing_headers:
+            hdrs.update(self._routing_headers)
+        return hdrs
+
+    def set_routing_headers(self, headers: Mapping[str, str] | None) -> None:
+        """Set default routing headers for downstream Memory service calls."""
+
+        self._routing_headers = {k: str(v) for k, v in (headers or {}).items() if v}
 
     # ---- reliability helpers (HTTP mode) ----
     def _cb_allow(self, name: str) -> bool:
