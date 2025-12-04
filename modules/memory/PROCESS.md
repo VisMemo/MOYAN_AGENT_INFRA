@@ -40,6 +40,15 @@
   - 配置/管理端点统一要求认证（GET）与签名（POST），防止未授权修改运行时参数。
 - **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
 
+### 安全集成回归补强（2025-12-08）
+- **范围**：在集成测试层验证 HTTP 层安全护栏的组合行为：新增 `tests/integration/test_api_security_integration.py`，覆盖带生产配置的鉴权、签名校验与指标统计；维持单测同等的 stub service 避免真实后端依赖。
+- **决策（Why）**：补齐 Week4 计划中的“安全回归”验收，用端到端方式验证 FastAPI 路由 + 环境配置 + metrics 输出的真实组合效果，降低配置回归与未授权写入风险。
+- **实现（What/How）**：
+  - 使用 `MEMORY_CONFIG_PROFILE=production` + env 覆盖启动应用，验证 search 在开启鉴权后拒绝无 token 请求、放行合法 token；
+  - 对 write 路由执行一次缺失签名请求，确认 signature_failures_total 计数增长且返回 401，再发送正确 HMAC 的请求验证 200 响应；
+  - 通过 TestClient 封装保持 HTTP 行为一致，使用 stubbed MemoryService 阻止外部存储连接。
+- **验证（Test）**：`python -m pytest modules/memory/tests/integration/test_api_security_integration.py -q`
+
 ### 配置加载 Hydra 化（2025-12-xx）
 - **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
 - **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。
