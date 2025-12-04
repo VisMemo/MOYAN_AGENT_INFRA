@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import hmac
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
 import logging
 import time
+import hashlib
+import httpx
+import jwt
+from jwt import InvalidTokenError, PyJWKClient
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 try:
@@ -28,6 +34,7 @@ from modules.memory.application.metrics import (
     record_graph_request,
     add_graph_latency,
     record_ttl_cleanup,
+    inc,
 )
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
@@ -42,8 +49,21 @@ from urllib.parse import urlparse, urlunparse
 MAX_REQUEST_BYTES_FALLBACK = 10 * 1024 * 1024  # 10 MiB
 RATE_LIMIT_BURST_FALLBACK = 30
 RATE_LIMIT_PER_MINUTE_FALLBACK = 0
+HIGH_COST_TIMEOUT_FALLBACK = 15.0
+HIGH_COST_FAILURE_THRESHOLD = 4
+HIGH_COST_COOLDOWN_SECONDS = 20
+DEFAULT_JWKS_CACHE_SECONDS = 300
+
+
+class AuthContext(TypedDict, total=False):
+    tenant_id: str
+    subject: Optional[str]
+    claims: Dict[str, Any]
+    token: str
+    method: str
 
 logger = logging.getLogger(__name__)
+audit_logger = logging.getLogger("memory.audit")
 
 def _as_int(val: Any, default: int) -> int:
     try:
@@ -127,6 +147,31 @@ class TenantRateLimiter:
         return True
 
 
+class SimpleCircuitBreaker:
+    def __init__(self, failure_threshold: int, cooldown_seconds: int) -> None:
+        self.failure_threshold = max(1, failure_threshold)
+        self.cooldown_seconds = max(1, cooldown_seconds)
+        self.failures = 0
+        self.open_until = 0.0
+
+    def allow(self) -> Tuple[bool, int]:
+        now = time.time()
+        if self.open_until and now < self.open_until:
+            return False, int(self.open_until - now)
+        return True, 0
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.open_until = 0.0
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.failure_threshold:
+            self.open_until = time.time() + self.cooldown_seconds
+            self.failures = 0
+            inc("circuit_breaker_open_total", 1)
+
+
 def create_service() -> MemoryService:
     cfg = load_memory_config()
     vcfg = cfg.get("memory", {}).get("vector_store", {})
@@ -180,6 +225,8 @@ def _auth_settings() -> dict:
     api = ((cfg.get("memory", {}) or {}).get("api", {}) or {})
     auth = (api.get("auth") or {}) if isinstance(api.get("auth"), dict) else {}
     token_map = {}
+    jwt_cfg = auth.get("jwt") or {}
+    signing_cfg = auth.get("signing") or {}
     try:
         tokens_cfg = auth.get("tokens") or []
         if isinstance(tokens_cfg, dict):
@@ -206,12 +253,29 @@ def _auth_settings() -> dict:
         auth["token"] = os.getenv("MEMORY_API_TOKEN")
     if os.getenv("MEMORY_API_TENANT_ID"):
         auth["tenant_id"] = os.getenv("MEMORY_API_TENANT_ID")
+    signing_required_env = os.getenv("MEMORY_API_SIGNING_REQUIRED")
+    if signing_required_env:
+        signing_cfg["required"] = str(signing_required_env).lower() in {"1", "true", "yes", "on"}
     return {
         "enabled": bool(auth.get("enabled", False)),
         "header": str(auth.get("header", "X-API-Token")),
         "token": str(auth.get("token", "")),
         "tenant_id": str(auth.get("tenant_id", "")),
         "token_map": token_map,
+        "jwks_url": _resolve_env_like_str(jwt_cfg.get("jwks_url", ""), ""),
+        "audience": _resolve_env_like_str(jwt_cfg.get("audience", ""), "") or None,
+        "issuer": _resolve_env_like_str(jwt_cfg.get("issuer", ""), "") or None,
+        "tenant_claim": str(jwt_cfg.get("tenant_claim", "tenant_id")),
+        "algorithms": jwt_cfg.get("algorithms") or ["RS256"],
+        "jwks_cache_seconds": _as_int(jwt_cfg.get("jwks_cache_seconds", DEFAULT_JWKS_CACHE_SECONDS), DEFAULT_JWKS_CACHE_SECONDS),
+        "signing": {
+            "required": bool(signing_cfg.get("required", False)),
+            "header": str(signing_cfg.get("header", "X-Signature")),
+            "timestamp_header": str(signing_cfg.get("timestamp_header", "X-Signature-Ts")),
+            "max_skew_seconds": _as_int(signing_cfg.get("max_skew_seconds", 300), 300),
+            "default_secret": str(signing_cfg.get("default_secret", "")),
+            "secrets": {str(k): str(v) for k, v in (signing_cfg.get("secrets") or {}).items()},
+        },
     }
 
 
@@ -222,6 +286,7 @@ def _api_limits() -> dict:
     env_bytes = os.getenv("MEMORY_API_MAX_REQUEST_BYTES")
     env_rate = os.getenv("MEMORY_API_RATE_LIMIT_PER_MINUTE")
     env_burst = os.getenv("MEMORY_API_RATE_LIMIT_BURST")
+    env_high_cost_timeout = os.getenv("MEMORY_API_HIGH_COST_TIMEOUT_SECONDS")
     enabled_env = os.getenv("MEMORY_API_RATE_LIMIT_ENABLED")
     try:
         max_bytes = int(env_bytes) if env_bytes not in (None, "", "${MEMORY_API_MAX_REQUEST_BYTES}") else int(
@@ -241,6 +306,12 @@ def _api_limits() -> dict:
         )
     except Exception:
         burst = RATE_LIMIT_BURST_FALLBACK
+    try:
+        high_cost_timeout = float(env_high_cost_timeout) if env_high_cost_timeout not in (None, "", "${MEMORY_API_HIGH_COST_TIMEOUT_SECONDS}") else float(
+            limits.get("high_cost_timeout_seconds", HIGH_COST_TIMEOUT_FALLBACK)
+        )
+    except Exception:
+        high_cost_timeout = HIGH_COST_TIMEOUT_FALLBACK
     enabled = bool(limits.get("rate_limit_enabled", False))
     if enabled_env:
         enabled = str(enabled_env).lower() in {"1", "true", "yes", "on"}
@@ -249,50 +320,179 @@ def _api_limits() -> dict:
         "requests_per_minute": max(0, per_min),
         "burst": max(0, burst),
         "rate_limit_enabled": enabled,
+        "per_tenant": limits.get("per_tenant", {}),
+        "high_cost_timeout_seconds": max(1.0, high_cost_timeout),
     }
 
 
-def _require_auth(request: Request) -> None:
-    s = _auth_settings()
-    if not s.get("enabled"):
-        return
-    header = s.get("header") or "X-API-Token"
-    expected = s.get("token") or ""
-    if not expected:
-        raise HTTPException(status_code=401, detail="auth enabled but no token configured")
-    got = request.headers.get(header)
-    token_map = s.get("token_map") or {}
-    # Allow if token matches single-token config OR exists in token_map
-    if got == expected:
-        return
-    if got and got in token_map:
-        return
-    raise HTTPException(status_code=401, detail="unauthorized")
+_JWK_CLIENTS: Dict[str, Tuple[PyJWKClient, float]] = {}
 
 
-def _resolve_tenant(request: Request) -> str:
-    """Resolve tenant from auth config/token; fallback to header when auth disabled."""
+def _jwk_client(jwks_url: str, cache_seconds: int) -> PyJWKClient:
+    now = time.time()
+    cached = _JWK_CLIENTS.get(jwks_url)
+    if cached and cached[1] > now:
+        return cached[0]
+    client = PyJWKClient(jwks_url, cache_keys=True, lifespan=cache_seconds)
+    _JWK_CLIENTS[jwks_url] = (client, now + cache_seconds)
+    return client
 
-    s = _auth_settings()
-    header = s.get("header") or "X-API-Token"
-    if s.get("enabled"):
-        got = request.headers.get(header)
-        token_map = s.get("token_map") or {}
-        if got:
-            if token_map and got in token_map:
-                return token_map[got]
-            # single-token mode: use configured tenant_id if token matches
-            if got == (s.get("token") or ""):
-                tenant = s.get("tenant_id") or ""
-                if tenant:
-                    return tenant
-        raise HTTPException(status_code=401, detail="unauthorized or tenant_not_mapped")
 
-    # auth disabled: accept explicit tenant header (development only)
+def _decode_jwt_token(token: str, settings: dict) -> Dict[str, Any]:
+    jwks_url = settings.get("jwks_url") or ""
+    if not jwks_url:
+        raise InvalidTokenError("jwks_url_not_configured")
+    client = _jwk_client(jwks_url, settings.get("jwks_cache_seconds", DEFAULT_JWKS_CACHE_SECONDS))
+    signing_key = client.get_signing_key_from_jwt(token).key
+    return jwt.decode(
+        token,
+        signing_key,
+        algorithms=settings.get("algorithms") or ["RS256"],
+        audience=settings.get("audience"),
+        issuer=settings.get("issuer"),
+    )
+
+
+def _tenant_from_claims(claims: Dict[str, Any], settings: dict) -> str:
+    claim_name = settings.get("tenant_claim", "tenant_id") or "tenant_id"
+    tenant_val = claims.get(claim_name) or claims.get("tid")
+    return str(tenant_val) if tenant_val is not None else ""
+
+
+def _record_security_event(
+    event: str, status: str, *, tenant: Optional[str], detail: Optional[str], request: Optional[Request]
+) -> None:
+    payload = {
+        "event": event,
+        "status": status,
+        "tenant_id": tenant or "unknown",
+        "path": getattr(request, "url", None).path if request else None,
+    }
+    if detail:
+        payload["detail"] = detail
+    audit_logger.info("[SECURITY] %s", payload)
+    if event == "auth" and status != "ok":
+        inc("auth_failures_total", 1)
+    if event == "signature" and status != "ok":
+        inc("signature_failures_total", 1)
+
+
+def _tenant_from_headers(request: Request) -> str:
     tenant = request.headers.get("X-Tenant-ID") or request.headers.get("x-tenant-id")
     if not tenant:
         raise HTTPException(status_code=400, detail="missing X-Tenant-ID header")
-    return tenant
+    return str(tenant)
+
+
+def _authenticate_request(request: Request) -> AuthContext:
+    settings = _auth_settings()
+    header = settings.get("header") or "X-API-Token"
+    token = request.headers.get(header, "")
+    ctx: AuthContext = {"claims": {}, "token": token}
+    if not settings.get("enabled"):
+        tenant = _tenant_from_headers(request)
+        ctx.update({"tenant_id": tenant, "method": "disabled"})
+        return ctx
+    if not token:
+        _record_security_event("auth", "missing_token", tenant=None, detail=None, request=request)
+        raise HTTPException(status_code=401, detail="missing_token")
+
+    token_map = settings.get("token_map") or {}
+    try:
+        if settings.get("jwks_url"):
+            claims = _decode_jwt_token(token, settings)
+            tenant_id = _tenant_from_claims(claims, settings) or token_map.get(token) or settings.get("tenant_id") or ""
+            if not tenant_id:
+                _record_security_event("auth", "tenant_claim_missing", tenant=None, detail=None, request=request)
+                raise HTTPException(status_code=401, detail="tenant_claim_missing")
+            ctx.update({"claims": claims, "tenant_id": tenant_id, "subject": str(claims.get("sub", "")), "method": "jwt"})
+            _record_security_event("auth", "ok", tenant=tenant_id, detail="jwt", request=request)
+            return ctx
+        if token in token_map:
+            tenant_id = token_map[token]
+            ctx.update({"tenant_id": tenant_id, "method": "token_map"})
+            _record_security_event("auth", "ok", tenant=tenant_id, detail="token_map", request=request)
+            return ctx
+        expected = settings.get("token") or ""
+        if expected and token == expected:
+            tenant_id = settings.get("tenant_id") or token_map.get(token)
+            if not tenant_id:
+                _record_security_event("auth", "tenant_missing", tenant=None, detail="token_missing_tenant", request=request)
+                raise HTTPException(status_code=401, detail="tenant_not_configured")
+            ctx.update({"tenant_id": tenant_id, "method": "static_token"})
+            _record_security_event("auth", "ok", tenant=tenant_id, detail="static_token", request=request)
+            return ctx
+    except InvalidTokenError as exc:
+        _record_security_event("auth", "invalid_token", tenant=None, detail=str(exc), request=request)
+        raise HTTPException(status_code=401, detail="invalid_token") from None
+
+    _record_security_event("auth", "unauthorized", tenant=None, detail="token_rejected", request=request)
+    raise HTTPException(status_code=401, detail="unauthorized")
+
+
+async def _get_request_body_bytes(request: Request) -> bytes:
+    if hasattr(request, "_body") and getattr(request, "_body") is not None:
+        return getattr(request, "_body")
+    body = await request.body()
+    request._body = body
+    return body
+
+
+async def _require_signature(request: Request, ctx: AuthContext) -> None:
+    settings = _auth_settings()
+    signing = settings.get("signing") or {}
+    if not signing.get("required"):
+        return
+    tenant_id = ctx.get("tenant_id") or ""
+    secret_map = signing.get("secrets") or {}
+    secret = secret_map.get(tenant_id) or signing.get("default_secret")
+    if not secret:
+        _record_security_event("signature", "secret_missing", tenant=tenant_id, detail=None, request=request)
+        raise HTTPException(status_code=401, detail="signature_required")
+    sig_header = signing.get("header", "X-Signature")
+    ts_header = signing.get("timestamp_header", "X-Signature-Ts")
+    sig = request.headers.get(sig_header)
+    ts_raw = request.headers.get(ts_header)
+    if not sig or not ts_raw:
+        _record_security_event("signature", "missing", tenant=tenant_id, detail=None, request=request)
+        raise HTTPException(status_code=401, detail="signature_required")
+    try:
+        ts_val = int(ts_raw)
+    except Exception:
+        _record_security_event("signature", "timestamp_invalid", tenant=tenant_id, detail=None, request=request)
+        raise HTTPException(status_code=401, detail="signature_invalid")
+    skew = abs(time.time() - ts_val)
+    if skew > int(signing.get("max_skew_seconds", 300)):
+        _record_security_event("signature", "expired", tenant=tenant_id, detail=str(skew), request=request)
+        raise HTTPException(status_code=401, detail="signature_expired")
+    body = await _get_request_body_bytes(request)
+    payload = f"{ts_val}.{request.url.path}".encode() + b"." + body
+    expected = hmac.new(str(secret).encode(), payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        _record_security_event("signature", "mismatch", tenant=tenant_id, detail=None, request=request)
+        raise HTTPException(status_code=401, detail="signature_invalid")
+    _record_security_event("signature", "ok", tenant=tenant_id, detail=None, request=request)
+
+
+async def _enforce_security(request: Request, *, require_signature: bool = False) -> AuthContext:
+    ctx = _authenticate_request(request)
+    if require_signature:
+        await _require_signature(request, ctx)
+    return ctx
+
+
+def _require_auth(request: Request) -> None:
+    _authenticate_request(request)
+
+
+def _resolve_tenant(request: Request) -> str:
+    """Resolve tenant id via authentication context."""
+
+    ctx = _authenticate_request(request)
+    tenant_id = ctx.get("tenant_id")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return str(tenant_id)
 
 
 def _inject_tenant(body: Any, tenant_id: str) -> GraphUpsertRequest:
@@ -369,6 +569,29 @@ if API_LIMITS.get("rate_limit_enabled"):
         API_LIMITS.get("requests_per_minute", RATE_LIMIT_PER_MINUTE_FALLBACK),
         API_LIMITS.get("burst", RATE_LIMIT_BURST_FALLBACK),
     )
+PER_TENANT_LIMITERS: Dict[str, TenantRateLimiter] = {}
+for tenant_key, cfg in (API_LIMITS.get("per_tenant") or {}).items():
+    if not isinstance(cfg, dict):
+        continue
+    try:
+        rpm = _as_int(
+            cfg.get("requests_per_minute"), API_LIMITS.get("requests_per_minute", RATE_LIMIT_PER_MINUTE_FALLBACK)
+        )
+        burst = _as_int(cfg.get("burst"), API_LIMITS.get("burst", RATE_LIMIT_BURST_FALLBACK))
+        PER_TENANT_LIMITERS[str(tenant_key)] = TenantRateLimiter(rpm, burst)
+    except Exception:
+        continue
+cfg = load_memory_config()
+reliability_cfg = ((cfg.get("memory", {}) or {}).get("reliability", {}) or {})
+cb_cfg = reliability_cfg.get("circuit_breaker", {}) if isinstance(reliability_cfg.get("circuit_breaker"), dict) else {}
+_cb_failure_threshold = _as_int(cb_cfg.get("failure_threshold"), HIGH_COST_FAILURE_THRESHOLD)
+_cb_cooldown_seconds = _as_int(cb_cfg.get("cooldown_seconds"), HIGH_COST_COOLDOWN_SECONDS)
+HIGH_COST_TIMEOUT = float(API_LIMITS.get("high_cost_timeout_seconds", HIGH_COST_TIMEOUT_FALLBACK))
+HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
+    "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "graph_expand": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+}
 
 _LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
 _MUTATION_PATHS = {
@@ -395,24 +618,28 @@ async def _ensure_request_size(request: Request) -> Optional[PlainTextResponse]:
         return None
     content_len = _content_length(request)
     if content_len > MAX_REQUEST_BYTES:
+        inc("request_too_large_total", 1)
         return PlainTextResponse("request entity too large", status_code=413)
     if content_len == 0:
         body = await request.body()
         if len(body) > MAX_REQUEST_BYTES:
+            inc("request_too_large_total", 1)
             return PlainTextResponse("request entity too large", status_code=413)
         request._body = body  # allow downstream reuse
     return None
 
 
 async def _maybe_rate_limit(request: Request) -> Optional[PlainTextResponse]:
-    if RATE_LIMITER is None:
-        return None
     if request.url.path not in _MUTATION_PATHS:
         return None
     key = _resolve_rate_limit_key(request)
-    if RATE_LIMITER.allow(key):
+    limiter = PER_TENANT_LIMITERS.get(key) or RATE_LIMITER
+    if limiter is None:
         return None
-    return PlainTextResponse("rate limit exceeded", status_code=429)
+    if limiter.allow(key):
+        return None
+    inc("throttled_requests_total", 1)
+    return PlainTextResponse("rate limit exceeded", status_code=429, headers={"Retry-After": "60"})
 
 
 def _graph_status_from_code(code: int) -> str:
@@ -427,6 +654,31 @@ def _record_graph_metrics(endpoint: str, started_at: float, status: str = "ok") 
     duration_ms = int((time.perf_counter() - started_at) * 1000)
     record_graph_request(endpoint, status)
     add_graph_latency(endpoint, duration_ms)
+
+
+def _breaker_for(endpoint_key: str) -> Optional[SimpleCircuitBreaker]:
+    return HIGH_COST_BREAKERS.get(endpoint_key)
+
+
+def _gate_high_cost(endpoint_key: str) -> Optional[PlainTextResponse]:
+    breaker = _breaker_for(endpoint_key)
+    if not breaker:
+        return None
+    allowed, retry_after = breaker.allow()
+    if allowed:
+        return None
+    inc("circuit_breaker_short_total", 1)
+    return PlainTextResponse("temporarily unavailable", status_code=503, headers={"Retry-After": str(max(1, retry_after))})
+
+
+def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None:
+    breaker = _breaker_for(endpoint_key)
+    if not breaker:
+        return
+    if exc is None:
+        breaker.record_success()
+        return
+    breaker.record_failure()
 
 
 # Initialize service and runtime config
@@ -565,39 +817,82 @@ async def metrics_prom():
 
 
 @app.post("/search")
-async def search(body: SearchBody):
+async def search(body: SearchBody, request: Request):
+    await _enforce_security(request)
+    gate = _gate_high_cost("search")
+    if gate:
+        return gate
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
-    res = await svc.search(
-        body.query,
-        topk=body.topk,
-        filters=filters,
-        expand_graph=body.expand_graph,
-        threshold=body.threshold,
-    )
+    try:
+        res = await asyncio.wait_for(
+            svc.search(
+                body.query,
+                topk=body.topk,
+                filters=filters,
+                expand_graph=body.expand_graph,
+                threshold=body.threshold,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("search", None)
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("search", exc)
+        raise HTTPException(status_code=504, detail="search_timeout") from None
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            _record_breaker_outcome("search", exc)
+        else:
+            _record_breaker_outcome("search", None)
+        raise
+    except Exception as exc:
+        _record_breaker_outcome("search", exc)
+        raise
     # Pydantic models are JSON-serializable as dicts
     return res.model_dump()
 
 
 @app.post("/timeline_summary")
-async def timeline_summary(body: TimelineSummaryBody):
+async def timeline_summary(body: TimelineSummaryBody, request: Request):
+    await _enforce_security(request)
+    gate = _gate_high_cost("timeline_summary")
+    if gate:
+        return gate
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
-    res = await svc.timeline_summary(
-        query=body.query,
-        filters=filters,
-        start_time=body.start_time,
-        end_time=body.end_time,
-        max_segments=body.max_segments,
-        granularity=body.granularity,
-        include_semantic=body.include_semantic,
-        graph_params=body.graph_params,
-        topk_per_segment=body.topk_per_segment,
-        topk_search=body.topk_search,
-    )
+    try:
+        res = await asyncio.wait_for(
+            svc.timeline_summary(
+                query=body.query,
+                filters=filters,
+                start_time=body.start_time,
+                end_time=body.end_time,
+                max_segments=body.max_segments,
+                granularity=body.granularity,
+                include_semantic=body.include_semantic,
+                graph_params=body.graph_params,
+                topk_per_segment=body.topk_per_segment,
+                topk_search=body.topk_search,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("timeline_summary", None)
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("timeline_summary", exc)
+        raise HTTPException(status_code=504, detail="timeline_timeout") from None
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            _record_breaker_outcome("timeline_summary", exc)
+        else:
+            _record_breaker_outcome("timeline_summary", None)
+        raise
+    except Exception as exc:
+        _record_breaker_outcome("timeline_summary", exc)
+        raise
     return res
 
 
 @app.post("/speech_search")
-async def speech_search(body: SpeechSearchBody):
+async def speech_search(body: SpeechSearchBody, request: Request):
+    await _enforce_security(request)
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
     res = await svc.speech_search(
         keywords=body.keywords,
@@ -610,7 +905,8 @@ async def speech_search(body: SpeechSearchBody):
 
 
 @app.post("/entity_event_anchor")
-async def entity_event_anchor(body: EntityAnchorBody):
+async def entity_event_anchor(body: EntityAnchorBody, request: Request):
+    await _enforce_security(request)
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
     res = await svc.entity_event_anchor(
         entity=body.entity,
@@ -624,7 +920,8 @@ async def entity_event_anchor(body: EntityAnchorBody):
 
 
 @app.post("/object_search")
-async def object_search(body: ObjectSearchBody):
+async def object_search(body: ObjectSearchBody, request: Request):
+    await _enforce_security(request)
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
     res = await svc.object_search(
         objects=body.objects,
@@ -640,7 +937,7 @@ async def object_search(body: ObjectSearchBody):
 
 @app.post("/write")
 async def write(body: WriteBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     try:
         entries = [MemoryEntry.model_validate(e) for e in body.entries]
         links = [Edge.model_validate(l) for l in body.links] if body.links else None
@@ -653,7 +950,7 @@ async def write(body: WriteBody, request: Request):
 
 @app.post("/update")
 async def update(body: UpdateBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     try:
         ver = await svc.update(body.id, body.patch, reason=body.reason, confirm=body.confirm)
         return ver.model_dump()
@@ -663,7 +960,7 @@ async def update(body: UpdateBody, request: Request):
 
 @app.post("/delete")
 async def delete(body: DeleteBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     try:
         ver = await svc.delete(body.id, soft=body.soft, reason=body.reason, confirm=body.confirm)
         return ver.model_dump()
@@ -673,7 +970,7 @@ async def delete(body: DeleteBody, request: Request):
 
 @app.post("/link")
 async def link(body: LinkBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     try:
         ok = await svc.link(body.src_id, body.dst_id, body.rel_type, weight=body.weight, confirm=body.confirm)
         return {"ok": ok}
@@ -682,7 +979,8 @@ async def link(body: LinkBody, request: Request):
 
 
 @app.post("/rollback")
-async def rollback(body: RollbackBody):
+async def rollback(body: RollbackBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     ok = await svc.rollback_version(body.version)
     if not ok:
         raise HTTPException(status_code=400, detail=f"cannot rollback version {body.version}")
@@ -699,7 +997,7 @@ class BatchDeleteBody(BaseModel):
 
 @app.post("/batch_delete")
 async def batch_delete(body: BatchDeleteBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     if not body.ids:
         return {"ok": True, "deleted": 0, "errors": []}
     results = {"deleted": 0, "errors": []}
@@ -721,7 +1019,8 @@ class BatchLinkBody(BaseModel):
 
 
 @app.post("/batch_link")
-async def batch_link(body: BatchLinkBody):
+async def batch_link(body: BatchLinkBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     if not body.links:
         return {"ok": True, "linked": 0, "errors": []}
     results = {"linked": 0, "errors": []}
@@ -752,14 +1051,15 @@ class EqPairsBody(BaseModel):
 
 
 @app.get("/equiv/pending")
-async def equiv_pending_list(limit: Optional[int] = 50):
+async def equiv_pending_list(request: Request, limit: Optional[int] = 50):
+    await _enforce_security(request)
     lim = int(limit or 50)
     return await svc.list_pending_equivalence(limit=lim)
 
 
 @app.post("/equiv/pending/add")
 async def equiv_pending_add(body: EqPairsBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
     scores = [p.score for p in (body.pairs or [])]
     reasons = [p.reason for p in (body.pairs or [])]
@@ -769,7 +1069,7 @@ async def equiv_pending_add(body: EqPairsBody, request: Request):
 
 @app.post("/equiv/pending/confirm")
 async def equiv_pending_confirm(body: EqPairsBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
     n = await svc.confirm_pending_equivalence(pairs, weight=body.weight)
     return {"ok": True, "confirmed": int(n)}
@@ -777,7 +1077,7 @@ async def equiv_pending_confirm(body: EqPairsBody, request: Request):
 
 @app.post("/equiv/pending/remove")
 async def equiv_pending_remove(body: EqPairsBody, request: Request):
-    _require_auth(request)
+    await _enforce_security(request, require_signature=True)
     pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
     n = await svc.remove_pending_equivalence(pairs)
     return {"ok": True, "removed": int(n)}
@@ -796,12 +1096,14 @@ class RerankWeightsBody(BaseModel):
 
 
 @app.get("/config/search/rerank")
-async def get_rerank_weights():
+async def get_rerank_weights(request: Request):
+    await _enforce_security(request)
     return rtconf.get_rerank_weights_override()
 
 
 @app.post("/config/search/rerank")
-async def set_rerank_weights(body: RerankWeightsBody):
+async def set_rerank_weights(body: RerankWeightsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     data = {k: v for k, v in body.model_dump(exclude_none=True).items()}
     rtconf.set_rerank_weights(data)
     rtconf.save_overrides()
@@ -819,12 +1121,14 @@ class GraphParamsBody(BaseModel):
 
 
 @app.get("/config/graph")
-async def get_graph_params():
+async def get_graph_params(request: Request):
+    await _enforce_security(request)
     return rtconf.get_graph_params_override()
 
 
 @app.post("/config/graph")
-async def set_graph_params(body: GraphParamsBody):
+async def set_graph_params(body: GraphParamsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     rtconf.set_graph_params(
         rel_whitelist=body.rel_whitelist,
         max_hops=body.max_hops,
@@ -847,12 +1151,14 @@ class ScopingParamsBody(BaseModel):
 
 
 @app.get("/config/search/scoping")
-async def get_scoping_params():
+async def get_scoping_params(request: Request):
+    await _enforce_security(request)
     return rtconf.get_scoping_override()
 
 
 @app.post("/config/search/scoping")
-async def set_scoping_params(body: ScopingParamsBody):
+async def set_scoping_params(body: ScopingParamsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     rtconf.set_scoping_params(
         default_scope=body.default_scope,
         user_match_mode=body.user_match_mode,
@@ -870,12 +1176,14 @@ class AnnParamsBody(BaseModel):
 
 
 @app.get("/config/search/ann")
-async def get_ann_params():
+async def get_ann_params(request: Request):
+    await _enforce_security(request)
     return rtconf.get_ann_override()
 
 
 @app.post("/config/search/ann")
-async def set_ann_params(body: AnnParamsBody):
+async def set_ann_params(body: AnnParamsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     rtconf.set_ann_params(default_modalities=body.default_modalities, default_all_modalities=body.default_all_modalities)
     rtconf.save_overrides()
     return {"ok": True, "override": rtconf.get_ann_override()}
@@ -891,8 +1199,8 @@ class GraphUpsertBody(GraphUpsertRequest):
 
 @app.post("/graph/v0/upsert")
 async def graph_upsert(body: GraphUpsertBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     try:
         req_model = _inject_tenant(body, tenant_id)
         await graph_svc.upsert(req_model)
@@ -909,8 +1217,8 @@ class PendingEquivBody(BaseModel):
 
 @app.post("/graph/v0/admin/equiv/pending")
 async def graph_equiv_pending(body: PendingEquivBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     try:
         items = [pe.model_copy(update={"tenant_id": tenant_id}) for pe in body.pending_equivs]
         equiv_store.upsert_pending(tenant_id=tenant_id, records=items)
@@ -921,8 +1229,8 @@ async def graph_equiv_pending(body: PendingEquivBody, request: Request):
 
 @app.get("/graph/v0/admin/equiv/pending")
 async def graph_equiv_list(request: Request, status: str = "pending", limit: int = 200):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     items = equiv_store.list_pending(tenant_id=tenant_id, status=status, limit=limit)
     return {"items": items}
 
@@ -934,8 +1242,8 @@ class ApproveEquivBody(BaseModel):
 
 @app.post("/graph/v0/admin/equiv/approve")
 async def graph_equiv_approve(body: ApproveEquivBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     res = equiv_store.approve(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
     if res.get("merged", 0) == 0:
         raise HTTPException(status_code=404, detail="pending_equiv_not_found")
@@ -949,12 +1257,12 @@ class RejectEquivBody(BaseModel):
 
 @app.post("/graph/v0/admin/equiv/reject")
 async def graph_equiv_reject(body: RejectEquivBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     res = equiv_store.reject(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
     if res.get("updated", 0) == 0:
         raise HTTPException(status_code=404, detail="pending_equiv_not_found")
-    return {"ok": True, "updated": res.get("updated", 0)}
+        return {"ok": True, "updated": res.get("updated", 0)}
 
 
 class CleanupTTLBody(BaseModel):
@@ -965,8 +1273,8 @@ class CleanupTTLBody(BaseModel):
 
 @app.post("/graph/v0/admin/ttl/cleanup")
 async def graph_ttl_cleanup(body: CleanupTTLBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         res = await graph_svc.store.cleanup_expired(
@@ -994,8 +1302,8 @@ async def graph_export_srot(
     limit: int = 1000,
     cursor: Optional[str] = None,
 ):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     rels = [r.strip() for r in rel.split(",")] if rel else None
     page = await graph_svc.store.export_srot(
         tenant_id=tenant_id,
@@ -1016,8 +1324,8 @@ async def graph_list_segments(
     modality: Optional[str] = None,
     limit: int = 200,
 ):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         res = await graph_svc.list_segments(
@@ -1040,8 +1348,8 @@ async def graph_list_segments(
 
 @app.get("/graph/v0/entities/{entity_id}/timeline")
 async def graph_entity_timeline(request: Request, entity_id: str, limit: int = 200):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     bounded_limit = max(1, min(limit, 500))
     started = time.perf_counter()
     try:
@@ -1082,9 +1390,9 @@ async def graph_list_events(
     layer: Optional[str] = None,  # fact|semantic|hypothesis
     status: Optional[str] = None,  # candidate|accepted|rejected
     limit: int = 100,
-):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+): 
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     bounded_limit = max(1, min(limit, 500))
     started = time.perf_counter()
     try:
@@ -1130,9 +1438,9 @@ async def graph_list_places(
     segment_id: Optional[str] = None,
     covers_timeslice: Optional[str] = None,
     limit: int = 100,
-):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+): 
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     bounded_limit = max(1, min(limit, 500))
     started = time.perf_counter()
     try:
@@ -1167,8 +1475,8 @@ async def graph_list_places(
 
 @app.get("/graph/v0/events/{event_id}")
 async def graph_get_event(request: Request, event_id: str):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         data = await graph_svc.event_detail(tenant_id=tenant_id, event_id=event_id)
@@ -1189,8 +1497,8 @@ async def graph_get_event(request: Request, event_id: str):
 @app.get("/graph/v0/explain/first_meeting")
 async def graph_explain_first_meeting(request: Request, me_id: str, other_id: str):
     """Explain the first meeting between two entities within the current tenant."""
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         data = await graph_svc.explain_first_meeting(
@@ -1208,8 +1516,8 @@ async def graph_explain_first_meeting(request: Request, me_id: str, other_id: st
 @app.get("/graph/v0/explain/event/{event_id}")
 async def graph_explain_event(request: Request, event_id: str):
     """Return a structured evidence chain for a given event."""
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         data = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=event_id)
@@ -1229,8 +1537,8 @@ async def graph_explain_event(request: Request, event_id: str):
 
 @app.get("/graph/v0/places/{place_id}")
 async def graph_get_place(request: Request, place_id: str):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         data = await graph_svc.place_detail(tenant_id=tenant_id, place_id=place_id)
@@ -1258,8 +1566,8 @@ class BuildEventRelationsBody(BaseModel):
 
 @app.post("/graph/v0/admin/build_event_relations")
 async def graph_build_event_relations(body: BuildEventRelationsBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         res = await graph_svc.build_event_relations(
@@ -1285,8 +1593,8 @@ class BuildTimeSlicesBody(BaseModel):
 
 @app.post("/graph/v0/admin/build_timeslices")
 async def graph_build_timeslices(body: BuildTimeSlicesBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         res = await graph_svc.build_time_slices_from_segments(
@@ -1309,8 +1617,8 @@ class BuildCooccursBody(BaseModel):
 
 @app.post("/graph/v0/admin/build_cooccurs")
 async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
         res = await graph_svc.build_cooccurs_from_timeslices(
@@ -1331,9 +1639,9 @@ async def graph_list_timeslices(
     covers_segment: Optional[str] = None,
     covers_event: Optional[str] = None,
     limit: int = 200,
-):
-    _require_auth(request)
-    tenant_id = _resolve_tenant(request)
+): 
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
     bounded_limit = max(1, min(limit, 500))
     started = time.perf_counter()
     try:
@@ -1360,7 +1668,8 @@ class ModalityWeightsBody(BaseModel):
 
 
 @app.get("/config/search/modality_weights")
-async def get_modality_weights():
+async def get_modality_weights(request: Request):
+    await _enforce_security(request)
     try:
         if hasattr(svc, "vectors") and hasattr(svc.vectors, "_mod_weights"):
             return {"weights": getattr(svc.vectors, "_mod_weights", {})}
@@ -1370,7 +1679,8 @@ async def get_modality_weights():
 
 
 @app.post("/config/search/modality_weights")
-async def set_modality_weights(body: ModalityWeightsBody):
+async def set_modality_weights(body: ModalityWeightsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
     try:
         if hasattr(svc, "vectors"):
             setter = getattr(svc.vectors, "set_modality_weights", None)
@@ -1383,7 +1693,8 @@ async def set_modality_weights(body: ModalityWeightsBody):
 
 
 @app.post("/admin/ensure_collections")
-async def admin_ensure_collections():
+async def admin_ensure_collections(request: Request):
+    await _enforce_security(request, require_signature=True)
     try:
         await svc.vectors.ensure_collections()  # type: ignore[attr-defined]
         return {"ok": True}
@@ -1392,7 +1703,8 @@ async def admin_ensure_collections():
 
 
 @app.post("/admin/run_ttl")
-async def admin_run_ttl():
+async def admin_run_ttl(request: Request):
+    await _enforce_security(request, require_signature=True)
     changed = await svc.run_ttl_cleanup_now()
     return {"ok": True, "changed": int(changed)}
 

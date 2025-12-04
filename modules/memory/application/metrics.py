@@ -16,6 +16,10 @@ _metrics: Dict[str, Any] = {
     "backend_retries_total": 0,
     "circuit_breaker_open_total": 0,
     "circuit_breaker_short_total": 0,
+    "auth_failures_total": 0,
+    "signature_failures_total": 0,
+    "throttled_requests_total": 0,
+    "request_too_large_total": 0,
     "errors_4xx_total": 0,
     "errors_5xx_total": 0,
 }
@@ -183,6 +187,14 @@ def as_prometheus_text() -> str:
     lines.append(f"memory_errors_4xx_total {int(m.get('errors_4xx_total', 0))}")
     lines.append("# TYPE memory_errors_5xx_total counter")
     lines.append(f"memory_errors_5xx_total {int(m.get('errors_5xx_total', 0))}")
+    lines.append("# TYPE memory_auth_failures_total counter")
+    lines.append(f"memory_auth_failures_total {int(m.get('auth_failures_total', 0))}")
+    lines.append("# TYPE memory_signature_failures_total counter")
+    lines.append(f"memory_signature_failures_total {int(m.get('signature_failures_total', 0))}")
+    lines.append("# TYPE memory_throttled_requests_total counter")
+    lines.append(f"memory_throttled_requests_total {int(m.get('throttled_requests_total', 0))}")
+    lines.append("# TYPE memory_request_too_large_total counter")
+    lines.append(f"memory_request_too_large_total {int(m.get('request_too_large_total', 0))}")
     lines.append("# TYPE memory_graph_requests_total counter")
     lines.append(f"memory_graph_requests_total {int(m.get('graph_requests_total', 0))}")
     if _graph_request_counters:

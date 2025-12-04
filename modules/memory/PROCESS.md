@@ -30,6 +30,16 @@
   - 单测覆盖超限 413 与限流 429 行为。
 - **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
 
+### JWT/请求签名/熔断强化（2025-12-06）
+- **范围**：`api/server.py` 接入 JWKS/JWT 校验、签名校验、按租户速率配置、搜索/时间线熔断+超时；`config/memory.config*.yaml`/`config/hydra/memory.yaml` 增加 jwt/signing/high_cost_timeout 配置；新增安全单测 `tests/unit/test_api_auth_security.py`；`docs/memory_improvement_priorities.md` 补充 Week2-3 交付状态。
+- **决策（Why）**：完成硬化计划的 Week2-Week3 任务：默认验证 OIDC 令牌与租户声明，所有变更类请求必须签名，热点路径具备超时+熔断保护，所有管理端点强制认证签名。
+- **实现（What/How）**：
+  - `_enforce_security` 统一认证上下文，支持 JWKS 校验 issuer/audience/tenant_claim，记录安全审计日志并输出 auth/signature/throttle/oversize 指标；
+  - 变更/图 admin/配置端点默认要求签名（HMAC-SHA256 ts.path.body），支持每租户独立密钥与时钟偏差防护；
+  - 搜索/时间线加入可配置超时与简单熔断器，连续超时后直接 503，减少热点路由拖垮服务风险；
+  - 配置/管理端点统一要求认证（GET）与签名（POST），防止未授权修改运行时参数。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
+
 ### 配置加载 Hydra 化（2025-12-xx）
 - **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
 - **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。
