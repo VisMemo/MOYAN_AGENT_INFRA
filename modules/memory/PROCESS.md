@@ -20,6 +20,35 @@
 
 ## 1. 已完成里程碑
 
+### 安全与边界防护（2025-12-05）
+- **范围**：`api/server.py` 增加请求体大小限制与按租户令牌桶限流中间件；`config/memory.config.production.yaml` 提供生产姿态；`config/ingress/nginx.production.conf` 提供带 TLS/CORS/速率限制的边界模板；`tests/unit/test_api_limits.py` 验证防护逻辑；`application/config.py` 支持 `MEMORY_CONFIG_PROFILE` 选择配置文件。
+- **决策（Why）**：落实 Week 1 “默认安全姿态” 交付项，在应用层阻断超大 payload 与滥用突发流量，为多租户部署准备默认启用的鉴权+节流配置。
+- **实现（What/How）**：
+  - 新增请求体大小检查（Content-Length 优先，缺失则读取一次 body）以及突发/持续速率的令牌桶限流，对写/删/连边/图 admin 等敏感端点生效；
+  - 引入 `MEMORY_CONFIG_PROFILE=production`，默认打开 token 鉴权、速率限制与 10MB 请求上限；
+  - 提供 Nginx ingress 示例，涵盖 TLS、CORS 白名单、per-token 速率+连接限制及结构化访问日志；
+  - 单测覆盖超限 413 与限流 429 行为。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
+
+### JWT/请求签名/熔断强化（2025-12-06）
+- **范围**：`api/server.py` 接入 JWKS/JWT 校验、签名校验、按租户速率配置、搜索/时间线熔断+超时；`config/memory.config*.yaml`/`config/hydra/memory.yaml` 增加 jwt/signing/high_cost_timeout 配置；新增安全单测 `tests/unit/test_api_auth_security.py`；`docs/memory_improvement_priorities.md` 补充 Week2-3 交付状态。
+- **决策（Why）**：完成硬化计划的 Week2-Week3 任务：默认验证 OIDC 令牌与租户声明，所有变更类请求必须签名，热点路径具备超时+熔断保护，所有管理端点强制认证签名。
+- **实现（What/How）**：
+  - `_enforce_security` 统一认证上下文，支持 JWKS 校验 issuer/audience/tenant_claim，记录安全审计日志并输出 auth/signature/throttle/oversize 指标；
+  - 变更/图 admin/配置端点默认要求签名（HMAC-SHA256 ts.path.body），支持每租户独立密钥与时钟偏差防护；
+  - 搜索/时间线加入可配置超时与简单熔断器，连续超时后直接 503，减少热点路由拖垮服务风险；
+  - 配置/管理端点统一要求认证（GET）与签名（POST），防止未授权修改运行时参数。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
+
+### 安全集成回归补强（2025-12-08）
+- **范围**：在集成测试层验证 HTTP 层安全护栏的组合行为：新增 `tests/integration/test_api_security_integration.py`，覆盖带生产配置的鉴权、签名校验与指标统计；维持单测同等的 stub service 避免真实后端依赖。
+- **决策（Why）**：补齐 Week4 计划中的“安全回归”验收，用端到端方式验证 FastAPI 路由 + 环境配置 + metrics 输出的真实组合效果，降低配置回归与未授权写入风险。
+- **实现（What/How）**：
+  - 使用 `MEMORY_CONFIG_PROFILE=production` + env 覆盖启动应用，验证 search 在开启鉴权后拒绝无 token 请求、放行合法 token；
+  - 对 write 路由执行一次缺失签名请求，确认 signature_failures_total 计数增长且返回 401，再发送正确 HMAC 的请求验证 200 响应；
+  - 通过 TestClient 封装保持 HTTP 行为一致，使用 stubbed MemoryService 阻止外部存储连接。
+- **验证（Test）**：`python -m pytest modules/memory/tests/integration/test_api_security_integration.py -q`
+
 ### 配置加载 Hydra 化（2025-12-xx）
 - **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
 - **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。
