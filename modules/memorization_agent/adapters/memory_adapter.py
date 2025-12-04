@@ -10,6 +10,7 @@ import time
 from typing import Any, Dict, List, Mapping
 
 from modules.memorization_agent.application.metrics import inc, observe
+from typing import Any, Dict, List, Mapping
 
 try:
     import anyio
