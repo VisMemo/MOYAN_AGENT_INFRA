@@ -5,7 +5,11 @@ Thin adapter to use Memory SDK/Service.
 Wire up in later cycles; placeholder for interface stability.
 """
 
-from typing import Any, Dict, List
+import logging
+import time
+from typing import Any, Dict, List, Mapping
+
+from modules.memorization_agent.application.metrics import inc, observe
 
 try:
     import anyio
@@ -24,6 +28,7 @@ class MemoryAdapter:
         self._cb_open_until = {"write": 0.0, "link": 0.0, "update": 0.0}
         self._cb_threshold = 5
         self._cb_reset_timeout = 10.0  # seconds
+        self._routing_headers: Dict[str, str] = {}
         try:
             import os as _os
             self._token = _os.getenv("MEMORY_API_TOKEN")
@@ -31,11 +36,20 @@ class MemoryAdapter:
         except Exception:
             self._token = None
             self._token_header = "X-API-Token"
+        self._logger = logging.getLogger(__name__)
 
     def _headers(self) -> dict:
+        hdrs: Dict[str, str] = {}
         if self._token:
-            return {self._token_header: self._token}
-        return {}
+            hdrs[self._token_header] = self._token
+        if self._routing_headers:
+            hdrs.update(self._routing_headers)
+        return hdrs
+
+    def set_routing_headers(self, headers: Mapping[str, str] | None) -> None:
+        """Set default routing headers for downstream Memory service calls."""
+
+        self._routing_headers = {k: str(v) for k, v in (headers or {}).items() if v}
 
     # ---- reliability helpers (HTTP mode) ----
     def _cb_allow(self, name: str) -> bool:
@@ -89,15 +103,25 @@ class MemoryAdapter:
     async def _post_json_with_retries(self, url: str, json_payload: dict, *, headers: dict | None = None, endpoint: str = "write", idem_key: str | None = None) -> dict:
         import asyncio, random, httpx
         if not self._cb_allow(endpoint):
+            try:
+                self._logger.warning(
+                    "memorization.graph_builder.http.circuit_open",
+                    extra={"event": "memorization.graph_builder.http.circuit_open", "endpoint": endpoint},
+                )
+            except Exception:
+                pass
             raise RuntimeError(f"circuit_open:{endpoint}")
         hdrs = dict(self._headers())
         if headers:
             hdrs.update(headers)
         if idem_key:
             hdrs.setdefault("Idempotency-Key", idem_key)
+        if "Idempotency-Key" not in hdrs:
+            hdrs["Idempotency-Key"] = self._derive_idem_key(endpoint, str(time.time()))
 
         delay = 0.2
         last_err: Exception | None = None
+        start = time.perf_counter()
         for attempt in range(5):
             try:
                 async with httpx.AsyncClient(timeout=30, headers=hdrs) as client:
@@ -106,10 +130,24 @@ class MemoryAdapter:
                         raise httpx.HTTPError(f"server_error:{r.status_code}")
                     r.raise_for_status()
                     self._cb_on_success(endpoint)
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                    inc(
+                        "memorization_graph_builder_http_requests_total",
+                        labels={"endpoint": endpoint, "status": "ok"},
+                    )
+                    observe(
+                        "memorization_graph_builder_http_latency_ms",
+                        latency_ms,
+                        labels={"endpoint": endpoint},
+                    )
                     return r.json() if r.headers.get("content-type","" ).startswith("application/json") else {}
             except Exception as e:
                 last_err = e
                 self._cb_on_failure(endpoint)
+                inc(
+                    "memorization_graph_builder_http_requests_total",
+                    labels={"endpoint": endpoint, "status": "error"},
+                )
                 # exponential backoff with jitter
                 await asyncio.sleep(delay + random.uniform(0, delay))
                 delay = min(delay * 2, 2.0)
@@ -146,6 +184,8 @@ class MemoryAdapter:
                 "upsert": True,
             }
             idem = self._derive_idem_key_write(entries, edges)
+            if idem is None:
+                idem = self._derive_idem_key("write", str(time.time()))
             return await self._post_json_with_retries(f"{self.base_url}/write", payload, endpoint="write", idem_key=idem)
         else:
             raise ValueError(f"unknown memory adapter mode: {self.mode}")

@@ -52,6 +52,7 @@ dev = [
   "import-linter>=2.0",
   "types-PyYAML>=6.0.12.20240808",
   "types-requests>=2.32.0.20240914",
+  "hypothesis>=6.148.6",
 ]
 
 # PyTorch生态系统 - 需要GPU支持
