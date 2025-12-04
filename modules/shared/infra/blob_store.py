@@ -248,23 +248,37 @@ class S3BlobStore(BlobStoreBase):
             raise RuntimeError("s3 presign failed") from e
 
     def _list_objects(self) -> List[Dict[str, Any]]:
-        # Minimal list implementation; ignores pagination for small prefixes
+        """List all objects under prefix, following pagination tokens."""
         prefix = self.prefix.rstrip("/") + "/" if self.prefix else ""
-        try:
-            resp = self._s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
-        except Exception as e:
-            raise RuntimeError("s3 list_objects_v2 failed") from e
-        contents = resp.get("Contents") or []
         out: List[Dict[str, Any]] = []
-        for it in contents:
+        continuation_token: Optional[str] = None
+        while True:
+            kwargs: Dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
+            if continuation_token:
+                kwargs["ContinuationToken"] = continuation_token
             try:
-                out.append({
-                    "Key": it.get("Key"),
-                    "LastModified": it.get("LastModified"),
-                    "Size": int(it.get("Size", 0)),
-                })
-            except Exception:
-                continue
+                resp = self._s3.list_objects_v2(**kwargs)
+            except Exception as e:
+                raise RuntimeError("s3 list_objects_v2 failed") from e
+
+            contents = resp.get("Contents") or []
+            for it in contents:
+                try:
+                    out.append(
+                        {
+                            "Key": it.get("Key"),
+                            "LastModified": it.get("LastModified"),
+                            "Size": int(it.get("Size", 0)),
+                        }
+                    )
+                except Exception:
+                    continue
+
+            if not resp.get("IsTruncated"):
+                break
+            continuation_token = resp.get("NextContinuationToken")
+            if not continuation_token:
+                break
         return out
 
     def enforce_retention(self, *, ttl_seconds: Optional[int] = None, max_files: Optional[int] = None, max_bytes: Optional[int] = None) -> Dict[str, int]:
