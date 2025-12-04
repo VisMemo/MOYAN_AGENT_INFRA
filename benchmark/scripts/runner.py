@@ -97,8 +97,21 @@ def run_benchmark(
     query_ground_truth = {}
     for i, q in enumerate(queries_raw):
         qid = q.get("id") or q.get("query_id") or f"q_{i}"
-        # 尝试多种位置获取 ground_truth
-        gt = q.get("ground_truth") or (q.get("metadata") or {}).get("ground_truth", "")
+        metadata = q.get("metadata") or {}
+        # 尝试多种位置获取 ground_truth，并兼容 expected_answer/answer
+        candidates = [
+            q.get("ground_truth"),
+            metadata.get("ground_truth"),
+            metadata.get("expected_answer"),
+            q.get("expected_answer"),
+            metadata.get("answer"),
+            q.get("answer"),
+        ]
+        gt = next((c for c in candidates if c not in (None, "")), "")
+        if isinstance(gt, (list, tuple)):
+            gt = "\n".join(str(item) for item in gt)
+        elif not isinstance(gt, str):
+            gt = str(gt) if gt is not None else ""
         query_ground_truth[qid] = gt
 
     results = []

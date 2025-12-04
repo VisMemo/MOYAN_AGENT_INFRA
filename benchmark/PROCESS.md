@@ -44,10 +44,17 @@
   - 专门针对 MOYAN TKG 优势的测试配置
   - 预配置 J-Score 评估与可视化指标
 
+### Phase 3: J-Score ground truth 回退（2025-02-XX）
+- runner 的 ground_truth 解析增加 expected_answer/answer 回退，覆盖 lifelog_bench_v1 等仅给 expected_answer 的数据集，避免 J-Score 评估缺失参考答案。
+- 补充单测 `test_judge_uses_expected_answer_as_ground_truth`，确保 LLM Judge 能收到期望的 ground_truth。
+
 ## 测试
 ```bash
 # 单元测试
 python -m pytest benchmark/tests
+
+# 本次改动验证
+python -m pytest benchmark/tests/test_runner.py -k expected_answer  # 环境缺少 pytest，尚未安装未跑通
 
 # 本地流程验证 (不需要线上服务)
 python benchmark/scripts/runner.py --config benchmark/configs/sample_local.json
