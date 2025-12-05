@@ -1,6 +1,117 @@
 # PROCESS
 
-本模块遵循“代码实现 → 测试验证 → 文档记录”的循环迭代，记录每次修改的目标、实现与验证结果。
+本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
+
+## 2025-12-05 SGLang 服务部署（RTX 5070 Blackwell 架构）
+
+- 目标
+  - 在 RTX 5070 (Blackwell, sm_120a) 上成功部署 SGLang VLM 推理服务
+  - 解决 FlashInfer JIT 编译问题（nvcc 版本不支持 compute_120a）
+  - 更新启动脚本使其更灵活可配置
+
+- 问题分析与解决
+  1. **配置路径错误**：文档中使用 `MOYAN_Agent_Infra`（大小写错误），修正为相对路径
+  2. **transformers 兼容性**：SGLang 0.5.6 需要 `Qwen2_5_VLProcessor`，降级到 0.5.5.post3 解决
+  3. **CUDA OOM**：`mem_fraction_static=0.85` 过高，降至 `0.70`
+  4. **FlashInfer JIT 失败**：nvcc 11.5 不支持 `compute_120a`，改用 `triton` 后端
+
+- 最终工作配置
+  ```bash
+  python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-VL-2B-Instruct \
+    --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --disable-cuda-graph \
+    --mem-fraction-static 0.70 \
+    --attention-backend triton \
+    --sampling-backend pytorch
+  ```
+
+- 代码修改
+  - `scripts/start_sglang_5070.sh`：
+    - 添加环境变量配置支持：`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_MEM_FRAC`, `SGLANG_BACKEND`
+    - 默认使用 `triton` 后端（避免 FlashInfer JIT 问题）
+    - 更新帮助信息，添加使用示例
+  - `docs/deployment/RTX5070_SGLANG_SETUP.md`：
+    - 更新快速开始指南
+    - 添加 nvcc 版本问题说明
+    - 添加 triton vs flashinfer 后端对比
+  - `modules/memorization_agent/docs/02-Quickstart_E2E.md`：
+    - 修正配置路径为相对路径
+  - `modules/memorization_agent/config/02-profiles.guide.md`：
+    - 修正配置路径为相对路径
+
+- 测试验证
+  - SGLang 服务健康检查：`curl http://localhost:30000/health` → OK
+  - Chat API 测试：响应正常，返回中文 `你好！中文说：你好！`
+
+- 后续待办
+  - [x] 配置 `memorization_agent` 使用本地 SGLang 服务
+  - [ ] 端到端测试 memorization_agent 视频处理流程
+
+## 2025-12-05 SGLang 作为 LLM Provider 集成
+
+- 目标
+  - 让 memorization_agent 支持使用本地 SGLang 服务进行 LLM 语义增强
+  - 同时保持对云端 API（OpenAI, Gemini, etc.）的支持，方便在不同环境间切换
+
+- 代码实现
+  - `modules/memory/application/llm_adapter.py`：
+    - 新增 `_sglang_http_adapter()` 函数，直接调用 SGLang 的 OpenAI 兼容 API
+    - 更新 `build_llm_from_env()` 优先检测 `SGLANG_BASE_URL` + `SGLANG_MODEL`
+    - 更新 `build_llm_from_config()` 支持 `provider: sglang` 配置
+  - `modules/memory/config/memory.config.yaml`：
+    - 添加 SGLang 配置注释和示例
+    - 更新 provider 列表说明
+  - `docs/deployment/LLM_PROVIDER_CONFIG.md`：新建 LLM 提供商配置指南
+  - `modules/memorization_agent/docs/03-Config_Guide.md`：更新多模态提供器配置章节
+
+- 配置方式
+  ```bash
+  # 环境变量
+  export SGLANG_BASE_URL=http://localhost:30000
+  export SGLANG_MODEL=Qwen/Qwen3-VL-2B-Instruct
+  ```
+  ```yaml
+  # memory.config.yaml
+  memory:
+    llm:
+      multimodal:
+        provider: sglang
+        model: Qwen/Qwen3-VL-2B-Instruct
+        mapping_strategy: generic_image_url
+  ```
+
+- 支持的切换场景
+  1. **本地开发**：使用 SGLang 本地服务（无需 API Key）
+  2. **云端生产**：使用 Gemini/OpenAI 等云端 API
+  3. **混合模式**：文本任务用本地，多模态任务用云端
+
+---
+
+## 2025-01-XX P1 异常处理加固（架构规范合规）
+
+- 目标
+  - 修复服务层中违反架构规定六的裸 `except Exception` 使用，改为捕获具体异常类型并记录结构化日志，提升可观测性与调试能力。
+  - 确保异常处理符合"禁止裸except，必须保留原始上下文"的架构要求。
+- 代码实现
+  - 新增 `application/errors.py::AdapterError` 异常类，用于适配器层操作失败场景。
+  - `application/services/semantic_linker.py::build_executed_edges`：将 `except Exception` 细化为 `(AttributeError, TypeError, KeyError, ValueError)` 与通用异常分离，分别记录 debug/warning 日志。
+  - `application/services/events.py::_clip_key`：捕获 `(ValueError, TypeError)` 并记录 debug 日志，保留降级逻辑。
+  - `application/services/routing.py::_parse_fps`：捕获 `(ValueError, TypeError)` 并记录 warning 日志，包含原始值与回退值。
+  - `application/services/routing.py::_derive_base_payload`：捕获 `(ValueError, TypeError)` 并记录 warning 日志。
+  - `application/services/observability.py::log_stage`：将裸异常捕获细化为 `(AttributeError, TypeError, ValueError)` 与通用异常，分别输出到 stderr。
+  - `ops/videograph.py::_cluster_semantic_nodes`：分离 `ImportError` 与其他运行时异常，内层 embedding/text 提取捕获 `(IndexError, AttributeError, TypeError, KeyError)` 并记录 debug 日志。
+- 测试验证
+  - 新增 `tests/unit/test_exception_handling_hardening.py`，覆盖：
+    - `build_executed_edges` 对 TypeError 的优雅处理
+    - `_parse_fps` 对无效输入/负值的警告与回退
+    - 正常输入的正确解析
+  - 运行：`PYTHONPATH=. uv run pytest modules/memorization_agent/tests/unit/test_exception_handling_hardening.py -v` → 5 passed
+  - 验证现有测试仍通过：`test_events_and_linkers.py`, `test_routing_context_builder.py` → 全部通过
+- 评估
+  - 所有异常处理点已从裸 `except Exception` 改为具体异常类型捕获，并添加结构化日志记录。
+  - 符合架构规定六要求，提升了可观测性与调试能力。
+  - 未破坏现有功能，所有测试通过。
 
 ## 2025-12-04 P0 路由上下文与头传递（Graph Builder 阶段1）
 
@@ -617,3 +728,63 @@ if not entries:
 
 **测试**：
 - ✅ `PYTHONPATH=. uv run pytest modules/memorization_agent/tests/integration/test_graph_writer_builder.py modules/memorization_agent/tests/unit/test_events_and_linkers.py -q`
+
+### 2025-12-06 SGLang 本地 LLM 集成验证
+
+**目标**：
+- 验证 memorization_agent 可以使用本地 SGLang 服务器作为多模态 LLM 后端
+- 确保系统同时支持本地模型和 API Provider（如 Gemini、GLM 等）
+
+**实现方案**：
+1. `modules/memory/application/llm_adapter.py` 新增 `_sglang_http_adapter` 函数，直接通过 HTTP 调用 SGLang 的 OpenAI 兼容 API
+2. `build_llm_from_config()` 在 `provider: sglang` 时优先使用本地 HTTP 适配器
+3. 配置通过环境变量 `SGLANG_BASE_URL` 和 `SGLANG_MODEL` 控制
+
+**测试结果**：
+- ✅ SGLang 服务器启动成功（RTX 5070, Qwen3-VL-2B-Instruct）
+- ✅ 文本生成 API 正常工作
+- ✅ 多模态 API（单图像）正常工作：正确识别 1x1 红色像素 → "Solid red square"
+- ✅ 端到端流水线测试通过（`e2e_minimal_demo.py`，1.6 秒完成）
+- ⚠️ 批量图像语义增强遇到 500 错误，但流水线优雅降级并继续执行
+
+**配置示例**：
+```yaml
+# modules/memory/config/memory.config.yaml
+llm:
+  multimodal:
+    provider: sglang
+    model: Qwen/Qwen3-VL-2B-Instruct
+    required: true
+    mapping_strategy: generic_image_url
+```
+
+```bash
+# 环境变量
+export SGLANG_BASE_URL=http://localhost:30000
+```
+
+**备注**：
+- SGLang 后端与 API Provider 可通过配置无缝切换
+- 本地部署适合隐私敏感场景和离线使用
+- 12GB 显存（RTX 5070）可运行 2B 参数量的 VL 模型
+- 详见 `docs/deployment/LLM_PROVIDER_CONFIG.md` 和 `docs/deployment/RTX5070_SGLANG_SETUP.md`
+
+### 2025-12-06 修复 SGLang mapping_strategy 配置不生效问题
+
+**问题**：
+- `_sglang_http_adapter()` 内部始终调用 `_map_messages_for_multimodal()` 进行消息转换
+- `build_llm_from_config()` 在检测到 `provider: sglang` 时提前返回，跳过了统一的 `mapping_strategy` 处理逻辑
+- 导致用户设置 `mapping_strategy: none` 时消息仍被强制转换，无法禁用
+
+**修复**：
+1. 移除 `_sglang_http_adapter()` 内部的自动映射，改为直接传递原始消息
+2. 重构 `build_llm_from_config()` 不再为 SGLang 提前返回，统一走 `mapping_strategy` 包装逻辑
+3. 确保所有 provider（SGLang、OpenRouter、GLM、Gemini 等）对 `mapping_strategy` 配置的处理一致
+
+**测试验证**：
+- ✅ `mapping_strategy: none` → 使用原始 `sglang_http` adapter，消息不做转换
+- ✅ `mapping_strategy: generic_image_url` → adapter 被包装，消息自动转换为 OpenAI 兼容格式
+
+**影响范围**：
+- 修复回归：用户现在可以正确禁用多模态消息映射
+- 行为变更：SGLang 默认不再自动转换消息，需显式配置 `mapping_strategy: generic_image_url`

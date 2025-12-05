@@ -274,6 +274,66 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
     return LLMAdapter(_fn, kind="openrouter_http")
 
 
+def _sglang_http_adapter(
+    model: str,
+    base_url: str = "http://localhost:30000",
+    api_key: Optional[str] = None,
+) -> Optional[LLMAdapter]:
+    """Direct HTTP adapter for SGLang OpenAI-compatible API.
+
+    SGLang provides OpenAI-compatible endpoints at /v1/chat/completions.
+    This adapter passes messages through as-is; multimodal mapping (if needed)
+    is handled by the caller based on mapping_strategy configuration.
+
+    Args:
+        model: Model name (as served by SGLang, e.g., "Qwen/Qwen3-VL-2B-Instruct")
+        base_url: SGLang server URL (default: http://localhost:30000)
+        api_key: Optional API key (SGLang typically doesn't require one)
+    """
+    try:
+        import requests  # type: ignore
+    except Exception:
+        return None
+
+    url = f"{base_url.rstrip('/')}/v1/chat/completions"
+
+    def _fn(messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        # Pass messages through as-is; mapping is applied upstream if configured
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": 1024,
+            "temperature": 0.7,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            resp.raise_for_status()
+            data = resp.json()
+            # OpenAI-compatible response structure
+            choice = (data.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            content = message.get("content")
+            if isinstance(content, list):
+                # Concatenate text segments
+                texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+                content = "\n".join([t for t in texts if t])
+            if not content:
+                content = choice.get("text") or ""
+            return content or json.dumps(data, ensure_ascii=False)
+        except Exception as exc:
+            raise RuntimeError(f"sglang_http_error: {exc}")
+
+    return LLMAdapter(_fn, kind="sglang_http")
+
+
 def _gemini_genai_adapter(model: str, api_key: str) -> Optional[LLMAdapter]:
     """Adapter for Google official genai SDK with multi-image support.
 
@@ -376,10 +436,21 @@ def build_llm_from_env() -> Optional[LLMAdapter]:
     """Construct an LLMAdapter from environment variables.
 
     Priority:
-    - If custom OpenAI-compatible base is set (LLM_BASE_URL + LLM_API_KEY + LLM_MODEL) -> use that
-    - Else if LLM_MODEL is set -> let LiteLLM route by model name + env keys
-    - Else return None
+    1. SGLang local server (SGLANG_BASE_URL + SGLANG_MODEL)
+    2. Custom OpenAI-compatible base (LLM_BASE_URL + LLM_API_KEY + LLM_MODEL)
+    3. LLM_MODEL only -> let LiteLLM route by model name + env keys
+    4. Specific provider env keys (OPENAI_API_KEY, etc.)
+    5. None
     """
+    # SGLang local server (highest priority for local development)
+    sglang_base = os.getenv("SGLANG_BASE_URL")
+    sglang_model = os.getenv("SGLANG_MODEL")
+    if sglang_base and sglang_model:
+        sglang_key = os.getenv("SGLANG_API_KEY")  # Optional
+        adapter = _sglang_http_adapter(model=sglang_model, base_url=sglang_base, api_key=sglang_key)
+        if adapter:
+            return adapter
+
     # Custom OpenAI-compatible base
     base = os.getenv("LLM_BASE_URL")
     key = os.getenv("LLM_API_KEY")
@@ -456,55 +527,69 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
 
     # Map provider to LiteLLM model string
     m_final = model
-    if provider == "openrouter":
+    adapter: Optional[LLMAdapter] = None
+
+    # SGLang local server (highest priority for local/on-premise deployment)
+    if provider == "sglang":
+        base_url = os.getenv("SGLANG_BASE_URL", "http://localhost:30000")
+        sglang_key = os.getenv("SGLANG_API_KEY")  # Optional
+        adapter = _sglang_http_adapter(model=model, base_url=base_url, api_key=sglang_key)
+        if adapter is None:
+            # Fallback to litellm with custom base if sglang adapter fails
+            adapter = _litellm_adapter(model=model, api_base=f"{base_url}/v1", api_key=sglang_key)
+        # Don't return early; continue to mapping_strategy logic below
+
+    elif provider == "openrouter":
         key = os.getenv("OPENROUTER_API_KEY")
         if key:
-            ad = _openrouter_http_adapter(model=model, api_key=key, api_base=os.getenv("OPENROUTER_BASE_URL"))
-            if ad is not None:
-                return ad
-        if not model.startswith("openrouter/"):
+            adapter = _openrouter_http_adapter(model=model, api_key=key, api_base=os.getenv("OPENROUTER_BASE_URL"))
+        if adapter is None and not model.startswith("openrouter/"):
             m_final = f"openrouter/{model}"
     # For openai/ gemini/ qwen/ glm, LiteLLM recognizes by model string and env; keep as-is
     # For openai_compat/custom, prefer env LLM_BASE_URL/LLM_API_KEY; if set, handled by build_llm_from_env fallback
 
-    # Build adapter via LiteLLM
-    try:
-        import litellm  # type: ignore
-    except Exception:
-        return None
+    # Build adapter via LiteLLM if not already set by provider-specific logic
+    if adapter is None:
+        try:
+            import litellm  # type: ignore
+        except Exception:
+            return None
 
-    # reuse _litellm_adapter and apply mapping based on strategy
-    base = None
-    key = None
-    if provider == "openai_compat" and os.getenv("LLM_BASE_URL") and os.getenv("LLM_API_KEY"):
-        base = os.getenv("LLM_BASE_URL")
-        key = os.getenv("LLM_API_KEY")
-    elif provider == "glm":
-        # Prefer direct HTTP adapter for GLM to avoid provider autodetection issues in litellm
-        key = os.getenv("ZHIPUAI_API_KEY") or os.getenv("GLM_API_KEY")
-        if key:
-            ad = _glm_http_adapter(model=m_final, api_key=key, api_base=os.getenv("GLM_API_BASE"))
-            if ad is not None:
-                # Wrap later for multimodal mapping
-                return ad
-        # Fallback: try litellm with explicit namespacing if key missing or requests not available
-        if not m_final.lower().startswith("zhipuai/"):
-            m_final = f"zhipuai/{m_final}"
+        # reuse _litellm_adapter and apply mapping based on strategy
         base = None
+        key = None
+        if provider == "openai_compat" and os.getenv("LLM_BASE_URL") and os.getenv("LLM_API_KEY"):
+            base = os.getenv("LLM_BASE_URL")
+            key = os.getenv("LLM_API_KEY")
+        elif provider == "glm":
+            # Prefer direct HTTP adapter for GLM to avoid provider autodetection issues in litellm
+            key = os.getenv("ZHIPUAI_API_KEY") or os.getenv("GLM_API_KEY")
+            if key:
+                adapter = _glm_http_adapter(model=m_final, api_key=key, api_base=os.getenv("GLM_API_BASE"))
+            # Fallback: try litellm with explicit namespacing if key missing or requests not available
+            if adapter is None:
+                if not m_final.lower().startswith("zhipuai/"):
+                    m_final = f"zhipuai/{m_final}"
+                base = None
 
-    if provider == "gemini":
-        key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        mdl = os.getenv("GEMINI_MODEL", model) or model
-        if key:
-            ad = _gemini_genai_adapter(model=mdl, api_key=key)
-            if ad is not None:
-                return ad
-        # fallback to litellm if SDK not available
-        m_final = mdl
-        if not m_final.startswith("gemini/"):
-            m_final = f"gemini/{m_final}"
+        if provider == "gemini":
+            key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+            mdl = os.getenv("GEMINI_MODEL", model) or model
+            if key:
+                adapter = _gemini_genai_adapter(model=mdl, api_key=key)
+            # fallback to litellm if SDK not available
+            if adapter is None:
+                m_final = mdl
+                if not m_final.startswith("gemini/"):
+                    m_final = f"gemini/{m_final}"
 
-    adapter = _litellm_adapter(model=m_final, api_base=base, api_key=key)
+        # Final fallback to litellm
+        if adapter is None:
+            adapter = _litellm_adapter(model=m_final, api_base=base, api_key=key)
+            if adapter is None:
+                return build_llm_from_env()
+
+    # Final check: if no adapter was created, fallback to env-based
     if adapter is None:
         return build_llm_from_env()
 
