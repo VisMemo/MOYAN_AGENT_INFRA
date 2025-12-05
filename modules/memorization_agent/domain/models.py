@@ -65,6 +65,44 @@ class GraphPendingEquiv:
     confidence: Optional[float] = None
 
 
+@dataclass(frozen=True)
+class GraphEvent:
+    """Immutable event node synthesized from evidence/segments.
+
+    Two-layer event model:
+    - L1 (detection): Aggregated from Evidence within a segment, no LLM required
+    - L2 (semantic): Enhanced with LLM-generated descriptions
+
+    Downstream mappers convert to `modules.memory.contracts.graph_models.Event`.
+    """
+
+    id: str
+    summary: str
+    segment_id: Optional[str] = None
+    t_media_start: Optional[float] = None
+    t_media_end: Optional[float] = None
+    evidence_ids: Tuple[str, ...] = ()
+    entity_ids: Tuple[str, ...] = ()
+    place_id: Optional[str] = None
+    importance: float = 0.5
+    source: str = "detection"  # detection | llm | user
+
+    def with_semantic(self, summary: str) -> "GraphEvent":
+        """Return a copy with LLM-enhanced summary."""
+        return GraphEvent(
+            id=self.id,
+            summary=summary,
+            segment_id=self.segment_id,
+            t_media_start=self.t_media_start,
+            t_media_end=self.t_media_end,
+            evidence_ids=self.evidence_ids,
+            entity_ids=self.entity_ids,
+            place_id=self.place_id,
+            importance=self.importance,
+            source="llm",
+        )
+
+
 @dataclass
 class TaskDescriptor:
     video_path: str

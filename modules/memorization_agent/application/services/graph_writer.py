@@ -1,16 +1,22 @@
 from __future__ import annotations
 
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Mapping, Optional, Sequence
 
 from modules.memory.contracts.graph_models import (
     Evidence as ContractEvidence,
     Entity as ContractEntity,
+    Event as ContractEvent,
     GraphEdge as ContractEdge,
     GraphUpsertRequest,
     MediaSegment as ContractSegment,
     PendingEquiv as ContractPendingEquiv,
 )
-from modules.memorization_agent.domain.models import GraphEntity, GraphEvidence, GraphPendingEquiv
+from modules.memorization_agent.domain.models import (
+    GraphEntity,
+    GraphEvent,
+    GraphEvidence,
+    GraphPendingEquiv,
+)
 
 
 def _to_contract_segment(seg: Mapping[str, object] | ContractSegment) -> ContractSegment:
@@ -62,31 +68,75 @@ def _to_contract_pending(p: GraphPendingEquiv) -> ContractPendingEquiv:
     )
 
 
+def _to_contract_event(
+    ev: GraphEvent | ContractEvent,
+    tenant_id: Optional[str] = None,
+) -> ContractEvent:
+    """Convert domain GraphEvent to Memory contract Event.
+
+    Args:
+        ev: Domain GraphEvent or already-converted ContractEvent
+        tenant_id: Optional tenant ID to attach
+
+    Returns:
+        Contract Event model ready for Neo4j upsert
+    """
+    if isinstance(ev, ContractEvent):
+        return ev
+    return ContractEvent(
+        id=ev.id,
+        summary=ev.summary,
+        time_origin="media",
+        importance=ev.importance,
+        t_abs_start=None,  # Media time doesn't map to absolute time
+        t_abs_end=None,
+        source=ev.source,
+        tenant_id=tenant_id,
+    )
+
+
 def build_graph_upsert(
     *,
     segments: Sequence[Mapping[str, object] | ContractSegment],
     evidences: Sequence[GraphEvidence | ContractEvidence],
     entities: Sequence[GraphEntity],
     edges: Iterable[ContractEdge],
-    events: Iterable[object] = (),
+    events: Iterable[GraphEvent | ContractEvent | object] = (),
     places: Iterable[object] = (),
     pending_equivs: Sequence[GraphPendingEquiv] = (),
     evidence_top_k: int | None = 5,
     confidence_threshold: float = 0.0,
+    tenant_id: Optional[str] = None,
 ) -> GraphUpsertRequest:
-    """Assemble a GraphUpsertRequest with light filtering."""
+    """Assemble a GraphUpsertRequest with light filtering.
 
+    Args:
+        segments: Media segments to upsert
+        evidences: Detection evidences (face, object, voice, etc.)
+        entities: Clustered entities
+        edges: Relationship edges
+        events: Synthesized events (domain GraphEvent or contract Event)
+        places: Place/location nodes
+        pending_equivs: Pending equivalence relations
+        evidence_top_k: Keep top K evidences by confidence (None = all)
+        confidence_threshold: Minimum confidence for evidences
+        tenant_id: Tenant ID for events conversion
+
+    Returns:
+        GraphUpsertRequest ready for Memory service
+    """
     seg_models = [_to_contract_segment(s) for s in segments]
 
     all_evidence_ids = {ev.id for ev in evidences}
 
-    evidences = [ev for ev in evidences if float(getattr(ev, "confidence", 0.0)) >= confidence_threshold]
-    evidences.sort(key=lambda e: float(getattr(e, "confidence", 0.0)), reverse=True)
+    evidences_list = list(evidences)
+    evidences_list = [ev for ev in evidences_list if float(getattr(ev, "confidence", 0.0)) >= confidence_threshold]
+    evidences_list.sort(key=lambda e: float(getattr(e, "confidence", 0.0)), reverse=True)
     if evidence_top_k is not None:
-        evidences = evidences[: evidence_top_k]
+        evidences_list = evidences_list[:evidence_top_k]
 
-    kept_evidence_ids = {ev.id for ev in evidences}
-    ev_models = [_to_contract_evidence(ev) for ev in evidences]
+    kept_evidence_ids = {ev.id for ev in evidences_list}
+    ev_models = [_to_contract_evidence(ev) for ev in evidences_list]
 
     filtered_entities: list[GraphEntity] = []
     for ent in entities:
@@ -120,15 +170,33 @@ def build_graph_upsert(
             continue
         pruned_edges.append(edge)
 
+    # Convert events to contract models
+    event_models: list[ContractEvent] = []
+    for ev in events:
+        if isinstance(ev, (GraphEvent, ContractEvent)):
+            event_models.append(_to_contract_event(ev, tenant_id=tenant_id))
+        elif hasattr(ev, "id") and hasattr(ev, "summary"):
+            # Duck-type compatible object
+            event_models.append(
+                ContractEvent(
+                    id=str(getattr(ev, "id")),
+                    summary=str(getattr(ev, "summary", "")),
+                    time_origin=str(getattr(ev, "time_origin", "media")),
+                    importance=float(getattr(ev, "importance", 0.5)),
+                    source=str(getattr(ev, "source", "detection")),
+                    tenant_id=tenant_id,
+                )
+            )
+
     return GraphUpsertRequest(
         segments=seg_models,
         evidences=ev_models,
         entities=ent_models,
-        events=list(events),
+        events=event_models,
         places=list(places),
         edges=pruned_edges,
         pending_equivs=pending_models,
     )
 
 
-__all__ = ["build_graph_upsert"]
+__all__ = ["build_graph_upsert", "_to_contract_event"]

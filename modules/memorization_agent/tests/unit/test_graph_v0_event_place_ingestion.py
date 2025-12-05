@@ -17,6 +17,9 @@ class _MemoryAdapterStub:
     async def update(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         return {"version": "v1"}
 
+    def set_routing_headers(self, headers):  # type: ignore[no-untyped-def]
+        pass
+
 
 class _GraphCapture:
     def __init__(self) -> None:
@@ -65,7 +68,7 @@ def test_graph_ingestion_builds_events_places_and_edges() -> None:
                 "text": "Person sits on the sofa",
                 "start": 1.0,
                 "end": 4.0,
-                "clip_id": 0,
+                "clip_id": 0,  # Match via clip_id extraction from segment_id
                 "time_source": "llm",
             }
         ],

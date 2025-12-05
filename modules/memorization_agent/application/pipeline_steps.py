@@ -8,7 +8,7 @@ Notes:
 - Audio/diarization step is optional; only imported if enabled in config to avoid heavy deps before adaptation.
 """
 
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Set
 from contextlib import contextmanager
 import os
 import logging
@@ -38,6 +38,12 @@ from modules.memorization_agent.application.services.observability import (
     stage_span,
 )
 from modules.memorization_agent.application.services.routing import build_routing_headers
+from modules.memorization_agent.application.services.events import (
+    synthesize_detection_events,
+    merge_semantic_events,
+    link_events,
+)
+from modules.memorization_agent.domain.models import GraphEvent, GraphEvidence, GraphEntity
 from modules.memory.application import runtime_config as rtconf
 from modules.memory import MemoryEntry
 from modules.memory.application.config import load_memory_config
@@ -1875,18 +1881,23 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         graph_time_slices: list[GTimeSlice] = []
         edge_keys: set[tuple[str, str, str]] = set()
 
-        def _add_graph_edge(src: str, dst: str, rel: str) -> None:
-            key = (src, dst, rel)
+        def _add_graph_edge(src: str | GEdge, dst: str | None = None, rel: str | None = None, weight: float | None = None) -> None:
+            # Accept either a prebuilt GraphEdge or bare components; preserve weight/metadata
+            if isinstance(src, GEdge):
+                edge = src
+            else:
+                edge = GEdge(
+                    src_id=src,
+                    dst_id=dst or "",
+                    rel_type=rel or "",
+                    weight=weight,
+                )
+            if edge.tenant_id is None:
+                edge.tenant_id = tenant_id
+            key = (edge.src_id, edge.dst_id, edge.rel_type)
             if key in edge_keys:
                 return
-            graph_edges.append(
-                GEdge(
-                    src_id=src,
-                    dst_id=dst,
-                    rel_type=rel,
-                    tenant_id=tenant_id,
-                )
-            )
+            graph_edges.append(edge)
             edge_keys.add(key)
 
         # Derive tenant from routing_ctx; if absent, skip graph write
@@ -2051,50 +2062,277 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
-        # Events from semantic_objects with SUMMARIZES / INVOLVES / OCCURS_AT edges
-        semantic_objects = ctx.get("semantic_objects") or []
-        for obj in semantic_objects:
-            try:
-                text = str(obj.get("text") or "").strip()
-                if not text:
-                    continue
-                clip_val = obj.get("clip_id")
-                clip_idx = None
-                if clip_val is not None:
-                    try:
-                        clip_idx = int(clip_val)
-                    except Exception:
-                        clip_idx = None
-                event_id = obj.get("id")
-                if not event_id:
-                    event_id = _stable_event_id(tenant_id, slice_source, clip_idx, obj.get("start"), obj.get("timestamp"), text)
-                start_sec = obj.get("start")
-                if start_sec is None and obj.get("timestamp") is not None:
-                    start_sec = obj.get("timestamp")
-                end_sec = obj.get("end")
-                graph_events.append(
-                    GEvent(
-                        id=event_id,
-                        tenant_id=tenant_id,
-                        summary=text,
-                        t_abs_start=_seconds_to_datetime(start_sec),
-                        t_abs_end=_seconds_to_datetime(end_sec),
-                        time_origin="media",
-                        importance=obj.get("importance"),
-                        source=obj.get("time_source"),
+        # =================================================================
+        # Two-Layer Event Synthesis (L1: Detection, L2: Semantic)
+        # =================================================================
+        # L1: Synthesize events from Evidence aggregation (guaranteed baseline)
+        # L2: Enhance with LLM semantic descriptions (optional, graceful degradation)
+
+        try:
+            # Build domain evidences for event synthesis
+            domain_evidences: list[GraphEvidence] = []
+            for ev in graph_evidences:
+                domain_evidences.append(
+                    GraphEvidence(
+                        id=ev.id,
+                        segment_id=evidence_to_segment.get(ev.id),
+                        source_id=ev.source_id,
+                        algorithm=ev.algorithm,
+                        algorithm_version=ev.algorithm_version,
+                        confidence=ev.confidence,
+                        modality=ev.subtype or "unknown",
+                        text=ev.text,
+                        subtype=ev.subtype,
                     )
                 )
-                if clip_idx is not None:
-                    seg_id = clip_to_segment_id.get(clip_idx)
+
+            # Build domain entities for event synthesis
+            domain_entities: list[GraphEntity] = []
+            for ent in graph_entities:
+                # Collect evidence IDs from edges
+                ev_ids = [
+                    edge.src_id for edge in graph_edges
+                    if edge.dst_id == ent.id and edge.rel_type == "BELONGS_TO_ENTITY"
+                ]
+                domain_entities.append(
+                    GraphEntity(
+                        id=ent.id,
+                        type=ent.type,
+                        evidence_ids=tuple(ev_ids),
+                        label=ent.cluster_label,
+                        name=ent.manual_name,
+                    )
+                )
+
+            # Build places_by_segment mapping (segment_id -> place_id)
+            places_by_segment: Dict[str, str] = {}
+            for clip_idx, place_id in clip_to_place.items():
+                seg_id = clip_to_segment_id.get(clip_idx)
+                if seg_id:
+                    places_by_segment[seg_id] = place_id
+
+            # L1: Synthesize detection events from evidences
+            detection_events, det_edges = synthesize_detection_events(
+                segments=slices,
+                evidences=domain_evidences,
+                entities=domain_entities,
+                places_by_segment=places_by_segment,
+            )
+
+            # L2: Enhance with semantic descriptions (if available)
+            semantic_objects = ctx.get("semantic_objects") or []
+            if semantic_objects:
+                # Helper function to create a semantic-only event
+                def _create_semantic_event(obj: Dict[str, Any]) -> Optional[GraphEvent]:
+                    text = str(obj.get("text") or "").strip()
+                    if not text:
+                        return None
+                    clip_val = obj.get("clip_id")
+                    clip_idx = None
+                    if clip_val is not None:
+                        try:
+                            clip_idx = int(clip_val)
+                        except (ValueError, TypeError):
+                            pass
+                    seg_id = obj.get("segment_id")
+                    if seg_id is None and clip_idx is not None:
+                        seg_id = clip_to_segment_id.get(clip_idx)
+                    # Use explicit None check to preserve valid 0.0 start times
+                    start_sec = obj.get("start")
+                    if start_sec is None:
+                        start_sec = obj.get("timestamp")
+                    end_sec = obj.get("end")
+                    event_id = obj.get("id") or _stable_event_id(
+                        tenant_id, slice_source, clip_idx, start_sec, obj.get("timestamp"), text
+                    )
+                    # Extract importance with explicit None check to preserve valid 0.0
+                    raw_importance = obj.get("importance")
+                    importance_val = float(raw_importance) if raw_importance is not None else 0.5
+                    return GraphEvent(
+                        id=event_id,
+                        summary=text,
+                        segment_id=str(seg_id) if seg_id else None,
+                        t_media_start=float(start_sec) if start_sec is not None else None,
+                        t_media_end=float(end_sec) if end_sec is not None else None,
+                        importance=importance_val,
+                        source="llm",
+                    )
+
+                def _add_semantic_event_edges(event_id: str, seg_id: Optional[str], clip_idx: Optional[int]) -> None:
+                    # Build SUMMARIZES edge if segment exists
+                    # Note: Using GEdge (alias for GraphEdge from contracts) to avoid import issues
                     if seg_id:
-                        _add_graph_edge(event_id, seg_id, "SUMMARIZES")
-                    for ent_id in clip_to_entities.get(clip_idx, set()):
-                        _add_graph_edge(event_id, ent_id, "INVOLVES")
-                    place_id = clip_to_place.get(clip_idx)
-                    if place_id:
-                        _add_graph_edge(event_id, place_id, "OCCURS_AT")
-            except Exception:
-                continue
+                        det_edges.append(GEdge(src_id=event_id, dst_id=str(seg_id), rel_type="SUMMARIZES", weight=1.0))
+                    # Build INVOLVES edges for entities in this clip
+                    if clip_idx is not None:
+                        for ent_id in clip_to_entities.get(clip_idx, set()):
+                            det_edges.append(GEdge(src_id=event_id, dst_id=ent_id, rel_type="INVOLVES", weight=0.5))
+                    # Build OCCURS_AT edge if place exists
+                    if clip_idx is not None:
+                        place_id = clip_to_place.get(clip_idx)
+                        if place_id:
+                            det_edges.append(GEdge(src_id=event_id, dst_id=place_id, rel_type="OCCURS_AT", weight=0.5))
+
+                if detection_events:
+                    # Merge semantic descriptions into existing detection events
+                    detection_events = merge_semantic_events(detection_events, semantic_objects)
+
+                    # CRITICAL: Also create events for semantic objects in clips WITHOUT detections
+                    # This prevents data loss in mixed videos where some clips have detections and others don't
+                    segments_with_detections: Set[str] = {
+                        ev.segment_id for ev in detection_events if ev.segment_id
+                    }
+                    clips_with_detections: Set[int] = set()
+                    for ev in detection_events:
+                        if ev.segment_id:
+                            # Extract clip_id from segment_id pattern (e.g., "video.mp4#0" -> 0)
+                            parts = ev.segment_id.rsplit("#", 1)
+                            if len(parts) == 2:
+                                try:
+                                    clips_with_detections.add(int(parts[1]))
+                                except (ValueError, TypeError):
+                                    pass
+
+                    for obj in semantic_objects:
+                        # Check if this semantic object belongs to a segment/clip without detections
+                        obj_seg_id = obj.get("segment_id")
+                        obj_clip_val = obj.get("clip_id")
+                        obj_clip_idx: Optional[int] = None
+                        if obj_clip_val is not None:
+                            try:
+                                obj_clip_idx = int(obj_clip_val)
+                            except (ValueError, TypeError):
+                                pass
+
+                        # Determine the segment_id for this object
+                        effective_seg_id = obj_seg_id
+                        if effective_seg_id is None and obj_clip_idx is not None:
+                            effective_seg_id = clip_to_segment_id.get(obj_clip_idx)
+
+                        # Skip if this segment/clip already has a detection event
+                        if effective_seg_id and effective_seg_id in segments_with_detections:
+                            continue
+                        if obj_clip_idx is not None and obj_clip_idx in clips_with_detections:
+                            continue
+
+                        # Create semantic-only event for this clip without detections
+                        sem_event = _create_semantic_event(obj)
+                        if sem_event:
+                            detection_events.append(sem_event)
+                            _add_semantic_event_edges(sem_event.id, sem_event.segment_id, obj_clip_idx)
+                else:
+                    # No detection events at all - create events from ALL semantic_objects
+                    for obj in semantic_objects:
+                        sem_event = _create_semantic_event(obj)
+                        if sem_event:
+                            clip_val = obj.get("clip_id")
+                            clip_idx = None
+                            if clip_val is not None:
+                                try:
+                                    clip_idx = int(clip_val)
+                                except (ValueError, TypeError):
+                                    pass
+                            detection_events.append(sem_event)
+                            _add_semantic_event_edges(sem_event.id, sem_event.segment_id, clip_idx)
+
+            # Sort events chronologically before building NEXT_EVENT chain to avoid reversed order
+            def _event_sort_key(ev: GraphEvent) -> tuple[int, float, str]:
+                t = ev.t_media_start
+                # Extract clip index if present; this becomes the primary key when time is missing
+                clip_idx = None
+                if ev.segment_id:
+                    parts = ev.segment_id.rsplit("#", 1)
+                    if len(parts) == 2:
+                        try:
+                            clip_idx = int(parts[1])
+                        except (ValueError, TypeError):
+                            clip_idx = None
+                clip_key = clip_idx if clip_idx is not None else 10**9
+                t_key = t if t is not None else float("inf")
+                # Sort primarily by clip order; fall back to time within clip; finally by segment_id
+                return (clip_key, t_key, ev.segment_id or "")
+
+            detection_events = sorted(detection_events, key=_event_sort_key)
+
+            # Generate NEXT_EVENT chain edges
+            event_chain_edges = link_events(detection_events)
+
+            # Convert domain events to contract models and add to graph
+            for ev in detection_events:
+                graph_events.append(
+                    GEvent(
+                        id=ev.id,
+                        tenant_id=tenant_id,
+                        summary=ev.summary,
+                        t_abs_start=_seconds_to_datetime(ev.t_media_start),
+                        t_abs_end=_seconds_to_datetime(ev.t_media_end),
+                        time_origin="media",
+                        importance=ev.importance,
+                        source=ev.source,
+                    )
+                )
+
+            # Add event edges (SUMMARIZES, INVOLVES, OCCURS_AT from detection)
+            for edge in det_edges:
+                _add_graph_edge(edge)
+
+            # Add NEXT_EVENT chain edges
+            for edge in event_chain_edges:
+                _add_graph_edge(edge)
+
+            # Log event synthesis stats
+            ctx.setdefault("_diag", {}).update({
+                "events_synthesized": len(detection_events),
+                "event_edges": len(det_edges) + len(event_chain_edges),
+                "semantic_enhanced": sum(1 for ev in detection_events if ev.source == "llm"),
+            })
+
+        except Exception as e:
+            logging.warning(f"Event synthesis failed, falling back to legacy: {e}")
+            # Fallback to legacy semantic_objects-only approach
+            semantic_objects = ctx.get("semantic_objects") or []
+            for obj in semantic_objects:
+                try:
+                    text = str(obj.get("text") or "").strip()
+                    if not text:
+                        continue
+                    clip_val = obj.get("clip_id")
+                    clip_idx = None
+                    if clip_val is not None:
+                        try:
+                            clip_idx = int(clip_val)
+                        except Exception:
+                            clip_idx = None
+                    event_id = obj.get("id")
+                    if not event_id:
+                        event_id = _stable_event_id(tenant_id, slice_source, clip_idx, obj.get("start"), obj.get("timestamp"), text)
+                    start_sec = obj.get("start")
+                    if start_sec is None and obj.get("timestamp") is not None:
+                        start_sec = obj.get("timestamp")
+                    end_sec = obj.get("end")
+                    graph_events.append(
+                        GEvent(
+                            id=event_id,
+                            tenant_id=tenant_id,
+                            summary=text,
+                            t_abs_start=_seconds_to_datetime(start_sec),
+                            t_abs_end=_seconds_to_datetime(end_sec),
+                            time_origin="media",
+                            importance=obj.get("importance"),
+                            source=obj.get("time_source"),
+                        )
+                    )
+                    if clip_idx is not None:
+                        seg_id = clip_to_segment_id.get(clip_idx)
+                        if seg_id:
+                            _add_graph_edge(event_id, seg_id, "SUMMARIZES")
+                        for ent_id in clip_to_entities.get(clip_idx, set()):
+                            _add_graph_edge(event_id, ent_id, "INVOLVES")
+                        place_id = clip_to_place.get(clip_idx)
+                        if place_id:
+                            _add_graph_edge(event_id, place_id, "OCCURS_AT")
+                except Exception:
+                    continue
 
         # TimeSlice wrapper per source (v0.2) + COVERS_SEGMENT edges
         if graph_segments:
@@ -2201,18 +2439,22 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             httpx = None  # type: ignore
                         if httpx:
                             url = f"{api_base}/graph/v0/upsert"
-                            headers = {}
+                            headers = {"Content-Type": "application/json"}
                             if ctx.get("memory_api_token"):
                                 headers["X-API-Token"] = str(ctx.get("memory_api_token"))
-                            # only fall back to explicit tenant when auth disabled
-                            if ctx.get("memory_api_tenant"):
-                                headers["X-Tenant-ID"] = str(ctx.get("memory_api_tenant"))
+                            # Use explicit tenant OR fallback to routing_ctx tenant
+                            effective_tenant = ctx.get("memory_api_tenant") or tenant_id
+                            if effective_tenant:
+                                headers["X-Tenant-ID"] = str(effective_tenant)
                             async with httpx.AsyncClient(timeout=10.0) as client:
-                                await client.post(url, json=req.model_dump(), headers=headers)
-            except Exception:
-                pass
-    except Exception:
-        pass
+                                # Use mode="json" to handle datetime serialization
+                                resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
+                                if resp.status_code != 200:
+                                    logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
+            except Exception as e:
+                logging.warning(f"Graph upsert exception: {e}")
+    except Exception as e:
+        logging.warning(f"Graph v0.1 assembly exception: {e}")
 
     # 🔧 创建semantic_objects（供Inspector使用）
     # 从所有episodic节点（包括已填充的）创建时间序列数据

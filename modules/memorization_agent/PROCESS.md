@@ -788,3 +788,160 @@ export SGLANG_BASE_URL=http://localhost:30000
 **影响范围**：
 - 修复回归：用户现在可以正确禁用多模态消息映射
 - 行为变更：SGLang 默认不再自动转换消息，需显式配置 `mapping_strategy: generic_image_url`
+
+---
+
+## 2025-12-05: Event Schema 完整实现
+
+### 问题诊断
+当前 pipeline 存在以下问题：
+1. **Event 节点未生成** - `semantic_objects` 依赖 LLM 返回的 `semantic_timeline`，但该字段经常为空
+2. **synthesize_events() 未集成** - `events.py` 中已实现的事件合成逻辑未被调用
+3. **数据流断层** - 底层检测结果（face/object/voice/ocr）没有被聚合为事件
+
+### 设计方案：双层事件模型
+```
+Evidence → DetectionEvent → SemanticEvent
+   ↓           ↓               ↓
+[底层]      [聚合L1]        [增强L2]
+```
+
+- **L1 DetectionEvent**: 直接从 Evidence 聚合，无需 LLM（保证基线）
+- **L2 SemanticEvent**: 从 LLM 语义描述增强（可选层，可降级）
+
+### 代码变更
+
+**1. domain/models.py** - 新增 `GraphEvent` 领域模型
+```python
+@dataclass(frozen=True)
+class GraphEvent:
+    id: str
+    summary: str
+    segment_id: Optional[str] = None
+    t_media_start: Optional[float] = None
+    t_media_end: Optional[float] = None
+    evidence_ids: Tuple[str, ...] = ()
+    entity_ids: Tuple[str, ...] = ()
+    place_id: Optional[str] = None
+    importance: float = 0.5
+    source: str = "detection"  # detection | llm | user
+```
+
+**2. application/services/events.py** - 重构事件合成服务
+- `synthesize_detection_events()`: L1 从 Evidence 聚合生成检测事件
+- `merge_semantic_events()`: L2 用 LLM 语义描述增强检测事件
+- `_extract_clip_id_from_segment()`: 从 segment_id 提取 clip index 用于匹配
+- `link_events()`: 生成 NEXT_EVENT 链式边
+
+**3. application/services/graph_writer.py** - 扩展 GraphEvent 转换
+- `_to_contract_event()`: 领域模型到契约模型的转换
+
+**4. application/pipeline_steps.py** - 集成双层事件合成
+- 在 `step_write_memory()` 的 Graph v0.1 assembly 部分集成
+- 修复 HTTP fallback 的 X-Tenant-ID header 传递
+- 修复 datetime JSON 序列化问题 (`model_dump(mode="json")`)
+
+### 测试验证
+- ✅ `test_event_synthesizer.py` - 10 个单元测试全部通过
+  - L1 检测事件合成
+  - L2 语义增强匹配（segment_id / clip_id / 时间重叠）
+  - NEXT_EVENT 链式边生成
+- ✅ `test_graph_v0_event_place_ingestion.py` - 集成测试通过
+- ✅ E2E 验证：处理视频后 Neo4j 中成功创建 Event 节点
+
+### 验收结果
+处理测试视频后，Neo4j 数据库中确认：
+- ✅ Event 节点创建成功，包含 summary, source="llm", importance
+- ✅ MediaSegment 节点创建成功
+- ✅ Evidence 节点创建成功
+- ✅ TimeSlice 节点创建成功
+- ✅ SUMMARIZES 边连接 Event → MediaSegment
+
+### 关键修复
+1. **HTTP fallback tenant header** - 从 routing_ctx 提取 tenant_id 作为 X-Tenant-ID
+2. **datetime 序列化** - 使用 `model_dump(mode="json")` 处理 datetime 字段
+3. **clip_id 匹配** - 支持从 segment_id 模式（如 `source.mp4#0`）提取 clip index
+4. **语义优先回退** - 当检测器无输出但存在 semantic_objects 时，直接从语义描述创建事件（修复 P1 回归）
+
+### P1 回归修复 (semantic-only ingestion)
+**问题**：新的双层事件合成在检测器无输出时会丢弃所有事件，即使存在 semantic_objects。
+**修复**：当 `detection_events` 为空但 `semantic_objects` 存在时，直接从语义描述创建事件，保留 `source="llm"` 标记。
+
+```python
+if semantic_objects:
+    if detection_events:
+        detection_events = merge_semantic_events(detection_events, semantic_objects)
+    else:
+        # FALLBACK: 从 semantic_objects 直接创建事件
+        for obj in semantic_objects:
+            detection_events.append(GraphEvent(..., source="llm"))
+```
+
+### P2 回归修复 (zero-second start times)
+**问题**：`start_sec = obj.get("start") or obj.get("timestamp")` 将有效的 `0.0` 视为假值，导致片段开头的事件丢失时间元数据。
+**修复**：使用显式 `None` 检查，只有当 `start` 为 `None` 时才回退到 `timestamp`。
+
+```python
+# 错误写法（丢弃 0.0）
+start_sec = obj.get("start") or obj.get("timestamp")
+
+# 正确写法（保留 0.0）
+start_sec = obj.get("start")
+if start_sec is None:
+    start_sec = obj.get("timestamp")
+```
+
+### P2 回归修复 (events.py 零秒时间戳)
+**问题1**：`synthesize_detection_events` 中 `seg.get("start") or seg.get("t_media_start")` 将 `0.0` 视为假值。
+**问题2**：`merge_semantic_events` 中 `obj.get("start") or obj.get("timestamp")` 将 `0.0` 视为假值。
+**修复**：统一使用显式 `is None` 检查。
+
+```python
+# events.py - synthesize_detection_events
+t_start = seg.get("start")
+if t_start is None:
+    t_start = seg.get("t_media_start")
+
+# events.py - merge_semantic_events
+obj_start = obj.get("start")
+if obj_start is None:
+    obj_start = obj.get("timestamp")
+```
+
+### P2 回归修复 (importance=0.0 保留)
+**问题**：`importance=float(obj.get("importance") or 0.5)` 将有效的 `0.0` 重要度视为假值并替换为 `0.5`。
+**修复**：使用显式 `None` 检查。
+
+```python
+# Before (replaces 0.0 with 0.5)
+importance=float(obj.get("importance") or 0.5)
+
+# After (preserves 0.0)
+raw_importance = obj.get("importance")
+importance_val = float(raw_importance) if raw_importance is not None else 0.5
+```
+
+### P1 回归修复 (混合视频数据丢失)
+**问题**：当部分片段有检测而其他片段只有语义描述时，仅语义片段的事件被静默丢弃。
+**修复**：在 `merge_semantic_events` 之后，为没有检测事件的片段创建语义事件。
+
+```python
+if detection_events:
+    detection_events = merge_semantic_events(detection_events, semantic_objects)
+    # CRITICAL: 也为没有检测的片段创建语义事件
+    segments_with_detections = {ev.segment_id for ev in detection_events if ev.segment_id}
+    for obj in semantic_objects:
+        if obj_seg_id not in segments_with_detections:
+            # 为此片段创建语义事件
+            sem_event = _create_semantic_event(obj)
+            detection_events.append(sem_event)
+```
+
+### 测试覆盖
+- `test_semantic_only_creates_events_without_detections` - 无检测时语义事件创建
+- `test_zero_second_start_time_preserved` - 0.0 秒起始时间保留（pipeline_steps）
+- `test_preserves_zero_second_start_time` - 0.0 秒起始时间保留（events.py L1）
+- `test_merges_semantic_with_zero_start_time` - 0.0 秒语义合并（events.py L2）
+- `test_zero_importance_preserved` - 0.0 重要度保留
+- `test_mixed_detection_and_semantic_events` - 混合场景（同一片段）
+- `test_mixed_video_preserves_semantic_only_clips` - 混合视频（部分片段无检测）
