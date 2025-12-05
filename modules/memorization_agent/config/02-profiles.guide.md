@@ -32,12 +32,12 @@
 
 - **使用 `dev` 档案运行 E2E 示例**:
   ```bash
-  python -m modules.memorization_agent.scripts.e2e_minimal_demo /path/to/video.mp4 --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.dev.yaml
+  python -m modules.memorization_agent.scripts.e2e_minimal_demo /path/to/video.mp4 --config modules/memorization_agent/config/profile.dev.yaml
   ```
 
 - **使用 `prod` 档案启动监听服务**:
   ```bash
-  python -m modules.memorization_agent.scripts.watch_and_run --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.prod.yaml
+  python -m modules.memorization_agent.scripts.watch_and_run --config modules/memorization_agent/config/profile.prod.yaml
   ```
 
 ### 3.2 校验一个档案
@@ -46,9 +46,9 @@
 
 ```bash
 # 校验 dev 档案
-python -m modules.memorization_agent.scripts.mema_validate_config --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.dev.yaml
+python -m modules.memorization_agent.scripts.mema_validate_config --config modules/memorization_agent/config/profile.dev.yaml
 
 # 校验 prod 档案
-python -m modules.memorization_agent.scripts.mema_validate_config --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.prod.yaml
+python -m modules.memorization_agent.scripts.mema_validate_config --config modules/memorization_agent/config/profile.prod.yaml
 ```
 如果校验通过，脚本将以退出码 `0` 结束；否则将打印错误信息并以退出码 `1` 结束。

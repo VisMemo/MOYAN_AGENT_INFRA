@@ -167,7 +167,14 @@ class VideoGraph:
         try:
             from modules.memorization_agent.domain.identity import cluster_semantic_nodes
             from modules.memorization_agent.domain.models import GraphEvidence
+        except ImportError as e:
+            logger.warning(
+                "memorization.videograph._cluster_semantic_nodes.import_failed",
+                extra={"error_type": type(e).__name__, "error": str(e), "fallback": "identity_clusters"},
+            )
+            return [i for i, _ in enumerate(nodes)]
 
+        try:
             evidences = []
             for node_id in nodes:
                 node = self.nodes.get(node_id)
@@ -176,12 +183,20 @@ class VideoGraph:
                 emb = None
                 try:
                     emb = tuple(node.embeddings[0]) if node.embeddings else None
-                except Exception:
+                except (IndexError, AttributeError, TypeError) as e:
+                    logger.debug(
+                        "memorization.videograph._cluster_semantic_nodes.embedding_extraction_failed",
+                        extra={"node_id": node_id, "error_type": type(e).__name__},
+                    )
                     emb = None
                 text = None
                 try:
                     text = (node.metadata.get("contents") or [None])[0]
-                except Exception:
+                except (IndexError, AttributeError, TypeError, KeyError) as e:
+                    logger.debug(
+                        "memorization.videograph._cluster_semantic_nodes.text_extraction_failed",
+                        extra={"node_id": node_id, "error_type": type(e).__name__},
+                    )
                     text = None
                 evidences.append(
                     GraphEvidence(
@@ -198,7 +213,12 @@ class VideoGraph:
                     )
                 )
             return cluster_semantic_nodes(evidences, threshold=threshold)
-        except Exception:
+        except Exception as e:
+            logger.warning(
+                "memorization.videograph._cluster_semantic_nodes.clustering_failed",
+                extra={"error_type": type(e).__name__, "error": str(e), "fallback": "identity_clusters"},
+                exc_info=True,
+            )
             return [i for i, _ in enumerate(nodes)]
 
     # ---- Node/edge modification & search (minimal set used by ops.*) ----

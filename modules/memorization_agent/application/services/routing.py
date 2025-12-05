@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping
+
+_logger = logging.getLogger(__name__)
 
 
 def _normalize_user_ids(values: List[str] | None) -> List[str]:
@@ -21,9 +24,17 @@ def _parse_fps(raw: Any) -> float:
     try:
         fps_float = float(raw)
         if fps_float <= 0:
+            _logger.warning(
+                "memorization.routing._parse_fps.invalid_positive_value",
+                extra={"raw_value": raw, "parsed": fps_float, "fallback": 5.0},
+            )
             return 5.0
         return fps_float
-    except Exception:
+    except (ValueError, TypeError) as e:
+        _logger.warning(
+            "memorization.routing._parse_fps.conversion_failed",
+            extra={"raw_value": raw, "error_type": type(e).__name__, "fallback": 5.0},
+        )
         return 5.0
 
 
@@ -83,7 +94,11 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
     if memory.get("dedup_enabled") is not None:
         try:
             payload["memory_dedup_enabled"] = bool(memory.get("dedup_enabled"))
-        except Exception:
+        except (ValueError, TypeError) as e:
+            _logger.warning(
+                "memorization.routing._derive_base_payload.dedup_enabled_conversion_failed",
+                extra={"raw_value": memory.get("dedup_enabled"), "error_type": type(e).__name__, "fallback": True},
+            )
             payload["memory_dedup_enabled"] = True
 
     if isinstance(llm_sem, dict):

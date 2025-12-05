@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Iterable, List
 
 from modules.memory import Edge
+
+_logger = logging.getLogger(__name__)
 
 
 def build_located_in_edges(
@@ -50,7 +53,18 @@ def build_executed_edges(
             if not src_eid:
                 continue
             edges.append(Edge(src_id=src_eid, dst_id=dev_eid, rel_type="executed", weight=1.0))
-        except Exception:
+        except (AttributeError, TypeError, KeyError, ValueError) as e:
+            _logger.debug(
+                "memorization.semantic_linker.build_executed_edges.skip_node",
+                extra={"node_id": nid, "error_type": type(e).__name__, "error": str(e)},
+            )
+            continue
+        except Exception as e:
+            _logger.warning(
+                "memorization.semantic_linker.build_executed_edges.unexpected_error",
+                extra={"node_id": nid, "error_type": type(e).__name__, "error": str(e)},
+                exc_info=True,
+            )
             continue
     return edges
 

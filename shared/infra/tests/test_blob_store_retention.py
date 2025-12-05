@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 
-from shared.infra.blob_store import save_bytes, enforce_retention
+from modules.shared.infra.blob_store import save_bytes, enforce_retention
 
 
 def test_enforce_retention_ttl_and_quota(tmp_path):

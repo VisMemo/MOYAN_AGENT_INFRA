@@ -63,9 +63,20 @@ def log_stage(stage: str, *, status: str, latency_ms: int, counts: Mapping[str, 
     }
     try:
         _logger.info(payload["event"], extra=payload)
-    except Exception:
-        # logging must never break the pipeline
-        pass
+    except (AttributeError, TypeError, ValueError) as e:
+        # Logging must never break the pipeline, but we should note failures
+        import sys
+        print(
+            f"WARNING: Failed to log stage event: {payload.get('event', 'unknown')} - {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
+    except Exception as e:
+        # Catch-all for unexpected logging failures (e.g., handler misconfiguration)
+        import sys
+        print(
+            f"ERROR: Unexpected logging failure for event {payload.get('event', 'unknown')}: {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
 
     inc(
         "memorization_graph_builder_stage_total",

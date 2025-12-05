@@ -52,14 +52,40 @@ memory:
 
 ## 三、多模态提供器配置
 
-本模块的语义增强功能支持“附件式多模态”输入，允许将少量视频帧作为媒体附件与文本上下文一起提交给上游 LLM，以提升事实抽取的准确性。
+本模块的语义增强功能支持"附件式多模态"输入，允许将少量视频帧作为媒体附件与文本上下文一起提交给上游 LLM，以提升事实抽取的准确性。
 
 ### 关键点
 
 - **模型要求**: 必须选用支持图像和文本输入的多模态模型。
 - **统一配置**: LLM 提供商 (`provider`) 和 API 密钥 (`API Key`) 的配置统一在 `Memory` 模块 (位于 `modules/memory`) 的配置文件和 `.env` 文件中完成。`Memorization Agent` 只负责构建包含媒体附件的消息，具体的 API 对接由 `Memory` 模块的 `llm_adapter` 处理。
+- **详细配置指南**: 参见 `docs/deployment/LLM_PROVIDER_CONFIG.md`
 
 ### 如何开启
+
+#### 方式一：使用本地 SGLang 服务（推荐用于开发）
+
+1.  **启动 SGLang 服务**:
+    ```bash
+    ./scripts/start_sglang_5070.sh --use-mirror-non-fp8
+    ```
+
+2.  **设置环境变量**:
+    ```bash
+    export SGLANG_BASE_URL=http://localhost:30000
+    export SGLANG_MODEL=Qwen/Qwen3-VL-2B-Instruct
+    ```
+
+3.  **配置 memory.config.yaml**:
+    ```yaml
+    memory:
+      llm:
+        multimodal:
+          provider: sglang
+          model: Qwen/Qwen3-VL-2B-Instruct
+          mapping_strategy: generic_image_url
+    ```
+
+#### 方式二：使用云端 API
 
 1.  **在 Memory 模块中选择模型并配置凭据**:
     -   **选择模型**: 编辑 `modules/memory/config/memory.config.yaml`，在 `llm.multimodal` 部分指定 `provider` 和 `model`。
@@ -85,13 +111,14 @@ memory:
 
 ### 常见 Provider 填写示例
 
-| Provider | `provider` 值 | `model` 示例 | .env 文件中的凭据 |
+| Provider | `provider` 值 | `model` 示例 | 环境变量 |
 | :--- | :--- | :--- | :--- |
-| OpenAI | `openai` | `gpt-4o` | `OPENAI_API_KEY=sk-...` |
-| OpenRouter | `openrouter` | `openai/gpt-4o` | `OPENROUTER_API_KEY=sk-or-...` |
-| Gemini | `gemini` | `gemini-1.5-pro` | `GOOGLE_API_KEY=...` |
-| Qwen | `qwen` | `qwen-omni` | `DASHSCOPE_API_KEY=...` |
-| GLM | `glm` | `glm-4v` | `ZHIPUAI_API_KEY=...` |
+| **SGLang** | `sglang` | `Qwen/Qwen3-VL-2B-Instruct` | `SGLANG_BASE_URL`, `SGLANG_MODEL` |
+| OpenAI | `openai` | `gpt-4o` | `OPENAI_API_KEY` |
+| OpenRouter | `openrouter` | `openai/gpt-4o` | `OPENROUTER_API_KEY` |
+| Gemini | `gemini` | `gemini-2.5-flash-lite` | `GOOGLE_API_KEY` |
+| Qwen | `qwen` | `qwen-omni` | `DASHSCOPE_API_KEY` |
+| GLM | `glm` | `glm-4v` | `ZHIPUAI_API_KEY` |
 
 ## 四、配置校验
 

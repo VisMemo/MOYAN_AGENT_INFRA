@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Dict, Any, List
 
-from shared.infra.blob_store import S3BlobStore
+from modules.shared.infra.blob_store import S3BlobStore
 
 
 class _FakeS3Client:

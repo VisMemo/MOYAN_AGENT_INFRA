@@ -192,7 +192,7 @@ graph TD
 该系统的设计核心是“配置即运行”。对于最终用户来说，启动这套复杂的记忆中枢，流程简单到只有两步：
 
 1.  **配置**: 打开 `memorization.config.yaml` 文件，修改 `paths` 列表指向您需要监听的视频/音频文件夹，并填写数据库和 LLM API 信息。
-2.  **运行**: 在终端里执行 `python MOYAN_Agent_Infra/modules/memorization_agent/scripts/watch_and_run.py`。
+2.  **运行**: 在终端里执行 `python -m modules.memorization_agent.scripts.watch_and_run`。
 
 完成。系统将作为 7x24 小时不间断的自动化服务在后台运行，无需任何人工干预。
 
