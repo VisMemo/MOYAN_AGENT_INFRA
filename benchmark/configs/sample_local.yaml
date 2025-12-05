@@ -1,0 +1,25 @@
+benchmarks:
+  - name: sample_lifelog
+    dataset_path: "benchmark/sample_data/events_sample.jsonl"
+    queries_path: "benchmark/sample_data/queries_sample.jsonl"
+    tasks: ["L2", "L5"]
+
+systems:
+  - name: local
+    adapter: local_adapter
+    options: {}
+  - name: moyan
+    adapter: moyan_adapter
+    options: {}
+
+judge:
+  offline: true
+  model: null
+  max_tokens: 0
+  temperature: 0
+
+output:
+  dir: "benchmark/outputs"
+  save_retrieval: true
+  save_answers: true
+  save_metrics: true

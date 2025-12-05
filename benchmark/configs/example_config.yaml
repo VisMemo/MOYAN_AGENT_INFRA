@@ -1,0 +1,45 @@
+# 评测示例配置（占位）
+#
+# 使用方式：
+#   python scripts/runner.py --config configs/example_config.yaml
+#
+# 注意：路径需按本地实际文件调整；适配器名称需在 runner 中注册。
+
+benchmarks:
+  - name: locomo_l2l3
+    dataset_path: "../data/locomo/locomo_lifelog.jsonl"   # 经过 lifelog_converter 转换后的事件 JSONL
+    queries_path: "../data/locomo/locomo_queries.jsonl"   # 标准化 Query 列表
+    tasks: ["L2", "L3"]
+  - name: longmemeval_l5
+    dataset_path: "../data/longmemeval/longmemeval_lifelog.jsonl"
+    queries_path: "../data/longmemeval/longmemeval_queries.jsonl"
+    tasks: ["L5"]
+  - name: lifelog_bench_internal
+    dataset_path: "../data/lifelog_bench_v1/events.jsonl"
+    queries_path: "../data/lifelog_bench_v1/queries.jsonl"
+    tasks: ["L1", "L2", "L3", "L4", "L5"]
+
+systems:
+  - name: moyan
+    adapter: moyan_adapter
+    options:
+      base_url: "http://localhost:8080"   # 若使用 HTTP 方式，或者留空使用本地模块
+  - name: mem0
+    adapter: mem0_adapter
+    options:
+      api_key: "REPLACE_ME"
+  - name: zep
+    adapter: zep_adapter
+    options:
+      base_url: "http://localhost:8000"
+
+judge:
+  model: "gpt-4o"        # 或 "claude-3.5-sonnet" 等
+  max_tokens: 1024
+  temperature: 0.0
+
+output:
+  dir: "../benchmark_outputs"
+  save_retrieval: true
+  save_answers: true
+  save_metrics: true

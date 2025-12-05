@@ -1,0 +1,31 @@
+{
+    "benchmarks": [
+        {
+            "name": "LoCoMo_Mini_Test",
+            "dataset_path": "benchmark/datasets/converted/locomo_events_mini.jsonl",
+            "queries_path": "benchmark/datasets/converted/locomo_queries_mini.jsonl"
+        }
+    ],
+    "systems": [
+        {
+            "name": "moyan_live",
+            "adapter": "moyan_adapter",
+            "options": {
+                "base_url": "http://localhost:8000",
+                "tenant_id": null,
+                "timeout": 120.0
+            }
+        }
+    ],
+    "judge": {
+        "provider": "gemini",
+        "model": "gemini-2.5-flash-lite",
+        "api_key": "AIzaSyAHolaJB-y0ErP01qRzQkDikdNuMasGfuc"
+    },
+    "output": {
+        "dir": "benchmark/outputs/locomo_mini_test",
+        "save_retrieval": true,
+        "save_answers": true,
+        "save_metrics": true
+    }
+}

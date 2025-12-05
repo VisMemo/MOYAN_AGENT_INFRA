@@ -11,7 +11,19 @@ import time
 from typing import Dict
 
 import jwt
+import pytest
 from starlette.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _restore_server_module():
+    """Restore server module after each test to prevent pollution."""
+    original_module = sys.modules.get("modules.memory.api.server")
+    yield
+    if original_module is not None:
+        sys.modules["modules.memory.api.server"] = original_module
+    else:
+        sys.modules.pop("modules.memory.api.server", None)
 
 
 class _JWKSHandler(http.server.BaseHTTPRequestHandler):

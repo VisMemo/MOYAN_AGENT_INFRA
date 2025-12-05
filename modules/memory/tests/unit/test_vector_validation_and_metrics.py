@@ -14,14 +14,15 @@ from modules.memory.application.metrics import as_prometheus_text
 def test_write_truncates_oversized_text_vector_and_records_metrics():
     async def _run():
         svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
-        # expected dim (from config) is 768; create a longer vector
-        vec = [0.1] * 800
+        # expected dim (from config) is 2048 (DashScope text-embedding-v4);
+        # create a longer vector to test truncation
+        vec = [0.1] * 2500
         e = MemoryEntry(kind="semantic", modality="text", contents=["喜欢 奶酪 披萨"], vectors={"text": vec}, metadata={"source": "test"})
         await svc.write([e])
-        # verify stored entry vector length was truncated到期望维度（768）
+        # verify stored entry vector length was truncated to 2048
         dump = svc.vectors.dump()  # type: ignore[attr-defined]
         stored = next(iter(dump.values()))
-        assert len(stored.vectors["text"]) == 768  # type: ignore[index]
+        assert len(stored.vectors["text"]) == 2048  # type: ignore[index]
         prom = as_prometheus_text()
         # histogram for vector size should be present
         assert "memory_vector_size_per_entry_bucket" in prom
@@ -34,7 +35,7 @@ def test_write_truncates_oversized_text_vector_and_records_metrics():
 def test_write_raises_on_too_small_vector_dimension():
     async def _run():
         svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
-        # create a too-small vector (e.g., 100 < 768)
+        # create a too-small vector (e.g., 100 < 2048)
         vec = [0.2] * 100
         e = MemoryEntry(kind="semantic", modality="text", contents=["我 喜欢 披萨"], vectors={"text": vec}, metadata={"source": "test"})
         try:

@@ -4,7 +4,21 @@ import importlib
 import sys
 from typing import Dict
 
+import pytest
 from starlette.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _restore_server_module():
+    """Restore server module after each test to prevent pollution."""
+    # Capture original module if it exists
+    original_module = sys.modules.get("modules.memory.api.server")
+    yield
+    # Restore original module after test
+    if original_module is not None:
+        sys.modules["modules.memory.api.server"] = original_module
+    else:
+        sys.modules.pop("modules.memory.api.server", None)
 
 
 def _reload_server(monkeypatch, env: Dict[str, str]):

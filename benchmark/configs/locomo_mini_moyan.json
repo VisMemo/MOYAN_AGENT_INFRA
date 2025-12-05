@@ -1,0 +1,27 @@
+{
+    "benchmarks": [
+        {
+            "name": "LoCoMo_Mini",
+            "dataset_path": "benchmark/datasets/converted/locomo_events.jsonl",
+            "queries_path": "benchmark/datasets/converted/locomo_queries_mini.jsonl"
+        }
+    ],
+    "systems": [
+        {
+            "name": "moyan_live",
+            "adapter": "moyan_adapter",
+            "options": {
+                "base_url": "http://localhost:8000",
+                "api_key": "${MOYAN_API_KEY}",
+                "tenant_id": "locomo_bench",
+                "timeout": 120.0
+            }
+        }
+    ],
+    "output": {
+        "dir": "benchmark/outputs/locomo_mini",
+        "save_retrieval": true,
+        "save_answers": true,
+        "save_metrics": true
+    }
+}

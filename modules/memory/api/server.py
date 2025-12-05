@@ -1262,7 +1262,7 @@ async def graph_equiv_reject(body: RejectEquivBody, request: Request):
     res = equiv_store.reject(tenant_id=tenant_id, pending_id=body.pending_id, reviewer=body.reviewer)
     if res.get("updated", 0) == 0:
         raise HTTPException(status_code=404, detail="pending_equiv_not_found")
-        return {"ok": True, "updated": res.get("updated", 0)}
+    return {"ok": True, "updated": res.get("updated", 0)}
 
 
 class CleanupTTLBody(BaseModel):
