@@ -1,12 +1,24 @@
 import asyncio
+import importlib
+import sys
 from typing import Any, Dict, List
 
 import pytest
 from fastapi.testclient import TestClient
 
-from modules.memory.api.server import app
 from modules.memory.contracts.graph_models import PendingEquiv
 from modules.memory.infra.equiv_store import EquivStore
+
+
+@pytest.fixture(autouse=True, scope="function")
+def _restore_server_module():
+    """Restore server module after each test to prevent pollution."""
+    original_module = sys.modules.get("modules.memory.api.server")
+    yield
+    if original_module is not None:
+        sys.modules["modules.memory.api.server"] = original_module
+    else:
+        sys.modules.pop("modules.memory.api.server", None)
 
 
 class _StubEquivStore(EquivStore):
@@ -34,14 +46,29 @@ class _StubEquivStore(EquivStore):
 @pytest.fixture(autouse=True)
 def _patch_equiv_store(monkeypatch):
     stub = _StubEquivStore()
-    # monkeypatch the module-level equiv_store
-    import modules.memory.api.server as srv
-
+    # Force reimport the server module to get fresh state
+    sys.modules.pop("modules.memory.api.server", None)
+    srv = importlib.import_module("modules.memory.api.server")
+    
     monkeypatch.setattr(srv, "equiv_store", stub)
+    # Disable auth to avoid interference from other tests
+    monkeypatch.setattr(
+        srv,
+        "_auth_settings",
+        lambda: {
+            "enabled": False,
+            "header": "X-API-Token",
+            "token": "",
+            "tenant_id": "",
+            "token_map": {},
+            "signing": {"required": False},
+        },
+    )
     return stub
 
 
 def _client(headers: Dict[str, str] | None = None) -> TestClient:
+    from modules.memory.api.server import app
     return TestClient(app, headers=headers or {"X-Tenant-ID": "t"})
 
 

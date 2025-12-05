@@ -13,7 +13,9 @@ def test_scoping_endpoints_unique_and_working(monkeypatch):
 
     srv.svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
 
-    client = TestClient(srv.app)
+    # X-Tenant-ID header is required when auth is disabled (fallback to header-based tenant)
+    headers = {"X-Tenant-ID": "test-tenant"}
+    client = TestClient(srv.app, headers=headers)
 
     # GET returns dict (may be empty)
     r = client.get("/config/search/scoping")

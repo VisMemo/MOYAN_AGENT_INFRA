@@ -1,7 +1,21 @@
+from __future__ import annotations
+
+import importlib
+import sys
+
 from fastapi.testclient import TestClient
 import pytest
 
-from modules.memory.api.server import app
+
+@pytest.fixture(autouse=True, scope="function")
+def _restore_server_module():
+    """Restore server module after each test to prevent pollution."""
+    original_module = sys.modules.get("modules.memory.api.server")
+    yield
+    if original_module is not None:
+        sys.modules["modules.memory.api.server"] = original_module
+    else:
+        sys.modules.pop("modules.memory.api.server", None)
 
 
 @pytest.fixture(autouse=True)
@@ -14,13 +28,29 @@ def _patch_store(monkeypatch):
             items = [{"subject": "a", "relation": "REL", "object": "b", "time_origin": "media", "t_ref": "now"}]
             return {"items": items, "next_cursor": None}
 
-    import modules.memory.api.server as srv
+    # Force reimport the server module to get fresh state
+    sys.modules.pop("modules.memory.api.server", None)
+    srv = importlib.import_module("modules.memory.api.server")
 
     monkeypatch.setattr(srv, "graph_svc", type("S", (), {"store": _StubStore()})())
+    # Disable auth to avoid interference from other tests
+    monkeypatch.setattr(
+        srv,
+        "_auth_settings",
+        lambda: {
+            "enabled": False,
+            "header": "X-API-Token",
+            "token": "",
+            "tenant_id": "",
+            "token_map": {},
+            "signing": {"required": False},
+        },
+    )
     return None
 
 
 def _client():
+    from modules.memory.api.server import app
     return TestClient(app, headers={"X-Tenant-ID": "t"})
 
 
