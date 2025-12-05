@@ -574,6 +574,55 @@ class M3StyleLLMProvider:
         except Exception:
             return str(text)[:max_len]
 
+    def _build_transcripts(self, ctx: Dict[str, Any], max_transcripts: int = 20) -> List[Dict[str, Any]]:
+        """Build transcript list from audio context with speaker_id.
+        
+        Returns list of dicts: [{speaker: "voice_1", text: "...", ts_start: 0.5, ts_end: 1.2}, ...]
+        """
+        transcripts: List[Dict[str, Any]] = []
+        try:
+            audio_data = ctx.get("audio", {}) or {}
+            id2audios = audio_data.get("id2audios", {}) or {}
+            
+            for voice_id, entries in id2audios.items():
+                speaker_tag = f"voice_{voice_id}"
+                for entry in (entries or []):
+                    asr_text = entry.get("asr") or ""
+                    if not asr_text.strip():
+                        continue
+                    
+                    # Parse timestamps (format: "MM:SS" or seconds)
+                    ts_start = None
+                    ts_end = None
+                    try:
+                        start_raw = entry.get("start_time")
+                        end_raw = entry.get("end_time")
+                        if isinstance(start_raw, str) and ":" in start_raw:
+                            parts = start_raw.split(":")
+                            ts_start = int(parts[0]) * 60 + int(parts[1])
+                        elif start_raw is not None:
+                            ts_start = float(start_raw)
+                        if isinstance(end_raw, str) and ":" in end_raw:
+                            parts = end_raw.split(":")
+                            ts_end = int(parts[0]) * 60 + int(parts[1])
+                        elif end_raw is not None:
+                            ts_end = float(end_raw)
+                    except Exception:
+                        pass
+                    
+                    transcripts.append({
+                        "speaker": speaker_tag,
+                        "text": self._denoise_text(asr_text, max_len=200),
+                        "ts_start": ts_start,
+                        "ts_end": ts_end,
+                    })
+            
+            # Sort by timestamp and limit
+            transcripts.sort(key=lambda x: x.get("ts_start") or 0)
+            return transcripts[:max_transcripts]
+        except Exception:
+            return []
+
     def generate_structured(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
         """返回结构化输出：{"episodic": [], "semantic": [], "equivalence": [["face_1","character_A"], ...]}"""
         # 最早诊断点：确认方法被调用
@@ -597,6 +646,23 @@ class M3StyleLLMProvider:
             tags, stats = self._collect_allowed_tags_and_stats(vg)
             allowed_tags_opt, tag_stats = tags, stats
             tag_summaries = self._build_tag_summaries(vg, tags)
+        
+        # P0-3: Get face detections for frame annotation
+        face_detections_by_cluster: Dict[str, List[Dict[str, Any]]] = {}
+        co_occurrence_hints: List[Dict[str, Any]] = []
+        try:
+            vision_data = ctx.get("vision", {}) or {}
+            id2faces = vision_data.get("id2faces", {}) or {}
+            for cluster_id, faces in id2faces.items():
+                face_detections_by_cluster[str(cluster_id)] = faces or []
+            
+            # Build co-occurrence hints if voice_face_counts exists
+            vfc = ctx.get("voice_face_counts", {}) or {}
+            if vfc:
+                from modules.memorization_agent.ops.frame_annotator import build_co_occurrence_hints
+                co_occurrence_hints = build_co_occurrence_hints(vfc, min_overlap=2)
+        except Exception:
+            pass
         # 采样文本（少量）帮助模型对齐上下文
         # 读取可选参数：每类样本注入条数、样本文本长度上限
         llm_opts = (ctx.get("routing_ctx", {}) or {}).get("llm_semantic", {}) or {}
@@ -661,6 +727,25 @@ class M3StyleLLMProvider:
                 # 有图时：不再注入 frames=数量 / vg_summary / tag_summaries，避免输出元信息
                 if include_allowed_tags:
                     ctx_text_segs.append(f"allowed_tags={allowed_tags_opt or []}")
+            
+            # Inject transcripts with speaker_id (P0-0)
+            transcripts = self._build_transcripts(ctx)
+            if transcripts:
+                # Format: [ts] speaker: text
+                transcript_lines = []
+                for t in transcripts:
+                    ts = f"[{t['ts_start']:.1f}s]" if t.get('ts_start') is not None else ""
+                    transcript_lines.append(f"{ts} {t['speaker']}: {t['text']}")
+                ctx_text_segs.append(f"transcripts=[\n" + "\n".join(transcript_lines) + "\n]")
+            
+            # Inject co-occurrence hints (P0-3)
+            if co_occurrence_hints:
+                hints_str = ", ".join([
+                    f"({h['pair'][0]} ↔ {h['pair'][1]}: {h['overlap_count']})"
+                    for h in co_occurrence_hints[:10]
+                ])
+                ctx_text_segs.append(f"co_occurrence_hints=[{hints_str}]")
+            
             if ctx_text_segs:
                 parts.append({"type": "text", "text": "; ".join(ctx_text_segs)})
 

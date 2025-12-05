@@ -108,6 +108,10 @@ class Event(Provenanced):
     t_abs_start: Optional[datetime] = None
     t_abs_end: Optional[datetime] = None
     source: Optional[str] = None
+    # P0-2: VLM structured output fields
+    event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
+    action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"
+    actor_id: Optional[str] = None  # Entity ID of the actor
 
 
 class Place(Provenanced):

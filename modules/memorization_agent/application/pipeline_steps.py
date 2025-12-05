@@ -1871,6 +1871,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             GraphEdge as GEdge,
             GraphUpsertRequest,
             TimeSlice as GTimeSlice,
+            UtteranceEvidence as GUtterance,
         )
         graph_segments: list[GMediaSegment] = []
         graph_evidences: list[GEvidence] = []
@@ -1879,6 +1880,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         graph_places: list[GPlace] = []
         graph_edges: list[GEdge] = []
         graph_time_slices: list[GTimeSlice] = []
+        graph_utterances: list[GUtterance] = []
         edge_keys: set[tuple[str, str, str]] = set()
 
         def _add_graph_edge(src: str | GEdge, dst: str | None = None, rel: str | None = None, weight: float | None = None) -> None:
@@ -2062,6 +2064,72 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
+        # P0-1: Utterances from ASR memories
+        asr_memories = ctx.get("asr_memories") or []
+        audio_data = ctx.get("audio", {}) or {}
+        id2audios = audio_data.get("id2audios", {}) or {}
+        
+        # Build voice_id -> speaker_track_id mapping from id2audios
+        voice_id_to_speaker: Dict[int, str] = {}
+        for voice_id, entries in id2audios.items():
+            voice_id_to_speaker[int(voice_id) if isinstance(voice_id, str) and voice_id.isdigit() else voice_id] = f"voice_{voice_id}"
+        
+        for idx, asr_item in enumerate(asr_memories):
+            try:
+                text = str(asr_item.get("text") or "").strip()
+                if not text:
+                    continue
+                
+                timestamp = asr_item.get("timestamp")
+                clip_val = asr_item.get("clip_id")
+                clip_idx = None
+                if clip_val is not None:
+                    try:
+                        clip_idx = int(clip_val)
+                    except (ValueError, TypeError):
+                        pass
+                
+                # Find segment_id from clip_idx
+                seg_id = None
+                if clip_idx is not None:
+                    seg_id = clip_to_segment_id.get(clip_idx)
+                
+                # Look up speaker_id from asr_item or infer from voice_id
+                speaker_track_id = asr_item.get("speaker_id")
+                if not speaker_track_id:
+                    voice_id = asr_item.get("voice_id")
+                    if voice_id is not None:
+                        speaker_track_id = voice_id_to_speaker.get(voice_id, f"voice_{voice_id}")
+                
+                # Generate stable ID for utterance using deterministic hash
+                import hashlib
+                text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+                utt_id = f"utt_{slice_source}_{idx}_{text_hash}"
+                
+                # Estimate time range (if we have timestamp, assume ~3 seconds per utterance)
+                t_start = float(timestamp) if timestamp is not None else 0.0
+                t_end = t_start + 3.0  # Default duration
+                
+                graph_utterances.append(
+                    GUtterance(
+                        id=utt_id,
+                        raw_text=text,
+                        t_media_start=t_start,
+                        t_media_end=t_end,
+                        speaker_track_id=str(speaker_track_id) if speaker_track_id else None,
+                        asr_model_version="whisper-v1",
+                        lang=asr_item.get("lang"),
+                        segment_id=str(seg_id) if seg_id else None,
+                        tenant_id=tenant_id,  # Required for graph uniqueness constraint
+                    )
+                )
+                
+                # Add CONTAINS_UTTERANCE edge from segment to utterance
+                if seg_id:
+                    _add_graph_edge(str(seg_id), utt_id, "CONTAINS_UTTERANCE")
+            except Exception:
+                continue
+
         # =================================================================
         # Two-Layer Event Synthesis (L1: Detection, L2: Semantic)
         # =================================================================
@@ -2148,6 +2216,20 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     # Extract importance with explicit None check to preserve valid 0.0
                     raw_importance = obj.get("importance")
                     importance_val = float(raw_importance) if raw_importance is not None else 0.5
+                    
+                    # P0-2: Extract VLM structured output fields
+                    event_type = obj.get("event_type")
+                    if event_type and str(event_type).lower() in ("null", "none", ""):
+                        event_type = None
+                    action = obj.get("action")
+                    if action and str(action).lower() in ("null", "none", ""):
+                        action = None
+                    actor_tag = obj.get("actor_tag")
+                    if actor_tag and str(actor_tag).lower() in ("null", "none", ""):
+                        actor_tag = None
+                    # actor_tag is a tag like "face_1" or "voice_2", not an entity_id yet
+                    # We'll map it to entity_id later if needed
+                    
                     return GraphEvent(
                         id=event_id,
                         summary=text,
@@ -2156,6 +2238,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         t_media_end=float(end_sec) if end_sec is not None else None,
                         importance=importance_val,
                         source="llm",
+                        event_type=str(event_type) if event_type else None,
+                        action=str(action) if action else None,
+                        actor_id=str(actor_tag) if actor_tag else None,  # Store actor_tag in actor_id for now
                     )
 
                 def _add_semantic_event_edges(event_id: str, seg_id: Optional[str], clip_idx: Optional[int]) -> None:
@@ -2269,6 +2354,10 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         time_origin="media",
                         importance=ev.importance,
                         source=ev.source,
+                        # P0-2: Propagate VLM structured output fields
+                        event_type=getattr(ev, "event_type", None),
+                        action=getattr(ev, "action", None),
+                        actor_id=getattr(ev, "actor_id", None),
                     )
                 )
 
@@ -2408,6 +2497,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             or graph_places
             or graph_edges
             or graph_time_slices
+            or graph_utterances
         ):
             try:
                 from modules.memory import GraphUpsertRequest as _Req
@@ -2418,6 +2508,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     events=graph_events,
                     places=graph_places,
                     time_slices=graph_time_slices,
+                    utterances=graph_utterances,
                     edges=graph_edges,
                 )
                 graph_edges_written = len(graph_edges)

@@ -10,12 +10,24 @@ from modules.memory.contracts.graph_models import (
     GraphUpsertRequest,
     MediaSegment as ContractSegment,
     PendingEquiv as ContractPendingEquiv,
+    UtteranceEvidence as ContractUtterance,
+    Place as ContractPlace,
+    TimeSlice as ContractTimeSlice,
+    SpatioTemporalRegion as ContractRegion,
+    State as ContractState,
+    Knowledge as ContractKnowledge,
 )
 from modules.memorization_agent.domain.models import (
     GraphEntity,
     GraphEvent,
     GraphEvidence,
     GraphPendingEquiv,
+    GraphUtterance,
+    GraphPlace,
+    GraphTimeSlice,
+    GraphRegion,
+    GraphState,
+    GraphKnowledge,
 )
 
 
@@ -92,6 +104,87 @@ def _to_contract_event(
         t_abs_end=None,
         source=ev.source,
         tenant_id=tenant_id,
+        # P0-2: VLM structured output fields
+        event_type=getattr(ev, "event_type", None),
+        action=getattr(ev, "action", None),
+        actor_id=getattr(ev, "actor_id", None),
+    )
+
+
+def _to_contract_utterance(u: GraphUtterance) -> ContractUtterance:
+    # If already a contract type, return as-is to preserve tenant_id and other metadata
+    if isinstance(u, ContractUtterance):
+        return u
+    return ContractUtterance(
+        id=u.id,
+        raw_text=u.raw_text,
+        t_media_start=u.t_media_start,
+        t_media_end=u.t_media_end,
+        speaker_track_id=u.speaker_track_id,
+        asr_model_version=u.asr_model_version,
+        lang=u.lang,
+        segment_id=u.segment_id,
+        tenant_id=getattr(u, "tenant_id", None),
+    )
+
+
+def _to_contract_place(p: GraphPlace) -> ContractPlace:
+    # If already a contract type, return as-is to preserve tenant_id and other metadata
+    if isinstance(p, ContractPlace):
+        return p
+    return ContractPlace(
+        id=p.id,
+        name=p.name,
+        geo_location=p.geo_location,
+        floor=p.floor,
+        area_type=p.area_type,
+        tenant_id=getattr(p, "tenant_id", None),
+    )
+
+
+def _to_contract_timeslice(t: GraphTimeSlice) -> ContractTimeSlice:
+    return ContractTimeSlice(
+        id=t.id,
+        kind=t.kind,
+        t_abs_start=t.t_abs_start,
+        t_abs_end=t.t_abs_end,
+        t_media_start=t.t_media_start,
+        t_media_end=t.t_media_end,
+        granularity_level=t.granularity_level,
+        parent_id=t.parent_id,
+    )
+
+
+def _to_contract_region(r: GraphRegion) -> ContractRegion:
+    return ContractRegion(
+        id=r.id,
+        name=r.name,
+        polygon=r.polygon,
+        room=r.room,
+        region_type=r.region_type,
+        parent_id=r.parent_id,
+    )
+
+
+def _to_contract_state(s: GraphState) -> ContractState:
+    return ContractState(
+        id=s.id,
+        subject_id=s.subject_id,
+        property=s.property,
+        value=s.value,
+        valid_from=s.valid_from,
+        valid_to=s.valid_to,
+    )
+
+
+def _to_contract_knowledge(k: GraphKnowledge) -> ContractKnowledge:
+    return ContractKnowledge(
+        id=k.id,
+        schema_version=k.schema_version,
+        summary=k.summary,
+        buckets_meta=k.buckets_meta,
+        data=k.data,
+        registry_status=k.registry_status,
     )
 
 
@@ -102,7 +195,12 @@ def build_graph_upsert(
     entities: Sequence[GraphEntity],
     edges: Iterable[ContractEdge],
     events: Iterable[GraphEvent | ContractEvent | object] = (),
-    places: Iterable[object] = (),
+    places: Iterable[GraphPlace | object] = (),
+    utterances: Iterable[GraphUtterance] = (),
+    time_slices: Iterable[GraphTimeSlice] = (),
+    regions: Iterable[GraphRegion] = (),
+    states: Iterable[GraphState] = (),
+    knowledge: Iterable[GraphKnowledge] = (),
     pending_equivs: Sequence[GraphPendingEquiv] = (),
     evidence_top_k: int | None = 5,
     confidence_threshold: float = 0.0,
@@ -188,12 +286,41 @@ def build_graph_upsert(
                 )
             )
 
+    # Convert new types
+    utt_models = [_to_contract_utterance(u) for u in utterances]
+    
+    place_models: list[ContractPlace] = []
+    for p in places:
+        if isinstance(p, GraphPlace):
+            place_models.append(_to_contract_place(p))
+        elif hasattr(p, "id") and hasattr(p, "name"):
+            # Duck-type compatible object
+            place_models.append(
+                ContractPlace(
+                    id=str(getattr(p, "id")),
+                    name=str(getattr(p, "name")),
+                    geo_location=str(getattr(p, "geo_location", "") or ""),
+                    floor=str(getattr(p, "floor", "") or ""),
+                    area_type=str(getattr(p, "area_type", "") or ""),
+                )
+            )
+
+    ts_models = [_to_contract_timeslice(t) for t in time_slices]
+    reg_models = [_to_contract_region(r) for r in regions]
+    state_models = [_to_contract_state(s) for s in states]
+    know_models = [_to_contract_knowledge(k) for k in knowledge]
+
     return GraphUpsertRequest(
         segments=seg_models,
         evidences=ev_models,
+        utterances=utt_models,
         entities=ent_models,
         events=event_models,
-        places=list(places),
+        places=place_models,
+        time_slices=ts_models,
+        regions=reg_models,
+        states=state_models,
+        knowledge=know_models,
         edges=pruned_edges,
         pending_equivs=pending_models,
     )

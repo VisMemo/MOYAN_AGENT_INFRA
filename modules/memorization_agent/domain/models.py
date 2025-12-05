@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -86,9 +87,13 @@ class GraphEvent:
     place_id: Optional[str] = None
     importance: float = 0.5
     source: str = "detection"  # detection | llm | user
+    # P0-2: VLM structured output fields
+    event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
+    action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"
+    actor_id: Optional[str] = None  # Entity ID of the actor
 
-    def with_semantic(self, summary: str) -> "GraphEvent":
-        """Return a copy with LLM-enhanced summary."""
+    def with_semantic(self, summary: str, *, event_type: Optional[str] = None, action: Optional[str] = None, actor_id: Optional[str] = None) -> "GraphEvent":
+        """Return a copy with LLM-enhanced summary and optional VLM attributes."""
         return GraphEvent(
             id=self.id,
             summary=summary,
@@ -100,8 +105,73 @@ class GraphEvent:
             place_id=self.place_id,
             importance=self.importance,
             source="llm",
+            event_type=event_type or self.event_type,
+            action=action or self.action,
+            actor_id=actor_id or self.actor_id,
         )
 
+
+@dataclass(frozen=True)
+class GraphUtterance:
+    id: str
+    raw_text: str
+    t_media_start: float
+    t_media_end: float
+    speaker_track_id: Optional[str] = None
+    asr_model_version: Optional[str] = None
+    lang: Optional[str] = None
+    segment_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GraphPlace:
+    id: str
+    name: str
+    geo_location: Optional[str] = None
+    floor: Optional[str] = None
+    area_type: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GraphTimeSlice:
+    id: str
+    kind: str
+    t_abs_start: Optional[datetime] = None
+    t_abs_end: Optional[datetime] = None
+    t_media_start: Optional[float] = None
+    t_media_end: Optional[float] = None
+    granularity_level: Optional[int] = None
+    parent_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GraphRegion:
+    id: str
+    name: Optional[str] = None
+    polygon: Optional[str] = None
+    room: Optional[str] = None
+    region_type: Optional[str] = None
+    parent_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GraphState:
+    id: str
+    subject_id: str
+    property: str
+    value: str
+    valid_from: Optional[datetime] = None
+    valid_to: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class GraphKnowledge:
+    id: str
+    schema_version: Optional[str] = None
+    summary: Optional[str] = None
+    buckets_meta: Optional[Dict[str, str]] = None
+    data: Optional[Dict[str, object]] = None
+    registry_status: Optional[str] = None
 
 @dataclass
 class TaskDescriptor:
