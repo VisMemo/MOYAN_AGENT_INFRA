@@ -82,7 +82,7 @@ dmypy.json
 *.pkl
 *.pickle
 data/
-datasets/
+
 
 # Local scripts that shouldn't be committed
 scripts/local_*

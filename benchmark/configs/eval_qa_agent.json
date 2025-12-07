@@ -2,8 +2,8 @@
   "benchmarks": [
     {
       "name": "LoCoMo_System_QA",
-      "dataset_path": "benchmark/datasets/converted/locomo/events.jsonl",
-      "queries_path": "benchmark/datasets/converted/locomo/queries.jsonl"
+      "dataset_path": "benchmark/datasets/converted/unified/events_unified.jsonl",
+      "queries_path": "benchmark/datasets/converted/unified/queries_unified.jsonl"
     }
   ],
   "systems": [
@@ -50,4 +50,3 @@
     ]
   }
 }
-

@@ -1,92 +1,248 @@
-# benchmark/
+# MOYAN Benchmark
 
-本目录提供一套可复现的评测骨架，用于在同一考场对比 MOYAN 与外部记忆系统（Mem0 / Zep / GraphRAG / 纯向量 RAG 等），覆盖行业公开基准与我们自建的 LifeLog 场景。
+本目录提供一套标准的评测框架，用于验证 MOYAN 系统在**时空记忆**、**复杂推理**与**端到端问答**上的能力。
 
-## 目标
-- **统一数据形态**：将公开基准（LoCoMo / LongMemEval / BAMBOO / InfiniteBench 等）的对话或长文，转换为标准化的 “LifeLog 事件流”。
-- **统一接口**：通过适配器为不同系统提供 `ingest_events` / `answer` / `retrieve_raw` 的同一 API。
-- **统一判分**：按 `MOYAN_测评标准与方案.md` 中的通用指标层 + MOYAN 优势指标层输出结果，便于直接对比。
+---
 
-## 目录结构
-- `configs/`：示例配置（数据路径、适配器、裁判模型等）。
-- `adapters/`：系统适配层，定义基类与 MOYAN/竞品适配器，附带一个本地内存 adapter 供自检。
-- `datasets/`：外部基准与自定义数据集的来源说明、下载指引。
-- `scripts/`：转换与运行脚本（LifeLog 转换器、统一 runner）。
-- `sample_data/`：最小可运行样例（事件与查询），便于快速验证闭环。
-- `reports/`：评测输出的收敛格式说明。
-- `datasets/lifelog_bench_v1/`：MOYAN 内部验收用的 mini 数据集（L1-L5）。
+## 📊 数据链路说明 (Data Pipeline)
 
-## 快速开始（离线自检）
-使用内置样例与本地 adapter 验证评测闭环，无需外部 LLM/服务：
-```bash
-python -m benchmark.scripts.runner --config benchmark/configs/sample_local.json
+### 核心数据流
+
 ```
-> 说明：
-> - `sample_local.json` 仅包含 `local_adapter`，避免任何内存兜底之外的依赖；若需 YAML 配置，请确保安装 PyYAML（`uv sync --extra dev`）。
-> - 直接执行 `python benchmark/scripts/runner.py ...` 亦可运行，脚本会自动补充包路径。
-
-输出结果会保存在 `benchmark/outputs/`，包含检索候选、答案与离线指标（Exact Match / F1 / 支撑召回）。
-- `summary.csv`：跨系统汇总表，便于直接对比或导入 BI 工具。
-- 如配置 `output.plot_metrics`（示例：`["exact_match", "f1"]`），会自动生成各基准的指标柱状图 PNG。
-
-### Lifelog-Bench v1 (内部验收 mini 场景)
-使用标准化的小型 L1-L5 数据集跑通自验收：
-```bash
-python -m benchmark.scripts.runner --config benchmark/configs/lifelog_bench_local.json
-```
-输出到 `benchmark_outputs/lifelog_bench_v1_mini`，含 EM/F1/support_recall。
-
-## 目标数据集
-- **外部基础基准（第 0 层）**：LoCoMo、LongMemEval、BAMBOO、InfiniteBench、LongBench/WildBench（可选）。
-- **通用内部基准（第 1 层）**：LifeLog-Bench v1 通用部分（L1-L3，合成/模拟 lifelog）。
-- **MOYAN 优势基准（第 2 层）**：LifeLog-Bench v1 高阶部分（L2-L5、身份统一、物理时间轴锚定、否定逻辑、多模态对齐）。
-- **结构补充基准**：Literature-TKG-Bench（历史/文学文本转 TKG，用于多跳/因果/否定的结构压测）。
-
-## 评测流程（闭环版）
-1) **准备数据**
-   - 将外部基准下载到本地，并使用 `scripts/lifelog_converter.py` 转成标准事件 JSONL（或直接使用 `sample_data` 进行冒烟）。
-2) **选择系统适配器**
-   - MOYAN 适配器：调用 `modules/memory` API（默认提供内存模式占位）。
-   - 竞品适配器：Mem0/Zep/GraphRAG；可按需要扩展 adapter 以调用真实服务。
-   - 本地适配器：`local_adapter`，用于纯 Python 冒烟与 CI 自检。
-3) **运行评测**
-   - `python -m benchmark.scripts.runner --config benchmark/configs/sample_local.json`
-   - 统一收集：检索候选、最终答案、离线指标（Exact Match/F1/Support Recall/Has Answer）。
-4) **报告与对比**
-   - `summary.csv` 汇总（基准 × 系统 × 指标）数值；可直接用作绘图或粘贴到报告。
-   - 若 `output.plot_metrics` 配置了指标，自动在输出目录生成柱状图。
-
-## 后续填充指引
-- 完成 LoCoMo / LongMemEval 的转换脚本，并在 `datasets/README.md` 中记录下载链接与字段映射（已补充获取与转换说明，脚本可直接调用）。
-- 为 Mem0 / Zep / GraphRAG 编写适配器，实现真实的 `ingest_events/answer/retrieve_raw`（MOYAN/Mem0/Zep 现已接入 HTTP 调用，需提供 base_url/api_key 配置）。
-- 在 `scripts/runner.py` 中可接入 LLM-as-a-judge，复用 `MOYAN_测评标准与方案.md` 定义的指标。
-- 为 Literature-TKG-Bench 增加数据与查询用例，侧重多跳/因果/否定。
-
-## 连接真实系统（示例）
-
-在 `configs/live_moyan.json` 提供了一个对接真实 MOYAN/Mem0/Zep 的模版：
-
-```bash
-python -m benchmark.scripts.runner --config benchmark/configs/live_moyan.json
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        MOYAN Benchmark 数据链路                              │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  locomo10.json (原始 LoCoMo 数据集)                                          │
+│       │                                                                     │
+│       ▼                                                                     │
+│  convert_locomo_unified.py                                                 │
+│       │                                                                     │
+│       ▼                                                                     │
+│  datasets/converted/unified/events_unified.jsonl                            │
+│  (包含 prev_event + timeslice 字段)                                          │
+│       │                                                                     │
+│       ▼                                                                     │
+│  import_locomo_unified.py  ──→  /write API (with links)                     │
+│       │                                                                     │
+│       ├──→ Qdrant (向量存储)                                                 │
+│       │                                                                     │
+│       └──→ Neo4j (图谱存储)                                                  │
+│            • SAID_BY 边 (event → person:speaker)                            │
+│            • TEMPORAL_NEXT 边 (prev_event → event)                          │
+│            • OCCURS_AT 边 (event → ts:timeslice)                            │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-> 请在运行前：
-> - 确保 MOYAN memory HTTP 服务（含 Qdrant/Neo4j）可在 `base_url` 访问。
-> - 为 Mem0、Zep 准备可用的 HTTP 端点与 API Key，并在配置中写入。
-> - 使用 `datasets/` 下转换好的 JSONL 路径替换配置中的占位路径。
-> - 如需自动生成图表，设置 `output.plot_metrics`（如 `['exact_match','f1']`）。
+### 关键数据格式
 
-## LoCoMo 专项导入与健康检查
-- `scripts/ingest_locomo_to_moyan.py`：将 LoCoMo 原始 jsonl 转为标准 Event/Entity/TimeSlice，并通过 `/graph/v0/upsert` 写入，自动生成 PARTICIPATED_IN / TEMPORAL_NEXT / CONTAINS 边，统一 tenant/user。
-- `scripts/check_locomo_graph_health.py`：连接 Neo4j，输出节点/边计数及 TEMPORAL_NEXT 扇出，帮助发现导入缺边/时间轴断裂问题。
+#### `locomo_graph/events.jsonl` 格式 (正确)
+```json
+{
+  "kind": "event",
+  "id": "sample_0_session_1_D1_2",
+  "text": "Hey Caroline! Good to see you!",
+  "prev_event": "sample_0_session_1_D1_1",
+  "timeslice": "sample_0_session_1_ts",
+  "participants": ["Melanie"],
+  "timestamp": 1683525420.0
+}
+```
 
-示例：
+#### Neo4j 存储的边类型
+| 边类型 | 方向 | 说明 |
+|--------|------|------|
+| `TEMPORAL_NEXT` | prev_event → event | 时序链 |
+| `SAID_BY` | event → person:speaker | 说话者关系 |
+| `OCCURS_AT` | event → ts:timeslice | 时间片归属 |
+
+### ⚠️ 重要说明
+
+1. **使用 `converted/unified/events_unified.jsonl`**，而不是旧的 `locomo/events.jsonl` 或 `locomo_graph/events.jsonl`
+   - 旧 `locomo/events.jsonl` 使用 `relations` 数组格式，与当前导入脚本不兼容
+   - 统一的 `events_unified.jsonl` 使用 `prev_event` + `timeslice` 字段，是正确格式
+
+2. **使用 `/write` API + links**，而不是 `/graph/v0/upsert`
+   - `/write` API 的 `links` 参数支持 `SAID_BY`、`TEMPORAL_NEXT`、`OCCURS_AT` 边类型
+   - `/graph/v0/upsert` 的 `rel_label` 字典不支持这些边类型，会被静默丢弃
+
+---
+
+## 🌟 评测体系设计
+
+我们现在的评测体系分为两条明确的主线 (Tracks)，旨在分别评估系统的不同能力：
+
+### 🔬 Track 1: 纯内核评测 (Kernel Benchmark)
+*   **目标**: 评估 memory 内核的**纯检索能力**。
+*   **测试对象**: `MemoryService` (Vector + BM25 + Graph)。
+*   **输入**: Query (文本)。
+*   **输出**: 候选列表 (Hits)。
+*   **核心指标**: Recall@K, MRR, Hit Rate。
+*   **Agent 参与度**: 无 (Zero)。仅测试底层 API 的硬指标。
+
+### 🤖 Track 2: QA Agent 评测 (End-to-End QA Benchmark)
+*   **目标**: 评估**LLM 封装的检索智能体**的规划与问答能力。
+*   **测试对象**: `MoyanMemoryQAAdapter` (Planner + Executor + QA)。
+*   **输入**: 自然语言问题 (L2-L5 复杂任务)。
+*   **输出**: 最终自然语言答案。
+*   **核心指标**: J-Score (Factuality, Completeness, Temporality, Reasoning)。
+*   **Agent 参与度**: 全量 (Full)。Planner 决定如何调用工具，Executor 执行多步检索，QA 合成答案。
+
+---
+
+## 🚀 快速开始
+
+### 1. 准备环境
+确保你已安装依赖并启动了 MOYAN Memory 服务。
 ```bash
-# 导入（如仅检查结构可用 --dry-run）
-python benchmark/scripts/ingest_locomo_to_moyan.py --input data/locomo.jsonl \
-  --api-base http://localhost:8000 --tenant locomo_bench --user locomo_user
+cd benchmark
+export PYTHONPATH=$PYTHONPATH:..
+```
 
-# 检查 Neo4j 图谱健康
-python benchmark/scripts/check_locomo_graph_health.py \
-  --neo4j-uri bolt://localhost:7687 --user neo4j --password password --tenant locomo_bench
+### 2. 数据转换 (Data Conversion)
+将 LoCoMo 原始数据转换为 MOYAN 统一格式（events + queries）：
+```bash
+python benchmark/scripts/convert_locomo_unified.py \
+    --input benchmark/datasets/raw/locomo/dataset/locomo10.json \
+    --output-dir benchmark/datasets/converted/unified \
+    --tenant locomo_bench \
+    --user locomo_user
+```
+
+### 3. 数据导入 (Data Ingestion)
+使用 `/write` API 将统一格式数据写入 Qdrant 和 Neo4j：
+```bash
+# 确保 MOYAN Memory 服务已启动 (http://localhost:8000)
+python benchmark/scripts/import_locomo_unified.py \
+  --events benchmark/datasets/converted/unified/events_unified.jsonl \
+  --base-url http://localhost:8000
+```
+
+> **注意**: 
+> - 默认使用 `datasets/converted/locomo_graph/events.jsonl`
+> - 会同时写入向量 (Qdrant) 和图谱边 (Neo4j)
+> - `import_locomo_full.py` 提供更详细的进度和统计信息
+
+### 4. 验证数据链路 (Verify Data Pipeline)
+```bash
+python scripts/tools/verify_locomo_graph_neo4j.py
+```
+
+### 5. 运行评测 (Run Benchmarks)
+
+#### 运行 Track 1: 纯内核评测
+```bash
+python scripts/runner.py --config configs/eval_kernel.json
+```
+
+#### 运行 Track 2: QA Agent 评测 (启用 LLM-as-Judge)
+```bash
+export GEMINI_API_KEY="your_api_key_here"  # 或其他 Judge 支持的 Key
+python scripts/runner.py --config configs/eval_qa_agent.json --enable-judge
+```
+
+---
+
+## 📂 目录结构
+
+```text
+benchmark/
+├── README.md               # 本文件
+├── configs/                # 评测配置文件
+│   ├── eval_kernel.json    # Track 1 配置
+│   ├── eval_qa_agent.json  # Track 2 配置
+│   └── eval_qa_agent_subset_50.json  # 50 条子集测试配置
+│
+├── scripts/                # 核心脚本
+│   ├── runner.py           # 唯一评测执行入口
+│   ├── convert_locomo_to_graph.py  # 数据转换 (生成 prev_event/timeslice 格式)
+│   ├── import_locomo_full.py       # ✅ 推荐：完整导入脚本 (详细日志)
+│   ├── quick_import_locomo.py      # 快速导入脚本
+│   ├── run_quick_subset.py         # 快速子集测试
+│   └── tools/              # 诊断工具
+│       ├── check_locomo_graph_health.py   # 图谱健康检查
+│       ├── extract_neo4j_sample.py        # 提取 Neo4j 样本
+│       └── verify_locomo_graph_neo4j.py   # 验证数据链路一致性
+│
+├── datasets/               # 数据集
+│   ├── raw/                # 原始数据
+│   │   └── locomo/dataset/locomo10.json
+│   ├── converted/          # 转换后数据
+│   │   ├── locomo_graph/   # ✅ 正确格式 (prev_event + timeslice)
+│   │   │   ├── events.jsonl
+│   │   │   └── queries.jsonl
+│   │   └── locomo/         # ⚠️ 旧格式 (relations 数组，不兼容)
+│   └── subsets/            # 子集数据
+│
+├── adapters/               # 系统适配器
+│   ├── moyan_adapter.py           # 底层 MemoryService 适配器
+│   ├── moyan_memory_qa_adapter.py # QA Agent 适配器
+│   ├── local_adapter.py           # 本地基线
+│   ├── mem0_adapter.py            # Mem0 对比
+│   └── zep_adapter.py             # Zep 对比
+│
+├── evaluation/             # 评估逻辑
+├── outputs/                # 评测结果输出
+├── reports/                # 报告模板
+├── sample_data/            # 示例数据
+├── tests/                  # 单元测试
+│
+└── legacy_archive/         # 历史归档 (已废弃的脚本和配置)
+    ├── scripts/            # 旧脚本
+    │   ├── convert_datasets.py     # 生成 relations 格式 (已废弃)
+    │   ├── import_with_graph.py    # 使用 /graph/v0/upsert (边被丢弃)
+    │   └── ...
+    ├── configs/            # 旧配置
+    └── outputs/            # 旧输出
+```
+
+---
+
+## 🛠️ 常用命令
+
+### 检查图谱健康度
+```bash
+python scripts/tools/check_locomo_graph_health.py
+```
+
+### 验证数据链路
+```bash
+python scripts/tools/verify_locomo_graph_neo4j.py
+```
+
+### 提取 Neo4j 样本
+```bash
+python scripts/tools/extract_neo4j_sample.py
+```
+
+---
+
+## 📊 评测原则 (Linus' Principles)
+
+1. **Don't lie to yourself**: 不要用正则表达式假装是 Agent。如果要测 Agent，就必须真的调用 LLM Planner。
+2. **Separate concerns**: 内核检索能力归内核，Agent 规划能力归 Agent，不要混为一谈。
+3. **Reproducibility**: 所有的评测都必须通过 `runner.py + config` 复现，拒绝一次性脚本。
+4. **Data pipeline matters**: 确保数据格式与导入脚本匹配，避免边被静默丢弃。
+
+---
+
+## 🔍 故障排查
+
+### Q: Neo4j 中没有 TEMPORAL_NEXT 边？
+A: 检查是否使用了正确的数据格式和导入脚本：
+- 使用 `locomo_graph/events.jsonl` (有 `prev_event` 字段)
+- 使用 `quick_import_locomo.py` (通过 `/write` API)
+
+### Q: 图扩展没有效果？
+A: 检查配置中的 `rel_whitelist` 是否包含所需边类型：
+```yaml
+rel_whitelist: [SAID_BY, TEMPORAL_NEXT, OCCURS_AT, APPEARS_IN]
+```
+
+### Q: 验证脚本报错？
+A: 确保 Neo4j 服务已启动，连接参数正确：
+```bash
+bolt://localhost:7687
+auth: (neo4j, your_password)
 ```

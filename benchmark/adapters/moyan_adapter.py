@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Dict, List, Optional
 
 import requests
+
+# 禁用代理，确保直接连接本地服务
+for key in ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY']:
+    os.environ.pop(key, None)
 
 from .base import BenchmarkAdapter, Query
 
@@ -130,6 +135,20 @@ class MoyanAdapter:
 
     def retrieve_raw(self, query: Query) -> Dict[str, Any]:
         filters = (query.filters or {}).copy()
+
+        # Kernel Track 也需要严格的对话隔离：
+        # - 对于 LoCoMo 这类数据，convert_locomo_unified.py 已在 metadata.sample_id 中写入 conv-X
+        # - 这里按 sample_id 构造 user_id=locomo_user_{sample_id}，与导入阶段保持一致
+        meta = query.metadata or {}
+        if "user_id" not in filters:
+            if "user_id" in meta:
+                filters["user_id"] = [meta["user_id"]]
+            elif "sample_id" in meta:
+                filters["user_id"] = [f"locomo_user_{meta['sample_id']}"]
+        # user_match 语义保持与系统一致：all = 必须匹配全部 user_id（单对话隔离）
+        if "user_id" in filters and "user_match" not in filters:
+            filters["user_match"] = "all"
+
         if self.tenant_id and "tenant_id" not in filters:
             filters["tenant_id"] = self.tenant_id
 

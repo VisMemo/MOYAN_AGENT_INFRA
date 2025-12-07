@@ -15,7 +15,9 @@ import httpx
 from pathlib import Path
 
 BASE_URL = "http://localhost:8000"
-EVENTS_FILE = Path("benchmark/datasets/converted/locomo/events.jsonl")
+# 使用 locomo_graph 格式 (包含 prev_event + timeslice 字段)
+# 注意: locomo/events.jsonl 使用 relations 数组格式，与本脚本不兼容
+EVENTS_FILE = Path("benchmark/datasets/converted/locomo_graph/events.jsonl")
 
 def load_events():
     events = []

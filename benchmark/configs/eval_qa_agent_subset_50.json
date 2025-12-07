@@ -1,0 +1,54 @@
+{
+  "benchmarks": [
+    {
+      "name": "LoCoMo_System_QA",
+      "dataset_path": "benchmark/datasets/converted/unified/events_unified.jsonl",
+      "queries_path": "benchmark/datasets/subsets/queries_unified_50.jsonl"
+    }
+  ],
+  "systems": [
+    {
+      "name": "moyan_memory_qa",
+      "adapter": "moyan_memory_qa_adapter",
+      "options": {
+        "base_url": "http://localhost:8000",
+        "tenant_id": "locomo_bench",
+        "timeout": 30.0,
+        "max_rounds": 2,
+        "planner": {
+          "backend": "dashscope",
+          "api_key": "sk-9cf87146700641cb80564612af7b1733",
+          "model": "qwen-turbo",
+          "temperature": 0.0,
+          "max_tokens": 1024
+        },
+        "qa": {
+          "backend": "dashscope",
+          "api_key": "sk-9cf87146700641cb80564612af7b1733",
+          "model": "qwen-turbo",
+          "temperature": 0.0,
+          "max_tokens": 1024
+        }
+      }
+    }
+  ],
+  "judge": {
+    "provider": "dashscope",
+    "model": "qwen-turbo",
+    "api_key": "sk-9cf87146700641cb80564612af7b1733"
+  },
+  "output": {
+    "dir": "benchmark/outputs/locomo_system_qa",
+    "save_retrieval": true,
+    "save_answers": true,
+    "save_metrics": true,
+    "plot_metrics": [
+      "exact_match",
+      "f1",
+      "support_recall",
+      "j_score"
+    ],
+    "base_dir": "benchmark/outputs/subset_test"
+  },
+  "skip_ingest": true
+}

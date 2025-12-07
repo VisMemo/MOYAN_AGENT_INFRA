@@ -70,29 +70,37 @@ class JudgeConfig:
 
 JUDGE_SYSTEM_PROMPT = """你是一个专业的 AI 记忆系统评估专家。你的任务是评估记忆检索与问答系统的输出质量。
 
+**重要规则**：
+- 如果系统回答"信息不足"、"无法回答"、"没有相关信息"等，且问题有明确的标准答案，则所有维度评 0 分。
+- 只有当系统真正尝试回答问题（基于检索到的证据）时，才根据以下标准评分。
+
 请根据以下四个维度对系统输出进行 0-10 分的评分：
 
 1. **J-Factuality（事实性）**：答案是否忠实于提供的证据/Context，是否存在幻觉或编造。
    - 10分：完全基于证据，无任何幻觉
    - 5分：大部分正确，但有少量推测
    - 0分：严重幻觉或编造事实
+   - **0分**：系统回答"信息不足"但标准答案存在
 
 2. **J-Completeness（完整性）**：答案是否完整覆盖了问题的所有约束条件（时间、地点、人物等）。
    - 10分：完整覆盖所有约束
    - 5分：覆盖了主要约束，遗漏次要部分
    - 0分：遗漏关键约束
+   - **0分**：系统回答"信息不足"但标准答案存在
 
 3. **J-Temporality（时序性）**：答案是否正确处理了时间关系（之前/之后、先/后、过去/现在）。
    - 10分：时序完全正确
    - 5分：大部分时序正确，有小错误
    - 0分：时序严重混乱
    - N/A：问题不涉及时序（给 10 分）
+   - **0分**：系统回答"信息不足"但标准答案存在
 
 4. **J-Reasoning（推理深度）**：对于需要推理的问题，是否展示了正确的推导过程。
    - 10分：推理链完整且正确
    - 5分：推理大致正确但有跳跃
    - 0分：推理错误或无推理
    - N/A：问题不需要推理（给 10 分）
+   - **0分**：系统回答"信息不足"但标准答案存在
 
 请以 JSON 格式输出评分结果。"""
 
@@ -318,7 +326,44 @@ class LLMJudge:
         else:
             raise ValueError(f"Unsupported backend: {self.config.backend}")
         
-        return _parse_judge_response(response)
+        score = _parse_judge_response(response)
+
+        # 收紧空答/无证据场景的得分上限，避免“信息不足”给满分
+        answer_lower = (answer or "").lower()
+        no_evidence = not evidence
+        insufficient_answer = any(
+            phrase in answer_lower
+            for phrase in [
+                "cannot determine",
+                "cannot decide",
+                "no relevant",
+                "insufficient",
+                "无法确定",
+                "无法判断",
+                "信息不足",
+            ]
+        ) or not answer_lower.strip()
+
+        if no_evidence or insufficient_answer:
+            # 限制单项与总体不超过 6 分
+            score.j_factuality = min(score.j_factuality, 6.0)
+            score.j_completeness = min(score.j_completeness, 6.0)
+            score.j_temporality = min(score.j_temporality, 6.0)
+            score.j_reasoning = min(score.j_reasoning, 6.0)
+            score.j_overall = min(
+                6.0,
+                round(
+                    (
+                        score.j_factuality * 0.3
+                        + score.j_completeness * 0.25
+                        + score.j_temporality * 0.25
+                        + score.j_reasoning * 0.2
+                    ),
+                    2,
+                ),
+            )
+
+        return score
     
     def evaluate_batch(
         self,
