@@ -64,6 +64,22 @@ export HTTPS_PROXY=""
 export OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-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}"
 
 # ============================================================================
+# 激活虚拟环境
+# ============================================================================
+
+PROJECT_ROOT="$(dirname "$BASE_DIR")"
+VENV_PATH="$PROJECT_ROOT/.venv"
+
+if [ -f "$VENV_PATH/bin/activate" ]; then
+    source "$VENV_PATH/bin/activate"
+    echo -e "\033[32m[OK]\033[0m 已激活虚拟环境: $VENV_PATH"
+else
+    echo -e "\033[31m[ERROR]\033[0m 虚拟环境不存在: $VENV_PATH"
+    echo "请先运行: cd $PROJECT_ROOT && uv sync"
+    exit 1
+fi
+
+# ============================================================================
 # 辅助函数
 # ============================================================================
 
@@ -251,8 +267,11 @@ if [ "$SKIP_EXTRACT" = false ]; then
     log_success "Step 2 完成: $FACTS_COUNT facts"
 else
     log_info "跳过 Step 2 (--skip-extract)"
-    # 使用已有的最新数据
-    STEP2_DIR="$BASE_DIR/data/locomo/step2_facts/${SAMPLE_ID}_v3"
+    # 使用已有的最新数据 (优先级: _latest > _v3 > 无后缀)
+    STEP2_DIR="$BASE_DIR/data/locomo/step2_facts/${SAMPLE_ID}_latest"
+    if [ ! -f "$STEP2_DIR/facts.jsonl" ]; then
+        STEP2_DIR="$BASE_DIR/data/locomo/step2_facts/${SAMPLE_ID}_v3"
+    fi
     if [ ! -f "$STEP2_DIR/facts.jsonl" ]; then
         STEP2_DIR="$BASE_DIR/data/locomo/step2_facts/${SAMPLE_ID}"
     fi

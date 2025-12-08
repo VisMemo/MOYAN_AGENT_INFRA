@@ -50,9 +50,16 @@ class DummyLLMClient:
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
         if self.mode == "planner":
+            # V6: 添加 features 字段，基于简单规则检测
+            question = user_prompt.lower()
             return json.dumps({
                 "api": "search",
                 "reasoning": "Using basic search as fallback",
+                "features": {
+                    "temporal": "when" in question or "what time" in question or "before" in question or "after" in question,
+                    "descriptive": "what book" in question or "what painting" in question or "describe" in question,
+                    "negation": " not " in question or "didn't" in question or "never" in question,
+                },
                 "entities": [],
                 "time_hint": None,
             })
@@ -93,6 +100,40 @@ class DashScopeLLMClient:
         return data["choices"][0]["message"]["content"]
 
 
+@dataclass
+class OpenRouterLLMClient:
+    """LLM client for OpenRouter API."""
+    api_key: str
+    model: str = "google/gemini-2.5-flash"
+    temperature: float = 0.0
+    max_tokens: int = 2048
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        resp = requests.post(
+            url,
+            headers=headers,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            timeout=90,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
+
+
 def _build_llm_client(options: Dict[str, Any], key: str, default_mode: str) -> LLMClient:
     """Build LLM client from configuration."""
     cfg = options.get(key) or {}
@@ -108,41 +149,70 @@ def _build_llm_client(options: Dict[str, Any], key: str, default_mode: str) -> L
             temperature=cfg.get("temperature", 0.0),
             max_tokens=cfg.get("max_tokens", 1024),
         )
+    if backend == "openrouter":
+        api_key = cfg.get("api_key") or os.environ.get("OPENROUTER_API_KEY", "")
+        return OpenRouterLLMClient(
+            api_key=api_key,
+            model=cfg.get("model", "google/gemini-2.5-flash"),
+            temperature=cfg.get("temperature", 0.0),
+            max_tokens=cfg.get("max_tokens", 2048),
+        )
     return DummyLLMClient(mode=default_mode)
 
 
-# Planner system prompt - guides LLM to select appropriate API
-PLANNER_SYSTEM_PROMPT = """You are a query analyzer for a temporal memory system. Your job is to pick ONE optional API to augment the base search.
+# Planner system prompt - guides LLM to analyze query and select retrieval strategy
+PLANNER_SYSTEM_PROMPT = """You are a query analyzer for a temporal memory system. Analyze the question and output retrieval strategy.
 
-Available APIs (base /search is always called):
-1. **timeline_summary** — Use for explicit WHEN/ORDER/DURATION questions (time ranges like "when did...", "in which month", "before/after").
-2. **entity_event_anchor** — Use for WHO/WHAT questions tied to a subject + action ("What did Alice do", "Where did Bob go").
-3. **speech_search** — Only when the query asks for exact phrases/quotes/keywords ("Who said '...'", "Find where X was mentioned").
-4. **search** — If none of the above adds value, choose search (no extra API).
+## Step 1: Detect Question Features (IMPORTANT)
+Analyze the question for these features:
+- **temporal**: Does it ask WHEN/time/order/duration? (e.g., "when did", "what time", "before/after", "in 2022")
+- **descriptive**: Does it ask about visual/physical details that might be in images? (e.g., "what book", "what painting", "describe", "what does X look like")
+- **negation**: Does it contain negation or ask what did NOT happen? (e.g., "not", "didn't", "never", "which is false")
 
-Your output MUST be a JSON object:
+## Step 2: Select API
+1. **timeline_summary** — For temporal questions (when, order, duration)
+2. **entity_event_anchor** — For WHO/WHAT + action questions
+3. **speech_search** — Only for exact quotes/keywords
+4. **search** — Default if none of the above
+
+## Output Format (JSON only):
 {
   "api": "search" | "timeline_summary" | "entity_event_anchor" | "speech_search",
-  "reasoning": "why this API helps",
-  "entities": ["names or subjects"],          // people/places/objects from the question
-  "time_hint": "temporal expression" | null,  // e.g., "December 2023", "last week"
-  "action": "verb" | null                     // for entity_event_anchor, e.g., "visit", "buy"
+  "reasoning": "brief explanation",
+  "features": {
+    "temporal": true/false,      // WHEN/time related
+    "descriptive": true/false,   // needs visual/detail info (books, paintings, appearances)
+    "negation": true/false       // contains NOT/negation logic
+  },
+  "entities": ["names"],
+  "time_hint": "time expression" | null,
+  "action": "verb" | null
 }
 
-Guidelines:
-- L1: prefer search unless a clear entity+action is present.
-- L2: WHEN/ORDER → timeline_summary.
-- L3: multi-hop with a subject/action → entity_event_anchor.
-- L4/L5: pick the best fit above; avoid speech_search unless a quote/keyword is explicit.
+## Examples:
+- "When did Melanie read the book?" → temporal=true, descriptive=false
+- "What book did Melanie read?" → temporal=false, descriptive=true
+- "What book did Melanie read in 2022?" → temporal=true, descriptive=true
+- "What did Melanie NOT do on vacation?" → temporal=false, negation=true
 
-IMPORTANT:
-- Do NOT rewrite the query; we will use the original text.
-- Extract entities/time hints only to narrow down retrieval.
-- Output ONLY the JSON object, nothing else."""
+Output ONLY the JSON object, nothing else."""
 
 
-# QA system prompt (优化版：更积极回答，减少信息不足)
-QA_SYSTEM_PROMPT = """You are a QA assistant for a temporal memory system.
+# QA system prompts (v5: Task-Aware)
+# L2/L3 需要精确时间推理，使用更结构化的 prompt
+QA_SYSTEM_PROMPT_TEMPORAL = """You are a QA assistant for a temporal memory system.
+Your task is to answer WHEN something happened based on the provided evidence.
+
+## TIME INFERENCE RULES (follow strictly)
+1. If evidence says "X happened in 2022" and question asks about X, USE "2022"
+2. If evidence mentions the same person doing the same action, USE the time info
+3. Combine time clues from multiple evidence entries
+4. Only say "insufficient information" if NO time-related evidence exists
+
+Be precise with dates and time references. Include specific dates when available."""
+
+# L1/L4/L5 需要更激进地利用所有 evidence
+QA_SYSTEM_PROMPT_GENERAL = """You are a QA assistant for a temporal memory system.
 Your task is to answer the question based on the provided evidence.
 
 Rules:
@@ -153,6 +223,9 @@ Rules:
 5. Only say "insufficient information" if NO evidence is even remotely related.
 6. Be concise but complete - include names, dates, actions found in evidence.
 7. Do NOT hallucinate details not present in the evidence."""
+
+# 默认使用通用 prompt，在 _generate_answer 中根据 task 切换
+QA_SYSTEM_PROMPT = QA_SYSTEM_PROMPT_GENERAL
 
 # Rerank system prompt - LLM 重排候选
 RERANK_SYSTEM_PROMPT = """You are a relevance ranker. Given a question and a list of evidence passages, 
@@ -255,8 +328,8 @@ class MoyanMemoryQAAdapter:
                 "after_rerank": len(evidence_items),
             })
         
-        # 4. Generate answer using QA LLM
-        answer_text = self._generate_answer(query, evidence_items)
+        # 4. Generate answer using QA LLM (传入 plan 用于 feature-based prompt 选择)
+        answer_text = self._generate_answer(query, evidence_items, plan)
         
         # 构建详细的 evidence 信息用于诊断
         evidence_details = []
@@ -313,8 +386,16 @@ class MoyanMemoryQAAdapter:
         return evidence_items
 
     def _analyze_query(self, query: Query) -> Dict[str, Any]:
-        """Use Planner LLM to analyze query and decide API."""
+        """Use Planner LLM to analyze query and decide API with feature detection."""
         user_prompt = f"Task type: {query.task}\nQuestion: {query.text}"
+        question_lower = query.text.lower()
+        
+        # 规则检测 features（作为后备或补充）
+        detected_features = {
+            "temporal": "when" in question_lower or "what time" in question_lower or "before" in question_lower or "after" in question_lower,
+            "descriptive": "what book" in question_lower or "what painting" in question_lower or "describe" in question_lower,
+            "negation": " not " in question_lower or "didn't" in question_lower or "never" in question_lower,
+        }
         
         try:
             raw = self._planner.generate(PLANNER_SYSTEM_PROMPT, user_prompt)
@@ -324,14 +405,18 @@ class MoyanMemoryQAAdapter:
             if json_start >= 0 and json_end > json_start:
                 plan = json.loads(raw[json_start:json_end])
                 if "api" in plan:
+                    # 确保 features 存在（用规则检测补充）
+                    if "features" not in plan:
+                        plan["features"] = detected_features
                     return plan
-        except Exception as e:
+        except Exception:
             pass
         
-        # Fallback: basic search
+        # Fallback: basic search with rule-based feature detection
         return {
             "api": "search",
             "reasoning": "Fallback to basic search",
+            "features": detected_features,
             "entities": [],
             "time_hint": None,
         }
@@ -367,7 +452,16 @@ class MoyanMemoryQAAdapter:
         
         # 1) 搜 Fact（semantic, locomo_text_pipeline）- 高密度语义
         fact_results = self._call_search_facts(original_query, topk, sample_id)
-        executed.append({"api": "search_facts", "query": original_query, "topk": topk, "count": len(fact_results)})
+        # 统计有时序标注的 facts 数量
+        temporal_facts_count = sum(1 for f in fact_results if f.get("_has_temporal"))
+        executed.append({
+            "api": "search_facts", 
+            "query": original_query, 
+            "topk": topk, 
+            "count": len(fact_results),
+            "temporal_count": temporal_facts_count,
+            "task_aware": query.task in ("L2", "L3"),
+        })
         
         # 2) 对 Fact 通过 REFERENCES 边回溯原始 Event（获取精确细节）
         ref_events = self._trace_fact_references(fact_results, sample_id)
@@ -388,11 +482,28 @@ class MoyanMemoryQAAdapter:
             "event_search": 1.0,
         }
         
+        # === V6 新增：Feature-Based 软融合加权 ===
+        # 从 Planner 输出的 features 中获取问题特征
+        features = plan.get("features", {})
+        is_temporal = features.get("temporal", False)
+        is_descriptive = features.get("descriptive", False)
+        is_negation = features.get("negation", False)
+        
+        # 根据特征组合调整权重（软融合，不是二选一）
+        # temporal=true: 提升有时序标注的 facts，降低无时序的
+        TEMPORAL_BOOST = 1.8 if is_temporal else 1.0
+        NO_TEMPORAL_PENALTY = 0.6 if is_temporal else 1.0
+        # descriptive=true: 不降权任何 facts（允许图像信息进入）
+        # negation=true: 暂不特殊处理（保持原始权重）
+        
         # 合并并计算加权分数
         all_evidence = []
         for e in fact_results:
             e["_boost"] = SOURCE_BOOST.get(e.get("source", ""), 1.0)
-            e["_final_score"] = (e.get("score") or 0) * e["_boost"] * e.get("_importance_weight", 1.0)
+            # V3: 根据 temporal_grounding 调整权重
+            temporal_weight = TEMPORAL_BOOST if e.get("_has_temporal") else NO_TEMPORAL_PENALTY
+            e["_temporal_weight"] = temporal_weight
+            e["_final_score"] = (e.get("score") or 0) * e["_boost"] * e.get("_importance_weight", 1.0) * temporal_weight
             all_evidence.append(e)
         for e in ref_events:
             e["_boost"] = SOURCE_BOOST.get(e.get("source", ""), 1.0)
@@ -527,6 +638,10 @@ class MoyanMemoryQAAdapter:
             sample_id = metadata.get("source_sample_id", "")
             turn_ids = metadata.get("source_turn_ids", [])
             
+            # V3 新增：提取 temporal_grounding 用于 task-aware 过滤
+            temporal_grounding = metadata.get("temporal_grounding") or []
+            has_temporal = len(temporal_grounding) > 0
+            
             # 从 source_turn_ids 生成 event_ids（用于 evidence 命中统计）
             for tid in turn_ids:
                 tid_normalized = tid.replace(":", "_")
@@ -541,6 +656,9 @@ class MoyanMemoryQAAdapter:
                     "source": "fact_search",
                     "importance": importance,
                     "_importance_weight": imp_w,
+                    # V3 新增
+                    "temporal_grounding": temporal_grounding,
+                    "_has_temporal": has_temporal,
                 })
         return results
     
@@ -773,8 +891,8 @@ class MoyanMemoryQAAdapter:
         words = query.lower().replace("?", "").replace(".", "").split()
         return [w for w in words if w not in stopwords and len(w) > 2][:5]
 
-    def _generate_answer(self, query: Query, evidence: List[Dict[str, Any]]) -> str:
-        """Generate answer using QA LLM."""
+    def _generate_answer(self, query: Query, evidence: List[Dict[str, Any]], plan: Dict[str, Any] = None) -> str:
+        """Generate answer using QA LLM with feature-based prompt selection."""
         if not evidence:
             user_prompt = f"Question: {query.text}\n\nNo evidence was retrieved. Answer that there is insufficient information."
         else:
@@ -802,8 +920,16 @@ Evidence from memory (Fact=summarized memory, Event=original dialogue):
 
 Based on the evidence above, provide the best answer. Focus on facts and details mentioned."""
 
+        # V6: Feature-Based Prompt 选择
+        # 从 plan 中获取 Planner 分析的特征
+        features = (plan or {}).get("features", {})
+        is_temporal = features.get("temporal", False)
+        
+        # temporal=true 使用时间推理 prompt，否则使用通用 prompt
+        system_prompt = QA_SYSTEM_PROMPT_TEMPORAL if is_temporal else QA_SYSTEM_PROMPT_GENERAL
+        
         try:
-            return self._qa.generate(QA_SYSTEM_PROMPT, user_prompt).strip()
+            return self._qa.generate(system_prompt, user_prompt).strip()
         except Exception:
             return "Unable to generate answer due to an error."
 

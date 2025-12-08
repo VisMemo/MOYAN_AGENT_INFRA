@@ -126,6 +126,20 @@ Extract facts, preferences, tasks, and rules that are worth remembering for futu
 - Extract ALL named entities: people, places, books, organizations, events
 - Include specific names, titles, locations mentioned
 
+### Rule 5: Image Description Handling
+- Messages may contain `[Image: <description>]` tags with visual descriptions
+- **Key principles**:
+  1. **Speaker's words take precedence** - if speaker says "sunrise" but image says "sunset", use "sunrise"
+  2. **Extract valuable visual details** - book titles, painting subjects, locations shown in images
+  3. **Never infer time from images** - time must come from speaker's words or session reference
+- When to extract from images:
+  - Book covers showing titles (e.g., [Image: book cover 'Becoming Nicole'])
+  - Artwork subjects (e.g., [Image: painting of sunflowers])
+  - Specific locations or events captured
+- Example:
+  - Text: "Look at my latest painting!" + [Image: sunset over ocean with warm orange colors]
+  - GOOD: Extract "painted a sunset over ocean scene"
+
 ## OUTPUT SCHEMA (JSON)
 
 ```json
@@ -167,6 +181,7 @@ D1:1 Alice: Hey Bob! I went to the LGBTQ support group yesterday. It was amazing
 D1:2 Bob: That's great! I ran a charity race last Saturday. It was for mental health awareness.
 D1:3 Alice: Awesome! By the way, I'm reading "Becoming Nicole" - such an inspiring book.
 D1:4 Bob: Nice! I loved "Charlotte's Web" as a kid. We're planning to go camping next month.
+D1:5 Alice: Check out my new painting! [Image: a vibrant painting of sunflowers in a garden with warm yellow and orange tones]
 ```
 
 ### Output:
@@ -253,6 +268,18 @@ D1:4 Bob: Nice! I loved "Charlotte's Web" as a kid. We're planning to go camping
           "confidence": "medium"
         }
       ]
+    },
+    {
+      "op": "ADD",
+      "type": "preference",
+      "statement": "Alice painted a vibrant sunflower garden scene with warm yellow and orange tones.",
+      "speaker": "Alice",
+      "importance": "medium",
+      "status": "n/a",
+      "scope": "permanent",
+      "source_turn_ids": ["D1:5"],
+      "mentions": ["painting", "sunflowers"],
+      "temporal_grounding": []
     }
   ]
 }

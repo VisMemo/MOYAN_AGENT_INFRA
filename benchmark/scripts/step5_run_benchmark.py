@@ -348,7 +348,7 @@ def run_benchmark(
         judge_audit: dict = {}
         if judge:
             try:
-                evidence_texts = [c.get("text", "")[:200] for c in retrieval.get("candidates", [])[:5]]
+                evidence_texts = [c.get("text", "")[:300] for c in retrieval.get("candidates", [])[:15]]
                 j_result = judge.evaluate(
                     query=query.text,
                     answer=answer.get("answer", ""),
