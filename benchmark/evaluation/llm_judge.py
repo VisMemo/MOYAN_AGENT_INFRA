@@ -43,7 +43,7 @@ class JudgeScore:
 @dataclass
 class JudgeConfig:
     """LLM 裁判配置。"""
-    backend: str = "openai"          # openai, openrouter, anthropic, gemini
+    backend: str = "openai"          # openai, openrouter, anthropic, gemini, dashscope
     model: str = "gpt-4o"            # 模型名称
     api_key: Optional[str] = None    # API Key（可从环境变量读取）
     base_url: Optional[str] = None   # 自定义 base URL

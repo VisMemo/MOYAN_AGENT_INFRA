@@ -34,6 +34,8 @@ import requests
 
 from .base import BenchmarkAdapter, Query
 from .moyan_adapter import MoyanAdapter
+from .rerank_types import RetrievalCandidate, RerankConfig, EvidenceType
+from .rerank_service import RerankService, NoopRerankService, create_rerank_service
 
 
 class LLMClient(Protocol):
@@ -110,44 +112,59 @@ def _build_llm_client(options: Dict[str, Any], key: str, default_mode: str) -> L
 
 
 # Planner system prompt - guides LLM to select appropriate API
-PLANNER_SYSTEM_PROMPT = """You are a query analyzer for a temporal memory system. Your job is to analyze the question and decide which API to use.
+PLANNER_SYSTEM_PROMPT = """You are a query analyzer for a temporal memory system. Your job is to pick ONE optional API to augment the base search.
 
-Available APIs:
-1. **search** - Basic semantic search. Best for simple factual questions.
-2. **timeline_summary** - Time-aware search with temporal context. Best for questions about WHEN something happened.
-3. **entity_event_anchor** - Search by entity and action. Best for questions about WHAT a person did.
-4. **speech_search** - Keyword-based search. Best for finding specific phrases or utterances.
+Available APIs (base /search is always called):
+1. **timeline_summary** — Use for explicit WHEN/ORDER/DURATION questions (time ranges like "when did...", "in which month", "before/after").
+2. **entity_event_anchor** — Use for WHO/WHAT questions tied to a subject + action ("What did Alice do", "Where did Bob go").
+3. **speech_search** — Only when the query asks for exact phrases/quotes/keywords ("Who said '...'", "Find where X was mentioned").
+4. **search** — If none of the above adds value, choose search (no extra API).
 
-Your output MUST be a JSON object with these fields:
+Your output MUST be a JSON object:
 {
-    "api": "search" | "timeline_summary" | "entity_event_anchor" | "speech_search",
-    "reasoning": "Brief explanation of why this API is best",
-    "entities": ["list", "of", "entities"],  // People, places, objects mentioned
-    "time_hint": "any temporal expression" | null,  // e.g., "December 2023", "last week"
-    "action": "action verb" | null  // For entity_event_anchor, e.g., "donate", "visit"
+  "api": "search" | "timeline_summary" | "entity_event_anchor" | "speech_search",
+  "reasoning": "why this API helps",
+  "entities": ["names or subjects"],          // people/places/objects from the question
+  "time_hint": "temporal expression" | null,  // e.g., "December 2023", "last week"
+  "action": "verb" | null                     // for entity_event_anchor, e.g., "visit", "buy"
 }
 
-Guidelines by task type:
-- L1 (basic facts): Usually "search" is sufficient
-- L2 (temporal): Use "timeline_summary" for WHEN questions
-- L3 (multi-hop): Use "entity_event_anchor" to find entity-action pairs
-- L4/L5 (complex): May need "entity_event_anchor" or "speech_search"
+Guidelines:
+- L1: prefer search unless a clear entity+action is present.
+- L2: WHEN/ORDER → timeline_summary.
+- L3: multi-hop with a subject/action → entity_event_anchor.
+- L4/L5: pick the best fit above; avoid speech_search unless a quote/keyword is explicit.
 
-IMPORTANT: 
-- Do NOT rewrite the query. The original question will be used as-is.
-- Focus on extracting entities and time hints to help narrow down results.
-- Output ONLY the JSON object, no extra text."""
+IMPORTANT:
+- Do NOT rewrite the query; we will use the original text.
+- Extract entities/time hints only to narrow down retrieval.
+- Output ONLY the JSON object, nothing else."""
 
 
-# QA system prompt
-QA_SYSTEM_PROMPT = """You are a QA assistant for a temporal memory system. 
-Your task is to answer the question based ONLY on the provided evidence.
+# QA system prompt (优化版：更积极回答，减少信息不足)
+QA_SYSTEM_PROMPT = """You are a QA assistant for a temporal memory system.
+Your task is to answer the question based on the provided evidence.
 
 Rules:
-1. If the evidence contains the answer, provide it concisely.
-2. If the evidence is insufficient, explicitly say "Based on the available evidence, I cannot determine..."
-3. Do NOT make up information not in the evidence.
-4. Be specific - cite timestamps or entry IDs when relevant."""
+1. If ANY evidence is related to the question, provide the best possible answer.
+2. Combine information from multiple evidence entries when needed.
+3. "Fact" entries contain summarized long-term memories - extract key information.
+4. "Event" entries contain original dialogue - quote relevant details.
+5. Only say "insufficient information" if NO evidence is even remotely related.
+6. Be concise but complete - include names, dates, actions found in evidence.
+7. Do NOT hallucinate details not present in the evidence."""
+
+# Rerank system prompt - LLM 重排候选
+RERANK_SYSTEM_PROMPT = """You are a relevance ranker. Given a question and a list of evidence passages, 
+rank them by relevance to answering the question.
+
+Output ONLY a JSON array of indices in order of relevance (most relevant first).
+Example: [3, 1, 5, 2, 4] means passage 3 is most relevant, then 1, etc.
+
+Consider:
+- Direct answer to the question = highest relevance
+- Related context = medium relevance  
+- Unrelated = low relevance"""
 
 
 class MoyanMemoryQAAdapter:
@@ -166,6 +183,8 @@ class MoyanMemoryQAAdapter:
         planner_client: Optional[LLMClient] = None,
         qa_client: Optional[LLMClient] = None,
         max_rounds: int = 2,
+        rerank_config: Optional[RerankConfig] = None,
+        rerank_service: Optional[RerankService] = None,
     ) -> None:
         if inner_adapter is None and not base_url:
             raise ValueError("Either inner_adapter or base_url must be provided")
@@ -182,6 +201,10 @@ class MoyanMemoryQAAdapter:
         self._planner = planner_client or DummyLLMClient(mode="planner")
         self._qa = qa_client or DummyLLMClient(mode="qa")
         self._max_rounds = max(1, max_rounds)
+        
+        # Rerank 配置：默认不启用，保持 v7 行为
+        self._rerank_config = rerank_config or RerankConfig.default()
+        self._rerank_service = rerank_service or NoopRerankService(self._rerank_config)
 
     def _headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -196,27 +219,98 @@ class MoyanMemoryQAAdapter:
         return self._inner.retrieve_raw(query)
 
     def answer(self, query: Query) -> Dict[str, Any]:
-        """Main entry point: Plan -> Execute -> QA"""
+        """Main entry point: Plan -> Execute -> Rerank -> QA"""
         # 1. Analyze query and decide API
         plan = self._analyze_query(query)
         
         # 2. Execute the selected API
         evidence_items, executed_calls = self._execute_api(query, plan)
         
-        # 3. Generate answer using QA LLM
+        # 3. Rerank candidates (如果启用)
+        # 关键改动：
+        # - LLM 对 rerank_pool_size（30）个候选打分
+        # - 最终只取 top_n（12）个喂 QA
+        # 这样 rerank 有更大的筛选空间，能把排名靠后但相关的 evidence 提升
+        if self._rerank_config.enabled and evidence_items:
+            # rerank_pool_size: LLM 看多少个候选（默认 30）
+            rerank_pool_size = getattr(self._rerank_config, 'rerank_pool_size', 30)
+            # 临时修改 top_n 让 rerank 看更多候选
+            original_top_n = self._rerank_config.top_n
+            self._rerank_config.top_n = rerank_pool_size
+            
+            candidates = self._convert_to_candidates(query.text, evidence_items[:rerank_pool_size])
+            rerank_results = self._rerank_service.rerank(query.text, candidates)
+            
+            # 恢复 top_n
+            self._rerank_config.top_n = original_top_n
+            
+            # 取 original_top_n 作为最终喂 QA 的 evidence
+            evidence_items = self._convert_from_rerank(rerank_results)[:original_top_n]
+            executed_calls.append({
+                "api": "rerank",
+                "model": self._rerank_config.model,
+                "pool_size": rerank_pool_size,
+                "final_top_n": original_top_n,
+                "before_rerank": len(candidates),
+                "after_rerank": len(evidence_items),
+            })
+        
+        # 4. Generate answer using QA LLM
         answer_text = self._generate_answer(query, evidence_items)
+        
+        # 构建详细的 evidence 信息用于诊断
+        evidence_details = []
+        for e in evidence_items:
+            evidence_details.append({
+                "event_id": e.get("event_id", ""),
+                "fact_id": e.get("fact_id"),
+                "fact_type": e.get("fact_type"),
+                "source": e.get("source", ""),
+                "text": e.get("text", "")[:200] if e.get("text") else "",
+                "score": e.get("score"),
+            })
         
         return {
             "query_id": query.query_id,
             "answer": answer_text,
             "evidence": [e.get("event_id") for e in evidence_items if e.get("event_id")],
+            "evidence_details": evidence_details,  # 新增：完整 evidence 信息
             "adapter": self.name,
             "debug": {
                 "plan": plan,
                 "executed_calls": executed_calls,
                 "evidence_count": len(evidence_items),
+                "rerank_enabled": self._rerank_config.enabled,
             },
         }
+    
+    def _convert_to_candidates(self, query: str, evidence_items: List[Dict]) -> List[RetrievalCandidate]:
+        """将 evidence dict 转换为 RetrievalCandidate。"""
+        candidates = []
+        for e in evidence_items:
+            candidates.append(RetrievalCandidate(
+                query_text=query,
+                evidence_text=e.get("text", ""),
+                evidence_type=EvidenceType.from_source(e.get("source", "")),
+                event_id=e.get("event_id", ""),
+                base_score=e.get("_final_score") or e.get("score") or 0.0,
+                fact_id=e.get("fact_id"),
+                timestamp=e.get("timestamp"),
+                importance=e.get("importance", "medium"),
+                metadata=e,
+            ))
+        return candidates
+    
+    def _convert_from_rerank(self, results: List) -> List[Dict]:
+        """将 RerankResult 转换回 evidence dict。"""
+        evidence_items = []
+        for r in results:
+            item = dict(r.candidate.metadata)
+            item["_rerank_score"] = r.rerank_score
+            item["_final_score"] = r.final_score
+            item["_rank"] = r.rank
+            evidence_items.append(item)
+        return evidence_items
 
     def _analyze_query(self, query: Query) -> Dict[str, Any]:
         """Use Planner LLM to analyze query and decide API."""
@@ -245,10 +339,11 @@ class MoyanMemoryQAAdapter:
     def _execute_api(self, query: Query, plan: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Execute the selected API and return evidence items.
 
-        策略调整：
-        - 始终以 /search 作为基础检索（search_base），保证召回覆盖；
-        - Planner 选择的 API 在此基础上追加补充证据（timeline/entity_anchor/speech），而不是单独依赖；
-        - 最终对 event_id 去重，并保留前 topk 条作为 evidence。
+        策略调整（LoCoMo 优化版 v2 - 参考 Zep）：
+        1. 并行多路检索：Fact + Event + 回溯
+        2. 简易 Rerank：按来源加权（Fact > 回溯 > Event）
+        3. topk=30 扩大召回范围
+        4. 固化 LoCoMo filters
         """
         api = plan.get("api", "search")
         entities = plan.get("entities", [])
@@ -265,15 +360,64 @@ class MoyanMemoryQAAdapter:
         
         # IMPORTANT: Always use original query text, not LLM-rewritten version
         original_query = query.text
-        topk = query.top_k or 10
+        # topk=30 召回范围（增加到 50 无效果提升）
+        topk = max(query.top_k or 10, 30)
 
-        # 1) 基础检索：始终调用 /search，作为所有路径的共同起点
-        base_results = self._call_search(original_query, topk, sample_id)
-        executed.append({"api": "search_base", "query": original_query, "topk": topk})
-        evidence.extend(base_results)
-        seen = {e.get("event_id") for e in evidence if e.get("event_id")}
+        # === 并行多路检索（模仿 Zep） ===
+        
+        # 1) 搜 Fact（semantic, locomo_text_pipeline）- 高密度语义
+        fact_results = self._call_search_facts(original_query, topk, sample_id)
+        executed.append({"api": "search_facts", "query": original_query, "topk": topk, "count": len(fact_results)})
+        
+        # 2) 对 Fact 通过 REFERENCES 边回溯原始 Event（获取精确细节）
+        ref_events = self._trace_fact_references(fact_results, sample_id)
+        if ref_events:
+            executed.append({"api": "trace_references", "fact_count": len(fact_results), "event_count": len(ref_events)})
+        
+        # 3) 搜 Event（episodic）- 原始对话
+        event_results = self._call_search_events(original_query, topk, sample_id)
+        executed.append({"api": "search_events", "query": original_query, "topk": topk, "count": len(event_results)})
+        
+        # === 简易 Rerank：按来源加权 ===
+        # Fact 来源 boost=2.0（语义匹配度高，优先展示）
+        # 回溯事件 boost=1.8（通过 Fact 关联，相关性高）
+        # 直接搜索 Event boost=1.0（可能有噪声，降低优先级）
+        SOURCE_BOOST = {
+            "fact_search": 2.0,
+            "reference_trace": 1.8,
+            "event_search": 1.0,
+        }
+        
+        # 合并并计算加权分数
+        all_evidence = []
+        for e in fact_results:
+            e["_boost"] = SOURCE_BOOST.get(e.get("source", ""), 1.0)
+            e["_final_score"] = (e.get("score") or 0) * e["_boost"] * e.get("_importance_weight", 1.0)
+            all_evidence.append(e)
+        for e in ref_events:
+            e["_boost"] = SOURCE_BOOST.get(e.get("source", ""), 1.0)
+            e["_final_score"] = (e.get("score") or 0) * e["_boost"]
+            all_evidence.append(e)
+        for e in event_results:
+            e["source"] = "event_search"
+            e["_boost"] = SOURCE_BOOST.get("event_search", 1.0)
+            e["_final_score"] = (e.get("score") or 0) * e["_boost"]
+            all_evidence.append(e)
+        
+        # 去重（按 event_id）
+        seen = set()
+        deduped = []
+        for e in all_evidence:
+            eid = e.get("event_id")
+            if eid and eid not in seen:
+                deduped.append(e)
+                seen.add(eid)
+        
+        # 按加权分数排序
+        deduped.sort(key=lambda x: x.get("_final_score", 0), reverse=True)
+        evidence = deduped
 
-        # 2) 根据 Planner 选择追加高阶 API 结果
+        # 4) 根据 Planner 选择追加高阶 API 结果
         if api == "timeline_summary":
             result = self._call_timeline_summary(original_query, topk, sample_id, time_hint)
             executed.append({"api": "timeline_summary", "query": original_query, "time_hint": time_hint})
@@ -303,9 +447,123 @@ class MoyanMemoryQAAdapter:
                     evidence.append(item)
                     seen.add(eid)
 
-        # 3) 仅 search 的情况，base_results 已经覆盖
         # 最终裁剪到 topk
         return evidence[:topk], executed
+    
+    def _call_search_facts(self, query: str, topk: int, sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """搜索 Fact 节点（semantic, locomo_text_pipeline）"""
+        payload = {
+            "query": query,
+            "topk": topk,
+            "expand_graph": False,  # Fact 不需要图扩展，我们手动回溯
+            "filters": {
+                "memory_type": ["semantic"],
+                "memory_domain": "dialog",  # 字符串，不是数组
+                "source": ["locomo_text_pipeline"],
+            }
+        }
+        
+        if sample_id:
+            user_id = f"locomo_user_{sample_id}"
+            payload["filters"]["user_id"] = [user_id]
+            payload["filters"]["user_match"] = "all"
+        
+        try:
+            resp = requests.post(
+                f"{self._base_url}/search",
+                headers=self._headers(),
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return self._extract_fact_hits(data.get("hits", []))
+        except Exception:
+            return []
+    
+    def _call_search_events(self, query: str, topk: int, sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """搜索 Event 节点（episodic）"""
+        payload = {
+            "query": query,
+            "topk": topk,
+            "expand_graph": True,
+            "filters": {
+                "memory_type": ["episodic"],
+                "memory_domain": "dialog",  # 字符串，不是数组
+            }
+        }
+        
+        if sample_id:
+            user_id = f"locomo_user_{sample_id}"
+            payload["filters"]["user_id"] = [user_id]
+            payload["filters"]["user_match"] = "all"
+        
+        try:
+            resp = requests.post(
+                f"{self._base_url}/search",
+                headers=self._headers(),
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return self._extract_hits(data.get("hits", []))
+        except Exception:
+            return []
+    
+    def _extract_fact_hits(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """从 Fact 检索结果中提取 evidence，同时保留 fact_id 用于回溯"""
+        results = []
+        IMPORTANCE_WEIGHT = {"low": 0.9, "medium": 1.0, "high": 1.15}
+        for item in hits:
+            entry = item.get("entry", {})
+            metadata = entry.get("metadata", {})
+            contents = entry.get("contents", [])
+            importance = str(metadata.get("importance") or "medium").lower()
+            imp_w = IMPORTANCE_WEIGHT.get(importance, 1.0)
+
+            # 保留 Fact 的原始 ID 用于后续 REFERENCES 回溯
+            fact_id = item.get("id")
+            sample_id = metadata.get("source_sample_id", "")
+            turn_ids = metadata.get("source_turn_ids", [])
+            
+            # 从 source_turn_ids 生成 event_ids（用于 evidence 命中统计）
+            for tid in turn_ids:
+                tid_normalized = tid.replace(":", "_")
+                event_id = f"{sample_id}_{tid_normalized}" if sample_id else tid_normalized
+                results.append({
+                    "event_id": event_id,
+                    "text": contents[0] if contents else "",
+                    "score": item.get("score"),
+                    "timestamp": metadata.get("timestamp"),
+                    "fact_id": fact_id,
+                    "fact_type": metadata.get("fact_type"),
+                    "source": "fact_search",
+                    "importance": importance,
+                    "_importance_weight": imp_w,
+                })
+        return results
+    
+    def _trace_fact_references(self, fact_results: List[Dict[str, Any]], sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """基于 Fact 的 source_turn_ids 直接生成回溯事件（不依赖图边）
+
+        说明：后端 /write 不返回节点 ID，且 Qdrant 仅接受 UUID，图边回溯不可用。
+        这里直接使用 fact_results 中的 turn_ids 映射到 event_id，避免回溯缺失。
+        """
+        results: List[Dict[str, Any]] = []
+        seen = set()
+        for f in fact_results:
+            eid = f.get("event_id")
+            if eid and eid not in seen:
+                results.append({
+                    "event_id": eid,
+                    "text": f.get("text", ""),
+                    "score": f.get("score", 0.3),
+                    "timestamp": f.get("timestamp"),
+                    "source": "reference_trace",
+                })
+                seen.add(eid)
+        return results
 
     def _call_search(self, query: str, topk: int, sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Call /search API."""
@@ -460,19 +718,43 @@ class MoyanMemoryQAAdapter:
             return []
 
     def _extract_hits(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Extract evidence from search hits."""
+        """Extract evidence from search hits.
+        
+        对于 Fact 节点（kind=semantic），通过 source_turn_ids 追溯原始 Event ID。
+        例如：source_sample_id="conv-26", source_turn_ids=["D18:3"] → "conv-26_D18_3"
+        """
         results = []
         for item in hits:
             entry = item.get("entry", {})
             metadata = entry.get("metadata", {})
             contents = entry.get("contents", [])
-            event_id = metadata.get("event_id") or metadata.get("dia_id") or item.get("id")
-            results.append({
-                "event_id": event_id,
-                "text": contents[0] if contents else "",
-                "score": item.get("score"),
-                "timestamp": metadata.get("timestamp"),
-            })
+            kind = entry.get("kind", "")
+            
+            # 对于 Fact 节点，从 source_turn_ids 追溯 Event ID
+            if kind == "semantic" and metadata.get("source_turn_ids"):
+                sample_id = metadata.get("source_sample_id", "")
+                turn_ids = metadata.get("source_turn_ids", [])
+                # 每个 turn_id 转换为一个 evidence 条目
+                for tid in turn_ids:
+                    # D18:3 → D18_3
+                    tid_normalized = tid.replace(":", "_")
+                    event_id = f"{sample_id}_{tid_normalized}" if sample_id else tid_normalized
+                    results.append({
+                        "event_id": event_id,
+                        "text": contents[0] if contents else "",
+                        "score": item.get("score"),
+                        "timestamp": metadata.get("timestamp"),
+                        "fact_id": item.get("id"),  # 保留原始 Fact ID 用于调试
+                    })
+            else:
+                # 原有逻辑：Event 节点
+                event_id = metadata.get("event_id") or metadata.get("dia_id") or item.get("id")
+                results.append({
+                    "event_id": event_id,
+                    "text": contents[0] if contents else "",
+                    "score": item.get("score"),
+                    "timestamp": metadata.get("timestamp"),
+                })
         return results
 
     def _extract_main_entity(self, query: str) -> str:
@@ -501,16 +783,24 @@ class MoyanMemoryQAAdapter:
                 eid = e.get("event_id", f"e{idx}")
                 ts = e.get("timestamp")
                 text = (e.get("text") or "")[:400]
+                source = e.get("source", "unknown")
+                # 区分 Fact 和 Event，帮助 QA 理解证据类型
+                if source == "fact_search":
+                    entry_type = "Fact"
+                elif source == "reference_trace":
+                    entry_type = "Reference"
+                else:
+                    entry_type = "Event"
                 if text:
-                    lines.append(f"[{idx}] id={eid}, ts={ts}\n    {text}")
+                    lines.append(f"[{idx}] ({entry_type}) id={eid}, ts={ts}\n    {text}")
             ev_text = "\n".join(lines)
             user_prompt = f"""Question: {query.text}
 Task type: {query.task}
 
-Evidence from memory:
+Evidence from memory (Fact=summarized memory, Event=original dialogue):
 {ev_text}
 
-Based on the evidence above, provide the best answer. If insufficient, say so explicitly."""
+Based on the evidence above, provide the best answer. Focus on facts and details mentioned."""
 
         try:
             return self._qa.generate(QA_SYSTEM_PROMPT, user_prompt).strip()
@@ -534,6 +824,23 @@ def build_adapter(options: Dict[str, Any]) -> BenchmarkAdapter:
         tenant_id=tenant_id,
         timeout=timeout,
     )
+    
+    # Rerank 配置：通过 options["rerank"] 启用
+    rerank_opts = options.get("rerank", {})
+    rerank_config = RerankConfig(
+        enabled=rerank_opts.get("enabled", False),
+        model=rerank_opts.get("model", "noop"),
+        top_n=rerank_opts.get("top_n", 20),
+        weight_base=rerank_opts.get("weight_base", 0.4),
+        weight_rerank=rerank_opts.get("weight_rerank", 0.5),
+        weight_type=rerank_opts.get("weight_type", 0.1),
+    )
+    
+    # 如果启用 LLM rerank，使用 QA client 作为 rerank client
+    rerank_service = create_rerank_service(
+        rerank_config,
+        llm_client=qa_client if rerank_config.model == "llm" else None,
+    )
 
     return MoyanMemoryQAAdapter(
         inner_adapter=inner,
@@ -544,4 +851,6 @@ def build_adapter(options: Dict[str, Any]) -> BenchmarkAdapter:
         planner_client=planner_client,
         qa_client=qa_client,
         max_rounds=int(options.get("max_rounds", 2)),
+        rerank_config=rerank_config,
+        rerank_service=rerank_service,
     )

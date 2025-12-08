@@ -150,7 +150,60 @@ def _build_openai_sdk_embedder(
             return vec[:dim]
         return vec + [0.0] * (dim - len(vec))
 
-    # LRU cache to reduce repeated HTTP calls for identical inputs
+    def _embed_batch(texts: List[str], *, bsz: Optional[int] = None) -> List[List[float]]:
+        """Best-effort batch embedding for OpenAI-compatible endpoints.
+
+        - Uses OpenAI SDK embeddings.create when available.
+        - Falls back to per-text _embed on failure.
+        """
+        if not texts:
+            return []
+        # If no SDK client, fall back to per-text embedding (still respects dim normalization)
+        if client is None:
+            return [_embed(t) for t in texts]
+
+        out: List[List[float]] = []
+        try:
+            b = int(bsz or 32)
+        except Exception:
+            b = 32
+        b = max(1, b)
+        # DashScope 对 batch 有严格限制，这里保守控制在 10 以内，避免破坏 Qwen 现有用法
+        if "dashscope.aliyuncs.com" in base:
+            b = min(b, 10)
+
+        for i in range(0, len(texts), b):
+            chunk = texts[i : i + b]
+            payload: Dict[str, Any] = {"model": model_name, "input": chunk}
+            if dim and dim > 0:
+                payload["dimensions"] = dim
+            try:
+                resp = client.embeddings.create(**payload)
+                data = getattr(resp, "data", None) or []
+                for item in data:
+                    emb = getattr(item, "embedding", None) or []
+                    try:
+                        vec = [float(v) for v in emb]
+                    except Exception:
+                        vec = [0.0] * dim
+                    if len(vec) > dim:
+                        vec = vec[:dim]
+                    elif len(vec) < dim:
+                        vec = vec + [0.0] * (dim - len(vec))
+                    out.append(vec)
+            except Exception:
+                # Fallback for this chunk: per-text embedding
+                for s in chunk:
+                    out.append(_embed(s))
+
+        # Defensive: ensure output length与输入一致
+        if len(out) < len(texts):
+            out.extend([[0.0] * dim for _ in range(len(texts) - len(out))])
+        elif len(out) > len(texts):
+            out = out[: len(texts)]
+        return out
+
+    # LRU cache to reduce repeated HTTP calls for identical inputs（单条路径）
     try:
         from functools import lru_cache
 
@@ -162,8 +215,19 @@ def _build_openai_sdk_embedder(
         def _embed_cached(s: str) -> List[float]:
             return list(_cached(s))
 
+        # Attach batch encoder for callers that can leverage it（如 QdrantStore.upsert_vectors）
+        try:
+            setattr(_embed_cached, "encode_batch", _embed_batch)
+        except Exception:
+            pass
+
         return _embed_cached
     except Exception:
+        # 无法启用 LRU 缓存时，仍然暴露 encode_batch
+        try:
+            setattr(_embed, "encode_batch", _embed_batch)
+        except Exception:
+            pass
         return _embed
 
 

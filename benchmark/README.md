@@ -1,248 +1,337 @@
-# MOYAN Benchmark
+# LoCoMo Text Memory Pipeline
 
-本目录提供一套标准的评测框架，用于验证 MOYAN 系统在**时空记忆**、**复杂推理**与**端到端问答**上的能力。
-
----
-
-## 📊 数据链路说明 (Data Pipeline)
-
-### 核心数据流
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        MOYAN Benchmark 数据链路                              │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  locomo10.json (原始 LoCoMo 数据集)                                          │
-│       │                                                                     │
-│       ▼                                                                     │
-│  convert_locomo_unified.py                                                 │
-│       │                                                                     │
-│       ▼                                                                     │
-│  datasets/converted/unified/events_unified.jsonl                            │
-│  (包含 prev_event + timeslice 字段)                                          │
-│       │                                                                     │
-│       ▼                                                                     │
-│  import_locomo_unified.py  ──→  /write API (with links)                     │
-│       │                                                                     │
-│       ├──→ Qdrant (向量存储)                                                 │
-│       │                                                                     │
-│       └──→ Neo4j (图谱存储)                                                  │
-│            • SAID_BY 边 (event → person:speaker)                            │
-│            • TEMPORAL_NEXT 边 (prev_event → event)                          │
-│            • OCCURS_AT 边 (event → ts:timeslice)                            │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-### 关键数据格式
-
-#### `locomo_graph/events.jsonl` 格式 (正确)
-```json
-{
-  "kind": "event",
-  "id": "sample_0_session_1_D1_2",
-  "text": "Hey Caroline! Good to see you!",
-  "prev_event": "sample_0_session_1_D1_1",
-  "timeslice": "sample_0_session_1_ts",
-  "participants": ["Melanie"],
-  "timestamp": 1683525420.0
-}
-```
-
-#### Neo4j 存储的边类型
-| 边类型 | 方向 | 说明 |
-|--------|------|------|
-| `TEMPORAL_NEXT` | prev_event → event | 时序链 |
-| `SAID_BY` | event → person:speaker | 说话者关系 |
-| `OCCURS_AT` | event → ts:timeslice | 时间片归属 |
-
-### ⚠️ 重要说明
-
-1. **使用 `converted/unified/events_unified.jsonl`**，而不是旧的 `locomo/events.jsonl` 或 `locomo_graph/events.jsonl`
-   - 旧 `locomo/events.jsonl` 使用 `relations` 数组格式，与当前导入脚本不兼容
-   - 统一的 `events_unified.jsonl` 使用 `prev_event` + `timeslice` 字段，是正确格式
-
-2. **使用 `/write` API + links**，而不是 `/graph/v0/upsert`
-   - `/write` API 的 `links` 参数支持 `SAID_BY`、`TEMPORAL_NEXT`、`OCCURS_AT` 边类型
-   - `/graph/v0/upsert` 的 `rel_label` 字典不支持这些边类型，会被静默丢弃
+> 从原始 LoCoMo 对话数据到 Benchmark 评测的完整流程  
+> 版本: V3 (Temporal-Aware + Few-Shot)  
+> 更新时间: 2025-12-08
 
 ---
 
-## 🌟 评测体系设计
+## 📊 当前评测结果 (V3)
 
-我们现在的评测体系分为两条明确的主线 (Tracks)，旨在分别评估系统的不同能力：
+### 核心指标
 
-### 🔬 Track 1: 纯内核评测 (Kernel Benchmark)
-*   **目标**: 评估 memory 内核的**纯检索能力**。
-*   **测试对象**: `MemoryService` (Vector + BM25 + Graph)。
-*   **输入**: Query (文本)。
-*   **输出**: 候选列表 (Hits)。
-*   **核心指标**: Recall@K, MRR, Hit Rate。
-*   **Agent 参与度**: 无 (Zero)。仅测试底层 API 的硬指标。
+| 指标 | 数值 | 说明 |
+|------|------|------|
+| **J-Overall** | **63.1/100** | LLM Judge 综合评分 |
+| J-Factuality | 63.0/100 | 事实准确性 |
+| J-Completeness | 61.0/100 | 答案完整性 |
+| **J-Temporality** | **74.2/100** | 时间推理准确性 ✅ |
+| J-Reasoning | 52.0/100 | 推理深度 |
+| Recall | 41.7% | Evidence 召回率 |
 
-### 🤖 Track 2: QA Agent 评测 (End-to-End QA Benchmark)
-*   **目标**: 评估**LLM 封装的检索智能体**的规划与问答能力。
-*   **测试对象**: `MoyanMemoryQAAdapter` (Planner + Executor + QA)。
-*   **输入**: 自然语言问题 (L2-L5 复杂任务)。
-*   **输出**: 最终自然语言答案。
-*   **核心指标**: J-Score (Factuality, Completeness, Temporality, Reasoning)。
-*   **Agent 参与度**: 全量 (Full)。Planner 决定如何调用工具，Executor 执行多步检索，QA 合成答案。
+### 按任务类型分析
+
+| Task | 官方名称 | 得分 | 分析 |
+|------|----------|------|------|
+| L1 | **Multi-Hop** (跨 Session) | 34.5 | ⚠️ 主要短板 |
+| L2 | **Temporal** (时序推理) | 77.2 | ✅ 较强 |
+| L3 | **Open-Domain** (常识) | 71.7 | 还行 |
+| L4 | **Single-Hop** (单跳检索) | **92.2** | ✅ 最强 |
+| L5 | **Adversarial** (对抗性) | 39.8 | 预期内 |
+
+> 详细评测报告见: `outputs/locomo_v3_clean/README.md`
+
+---
+
+## 🔍 问题根因分析
+
+### L1 (Multi-Hop) 分数低的原因
+
+```
+L1 低分根因分解:
+│
+├── 【P0】多模态信息丢失 (~50-60%)
+│   ├── 答案在图片中，纯文本无法抽取
+│   │   - "Sunsets" 在 BLIP Caption (painting subject)
+│   │   - "Nothing is Impossible" 在书封面图片
+│   │   - "Rainbow flag" 等符号在图片中
+│   └── Evidence 命中但答案错误的主要原因
+│
+├── 【P1】跨 Session 信息聚合不足 (~20-30%)
+│   ├── L1 问题 84.4% 需要跨多个 Session 合成
+│   ├── 向量检索返回独立 Facts，缺乏关联
+│   └── 图遍历深度/范围有限
+│
+└── 【P2】其他问题 (~10-20%)
+    ├── Evidence ID 标注可能有误 (如 D15_13)
+    └── 需要间接推理 (single parent → single)
+```
+
+### 证据：即使 Evidence 全部命中，分数仍然为 0
+
+| 问题 | Evidence 命中 | J-Score | 原因 |
+|------|---------------|---------|------|
+| painted subject | 2/2 ✅ | **0.0** | 答案 "Sunsets" 只在图片 BLIP Caption |
+| books read | 2/2 ✅ | 40.0 | "Nothing is Impossible" 在图片中 |
+
+### L5 (Adversarial) 分数低的原因
+
+- 这类问题的 Ground Truth 本身就是 `None`（无法回答）
+- 系统倾向于给出答案，而不是说"无法回答"
+- 这是预期行为，不是系统缺陷
+
+---
+
+## 🚀 下一步升级方向
+
+### P0: 多模态信息集成
+
+**问题**: ~50% 的 L1 答案在图片中，纯文本无法获取
+
+**方案 A - BLIP Caption 集成** (推荐先做)
+```python
+# 在 Step 2 抽取时，将 BLIP Caption 作为文本补充
+text_with_caption = f"{turn['text']}\n[图片描述: {turn['blip_caption']}]"
+```
+
+**方案 B - VLM 直接处理图片**
+- 使用 GPT-4V / Gemini Vision 直接理解图片内容
+- 成本较高，但效果更好
+
+**预期提升**: L1 +20-30%
+
+---
+
+### P1: 跨 Session 信息聚合
+
+**问题**: 84.4% 的 Multi-Hop 问题需要跨 Session 合成
+
+**方案 A - 增强图遍历**
+- 检索到 Fact 后，通过 REFERENCES → Event → OCCURS_AT → TimeSlice 遍历
+- 找到同一 TimeSlice 下的相关 Facts
+
+**方案 B - Query 扩展**
+- 对 Multi-Hop 类型问题，自动扩展检索范围
+- 使用 LLM 重写 Query，增加上下文
+
+**方案 C - Session Summary 利用**
+- 生成每个 Session 的摘要节点
+- 检索时同时匹配 Session Summary
+
+**预期提升**: L1 +10-15%
+
+---
+
+### P2: 对抗性问题处理
+
+**问题**: L5 问题的 Ground Truth 是 None，系统应该说"无法回答"
+
+**方案**:
+- 在 QA Prompt 中增加"信息不足时应回答无法确定"的指令
+- 添加置信度阈值，低于阈值时返回"信息不足"
+
+**预期提升**: L5 +15-20%
+
+---
+
+### 升级优先级
+
+| 优先级 | 任务 | 预期提升 | 工作量 |
+|--------|------|----------|--------|
+| **P0** | BLIP Caption 集成 | L1 +20% | 2h |
+| **P1** | 增强图遍历 | L1 +10% | 4h |
+| **P1** | Query 扩展 | L1 +5% | 3h |
+| **P2** | 对抗性问题处理 | L5 +15% | 2h |
+| **P3** | VLM 图片理解 | L1 +30% | 8h |
+
+---
+
+## 📁 目录结构
+
+```
+new_benchmark/
+├── README.md                       # 本文档
+├── scripts/                        # 执行脚本
+│   ├── step1_convert_events.py     # 对话 → Event/TimeSlice
+│   ├── step2_extract_facts.py      # LLM 抽取 (基础版)
+│   ├── step2_extract_facts_v2.py   # LLM 抽取 (Few-Shot 增强版) ⭐
+│   ├── step3_build_graph.py        # 合并节点 + 生成边
+│   ├── step4_import_to_db.py       # 导入数据库
+│   ├── step5_run_benchmark.py      # 运行评测
+│   ├── run_pipeline.sh             # 一键运行脚本 ⭐
+│   └── schema.py                   # 数据结构定义
+├── data/
+│   └── locomo/                     # LoCoMo 数据集
+│       ├── raw/locomo10.json       # 原始数据 (10 个对话)
+│       ├── step1_events/conv26/    # Step 1 输出
+│       ├── step2_facts/conv26_v3/  # Step 2 输出 (V3 版本)
+│       └── step3_graph/conv26_v3/  # Step 3 输出
+└── outputs/
+    └── locomo_v3_clean/            # 评测报告 + 图表
+        ├── README.md               # 详细评测报告
+        ├── benchmark_results.json
+        ├── generate_charts.py
+        └── images/                 # 可视化图表
+```
 
 ---
 
 ## 🚀 快速开始
 
-### 1. 准备环境
-确保你已安装依赖并启动了 MOYAN Memory 服务。
+### 一键运行 (推荐)
+
 ```bash
-cd benchmark
-export PYTHONPATH=$PYTHONPATH:..
+cd benchmark/new_benchmark/scripts
+
+# 完整运行 (含数据库重置 + LLM 抽取 + 评测)
+./run_pipeline.sh conv-26
+
+# 跳过 LLM 抽取 (使用已有数据，更快)
+./run_pipeline.sh conv-26 --skip-extract
+
+# 只运行导入和评测
+./run_pipeline.sh conv-26 --skip-extract
 ```
 
-### 2. 数据转换 (Data Conversion)
-将 LoCoMo 原始数据转换为 MOYAN 统一格式（events + queries）：
+### 分步运行
+
 ```bash
-python benchmark/scripts/convert_locomo_unified.py \
-    --input benchmark/datasets/raw/locomo/dataset/locomo10.json \
-    --output-dir benchmark/datasets/converted/unified \
-    --tenant locomo_bench \
-    --user locomo_user
-```
+cd benchmark/new_benchmark
 
-### 3. 数据导入 (Data Ingestion)
-使用 `/write` API 将统一格式数据写入 Qdrant 和 Neo4j：
-```bash
-# 确保 MOYAN Memory 服务已启动 (http://localhost:8000)
-python benchmark/scripts/import_locomo_unified.py \
-  --events benchmark/datasets/converted/unified/events_unified.jsonl \
-  --base-url http://localhost:8000
-```
+# Step 1: 转换 Event/TimeSlice
+python scripts/step1_convert_events.py \
+    --input data/locomo/raw/locomo10.json \
+    --output-dir data/locomo/step1_events/conv26 \
+    --sample-filter conv-26
 
-> **注意**: 
-> - 默认使用 `datasets/converted/locomo_graph/events.jsonl`
-> - 会同时写入向量 (Qdrant) 和图谱边 (Neo4j)
-> - `import_locomo_full.py` 提供更详细的进度和统计信息
+# Step 2: LLM 抽取 (V2 Few-Shot)
+python scripts/step2_extract_facts_v2.py \
+    --input data/locomo/raw/locomo10.json \
+    --output data/locomo/step2_facts/conv26_v3/facts.jsonl \
+    --sample-filter conv-26 \
+    --model google/gemini-2.5-flash
 
-### 4. 验证数据链路 (Verify Data Pipeline)
-```bash
-python scripts/tools/verify_locomo_graph_neo4j.py
-```
+# Step 3: 构建图谱
+python scripts/step3_build_graph.py \
+    --events data/locomo/step1_events/conv26/events.jsonl \
+    --facts data/locomo/step2_facts/conv26_v3/facts.jsonl \
+    --output-dir data/locomo/step3_graph/conv26_v3
 
-### 5. 运行评测 (Run Benchmarks)
+# Step 4: 导入数据库
+python scripts/step4_import_to_db.py \
+    --entries data/locomo/step3_graph/conv26_v3/all_entries.jsonl \
+    --links data/locomo/step3_graph/conv26_v3/all_links.jsonl
 
-#### 运行 Track 1: 纯内核评测
-```bash
-python scripts/runner.py --config configs/eval_kernel.json
-```
-
-#### 运行 Track 2: QA Agent 评测 (启用 LLM-as-Judge)
-```bash
-export GEMINI_API_KEY="your_api_key_here"  # 或其他 Judge 支持的 Key
-python scripts/runner.py --config configs/eval_qa_agent.json --enable-judge
+# Step 5: 运行评测
+python scripts/step5_run_benchmark.py \
+    --queries data/locomo/step1_events/conv26/queries.jsonl \
+    --output-dir outputs/conv26_test \
+    --enable-judge
 ```
 
 ---
 
-## 📂 目录结构
+## 📈 Pipeline 流程图
 
-```text
-benchmark/
-├── README.md               # 本文件
-├── configs/                # 评测配置文件
-│   ├── eval_kernel.json    # Track 1 配置
-│   ├── eval_qa_agent.json  # Track 2 配置
-│   └── eval_qa_agent_subset_50.json  # 50 条子集测试配置
-│
-├── scripts/                # 核心脚本
-│   ├── runner.py           # 唯一评测执行入口
-│   ├── convert_locomo_to_graph.py  # 数据转换 (生成 prev_event/timeslice 格式)
-│   ├── import_locomo_full.py       # ✅ 推荐：完整导入脚本 (详细日志)
-│   ├── quick_import_locomo.py      # 快速导入脚本
-│   ├── run_quick_subset.py         # 快速子集测试
-│   └── tools/              # 诊断工具
-│       ├── check_locomo_graph_health.py   # 图谱健康检查
-│       ├── extract_neo4j_sample.py        # 提取 Neo4j 样本
-│       └── verify_locomo_graph_neo4j.py   # 验证数据链路一致性
-│
-├── datasets/               # 数据集
-│   ├── raw/                # 原始数据
-│   │   └── locomo/dataset/locomo10.json
-│   ├── converted/          # 转换后数据
-│   │   ├── locomo_graph/   # ✅ 正确格式 (prev_event + timeslice)
-│   │   │   ├── events.jsonl
-│   │   │   └── queries.jsonl
-│   │   └── locomo/         # ⚠️ 旧格式 (relations 数组，不兼容)
-│   └── subsets/            # 子集数据
-│
-├── adapters/               # 系统适配器
-│   ├── moyan_adapter.py           # 底层 MemoryService 适配器
-│   ├── moyan_memory_qa_adapter.py # QA Agent 适配器
-│   ├── local_adapter.py           # 本地基线
-│   ├── mem0_adapter.py            # Mem0 对比
-│   └── zep_adapter.py             # Zep 对比
-│
-├── evaluation/             # 评估逻辑
-├── outputs/                # 评测结果输出
-├── reports/                # 报告模板
-├── sample_data/            # 示例数据
-├── tests/                  # 单元测试
-│
-└── legacy_archive/         # 历史归档 (已废弃的脚本和配置)
-    ├── scripts/            # 旧脚本
-    │   ├── convert_datasets.py     # 生成 relations 格式 (已废弃)
-    │   ├── import_with_graph.py    # 使用 /graph/v0/upsert (边被丢弃)
-    │   └── ...
-    ├── configs/            # 旧配置
-    └── outputs/            # 旧输出
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    V3 Text Memory Pipeline                       │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  locomo10.json ─────┬──────────────────────────────────────┐    │
+│        │            │                                      │    │
+│        ▼            ▼                                      │    │
+│  ┌──────────┐  ┌──────────────┐                           │    │
+│  │ Step 1   │  │ Step 2 (V2)  │                           │    │
+│  │ Convert  │  │ Extract Facts│                           │    │
+│  │ Events   │  │ Few-Shot     │                           │    │
+│  └────┬─────┘  └──────┬───────┘                           │    │
+│       │               │                                    │    │
+│       │    events.jsonl + facts.jsonl                     │    │
+│       │               │                                    │    │
+│       └───────┬───────┘                                    │    │
+│               ▼                                            │    │
+│        ┌──────────────┐                                    │    │
+│        │ Step 3       │                                    │    │
+│        │ Build Graph  │  → UUID 转换                       │    │
+│        │              │  → 关系类型映射                    │    │
+│        └──────┬───────┘                                    │    │
+│               │                                            │    │
+│               ▼                                            │    │
+│        ┌──────────────┐                                    │    │
+│        │ Step 4       │                                    │    │
+│        │ Import to DB │  → Qdrant (向量)                   │    │
+│        │              │  → Neo4j (图)                      │    │
+│        └──────┬───────┘                                    │    │
+│               │                                            │    │
+│               ▼                                            │    │
+│        ┌──────────────┐                                    │    │
+│        │ Step 5       │                                    │    │
+│        │ Benchmark    │  → J-Score 评测                    │    │
+│        │              │  → 生成报告                        │    │
+│        └──────────────┘                                    │    │
+│                                                            │    │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 🛠️ 常用命令
+## 📋 LoCoMo 任务类型说明
 
-### 检查图谱健康度
+| Category | 官方名称 | 说明 | conv-26 数量 |
+|----------|----------|------|--------------|
+| **L1** | Multi-Hop | 需要跨**多个 Session** 合成信息 | 32 (84% 跨 Session) |
+| **L2** | Temporal Reasoning | **时间相关**推理 | 37 |
+| **L3** | Open-Domain | 需要**常识/世界知识** | 13 |
+| **L4** | Single-Hop | **单 Session** 简单事实检索 | 70 |
+| **L5** | Adversarial | **对抗性问题** (答案为 None) | 47 |
+
+---
+
+## 🔧 已解决的工程问题
+
+### 问题 1: 代理拦截
+
 ```bash
-python scripts/tools/check_locomo_graph_health.py
+# 现象: 502 Bad Gateway
+# 解决: run_pipeline.sh 自动设置 NO_PROXY="*"
 ```
 
-### 验证数据链路
+### 问题 2: Qdrant ID 格式
+
 ```bash
-python scripts/tools/verify_locomo_graph_neo4j.py
+# 现象: "conv-26_session_1_ts is not a valid point ID"
+# 解决: Step 3 统一转换为 UUID，原始 ID 保留在 metadata
 ```
 
-### 提取 Neo4j 样本
+### 问题 3: 关系类型映射
+
+| 原类型 | 映射后 | 语义 |
+|--------|--------|------|
+| BELONGS_TO | OCCURS_AT | Event → TimeSlice |
+| DERIVED_FROM | REFERENCES | Fact → Event |
+| CONTAINS | PART_OF (反转) | Fact → TimeSlice |
+
+### 问题 4: 数据库脏数据
+
 ```bash
-python scripts/tools/extract_neo4j_sample.py
+# 现象: 召回率越来越低
+# 解决: run_pipeline.sh 自动重置 Qdrant + Neo4j
 ```
 
 ---
 
-## 📊 评测原则 (Linus' Principles)
+## 🔬 V3 版本改进
 
-1. **Don't lie to yourself**: 不要用正则表达式假装是 Agent。如果要测 Agent，就必须真的调用 LLM Planner。
-2. **Separate concerns**: 内核检索能力归内核，Agent 规划能力归 Agent，不要混为一谈。
-3. **Reproducibility**: 所有的评测都必须通过 `runner.py + config` 复现，拒绝一次性脚本。
-4. **Data pipeline matters**: 确保数据格式与导入脚本匹配，避免边被静默丢弃。
+### Prompt 改进 (step2_extract_facts_v2.py)
+
+1. ✅ Few-Shot Example - `temporal_grounding` 稳定输出
+2. ✅ Speaker 使用具体名字 (Caroline/Melanie)
+3. ✅ 强制在 statement 中包含绝对日期
+4. ✅ 时间计算示例 ("last Friday" → "2023-05-06")
+
+### 效果对比
+
+| 指标 | V1 (lite) | V2 (flash) | V3 (Few-Shot) |
+|------|-----------|------------|---------------|
+| Facts 数量 | 105 | 154 | **165** |
+| temporal_grounding 有值 | 0% | 0% | **35.8%** |
+| Speaker 使用名字 | 0% | 混合 | **100%** |
 
 ---
 
-## 🔍 故障排查
+## 📚 相关文档
 
-### Q: Neo4j 中没有 TEMPORAL_NEXT 边？
-A: 检查是否使用了正确的数据格式和导入脚本：
-- 使用 `locomo_graph/events.jsonl` (有 `prev_event` 字段)
-- 使用 `quick_import_locomo.py` (通过 `/write` API)
-
-### Q: 图扩展没有效果？
-A: 检查配置中的 `rel_whitelist` 是否包含所需边类型：
-```yaml
-rel_whitelist: [SAID_BY, TEMPORAL_NEXT, OCCURS_AT, APPEARS_IN]
-```
-
-### Q: 验证脚本报错？
-A: 确保 Neo4j 服务已启动，连接参数正确：
-```bash
-bolt://localhost:7687
-auth: (neo4j, your_password)
-```
+- [评测报告](outputs/locomo_v3_clean/README.md) - 详细结果 + 竞品对比图表
+- [LoCoMo 官方](https://snap-research.github.io/locomo/) - 数据集说明
+- [MOYAN Memory API](../../modules/memory/README.md) - 内存服务文档

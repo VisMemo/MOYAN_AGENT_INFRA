@@ -82,6 +82,7 @@ dmypy.json
 *.pkl
 *.pickle
 data/
+!benchmark/data/
 
 
 # Local scripts that shouldn't be committed

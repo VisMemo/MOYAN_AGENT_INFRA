@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Tuple
 
-from benchmark.adapters.base import Query
+from adapters.base import Query
 
 
 def _normalize_text(text: str | None) -> str:

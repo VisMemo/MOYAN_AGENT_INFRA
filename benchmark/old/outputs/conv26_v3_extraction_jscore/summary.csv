@@ -1,0 +1,14 @@
+metric,value
+candidates_count,30.0
+exact_match,0.0
+f1,0.0830913409987285
+has_answer,0.78
+j_completeness,4.5
+j_factuality,5.52
+j_overall,5.151
+j_reasoning,4.7
+j_temporality,5.72
+latency_ms,4230.218409180525
+precision,0.053505525738154945
+recall,0.27260860484544697
+retrieval_success,1.0

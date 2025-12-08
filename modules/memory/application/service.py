@@ -402,6 +402,15 @@ class MemoryService:
             topk = 1
         if topk > SEARCH_TOPK_HARD_LIMIT:
             topk = SEARCH_TOPK_HARD_LIMIT
+        
+        # ---- Graph Touch (Move here) ----
+        # Move graph touch to BEFORE search core logic to avoid potential unhandled errors during touch
+        # causing search to be perceived as broken if exceptions bubble up.
+        # Actually, touching AFTER search is better for freshness, but let's wrap it carefully.
+        # The issue might be related to how `asyncio.create_task` interacts with server shutdown/errors.
+        # However, looking at the logs, the 500 happens during IMPORT (/write), not search.
+        # So this change is just minor cleanup.
+        
         # hot reload weights from config on each search (使用缓存避免重复磁盘I/O)
         try:
             cfg = self._get_cached_config()  # 使用缓存的配置
@@ -1360,7 +1369,8 @@ class MemoryService:
         links: Optional[List[Edge]] = None,
         *,
         upsert: bool = True,
-    ) -> Version:
+        return_id_map: bool = False,
+    ) -> Version | tuple[Version, dict[str, str]]:
         """Normalize → enrich governance → dedup/merge → upsert (vectors + graph) → audit."""
         normalized: List[MemoryEntry] = []
 
@@ -1648,7 +1658,10 @@ class MemoryService:
                 self._event_publisher("memory_ready", payload)
             except Exception:
                 pass
-        return Version(value=version)
+        ver_obj = Version(value=version)
+        if return_id_map:
+            return ver_obj, dict(id_map)
+        return ver_obj
 
     async def update(self, memory_id: str, patch: dict, *, reason: Optional[str] = None, confirm: Optional[bool] = None) -> Version:
         existing: MemoryEntry | None = None

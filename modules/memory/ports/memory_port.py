@@ -36,8 +36,13 @@ class MemoryPort(Protocol):
         links: Optional[List[Edge]] = None,
         *,
         upsert: bool = True,
-    ) -> Version:
-        """Batch write (vectors + graph relations). Returns a version/batch id."""
+        return_id_map: bool = False,
+    ) -> Version | tuple[Version, dict[str, str]]:
+        """Batch write (vectors + graph relations).
+
+        - Default: returns Version (backward compatible).
+        - If return_id_map=True: returns (Version, id_map) where id_map maps placeholder IDs (tmp-*/dev-*/loc-*/char-*) to persisted UUIDs.
+        """
 
     async def update(self, memory_id: str, patch: dict, *, reason: Optional[str] = None) -> Version:
         """Update contents/metadata (importance/ttl/pinned/...). Returns new version."""

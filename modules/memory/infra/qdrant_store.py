@@ -296,6 +296,19 @@ class QdrantStore:
             except Exception:
                 pass
             payload = e.model_dump()
+            # For easier inspection and compatibility with older tooling,
+            # expose a single-string "content" alongside the canonical "contents" list.
+            try:
+                if isinstance(payload, dict):
+                    contents = payload.get("contents") or []
+                    if contents and not payload.get("content"):
+                        first = contents[0]
+                        # Avoid surprising non-str types; MemoryEntry already stringifies,
+                        # but be defensive here as well.
+                        payload["content"] = str(first)
+            except Exception:
+                # Best-effort only; never block writes because of debug fields.
+                pass
             pid = e.id or hashlib.md5(str(payload).encode("utf-8")).hexdigest()
             if e.modality == "text":
                 vec = None

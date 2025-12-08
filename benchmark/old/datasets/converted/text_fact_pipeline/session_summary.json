@@ -1,0 +1,132 @@
+{
+  "summary_data": {
+    "summary_text": "Caroline and Melanie have a long-standing friendship, marked by mutual support and shared life experiences. Their conversations frequently revolve around themes of self-discovery, family, art, and community. Caroline is transgender and actively involved in the LGBTQ+ community, sharing her experiences and advocating for inclusivity. She is pursuing adoption and has a strong desire to create a loving home for children. Melanie is a mother who values family time and expresses herself through art, particularly pottery and painting. They both prioritize mental health and self-care, finding solace and inspiration in creative outlets and supportive relationships. \n\nMAIN TOPICS: \n- Self-discovery and identity (Caroline's transgender journey, Melanie's self-expression through art)\n- Family and relationships (Caroline's adoption plans, Melanie's family life)\n- Art and creativity (painting, pottery, poetry)\n- Community and advocacy (LGBTQ+ support, volunteering)\n- Mental health and self-care\n\nKEY EVENTS: \n- Caroline's participation in an LGBTQ+ support group and a transgender poetry reading\n- Caroline's application to adoption agencies\n- Melanie's participation in a charity race for mental health\n- Melanie's family camping trips and beach outings\n- Caroline's art show\n- Melanie's pottery classes and art projects\n- Caroline's mentoring of LGBTQ+ youth\n- Melanie's son's car accident\n\nPREFERENCES & HABITS: \n- Caroline: Enjoys painting, guitar, and is passionate about supporting the LGBTQ+ community. She values her friends, family, and mentors. She is interested in counseling or mental health careers.\n- Melanie: Enjoys pottery, painting, and spending time with her family. She values family traditions and finds peace in nature and creative expression. She enjoys running.\n\nTASKS & PLANS: \n- Caroline: Continue her education and explore career options in counseling or mental health. She is planning an LGBTQ+ art show. She is in the process of adopting.\n- Melanie: Planning a family outing with Caroline. She is planning to create more art projects.\n\nRELATIONSHIP DYNAMICS: \nCaroline and Melanie share a supportive and encouraging friendship. They openly share their life experiences, offer each other advice, and celebrate each other's achievements. They provide emotional support during difficult times and express genuine appreciation for their friendship. They are both open and honest with each other and have a strong bond.",
+    "main_topics": [
+      "Self-discovery and identity",
+      "Family and relationships",
+      "Art and creativity",
+      "Community and advocacy",
+      "Mental health and self-care"
+    ],
+    "key_entities": [
+      "Caroline",
+      "Melanie",
+      "LGBTQ+",
+      "Oscar",
+      "Bailey",
+      "Sweden",
+      "Matt Patterson",
+      "Bach",
+      "Mozart",
+      "Ed Sheeran",
+      "Sara Bareilles",
+      "Amy Ellis Nutt"
+    ],
+    "tasks_mentioned": [
+      "Continue her education",
+      "explore career options in counseling or mental health",
+      "planning an LGBTQ+ art show",
+      "planning a family outing with Caroline",
+      "create more art projects",
+      "adopting"
+    ],
+    "important_dates": [
+      "8 May, 2023",
+      "25 May, 2023",
+      "9 June, 2023",
+      "27 June, 2023",
+      "3 July, 2023",
+      "6 July, 2023",
+      "12 July, 2023",
+      "15 July, 2023",
+      "17 July, 2023",
+      "20 July, 2023",
+      "14 August, 2023",
+      "17 August, 2023",
+      "23 August, 2023",
+      "25 August, 2023",
+      "28 August, 2023",
+      "13 September, 2023",
+      "13 October, 2023",
+      "20 October, 2023",
+      "22 October, 2023"
+    ]
+  },
+  "entry": {
+    "id": "tmp-summary:conv-26",
+    "kind": "semantic",
+    "modality": "text",
+    "contents": [
+      "Caroline and Melanie have a long-standing friendship, marked by mutual support and shared life experiences. Their conversations frequently revolve around themes of self-discovery, family, art, and community. Caroline is transgender and actively involved in the LGBTQ+ community, sharing her experiences and advocating for inclusivity. She is pursuing adoption and has a strong desire to create a loving home for children. Melanie is a mother who values family time and expresses herself through art, particularly pottery and painting. They both prioritize mental health and self-care, finding solace and inspiration in creative outlets and supportive relationships. \n\nMAIN TOPICS: \n- Self-discovery and identity (Caroline's transgender journey, Melanie's self-expression through art)\n- Family and relationships (Caroline's adoption plans, Melanie's family life)\n- Art and creativity (painting, pottery, poetry)\n- Community and advocacy (LGBTQ+ support, volunteering)\n- Mental health and self-care\n\nKEY EVENTS: \n- Caroline's participation in an LGBTQ+ support group and a transgender poetry reading\n- Caroline's application to adoption agencies\n- Melanie's participation in a charity race for mental health\n- Melanie's family camping trips and beach outings\n- Caroline's art show\n- Melanie's pottery classes and art projects\n- Caroline's mentoring of LGBTQ+ youth\n- Melanie's son's car accident\n\nPREFERENCES & HABITS: \n- Caroline: Enjoys painting, guitar, and is passionate about supporting the LGBTQ+ community. She values her friends, family, and mentors. She is interested in counseling or mental health careers.\n- Melanie: Enjoys pottery, painting, and spending time with her family. She values family traditions and finds peace in nature and creative expression. She enjoys running.\n\nTASKS & PLANS: \n- Caroline: Continue her education and explore career options in counseling or mental health. She is planning an LGBTQ+ art show. She is in the process of adopting.\n- Melanie: Planning a family outing with Caroline. She is planning to create more art projects.\n\nRELATIONSHIP DYNAMICS: \nCaroline and Melanie share a supportive and encouraging friendship. They openly share their life experiences, offer each other advice, and celebrate each other's achievements. They provide emotional support during difficult times and express genuine appreciation for their friendship. They are both open and honest with each other and have a strong bond.\n\nMain topics: Self-discovery and identity, Family and relationships, Art and creativity, Community and advocacy, Mental health and self-care\nKey entities: Caroline, Melanie, LGBTQ+, Oscar, Bailey, Sweden, Matt Patterson, Bach, Mozart, Ed Sheeran, Sara Bareilles, Amy Ellis Nutt"
+    ],
+    "metadata": {
+      "fact_type": "summary",
+      "source": "locomo_text_pipeline",
+      "source_sample_id": "conv-26",
+      "source_turn_ids": [
+        "conv-26_D1_1",
+        "conv-26_D1_2",
+        "conv-26_D1_3",
+        "conv-26_D1_4",
+        "conv-26_D1_5",
+        "conv-26_D1_6",
+        "conv-26_D1_7",
+        "conv-26_D1_8",
+        "conv-26_D1_9",
+        "conv-26_D1_10",
+        "conv-26_D1_11",
+        "conv-26_D1_12",
+        "conv-26_D1_13",
+        "conv-26_D1_14",
+        "conv-26_D1_15",
+        "conv-26_D1_16",
+        "conv-26_D1_17",
+        "conv-26_D1_18",
+        "conv-26_D2_1",
+        "conv-26_D2_2",
+        "conv-26_D2_3",
+        "conv-26_D2_4",
+        "conv-26_D2_5",
+        "conv-26_D2_6",
+        "conv-26_D2_7",
+        "conv-26_D2_8",
+        "conv-26_D2_9",
+        "conv-26_D2_10",
+        "conv-26_D2_11",
+        "conv-26_D2_12"
+      ],
+      "main_topics": [
+        "Self-discovery and identity",
+        "Family and relationships",
+        "Art and creativity",
+        "Community and advocacy",
+        "Mental health and self-care"
+      ],
+      "key_entities": [
+        "Caroline",
+        "Melanie",
+        "LGBTQ+",
+        "Oscar",
+        "Bailey",
+        "Sweden",
+        "Matt Patterson",
+        "Bach",
+        "Mozart",
+        "Ed Sheeran",
+        "Sara Bareilles",
+        "Amy Ellis Nutt"
+      ],
+      "tasks_mentioned": [
+        "Continue her education",
+        "explore career options in counseling or mental health",
+        "planning an LGBTQ+ art show",
+        "planning a family outing with Caroline",
+        "create more art projects",
+        "adopting"
+      ],
+      "importance": 0.9,
+      "memory_domain": "dialog",
+      "user_id": "locomo_user_conv-26"
+    }
+  }
+}
