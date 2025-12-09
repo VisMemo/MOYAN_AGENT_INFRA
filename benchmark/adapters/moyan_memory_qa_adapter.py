@@ -168,6 +168,7 @@ Analyze the question for these features:
 - **temporal**: Does it ask WHEN/time/order/duration? (e.g., "when did", "what time", "before/after", "in 2022")
 - **descriptive**: Does it ask about visual/physical details that might be in images? (e.g., "what book", "what painting", "describe", "what does X look like")
 - **negation**: Does it contain negation or ask what did NOT happen? (e.g., "not", "didn't", "never", "which is false")
+- **multi_hop**: Does it require connecting multiple pieces of information to answer? (e.g., "What do both X and Y...", "What have X and Y in common", "How many times", "together", "shared")
 
 ## Step 2: Select API
 1. **timeline_summary** — For temporal questions (when, order, duration)
@@ -182,7 +183,8 @@ Analyze the question for these features:
   "features": {
     "temporal": true/false,      // WHEN/time related
     "descriptive": true/false,   // needs visual/detail info (books, paintings, appearances)
-    "negation": true/false       // contains NOT/negation logic
+    "negation": true/false,      // contains NOT/negation logic
+    "multi_hop": true/false      // needs to connect multiple evidence
   },
   "entities": ["names"],
   "time_hint": "time expression" | null,
@@ -190,15 +192,16 @@ Analyze the question for these features:
 }
 
 ## Examples:
-- "When did Melanie read the book?" → temporal=true, descriptive=false
-- "What book did Melanie read?" → temporal=false, descriptive=true
-- "What book did Melanie read in 2022?" → temporal=true, descriptive=true
-- "What did Melanie NOT do on vacation?" → temporal=false, negation=true
+- "When did Melanie read the book?" → temporal=true, descriptive=false, multi_hop=false
+- "What book did Melanie read?" → temporal=false, descriptive=true, multi_hop=false
+- "What book did Melanie read in 2022?" → temporal=true, descriptive=true, multi_hop=false
+- "What did Melanie NOT do on vacation?" → temporal=false, negation=true, multi_hop=false
+- "What have both Caroline and Melanie painted?" → temporal=false, descriptive=true, multi_hop=true
 
 Output ONLY the JSON object, nothing else."""
 
 
-# QA system prompts (v5: Task-Aware)
+# QA system prompts (v6: Task-Aware + Multi-Hop)
 # L2/L3 需要精确时间推理，使用更结构化的 prompt
 QA_SYSTEM_PROMPT_TEMPORAL = """You are a QA assistant for a temporal memory system.
 Your task is to answer WHEN something happened based on the provided evidence.
@@ -223,6 +226,27 @@ Rules:
 5. Only say "insufficient information" if NO evidence is even remotely related.
 6. Be concise but complete - include names, dates, actions found in evidence.
 7. Do NOT hallucinate details not present in the evidence."""
+
+# Multi-Hop 问题专用 QA prompt：强调多证据聚合与计数
+QA_SYSTEM_PROMPT_MULTI_HOP = """You are a QA assistant for a temporal memory system.
+Your task is to answer questions that require combining MULTIPLE pieces of evidence (multi-hop reasoning).
+
+Strict rules:
+1. First, identify which evidence entries are relevant. Refer to them by index [1], [2], etc.
+2. Combine information across ALL relevant evidence entries before answering.
+3. For questions like "both", "all", "together", "in common" or "shared":
+   - Look for subjects or actions that appear for ALL mentioned people/entities.
+   - If there is at least one plausible shared subject, you MUST answer with that subject. Do NOT say "insufficient information".
+4. For questions like "how many times" or "how often":
+   - Explicitly count how many relevant events occur in the evidence.
+   - If the exact count is unclear but a minimum number is clear, answer with the best estimate (e.g., "at least 2 times") and explain briefly.
+5. ONLY answer "insufficient information" when the evidence is clearly unrelated to the question (no matching entities, topics, or actions).
+6. Prefer a reasonable, explicitly reasoned answer over saying "insufficient" when evidence is partially informative.
+7. Do NOT invent entities, events, or counts that are not supported by the evidence.
+
+In your answer:
+- Briefly mention which evidence entries you used.
+- Then provide a concise final answer."""
 
 # 默认使用通用 prompt，在 _generate_answer 中根据 task 切换
 QA_SYSTEM_PROMPT = QA_SYSTEM_PROMPT_GENERAL
@@ -389,12 +413,61 @@ class MoyanMemoryQAAdapter:
         """Use Planner LLM to analyze query and decide API with feature detection."""
         user_prompt = f"Task type: {query.task}\nQuestion: {query.text}"
         question_lower = query.text.lower()
+        task = (query.task or "").upper()
+        # 简单抽取实体（用于判断是否涉及多主体，如 Caroline + Melanie）
+        try:
+            entities = self._extract_named_entities(query.text)
+        except Exception:
+            entities = []
+        has_two_entities = len(entities) >= 2
         
         # 规则检测 features（作为后备或补充）
+        is_temporal = (
+            "when" in question_lower
+            or "what time" in question_lower
+            or "before" in question_lower
+            or "after" in question_lower
+            or "in " in question_lower and any(y in question_lower for y in [" year", " 20", "19"])
+        )
+        is_descriptive = (
+            "what book" in question_lower
+            or "what painting" in question_lower
+            or "describe" in question_lower
+        )
+        is_negation = (
+            " not " in question_lower
+            or "didn't" in question_lower
+            or "never" in question_lower
+        )
+
+        # Multi-Hop 规则：尽量覆盖我们已经看到的典型模式
+        multi_hop_patterns: List[bool] = []
+        # 1) both / together / shared / in common
+        multi_hop_patterns.append("both" in question_lower and has_two_entities)
+        multi_hop_patterns.append("together" in question_lower)
+        multi_hop_patterns.append("in common" in question_lower)
+        multi_hop_patterns.append("shared" in question_lower)
+        multi_hop_patterns.append("all " in question_lower and has_two_entities)
+        # 2) 计数类："how many times", "how often"
+        multi_hop_patterns.append("how many times" in question_lower)
+        multi_hop_patterns.append("how often" in question_lower)
+        # 3) 枚举/多方面："in what ways", "what ways"
+        multi_hop_patterns.append("in what ways" in question_lower)
+        multi_hop_patterns.append("what ways" in question_lower)
+        # 4) 建议/推荐链路："from X's suggestion", "suggested", "recommendation"
+        if has_two_entities:
+            if "suggestion" in question_lower or "suggested" in question_lower:
+                multi_hop_patterns.append(True)
+            if "recommendation" in question_lower or "recommended" in question_lower:
+                multi_hop_patterns.append(True)
+
+        is_multi_hop = any(multi_hop_patterns)
+
         detected_features = {
-            "temporal": "when" in question_lower or "what time" in question_lower or "before" in question_lower or "after" in question_lower,
-            "descriptive": "what book" in question_lower or "what painting" in question_lower or "describe" in question_lower,
-            "negation": " not " in question_lower or "didn't" in question_lower or "never" in question_lower,
+            "temporal": is_temporal,
+            "descriptive": is_descriptive,
+            "negation": is_negation,
+            "multi_hop": is_multi_hop,
         }
         
         try:
@@ -405,9 +478,17 @@ class MoyanMemoryQAAdapter:
             if json_start >= 0 and json_end > json_start:
                 plan = json.loads(raw[json_start:json_end])
                 if "api" in plan:
-                    # 确保 features 存在（用规则检测补充）
-                    if "features" not in plan:
-                        plan["features"] = detected_features
+                    # 确保 features 存在（用规则检测补充/修正）
+                    plan_features = plan.get("features") or {}
+                    # 先把 LLM 的结果收下，再用规则做 OR 合并，避免 multi_hop 被“洗掉”
+                    for key, value in detected_features.items():
+                        if key not in plan_features:
+                            plan_features[key] = value
+                        else:
+                            # 只要任一侧为 True，则保持 True（特别是 multi_hop）
+                            if isinstance(plan_features[key], bool):
+                                plan_features[key] = bool(plan_features[key] or value)
+                    plan["features"] = plan_features
                     return plan
         except Exception:
             pass
@@ -924,9 +1005,21 @@ Based on the evidence above, provide the best answer. Focus on facts and details
         # 从 plan 中获取 Planner 分析的特征
         features = (plan or {}).get("features", {})
         is_temporal = features.get("temporal", False)
-        
-        # temporal=true 使用时间推理 prompt，否则使用通用 prompt
-        system_prompt = QA_SYSTEM_PROMPT_TEMPORAL if is_temporal else QA_SYSTEM_PROMPT_GENERAL
+        is_multi_hop = features.get("multi_hop", False)
+        task = (query.task or "").upper()
+
+        # Prompt 选择优先级：
+        # 1) Multi-Hop（仅用于 L1/L3）→ Multi-Hop 专用 prompt
+        # 2) 纯时间问题 → 时间推理专用 prompt
+        # 3) 其它 → 通用 prompt
+        if is_multi_hop and task in ("L1", "L3"):
+            system_prompt = QA_SYSTEM_PROMPT_MULTI_HOP
+        elif is_temporal:
+            system_prompt = QA_SYSTEM_PROMPT_TEMPORAL
+        elif is_multi_hop:
+            system_prompt = QA_SYSTEM_PROMPT_MULTI_HOP
+        else:
+            system_prompt = QA_SYSTEM_PROMPT_GENERAL
         
         try:
             return self._qa.generate(system_prompt, user_prompt).strip()

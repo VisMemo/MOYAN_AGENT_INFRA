@@ -552,14 +552,14 @@ def main():
         "planner": {
             "backend": "dashscope",
             "api_key": "sk-9cf87146700641cb80564612af7b1733",
-            "model": "qwen-turbo",
+            "model": "qwen-plus",
             "temperature": 0.0,
             "max_tokens": 1024,
         },
         "qa": {
             "backend": "dashscope",
             "api_key": "sk-9cf87146700641cb80564612af7b1733",
-            "model": "qwen-turbo",
+            "model": "qwen-plus",
             "temperature": 0.0,
             "max_tokens": 1024,
         },
