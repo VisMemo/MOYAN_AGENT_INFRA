@@ -1,0 +1,2215 @@
+{
+  "timestamp": "2025-12-10T16:58:22.423424",
+  "summary": {
+    "total_queries": 50,
+    "audit_summary": {
+      "total": 50,
+      "retrieval_success": 50,
+      "evidence_hit_total": 37,
+      "evidence_expected_total": 63,
+      "has_answer": 40,
+      "insufficient_responses": 10,
+      "judge_issues": [
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_SCORE_FOR_INSUFFICIENT: 回答'信息不足'但得分 7.75/10",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0",
+        "HIGH_SCORE_FOR_INSUFFICIENT: 回答'信息不足'但得分 6.25/10",
+        "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+      ],
+      "fact_count_total": 488,
+      "event_count_total": 0,
+      "fact_derived_hits_total": 37,
+      "fact_types": {},
+      "fact_sources": {
+        "fact_search": 439,
+        "reference_trace": 49
+      }
+    },
+    "aggregated_metrics": {
+      "exact_match": 0.0,
+      "f1": 0.10680032043981467,
+      "precision": 0.06787591327775726,
+      "recall": 0.407685881370092,
+      "has_answer": 0.8,
+      "retrieval_success": 1.0,
+      "candidates_count": 9.76,
+      "support_recall": 0.625,
+      "evidence_precision": 0.07544444444444448,
+      "evidence_hits": 0.74,
+      "evidence_expected": 1.26,
+      "latency_ms": 5265.932519999987,
+      "avg_j_overall": 7.535,
+      "avg_j_factuality": 7.8
+    }
+  },
+  "results": [
+    {
+      "query_id": "conv-26_q6",
+      "task": "L2",
+      "question": "When is Melanie planning on going camping?",
+      "answer": "Melanie planned and went camping with her family during the week of June 19, 2023. The trip took place in the mountains, where they explored nature, hiked, roasted marshmallows, and enjoyed time together. This aligns with her family's summer tradition of camping.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.04545454545454545,
+        "precision": 0.023809523809523808,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4195.317833000445
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, stating that Melanie planned and went camping during the week of June 19, 2023. It covers all relevant details about the camping trip, including the location and activities, and correctly identifies the time frame as June 2023. The reasoning is clear and aligns with the context, demonstrating a complete understanding of the information."
+      }
+    },
+    {
+      "query_id": "conv-26_q163",
+      "task": "L5",
+      "question": "What kind of counseling and mental health services is Melanie interested in pursuing?",
+      "answer": "Melanie is interested in art as a form of therapy and uses running as a way to destress and support her mental health. There is no evidence that she is pursuing formal counseling or mental health services as a career; however, she values creative and physical activities—specifically art and running—as therapeutic practices for personal well-being.",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4008.744624999963
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 7.75,
+        "explanation": "The system's answer accurately reflects Melanie's interest in art as a therapeutic outlet and her use of running for mental health, which is supported by the evidence. However, it does not fully address the question about the specific counseling and mental health services she is interested in, leading to a partial completeness score. The temporal aspect is correctly handled as there are no conflicting time references. The reasoning is somewhat present but lacks depth in connecting her interests to potential counseling services."
+      }
+    },
+    {
+      "query_id": "conv-26_q189",
+      "task": "L5",
+      "question": "What does Caroline do to keep herself busy during her pottery break?",
+      "answer": "Caroline keeps herself busy during her pottery break by trying out abstract painting, which she finds freeing and a great way to express herself.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5782.555333997152
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了检索到的证据，指出Caroline在陶艺休息期间通过尝试抽象绘画来保持忙碌，这与她对艺术的热爱和表达自我的方式相符。答案完整覆盖了问题的所有约束条件，并且时序处理正确，推理过程清晰。"
+      }
+    },
+    {
+      "query_id": "conv-26_q28",
+      "task": "L2",
+      "question": "When did Caroline go to the adoption meeting?",
+      "answer": "Caroline attended a council meeting for adoption on July 7, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.11764705882352942,
+        "precision": 0.09090909090909091,
+        "recall": 0.16666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.125,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 6580.633707999368
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 1.5,
+        "explanation": "系统提供的信息关于Caroline参加了一个与收养相关的会议，但没有回答用户的问题，即她何时去参加收养会议。标准答案明确指出了一个具体的日期，而系统的回答没有覆盖这个关键约束，因此在完整性、时序性和推理深度上都得分为0。事实性得分为5，因为系统提到的会议确实发生过，但并未直接回答问题。"
+      }
+    },
+    {
+      "query_id": "conv-26_q62",
+      "task": "L2",
+      "question": "When did Melanie go to the park?",
+      "answer": "Melanie went to the park on August 27, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666666,
+        "precision": 0.1111111111111111,
+        "recall": 0.3333333333333333,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2857.336999997642
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了检索到的证据，明确指出了梅兰妮去公园的日期为2023年8月27日，且与标准答案一致。所有约束条件（时间）都得到了完整覆盖，时序处理正确，且没有推理错误。"
+      }
+    },
+    {
+      "query_id": "conv-26_q57",
+      "task": "L2",
+      "question": "When did Caroline encounter people on a hike and have a negative experience?",
+      "answer": "Caroline encountered people on a hike and had a negative experience last week before August 25, 2023. The encounter involved religious conservatives who upset her, and she later tried to apologize for the incident.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.2,
+        "precision": 0.11764705882352941,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 6314.382500000647
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地描述了Caroline在上周遇到的负面经历，且提及了相关的时间信息。所有约束条件都得到了完整覆盖，时序关系也处理得当，推理过程清晰且正确。"
+      }
+    },
+    {
+      "query_id": "conv-26_q35",
+      "task": "L2",
+      "question": "When did Melanie go camping in July?",
+      "answer": "Melanie went camping in July on July 1 or 2, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.11764705882352942,
+        "precision": 0.09090909090909091,
+        "recall": 0.16666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 10042.03254100139
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system's answer is factually correct as it states that Melanie went camping on July 1 or 2, 2023, which aligns with the evidence provided. However, it does not fully cover the completeness aspect since the standard answer specifies 'two weekends before 17 July 2023', which implies a broader context of the camping trips. The temporal aspect is correctly handled as the dates mentioned are accurate. The reasoning is also clear and logical based on the evidence."
+      }
+    },
+    {
+      "query_id": "conv-26_q26",
+      "task": "L2",
+      "question": "When did Melanie read the book \"nothing is impossible\"?",
+      "answer": "insufficient information",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5003.051167001104
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "The system responded with 'insufficient information' despite the standard answer being 2022. Therefore, all dimensions receive a score of 0."
+      }
+    },
+    {
+      "query_id": "conv-26_q188",
+      "task": "L5",
+      "question": "What setback did Caroline face recently?",
+      "answer": "Unable to generate answer due to an error.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 8670.85324999789
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统未能提供任何答案，且问题有明确的标准答案，因此所有维度均评分为0分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q70",
+      "task": "L1",
+      "question": "What transgender-specific events has Caroline attended?",
+      "answer": "Caroline has attended the following transgender-specific events:\n\n1. A transgender conference in July 2023 (attended on July 10, 2023), where she connected with others in the community and learned about advocacy.\n2. A transgender poetry reading on October 6, 2023, which she found powerful and inspiring for her own art.\n3. An LGBTQ+ counseling workshop on June 23, 2023, focused on therapeutic methods for working with transgender people.\n4. A school event during the week of June 2, 2023, where she gave a talk about her transgender journey and encouraged student involvement in the LGBTQ community.\n\nShe also attended an LGBT pride event in June 2023 with a transgender teen she mentors, though this event is broader than solely transgender-specific.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.03252032520325203,
+        "precision": 0.016666666666666666,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 13336.573000000499
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system's answer accurately reflects the evidence provided, with no hallucinations or fabrications. It correctly identifies the transgender poetry reading and conference as specific events Caroline attended. However, it includes the LGBTQ+ counseling workshop and the school event, which, while related, may not be strictly categorized as transgender-specific events, leading to a partial completeness score. The temporal aspects of the events are correctly handled, and the reasoning is clear and logical."
+      }
+    },
+    {
+      "query_id": "conv-26_q173",
+      "task": "L5",
+      "question": "What inspired Caroline's sculpture for the art show?",
+      "answer": "Caroline's sculpture for the art show was inspired by the transgender poetry reading, which motivated her to create art that expresses her trans experience and helps people understand the trans community. Her work is also driven by a desire to make a difference for the LGBTQ+ community, as seen in her broader artistic motivations.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3576.568207998207
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了检索到的证据，提到了Caroline的雕塑灵感来源于变性人诗歌朗读，并且强调了她的艺术作品旨在表达她的跨性别经历和帮助人们理解跨性别社区。所有相关的约束条件都得到了完整覆盖，时序关系也处理得当，推理过程清晰且合理。"
+      }
+    },
+    {
+      "query_id": "conv-26_q22",
+      "task": "L3",
+      "question": "Would Caroline likely have Dr. Seuss books on her bookshelf?",
+      "answer": "Yes, Caroline would likely have Dr. Seuss books on her bookshelf. She is building a library of children's books to read to her future kids and intends to use them to open their minds, which makes it probable that she would include classic and influential children's books like those by Dr. Seuss.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16949152542372883,
+        "precision": 0.09615384615384616,
+        "recall": 0.7142857142857143,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4167.535583001154
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer is fully supported by the evidence provided. It accurately reflects Caroline's intention to build a library of children's books, which logically includes Dr. Seuss books as classic children's literature. All relevant aspects of the question are addressed, and the reasoning is clear and well-founded."
+      }
+    },
+    {
+      "query_id": "conv-26_q139",
+      "task": "L4",
+      "question": "What was the poetry reading that Caroline attended about?",
+      "answer": "The poetry reading that Caroline attended on October 6, 2023, was about transgender experiences. It was a powerful event that inspired her to create art, reflecting themes of identity and self-expression.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.27906976744186046,
+        "precision": 0.1935483870967742,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5153.157834000012
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, stating that the poetry reading was about transgender experiences and was a powerful event that inspired Caroline to create art. It covers all relevant aspects of the question, including the date and the themes of the reading, and correctly handles the temporal context. Additionally, the reasoning is clear and aligns with the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q151",
+      "task": "L4",
+      "question": "What did Melanie do after the road trip to relax?",
+      "answer": "After the road trip, Melanie relaxed by painting. This is supported by evidence that she finds painting a way to relax and express her feelings (Fact id=conv-26_D1_16), and that she has been painting to keep busy since her injury (Fact id=conv-26_D17_10). Although the road trip itself (camping in the mountains during the week of June 19, 2023) involved nature-based relaxation (Facts id=conv-26_D4_6, D18_19), the specific post-trip relaxing activity mentioned in the evidence is painting.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.02469135802469136,
+        "precision": 0.013513513513513514,
+        "recall": 0.14285714285714285,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 6244.740959002229
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 0.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 7.5,
+        "explanation": "系统的回答基于证据，准确地指出Melanie通过绘画来放松，这与她的兴趣和活动相符，因此在事实性、时序性和推理深度上得分较高。然而，系统未能覆盖问题的完整性，因为标准答案提到的'去自然散步或远足'并未在系统的回答中体现，导致完整性得分为0。"
+      }
+    },
+    {
+      "query_id": "conv-26_q7",
+      "task": "L1",
+      "question": "What is Caroline's relationship status?",
+      "answer": "Caroline is single and planning to become a single parent. She is excited about passing the adoption agency interviews and is focused on building a family for children who need one, indicating she does not currently have a partner.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.05,
+        "precision": 0.02564102564102564,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.2,
+        "evidence_hits": 2.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3868.2313329991302
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 2,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 2,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided. It correctly states that Caroline is single and planning to be a single parent, which aligns with the context about her excitement for adoption and her current lack of a partner. All relevant aspects of her relationship status are covered, and the temporal context is appropriately handled. The reasoning is clear and well-supported by the evidence."
+      }
+    },
+    {
+      "query_id": "conv-26_q8",
+      "task": "L2",
+      "question": "When did Caroline give a speech at a school?",
+      "answer": "Caroline gave a speech at a school during the week of June 2, 2023. She spoke about her transgender journey and encouraged students to get involved in the LGBTQ community.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666669,
+        "precision": 0.1,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3141.326458000549
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system accurately stated that Caroline gave a speech during the week of June 2, 2023, which is supported by the evidence. The completeness is high as it includes details about the content of the speech. However, the temporal aspect is slightly off since the standard answer specifies 'the week before 9 June 2023', which is more precise than the system's answer. The reasoning is clear and follows logically from the evidence provided."
+      }
+    },
+    {
+      "query_id": "conv-26_q59",
+      "task": "L3",
+      "question": "Would Caroline be considered religious?",
+      "answer": "There is no evidence that Caroline is religious. In fact, she had a negative experience with religious conservatives during a hike, which suggests she may have reservations about organized religion, particularly conservative forms. Her values center around community, authenticity, LGBTQ+ rights, and mental health support, rather than religious beliefs or practices. Therefore, based on the available information, Caroline would not be considered religious.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.058823529411764705,
+        "precision": 0.031746031746031744,
+        "recall": 0.4,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 4132.624416000908
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [
+          "HIGH_SCORE_FOR_INSUFFICIENT: 回答'信息不足'但得分 7.75/10"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 7.75,
+        "explanation": "The system's answer is factually accurate, as it correctly states that there is no evidence of Caroline being religious and references her negative experience with religious conservatives. However, it does not fully address the nuance of the standard answer, which suggests that she is somewhat religious. The reasoning is mostly correct but lacks depth in exploring the complexity of her beliefs. The temporal aspect is not relevant here, but it is handled correctly."
+      }
+    },
+    {
+      "query_id": "conv-26_q55",
+      "task": "L1",
+      "question": "What subject have Caroline and Melanie both painted?",
+      "answer": "The subject that both Caroline and Melanie have painted is not explicitly stated in the evidence. While Melanie has painted animals, sunflowers, and abstract art with vibrant colors, and Caroline has created a painting titled \"Embracing Identity,\" there is no specific subject mentioned that both have painted. Therefore, based on the provided evidence, there is no confirmed shared subject.\n\nAnswer: insufficient information",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3835.176249998767
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 2,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但标准答案存在，因此所有维度均得0分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q23",
+      "task": "L1",
+      "question": "What books has Melanie read?",
+      "answer": "Melanie has read the following books:\n\n- *Charlotte's Web* (as a child)\n- A book recommended by Caroline (recently, while recovering from an injury)\n- A book in 2022 that reminded her to always pursue her dreams (title not specified)",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.2,
+        "evidence_hits": 2.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 6712.50316700025
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 2,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 2,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 7.25,
+        "explanation": "The system's answer includes accurate references to the books Melanie has read, but it fails to mention the title 'Nothing is Impossible', which is part of the standard answer. Therefore, while the factual basis is mostly correct, it lacks completeness. The temporal aspect is handled correctly as the context does not involve complex time relationships. The reasoning is straightforward and does not require complex inference, thus receiving full marks."
+      }
+    },
+    {
+      "query_id": "conv-26_q129",
+      "task": "L4",
+      "question": "Which song motivates Caroline to be courageous?",
+      "answer": "The song that motivates Caroline to be courageous is \"Brave\" by Sara Bareilles. This song represents courage and fighting for what's right, which deeply resonates with her.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.12903225806451613,
+        "precision": 0.07407407407407407,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3594.014291997155
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地指出了激励Caroline勇敢的歌曲是'Sara Bareilles'的'Brave'，并且解释了这首歌与勇气和为正义而战的深刻联系，完全基于检索到的证据，且没有遗漏任何关键约束或时间关系。"
+      }
+    },
+    {
+      "query_id": "conv-26_q154",
+      "task": "L5",
+      "question": "What type of individuals does the adoption agency Melanie is considering support?",
+      "answer": "The adoption agency Melanie is considering supports LGBTQ+ individuals, as evidenced by Caroline’s choice of an adoption agency that specifically helps LGBTQ+ folks with adoption due to its inclusivity and support. Although Melanie is the one considering the agency, the details about its services are derived from Caroline's experience and reasoning, which highlight the agency's focus on supporting LGBTQ+ individuals in the adoption process.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1111111111111111,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 7990.850458998466
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, specifically mentioning that the adoption agency supports LGBTQ+ individuals, which is directly supported by Caroline's choice of agency. The answer covers all relevant aspects of the question, including the context of Melanie considering the agency and the inclusivity of the agency. There are no temporal issues, and the reasoning is clear and well-supported by the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q196",
+      "task": "L5",
+      "question": "What was Caroline's reaction to her children enjoying the Grand Canyon?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 6228.462125000078
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但问题有明确的标准答案。根据检索到的证据，系统应该能够推测出Caroline对孩子们享受大峡谷的反应，因此所有维度均得0分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q143",
+      "task": "L4",
+      "question": "What happened to Melanie's son on their road trip?",
+      "answer": "Melanie's son was in a car accident during their road trip on October 14-15, 2023, but he was okay.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666666,
+        "precision": 0.10526315789473684,
+        "recall": 0.4,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2731.6042500024196
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地描述了Melanie的儿子在公路旅行中发生的事故，并且没有任何幻觉或编造。答案完整覆盖了问题的所有约束条件，包括时间和事件的性质。时序处理也完全正确，因为提到的事故发生在指定的日期内。推理方面，问题不需要复杂的推理，系统直接提供了事实，因此评分为10分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q166",
+      "task": "L5",
+      "question": "What kind of place does Melanie want to create for people?",
+      "answer": "Melanie wants to create a place that fosters peace, creativity, and emotional well-being through art—particularly pottery—and connection with nature. She envisions an environment where people can find relaxation, self-expression, and joy, using vibrant colors and patterns to uplift spirits. This space would serve as both a creative outlet and a therapeutic sanctuary, helping others find calm and happiness through artistic engagement.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4321.694666999974
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了Melanie对艺术、陶艺和自然的热爱，展示了她希望创造一个促进和平、创造力和情感健康的空间。所有相关的约束条件都得到了完整覆盖，时序关系也没有问题，推理过程清晰且合理。"
+      }
+    },
+    {
+      "query_id": "conv-26_q50",
+      "task": "L3",
+      "question": "What would Caroline's political leaning likely be?",
+      "answer": "Caroline's political leaning would likely be progressive or liberal. This is evident from her strong advocacy for LGBTQ+ rights, particularly trans rights, her involvement in volunteering at an LGBTQ+ youth center, her plans to work in mental health supporting trans individuals, and her participation in a transgender conference focused on community and advocacy. She values authenticity, supportive relationships, and social change, all of which align with progressive political views.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4109.55662500055
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, which indicates Caroline's strong advocacy for LGBTQ+ rights and her progressive values. It covers all relevant aspects of her political leaning, including her involvement in the LGBTQ+ community and her future career plans. The temporal context is also correctly handled, as the evidence is current and relevant. The reasoning is clear and well-supported by the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q187",
+      "task": "L5",
+      "question": "What precautionary sign did Caroline see at the café?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2457.3688749987923
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但问题有明确的标准答案，且检索到的证据中没有提到任何关于咖啡馆的警示标志，因此所有维度评分为0分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q107",
+      "task": "L4",
+      "question": "What is Melanie's reason for getting into running?",
+      "answer": "Melanie got into running primarily as a way to destress and clear her mind, which has significantly benefited her mental health. She also uses running as a form of self-care and \"me-time\" to refresh herself and stay present for her family. Her involvement in a charity race for mental health awareness on May 20, 2023, further reflects her commitment to mental well-being, aligning with her motivation for running.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.10810810810810811,
+        "precision": 0.058823529411764705,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3761.852291998366
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地反映了Melanie开始跑步的原因，包括减压和自我关怀的方面。答案完整覆盖了问题的所有约束条件，并且没有时序错误，推理过程也清晰且合理。"
+      }
+    },
+    {
+      "query_id": "conv-26_q114",
+      "task": "L4",
+      "question": "What do sunflowers represent according to Caroline?",
+      "answer": "According to Caroline, sunflowers represent warmth and happiness.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.36363636363636365,
+        "precision": 0.25,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5517.752708001353
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地反映了Caroline对向日葵的看法，且没有遗漏任何关键约束或时间关系。推理过程也不需要，因此评分为满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q56",
+      "task": "L1",
+      "question": "What symbols are important to Caroline?",
+      "answer": "Important symbols to Caroline include:\n\n- A **woman in a dress** drawn by her, symbolizing freedom, authenticity, and embracing her womanhood.\n- A **necklace with a cross and a heart** from her grandma in Sweden, representing love, faith, strength, family support, and her roots.\n- Her painting titled **'Embracing Identity'**, which symbolizes finding comfort and love in being oneself.\n- **Art** in general, which she sees as empowering, cathartic, and a way to express her trans experience and tell her story.\n- **Flowers and nature**, which she enjoys drawing and appreciating, reflecting her connection to growth and beauty.\n\nThese symbols reflect her journey of self-acceptance, identity, and the importance of community and authenticity.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 5731.418334002228
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system's answer accurately reflects the evidence provided, with no hallucinations or fabrications. It covers important symbols mentioned in the context, such as the woman in a dress, the necklace, and the painting. However, it misses the standard answer of the rainbow flag and transgender symbol, which are significant symbols for Caroline, leading to a lower completeness score. The temporal aspects are correctly handled, and the reasoning is clear and logical."
+      }
+    },
+    {
+      "query_id": "conv-26_q150",
+      "task": "L4",
+      "question": "How did Melanie feel about her family supporting her?",
+      "answer": "Melanie felt deeply appreciative and comforted by her family's support, especially during challenging times such as her move. Her strong bond with her family is evident in how she cherishes time spent together—whether camping, hiking, volunteering, or simply being present after her son's accident. She finds peace and strength in their connection, indicating that their support means a great deal to her emotionally and personally.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.05714285714285715,
+        "precision": 0.03076923076923077,
+        "recall": 0.4,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5626.103665999835
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, showing that Melanie feels appreciative and comforted by her family's support. It covers all relevant aspects of her feelings towards her family, including the context of her son's accident and their shared activities. The temporal context is also correctly handled, as it relates to her recent experiences. The reasoning is clear and well-supported by the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q108",
+      "task": "L4",
+      "question": "What does Melanie say running has been great for?",
+      "answer": "Unable to generate answer due to an error.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 61583.84083299825
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "The system output 'Unable to generate answer due to an error' does not attempt to answer the question, despite the existence of a clear standard answer. Therefore, all dimensions receive a score of 0."
+      }
+    },
+    {
+      "query_id": "conv-26_q71",
+      "task": "L1",
+      "question": "What book did Melanie read from Caroline's suggestion?",
+      "answer": "The book Melanie read from Caroline's suggestion is not explicitly named in the evidence. However, we know from Fact id=conv-26_D7_13 that Caroline learned self-acceptance and resilience from 'Becoming Nicole', and from Fact id=conv-26_D17_10 that Melanie has been reading a book Caroline recommended. Combining these facts, it is likely that the book Melanie read from Caroline's suggestion is *Becoming Nicole*.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 4721.249292000721
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 6,
+          "reference_trace": 4
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 6.25,
+        "explanation": "The system's answer suggests that the book Melanie read is likely 'Becoming Nicole', which is a reasonable inference based on the evidence provided. However, the evidence does not explicitly confirm this, leading to a partial factuality score. The completeness score reflects that while the answer addresses the question, it does not definitively state the book's name as required. The temporality is rated high as there are no time-related issues in the context. The reasoning is somewhat correct but lacks a definitive conclusion, resulting in a moderate score."
+      }
+    },
+    {
+      "query_id": "conv-26_q1",
+      "task": "L2",
+      "question": "When did Melanie paint a sunrise?",
+      "answer": "Melanie painted a lake sunrise in 2022.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 6291.767832997721
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer is factually correct, directly referencing the evidence that Melanie painted a lake sunrise in 2022. It fully addresses the user's question without any omissions or errors in time. The reasoning is straightforward as it simply states the fact found in the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q184",
+      "task": "L5",
+      "question": "What type of instrument does Caroline play?",
+      "answer": "Caroline plays the piano and the acoustic guitar. She is learning to play the piano and has been playing the acoustic guitar for about five years, starting around 2018.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1232.0113750029122
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了检索到的证据，提到了Caroline正在学习钢琴，并且已经弹奏了约五年的原声吉他。所有相关信息都被完整覆盖，时间关系处理得当，且没有推理错误。"
+      }
+    },
+    {
+      "query_id": "conv-26_q87",
+      "task": "L4",
+      "question": "Why did Caroline choose the adoption agency?",
+      "answer": "Caroline chose the adoption agency because they support LGBTQ+ individuals in the adoption process, and their inclusivity and support resonated with her.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.45161290322580644,
+        "precision": 0.3181818181818182,
+        "recall": 0.7777777777777778,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1111111111111111,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1509.1552919984679
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, specifically mentioning the agency's support for LGBTQ+ individuals and its inclusivity, which were key reasons for Caroline's choice. The answer is complete, covering the main reason without omitting any critical details. There are no temporal issues, as the context does not involve conflicting timeframes. Additionally, the question does not require complex reasoning, but the answer is straightforward and directly derived from the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q40",
+      "task": "L1",
+      "question": "How many times has Melanie gone to the beach in 2023?",
+      "answer": "Melanie and her family go to the beach once or twice a year, and they went to the beach recently (evidence [1] and [3]). However, no specific number of beach visits in 2023 is mentioned, and no exact dates for these visits are provided. While it is confirmed they went at least once (based on \"recently\"), there is no evidence indicating a second visit.\n\nTherefore, based on the available information, **Melanie has gone to the beach at least once in 2023**. The exact number of times cannot be determined from the evidence.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 4490.972833002161
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [
+          "HIGH_SCORE_FOR_INSUFFICIENT: 回答'信息不足'但得分 6.25/10"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 6.25,
+        "explanation": "The system's answer is partially based on the evidence provided, acknowledging that Melanie has gone to the beach at least once in 2023, but it does not provide a definitive count. The completeness is affected because it does not specify the exact number of visits, which is a key aspect of the question. The temporality is correct as it refers to events in 2023. The reasoning shows some understanding of the evidence but lacks depth in concluding the exact number of visits."
+      }
+    },
+    {
+      "query_id": "conv-26_q167",
+      "task": "L5",
+      "question": "Did Caroline make the black and white bowl in the photo?",
+      "answer": "No, Caroline did not make the black and white bowl in the photo. The evidence indicates that Melanie made a bowl with a black and white flower design in her pottery class. There is no mention of Caroline making a black and white bowl; instead, she has a hand-painted bowl made by a friend and is involved in painting, not pottery.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.03225806451612903,
+        "precision": 0.01639344262295082,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2611.504000000423
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地基于提供的证据，明确指出Caroline没有制作黑白碗，而是提到Melanie制作了一个黑白花卉设计的碗。答案完整覆盖了问题的所有约束条件，并且时序处理正确。推理过程清晰，逻辑严谨，因此各维度均给出满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q180",
+      "task": "L5",
+      "question": "What activity did Melanie used to do with her dad?",
+      "answer": "Melanie used to go camping, hiking, and spend time in nature with her family, which includes bonding over campfires and trail walks. These activities reflect her shared experiences with her dad, as they enjoyed connecting through outdoor adventures like camping trips and exploring forests.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1532.100124997669
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [
+          "HIGH_FACTUALITY_NO_EVIDENCE: 没有命中 evidence 但 factuality=10.0"
+        ],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答准确地反映了检索到的证据，提到了Melanie与家人一起进行的活动，如露营、远足和在大自然中度过时光，这些活动与她的父亲的关系相符。答案完整覆盖了问题的所有约束条件，并且时序处理正确，展示了良好的推理深度。"
+      }
+    },
+    {
+      "query_id": "conv-26_q39",
+      "task": "L1",
+      "question": "In what ways is Caroline participating in the LGBTQ community?",
+      "answer": "Caroline is participating in the LGBTQ community in several meaningful ways:\n\n- She gave a talk about her transgender journey and encouraged student involvement during a school event in the week of June 2, 2023.\n- She attended an LGBTQ+ pride parade during the week of June 26, 2023, where she felt a sense of belonging and observed the community's growth.\n- She volunteers at an LGBTQ+ youth center, where she finds it gratifying to share her story and talk to young people.\n- She plans to continue volunteering at the same youth center.\n- She is part of a group called 'Connected LGBTQ Activists,' which holds regular meetings and organizes events and campaigns to support the community.\n- She values promoting LGBTQ rights, living authentically, and fighting for trans rights while spreading awareness.\n\nThese actions reflect her active engagement and commitment to the LGBTQ+ community.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0625,
+        "precision": 0.03424657534246575,
+        "recall": 0.35714285714285715,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.25,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 4.0,
+        "latency_ms": 4016.1521660011203
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 4,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system's answer accurately reflects the evidence provided, with no hallucinations or fabrications. It covers most of the ways Caroline is participating in the LGBTQ community, but it omits the mention of her participation in an art show and a mentoring program, which are part of the standard answer. The temporal references regarding the events are correctly handled, and the reasoning behind her actions is clearly articulated."
+      }
+    },
+    {
+      "query_id": "conv-26_q86",
+      "task": "L4",
+      "question": "What type of individuals does the adoption agency Caroline is considering support?",
+      "answer": "The adoption agency Caroline is considering supports LGBTQ+ individuals seeking to adopt. This is evident from the fact that Caroline specifically chose an agency because of its inclusivity and support for LGBTQ+ folks.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1142857142857143,
+        "precision": 0.06060606060606061,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.125,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1559.7674169985112
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, stating that the adoption agency supports LGBTQ+ individuals, which is directly supported by the context. The answer is complete, covering the specific group mentioned in the context without omitting any key details. There are no temporal issues, as the information is current and relevant. Additionally, the reasoning is clear and directly linked to the evidence, demonstrating a correct understanding of the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q195",
+      "task": "L5",
+      "question": "How did Caroline feel after the accident?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 815.2880420020665
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但问题有明确的标准答案。根据检索到的证据，Caroline在事故后感到被接受和快乐，因此系统的回答未能提供相关信息，导致所有维度评分为0。"
+      }
+    },
+    {
+      "query_id": "conv-26_q97",
+      "task": "L4",
+      "question": "What workshop did Caroline attend recently?",
+      "answer": "Caroline recently attended an LGBTQ+ counseling workshop on June 23, 2023, which focused on therapeutic methods for working with trans people.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.25,
+        "precision": 0.14285714285714285,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1061.5892079986224
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地指出了Caroline最近参加的工作坊，并且提供了相关的细节。所有的约束条件（时间、地点、主题）都得到了完整覆盖，时序关系也处理得当。由于问题不需要推理，推理深度评分为10分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q181",
+      "task": "L5",
+      "question": "What did Melanie make for a local church?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 859.7132920003787
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但问题有明确的标准答案。根据检索到的证据，Melanie制作了多个陶器项目，包括一个碗和一个盘子，因此系统的回答不符合评估标准。"
+      }
+    },
+    {
+      "query_id": "conv-26_q91",
+      "task": "L4",
+      "question": "What does Caroline's necklace symbolize?",
+      "answer": "Caroline's necklace, which features a cross and a heart, symbolizes love, faith, and strength. It was given to her by her grandma in Sweden when she was young and serves as a reminder of her roots and the support of her family.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.13043478260869565,
+        "precision": 0.07142857142857142,
+        "recall": 0.75,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1714.2191250022734
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the information provided in the context. It correctly identifies the symbolism of Caroline's necklace as love, faith, and strength, and includes details about its origin and significance, thus fully covering the question's requirements without any factual errors or omissions."
+      }
+    },
+    {
+      "query_id": "conv-26_q24",
+      "task": "L1",
+      "question": "What does Melanie do to destress?",
+      "answer": "Melanie destresses by running, painting, playing her violin, reading, doing pottery, and spending time in nature. These activities help her relax, clear her mind, and stay present.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.06896551724137931,
+        "precision": 0.037037037037037035,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 1374.7089579992462
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the activities Melanie engages in to destress, as supported by the provided evidence. It includes all relevant activities mentioned in the context, thus fully covering the question's requirements. The answer also maintains correct temporal references, as it discusses her ongoing activities without any confusion. Additionally, the reasoning is clear and logical, as it connects the activities to their purpose of helping her relax and clear her mind."
+      }
+    },
+    {
+      "query_id": "conv-26_q67",
+      "task": "L2",
+      "question": "When did Caroline go biking with friends?",
+      "answer": "Caroline went biking with her friends last weekend, around September 9-10, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1111111111111111,
+        "precision": 0.08333333333333333,
+        "recall": 0.16666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1173.5968749999302
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, stating that Caroline went biking with her friends last weekend, which corresponds to the dates around September 9-10, 2023. The answer is complete, covering the relevant details of the event without any omissions. The temporal aspect is also correct, as it aligns with the specified timeframe. Additionally, no reasoning was required for this straightforward question, so the reasoning score is also appropriate."
+      }
+    },
+    {
+      "query_id": "conv-26_q88",
+      "task": "L4",
+      "question": "What is Caroline excited about in the adoption process?",
+      "answer": "Caroline is excited about passing the adoption agency interviews, as it is a significant step toward her goal of building a family through adoption. She is passionate about providing a safe, loving home for children who need one and is particularly motivated by the opportunity to give back and show love and acceptance, especially as a single parent. Her choice of an inclusive adoption agency that supports LGBTQ+ individuals further reflects her commitment and enthusiasm for this journey.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.13953488372093026,
+        "precision": 0.07692307692307693,
+        "recall": 0.75,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2963.269667001441
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "The system's answer accurately reflects the evidence provided, specifically mentioning Caroline's excitement about passing the adoption agency interviews and her goal of building a family through adoption. It covers all relevant aspects of her motivations and the context of her journey, including her commitment to providing a loving home and her choice of an inclusive agency. The temporal aspects are correctly handled, and the reasoning is clear and well-supported by the context."
+      }
+    },
+    {
+      "query_id": "conv-26_q11",
+      "task": "L1",
+      "question": "Where did Caroline move from 4 years ago?",
+      "answer": "Caroline moved from her home country in 2019, which was 4 years ago. The specific name of the country is not mentioned in the evidence.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 1920.0854170012462
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 5.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 8.75,
+        "explanation": "The system accurately states that Caroline moved from her home country in 2019, which aligns with the evidence provided. However, it fails to mention the specific country (Sweden), which is a key detail in the user's question, resulting in a partial score for completeness. The temporal aspect is correctly handled, as the timeline is clear and accurate. The reasoning is straightforward and correct, as it logically connects the evidence to the question asked."
+      }
+    },
+    {
+      "query_id": "conv-26_q117",
+      "task": "L4",
+      "question": "How often does Melanie go to the beach with her kids?",
+      "answer": "Melanie goes to the beach with her kids once or twice a year.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.4444444444444444,
+        "precision": 0.3076923076923077,
+        "recall": 0.8,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1225.5745000002207
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统的回答完全基于检索到的证据，准确地反映了Melanie与她的孩子们去海滩的频率，且没有任何幻觉或编造。答案完整覆盖了问题的所有约束条件，时序处理正确，且不需要推理，因此评分均为满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q137",
+      "task": "L4",
+      "question": "What painting did Melanie show to Caroline on October 13, 2023?",
+      "answer": "insufficient information",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 946.0362909994728
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {},
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答'信息不足'，但问题有明确的标准答案。根据检索到的证据，Melanie在2023年10月6日左右画了一幅以日落为灵感的画作，符合标准答案。因此，所有维度均得0分。"
+      }
+    }
+  ]
+}

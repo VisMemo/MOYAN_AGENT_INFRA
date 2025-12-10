@@ -82,7 +82,7 @@ def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, A
     # 支持多种格式: gold_event_ids, evidence (LoCoMo 格式如 "D1:3")
     gold_evidence = []
     if isinstance(metadata, dict):
-        gold_evidence = metadata.get("gold_event_ids") or metadata.get("evidence") or []
+        gold_evidence = metadata.get("gold_event_ids") or metadata.get("evidence") or metadata.get("evidence_ids") or []
     
     if gold_evidence:
         retrieved_ids = [
@@ -107,6 +107,17 @@ def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, A
                     hits += 1
                     break
         metrics["support_recall"] = hits / len(gold_evidence)
+        
+        # Evidence Precision: 检索到的候选中有多少命中了 gold evidence
+        # 这是 evidence-level 的精度指标，比 token-level 更合理
+        if retrieved_ids:
+            metrics["evidence_precision"] = hits / len(retrieved_ids)
+        else:
+            metrics["evidence_precision"] = 0.0
+        
+        # 同时记录原始数值，便于诊断
+        metrics["evidence_hits"] = float(hits)
+        metrics["evidence_expected"] = float(len(gold_evidence))
 
     return metrics
 
