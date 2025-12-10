@@ -239,6 +239,7 @@ def run_benchmark(
             "fact_derived_hits_total": 0,
             "fact_types": {},
             "fact_sources": {},
+            "binary_correct": 0,
         }
 
         # 1. 回答（内部会做 3 路检索）
@@ -313,38 +314,32 @@ def run_benchmark(
         if metrics.get("has_answer", 0) > 0:
             local_audit["has_answer"] += 1
 
-        # 6. LLM Judge 评分
+        # 6. LLM Judge 评分（仅使用二元 CORRECT/WRONG 作为硬指标）
         j_score: dict = {}
         judge_audit: dict = {}
+        binary_label: str | None = None
         if judge:
             try:
-                evidence_texts = [c.get("text", "")[:300] for c in retrieval.get("candidates", [])[:15]]
-                j_result = judge.evaluate(
-                    query=query.text,
-                    answer=answer.get("answer", ""),
-                    evidence=evidence_texts,
-                    task=query.task,
-                    ground_truth=q_data.get("ground_truth", ""),
-                )
-                j_score = j_result.to_dict()
-
-                judge_audit = audit_judge_score(j_score, retrieval_audit, answer_audit)
-                if judge_audit["issues"]:
-                    local_audit["judge_issues"].extend(judge_audit["issues"])
-
-                if verbose:
-                    for issue in judge_audit["issues"]:
-                        log(f"  Judge 问题: {issue}", "WARN")
-                    log(f"  Judge: overall={j_score.get('j_overall', 'N/A')}, factuality={j_score.get('j_factuality', 'N/A')}", "DEBUG")
+                # 独立二元 Judge（Backboard 风格），只看 Question / Gold / Answer
+                gold_answer = q_data.get("ground_truth", "")
+                try:
+                    binary_res = judge.evaluate_binary(
+                        question=query.text,
+                        generated_answer=answer.get("answer", ""),
+                        gold_answer=gold_answer,
+                    )
+                    binary_label = binary_res.label
+                    metrics["binary_correct"] = binary_res.score
+                    local_audit["binary_correct"] = int(binary_res.score)
+                    if verbose:
+                        log(f"  Binary Judge: {binary_res.label} ({binary_res.reasoning})", "DEBUG")
+                except Exception as be:
+                    log(f"  Binary Judge 评分失败: {be}", "ERROR")
             except Exception as e:
                 log(f"  Judge 评分失败: {e}", "ERROR")
 
-        # 将 j_* 写回 metrics，保持与 V1 相同的聚合口径
-        for k, v in j_score.items():
-            if k.startswith("j_"):
-                metrics[k] = v
-
-        return idx, answer, metrics, local_audit, j_score
+        # 不再写入 j_* 软评分，后续只统计二元正确率
+        return idx, answer, metrics, local_audit, {"binary_label": binary_label}
 
     # 并发执行
     with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as executor:
@@ -359,10 +354,43 @@ def run_benchmark(
                 "answer": answer.get("answer", ""),
                 "metrics": metrics,
                 "audit": local_audit,
-                "judge": judge_res,
+                "judge": {},  # 软 J-Score 已停用，保留占位
+                "judge_binary": {"label": judge_res.get("binary_label")},
             })
 
+    # 先按题型统计二元正确率（L1-L5）
+    per_task_stats: dict[str, dict[str, float]] = {}
+    for r in results:
+        task = r.get("task") or "UNKNOWN"
+        stats = per_task_stats.setdefault(task, {"total": 0.0, "correct": 0.0})
+        stats["total"] += 1.0
+        stats["correct"] += float(r["audit"].get("binary_correct", 0))
+
+    # 聚合全局数值指标（包含 binary_correct 的整体平均值）
     aggregated = aggregate_metrics(all_metrics)
+
+    # 计算每个 task 的正确率
+    per_task_accuracy: dict[str, float] = {}
+    for task, stats in per_task_stats.items():
+        total = stats["total"] or 1.0
+        per_task_accuracy[task] = stats["correct"] / total
+
+    # 映射到 LoCoMo 官方四大类别
+    per_category_accuracy = {
+        "Multi-Hop": per_task_accuracy.get("L1", 0.0),
+        "Temporal": per_task_accuracy.get("L2", 0.0),
+        "Open-Domain": per_task_accuracy.get("L3", 0.0),
+        "Single-Hop": per_task_accuracy.get("L4", 0.0),
+        "Adversarial": per_task_accuracy.get("L5", 0.0),
+    }
+
+    # Official-style J-Overall（二元正确率）：四大核心维度取平均
+    j_overall_binary = (
+        per_category_accuracy["Single-Hop"]
+        + per_category_accuracy["Multi-Hop"]
+        + per_category_accuracy["Temporal"]
+        + per_category_accuracy["Open-Domain"]
+    ) / 4.0
 
     audit_summary = {
         "total": len(queries),
@@ -377,6 +405,10 @@ def run_benchmark(
         "fact_derived_hits_total": sum(r["audit"]["fact_derived_hits_total"] for r in results),
         "fact_types": {},
         "fact_sources": {},
+        "binary_correct_count": sum(r["audit"].get("binary_correct", 0) for r in results),
+        "per_task_accuracy": per_task_accuracy,
+        "per_category_accuracy": per_category_accuracy,
+        "j_overall_binary": j_overall_binary,
     }
 
     for r in results:
@@ -393,6 +425,10 @@ def run_benchmark(
     log(f"Evidence 命中: {audit_summary['evidence_hit_total']}/{audit_summary['evidence_expected_total']}")
     log(f"有回答: {audit_summary['has_answer']}/{audit_summary['total']}")
     log(f"信息不足回答: {audit_summary['insufficient_responses']}/{audit_summary['total']}")
+    if audit_summary["total"] > 0:
+        log(f"二元评估 - 正确: {audit_summary['binary_correct_count']}/{audit_summary['total']} "
+            f"({audit_summary['binary_correct_count'] / audit_summary['total']:.2%})")
+        log(f"J-Overall (binary, LoCoMo style): {audit_summary['j_overall_binary'] * 100:.2f}%")
     
     log("-" * 50)
     log("聚合指标:")
@@ -418,12 +454,21 @@ def run_benchmark(
             }, f, indent=2, ensure_ascii=False, default=str)
         log(f"结果已保存: {results_path}", "OK")
         
-        # CSV 摘要（与旧版 summary.csv 口径一致，包含 J-Score 聚合）
+        # CSV 摘要：聚合指标 + 按任务/类别的二元正确率 + J-Overall（二元）
         csv_path = output_dir / "summary.csv"
         with csv_path.open("w") as f:
             f.write("metric,value\n")
+            # 先写聚合数值指标（包含 binary_correct 全局平均）
             for k, v in sorted(aggregated.items()):
                 f.write(f"{k},{v}\n")
+            # 按任务（L1-L5）写入二元正确率
+            for task in sorted(per_task_accuracy.keys()):
+                f.write(f"binary_{task},{per_task_accuracy[task]}\n")
+            # 按官方类别写入二元正确率
+            for cat, acc in per_category_accuracy.items():
+                f.write(f"binary_{cat},{acc}\n")
+            # 整体 J-Overall（二元正确率）
+            f.write(f"j_overall_binary,{j_overall_binary}\n")
         log(f"摘要已保存: {csv_path}", "OK")
     
     return {

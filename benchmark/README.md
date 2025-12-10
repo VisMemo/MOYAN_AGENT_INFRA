@@ -1,337 +1,264 @@
-# LoCoMo Text Memory Pipeline
+# LoCoMo Benchmark Pipeline（当前版本说明）
 
-> 从原始 LoCoMo 对话数据到 Benchmark 评测的完整流程  
-> 版本: V3 (Temporal-Aware + Few-Shot)  
-> 更新时间: 2025-12-08
-
----
-
-## 📊 当前评测结果 (V3)
-
-### 核心指标
-
-| 指标 | 数值 | 说明 |
-|------|------|------|
-| **J-Overall** | **63.1/100** | LLM Judge 综合评分 |
-| J-Factuality | 63.0/100 | 事实准确性 |
-| J-Completeness | 61.0/100 | 答案完整性 |
-| **J-Temporality** | **74.2/100** | 时间推理准确性 ✅ |
-| J-Reasoning | 52.0/100 | 推理深度 |
-| Recall | 41.7% | Evidence 召回率 |
-
-### 按任务类型分析
-
-| Task | 官方名称 | 得分 | 分析 |
-|------|----------|------|------|
-| L1 | **Multi-Hop** (跨 Session) | 34.5 | ⚠️ 主要短板 |
-| L2 | **Temporal** (时序推理) | 77.2 | ✅ 较强 |
-| L3 | **Open-Domain** (常识) | 71.7 | 还行 |
-| L4 | **Single-Hop** (单跳检索) | **92.2** | ✅ 最强 |
-| L5 | **Adversarial** (对抗性) | 39.8 | 预期内 |
-
-> 详细评测报告见: `outputs/locomo_v3_clean/README.md`
+> 从 LoCoMo 原始对话，到记忆图谱，再到 LLM‑Judge 评分的完整链路说明  
+> 适用代码：`benchmark/scripts`、`benchmark/adapters`、`benchmark/evaluation`  
 
 ---
 
-## 🔍 问题根因分析
+## 1. 目标与范围
 
-### L1 (Multi-Hop) 分数低的原因
-
-```
-L1 低分根因分解:
-│
-├── 【P0】多模态信息丢失 (~50-60%)
-│   ├── 答案在图片中，纯文本无法抽取
-│   │   - "Sunsets" 在 BLIP Caption (painting subject)
-│   │   - "Nothing is Impossible" 在书封面图片
-│   │   - "Rainbow flag" 等符号在图片中
-│   └── Evidence 命中但答案错误的主要原因
-│
-├── 【P1】跨 Session 信息聚合不足 (~20-30%)
-│   ├── L1 问题 84.4% 需要跨多个 Session 合成
-│   ├── 向量检索返回独立 Facts，缺乏关联
-│   └── 图遍历深度/范围有限
-│
-└── 【P2】其他问题 (~10-20%)
-    ├── Evidence ID 标注可能有误 (如 D15_13)
-    └── 需要间接推理 (single parent → single)
-```
-
-### 证据：即使 Evidence 全部命中，分数仍然为 0
-
-| 问题 | Evidence 命中 | J-Score | 原因 |
-|------|---------------|---------|------|
-| painted subject | 2/2 ✅ | **0.0** | 答案 "Sunsets" 只在图片 BLIP Caption |
-| books read | 2/2 ✅ | 40.0 | "Nothing is Impossible" 在图片中 |
-
-### L5 (Adversarial) 分数低的原因
-
-- 这类问题的 Ground Truth 本身就是 `None`（无法回答）
-- 系统倾向于给出答案，而不是说"无法回答"
-- 这是预期行为，不是系统缺陷
+- 针对 LoCoMo 数据集，评估 **记忆系统 + 检索 + QA** 的端到端效果。  
+- 所有评分 **对齐官方 LoCoMo / Backboard 口径**：  
+  - 每题只判 `CORRECT` / `WRONG`；  
+  - 对所有题求平均得到各类 J‑Score（准确率）。  
+- 本 README 只描述当前生效的实现；旧版 text pipeline / 软 J‑Score 已视为历史。
 
 ---
 
-## 🚀 下一步升级方向
+## 2. 数据与任务类型
 
-### P0: 多模态信息集成
+### 2.1 数据路径
 
-**问题**: ~50% 的 L1 答案在图片中，纯文本无法获取
+- 原始数据：`benchmark/data/locomo/raw/locomo10.json`  
+- 预处理产物（以 `conv-26` 为例）：
+  - Step1：`benchmark/data/locomo/step1_events/conv-26/`
+    - `events.jsonl`：Event + TimeSlice 节点
+    - `queries.jsonl`：LoCoMo QA 题目
+  - Step2：`benchmark/data/locomo/step2_facts/<tag>/facts.jsonl`
+  - Step3：`benchmark/data/locomo/step3_graph/<tag>/all_entries.jsonl` / `all_links.jsonl`
 
-**方案 A - BLIP Caption 集成** (推荐先做)
-```python
-# 在 Step 2 抽取时，将 BLIP Caption 作为文本补充
-text_with_caption = f"{turn['text']}\n[图片描述: {turn['blip_caption']}]"
-```
+### 2.2 任务类型映射（L1–L5 → 官方维度）
 
-**方案 B - VLM 直接处理图片**
-- 使用 GPT-4V / Gemini Vision 直接理解图片内容
-- 成本较高，但效果更好
+LoCoMo 的题目带有任务标签 L1–L5，我们按官方定义映射为：
 
-**预期提升**: L1 +20-30%
+| Task | 官方名称      | 说明                           |
+|------|---------------|--------------------------------|
+| L1   | Multi-Hop     | 多跳 / 跨 Session 组合         |
+| L2   | Temporal      | 时间/日期相关推理             |
+| L3   | Open-Domain   | 需要常识/世界知识             |
+| L4   | Single-Hop    | 单 Session 简单事实检索       |
+| L5   | Adversarial   | 对抗题（官方 overall 中不计分） |
 
----
+在 `queries.jsonl` 中：
 
-### P1: 跨 Session 信息聚合
-
-**问题**: 84.4% 的 Multi-Hop 问题需要跨 Session 合成
-
-**方案 A - 增强图遍历**
-- 检索到 Fact 后，通过 REFERENCES → Event → OCCURS_AT → TimeSlice 遍历
-- 找到同一 TimeSlice 下的相关 Facts
-
-**方案 B - Query 扩展**
-- 对 Multi-Hop 类型问题，自动扩展检索范围
-- 使用 LLM 重写 Query，增加上下文
-
-**方案 C - Session Summary 利用**
-- 生成每个 Session 的摘要节点
-- 检索时同时匹配 Session Summary
-
-**预期提升**: L1 +10-15%
+- `task`: `"L1"…"L5"`；
+- `metadata.category`: `1…5`，与上表一一对应；
+- `ground_truth`: 官方 gold answer；
+- `evidence_ids`: gold evidence 的 event_id。
 
 ---
 
-### P2: 对抗性问题处理
+## 3. Pipeline 分步说明
 
-**问题**: L5 问题的 Ground Truth 是 None，系统应该说"无法回答"
+### 3.1 Step1：对话 → Event / TimeSlice / Query
 
-**方案**:
-- 在 QA Prompt 中增加"信息不足时应回答无法确定"的指令
-- 添加置信度阈值，低于阈值时返回"信息不足"
+脚本：`benchmark/scripts/step1_convert_events.py`
 
-**预期提升**: L5 +15-20%
+- 输入：`raw/locomo10.json`，可通过 `--sample-filter conv-26` 只处理一个样本。  
+- 输出：
+  - `events.jsonl`：  
+    - `kind="event"`：逐轮对话，包含文本、时间戳、speaker、sample_id 等；  
+    - `kind="timeslice"`：按 session 生成时间片节点；  
+  - `queries.jsonl`：  
+    - 每条包含 `query_id / text / ground_truth / evidence_ids / task / metadata`。  
+
+### 3.2 Step2：LLM 抽取 Facts（Temporal-Aware）
+
+脚本：`benchmark/scripts/step2_extract_facts.py`
+
+- 模型：`google/gemini-2.5-flash`（通过 OpenRouter 调用）。  
+- 核心 Prompt 特性：
+  - 从多 Session 对话中抽取 `fact / preference / task / rule`；  
+  - 对所有相对时间表达（yesterday/last Friday/next month…）计算**绝对日期**；  
+  - 在 `statement` 中写入完整时间，并在 `temporal_grounding` 中附结构化信息；  
+  - 使用真实人名（Caroline/Melanie），保留书名、地点等实体。  
+- 输出：`facts.jsonl`，每行一个结构化 fact 记录。
+
+### 3.3 Step3：构建图谱（Entries + Links）
+
+脚本：`benchmark/scripts/step3_build_graph.py`
+
+- 输入：
+  - `events.jsonl`（Step1）
+  - `facts.jsonl`（Step2）
+- 输出：
+  - `all_entries.jsonl`：统一的 Memory entries：
+    - Event → `kind="episodic"`，`metadata.event_id` 保留逻辑 ID；
+    - TimeSlice / Fact → `kind="semantic"`，包含 `fact_type / importance / temporal_grounding` 等。  
+  - `all_links.jsonl`：关系边（已映射为 Memory API 支持的类型）：
+    - `Event → TimeSlice`: `OCCURS_AT`
+    - `Fact → Event`: `REFERENCES`
+    - `Fact → TimeSlice`: `PART_OF`
+
+### 3.4 Step4：导入 Memory API
+
+脚本：`benchmark/scripts/step4_import_to_db.py`
+
+- 目标服务：本地 Memory API（Qdrant + Neo4j），默认 `http://127.0.0.1:8000`。  
+- 行为：
+  - 先批量写入 `entries`（文本会通过 Memory 的 embedding 配置写向 Qdrant）；  
+  - 再批量写入 `links`（图关系写入 Neo4j）。  
+
+### 3.5 Step5：运行 Benchmark（检索 + QA + Judge）
+
+脚本：`benchmark/scripts/step5_run_benchmark.py`
+
+- 适配器：`benchmark/adapters/moyan_memory_qa_adapter.py`  
+  - 固定 3 路检索：
+    - `search_facts`（semantic，源自抽取的 Facts）  
+    - `trace_references`（Fact → Event 回溯）  
+    - `search_events`（episodic，原始对话事件）  
+  - 融合策略：
+    - `fact_search` 权重最高，其次 `reference_trace`，最后 `event_search`；  
+    - 去重后形成候选 evidence 列表。  
+  - QA 模型：`qwen-plus`（DashScope 兼容模式），通用 QA prompt，鼓励在有 evidence 时尽量回答。  
+- 评估：
+  - 使用 `evaluation/metrics.compute_metrics` 计算检索与文本匹配指标；  
+  - 使用 `LLMJudge.evaluate_binary` 做二元 CORRECT/WRONG 判定（见下一节）。
 
 ---
 
-### 升级优先级
+## 4. LLM-Based Scoring（核心评分逻辑）
 
-| 优先级 | 任务 | 预期提升 | 工作量 |
-|--------|------|----------|--------|
-| **P0** | BLIP Caption 集成 | L1 +20% | 2h |
-| **P1** | 增强图遍历 | L1 +10% | 4h |
-| **P1** | Query 扩展 | L1 +5% | 3h |
-| **P2** | 对抗性问题处理 | L5 +15% | 2h |
-| **P3** | VLM 图片理解 | L1 +30% | 8h |
+### 4.1 轻量指标（非 LLM）
+
+每条题目，我们先计算一组轻量指标（不需要 Judge LLM）：
+
+- `support_recall`：gold evidence 是否被检索命中；  
+- `evidence_precision`：候选 evidence 中有多大比例是真正的 gold evidence；  
+- `has_answer`：答案是否为非空且不是“信息不足”类表述；  
+- `retrieval_success`：是否有任意检索结果；  
+- `exact_match / f1 / precision / recall`：答案文本 vs gold answer 的 token 重叠度；  
+- `latency_ms / retrieval_latency_ms`：整体与纯检索延迟。
+
+这些指标主要用于诊断“数据/检索/QA”层面的表现，不直接用于 J‑Score 计算。
+
+### 4.2 LLM Judge（二元 CORRECT/WRONG）
+
+实现：`benchmark/evaluation/llm_judge.py::LLMJudge.evaluate_binary`
+
+- **Judge 模型**：
+  - 后端：`backend="openrouter"`  
+  - 默认模型：`openai/gpt-4o-mini`（可通过环境变量 `OPENROUTER_JUDGE_MODEL` 覆盖）。  
+- **输入内容**：
+  - Question: LoCoMo 题目文本；  
+  - Gold answer: 官方 `ground_truth`（可为空）；  
+  - Generated answer: 系统最终回答。  
+- **Judge Prompt（Backboard LoCoMo 通用版）** 摘要：
+
+  ```text
+  Your task is to label an answer to a question as 'CORRECT' or 'WRONG'.
+  You will be given:
+    (1) a question,
+    (2) a 'gold' (ground truth) answer,
+    (3) a generated answer.
+
+  Be generous: as long as the generated answer clearly touches on the same topic
+  (or the same date/time period for temporal questions), it should be counted
+  as CORRECT. Different surface forms like "May 7th" vs "7 May" are treated as
+  the same date.
+
+  First, provide a short one-sentence explanation of your reasoning, then finish
+  with CORRECT or WRONG. Do NOT include both CORRECT and WRONG.
+
+  Return JSON:
+  {
+    "reasoning": "...",
+    "label": "CORRECT" | "WRONG"
+  }
+  ```
+
+- **输出与映射**：
+  - 我们从 Judge 响应 JSON 中读取 `label`；  
+  - 映射为 `binary_correct = 1.0`（CORRECT）或 `0.0`（WRONG）；  
+  - 写入 `metrics["binary_correct"]`，用于后续聚合。
+
+Judge 不看检索 evidence，只看 Question / Gold / Answer 三者关系，完全对齐 LoCoMo 的 “Judge-as-a-binary-classifier” 设计。
+
+### 4.3 聚合与 J‑Score 定义
+
+在 `step5_run_benchmark.py` 中，我们按如下方式聚合：
+
+1. **整体正确率**  
+   - `binary_correct`：对所有题目的 `binary_correct` 取平均（0–1）。  
+   - `summary.csv` 中的 `binary_correct` 即为本次 run 的 overall accuracy。
+
+2. **按任务类型（L1–L5）正确率**  
+   - 对每个 task ∈ {L1…L5}：
+     - `binary_Lk = (# 该 task 题目中 CORRECT 数) / (该 task 题目总数)`。
+
+3. **按官方维度正确率**  
+   - 使用映射：
+     - Multi-Hop = 所有 L1 题的平均 `binary_correct`  
+     - Temporal = 所有 L2 题的平均 `binary_correct`  
+     - Open-Domain = 所有 L3 题的平均 `binary_correct`  
+     - Single-Hop = 所有 L4 题的平均 `binary_correct`  
+     - Adversarial = 所有 L5 题的平均 `binary_correct`（仅展示，不计入 overall）  
+   - 写入 `summary.csv` 中的：  
+     - `binary_Multi-Hop / binary_Temporal / binary_Open-Domain / binary_Single-Hop / binary_Adversarial`。
+
+4. **J‑Overall（binary, LoCoMo 风格）**  
+   - 只取四个核心维度的平均：
+
+   ```text
+   J-Overall (binary) =
+       (Single-Hop + Multi-Hop + Temporal + Open-Domain) / 4
+   ```
+
+   - 在 `summary.csv` 中以 `j_overall_binary` 存储（0–1）；
+   - 乘以 100% 即可直接与 LoCoMo / Zep / Mem0 等报告中的 J‑Score 对齐。
+
+> 总结：  
+> **J‑Score = Judge 二元正确率**，而不是 0–10 连续软分。  
+> 软 J‑Score（j_factuality/j_completeness 等）已从主链路移除，仅在需要时可单独启用做诊断。
 
 ---
 
-## 📁 目录结构
+## 5. 快速使用
 
-```
-new_benchmark/
-├── README.md                       # 本文档
-├── scripts/                        # 执行脚本
-│   ├── step1_convert_events.py     # 对话 → Event/TimeSlice
-│   ├── step2_extract_facts.py      # LLM 抽取 (基础版)
-│   ├── step2_extract_facts_v2.py   # LLM 抽取 (Few-Shot 增强版) ⭐
-│   ├── step3_build_graph.py        # 合并节点 + 生成边
-│   ├── step4_import_to_db.py       # 导入数据库
-│   ├── step5_run_benchmark.py      # 运行评测
-│   ├── run_pipeline.sh             # 一键运行脚本 ⭐
-│   └── schema.py                   # 数据结构定义
-├── data/
-│   └── locomo/                     # LoCoMo 数据集
-│       ├── raw/locomo10.json       # 原始数据 (10 个对话)
-│       ├── step1_events/conv26/    # Step 1 输出
-│       ├── step2_facts/conv26_v3/  # Step 2 输出 (V3 版本)
-│       └── step3_graph/conv26_v3/  # Step 3 输出
-└── outputs/
-    └── locomo_v3_clean/            # 评测报告 + 图表
-        ├── README.md               # 详细评测报告
-        ├── benchmark_results.json
-        ├── generate_charts.py
-        └── images/                 # 可视化图表
-```
-
----
-
-## 🚀 快速开始
-
-### 一键运行 (推荐)
+### 5.1 一键运行完整 Pipeline
 
 ```bash
-cd benchmark/new_benchmark/scripts
+cd benchmark/scripts
 
-# 完整运行 (含数据库重置 + LLM 抽取 + 评测)
+# 完整运行（重置数据库 + 抽取 + 构图 + 导入 + 评测）
 ./run_pipeline.sh conv-26
-
-# 跳过 LLM 抽取 (使用已有数据，更快)
-./run_pipeline.sh conv-26 --skip-extract
-
-# 只运行导入和评测
-./run_pipeline.sh conv-26 --skip-extract
 ```
 
-### 分步运行
+常用参数：
+
+- `--skip-extract`：跳过 Step2，复用已有 `facts.jsonl`；  
+- `--skip-import`：跳过导入，直接在已有 Memory API 数据上跑评测；  
+- `--skip-benchmark`：只做数据处理，不跑 Step5。
+
+### 5.2 单独运行 Step5 Benchmark
+
+当数据和 DB 都准备好后，可以只跑评测：
 
 ```bash
-cd benchmark/new_benchmark
+cd benchmark
 
-# Step 1: 转换 Event/TimeSlice
-python scripts/step1_convert_events.py \
-    --input data/locomo/raw/locomo10.json \
-    --output-dir data/locomo/step1_events/conv26 \
-    --sample-filter conv-26
-
-# Step 2: LLM 抽取 (V2 Few-Shot)
-python scripts/step2_extract_facts_v2.py \
-    --input data/locomo/raw/locomo10.json \
-    --output data/locomo/step2_facts/conv26_v3/facts.jsonl \
-    --sample-filter conv-26 \
-    --model google/gemini-2.5-flash
-
-# Step 3: 构建图谱
-python scripts/step3_build_graph.py \
-    --events data/locomo/step1_events/conv26/events.jsonl \
-    --facts data/locomo/step2_facts/conv26_v3/facts.jsonl \
-    --output-dir data/locomo/step3_graph/conv26_v3
-
-# Step 4: 导入数据库
-python scripts/step4_import_to_db.py \
-    --entries data/locomo/step3_graph/conv26_v3/all_entries.jsonl \
-    --links data/locomo/step3_graph/conv26_v3/all_links.jsonl
-
-# Step 5: 运行评测
 python scripts/step5_run_benchmark.py \
-    --queries data/locomo/step1_events/conv26/queries.jsonl \
-    --output-dir outputs/conv26_test \
-    --enable-judge
+  --queries data/locomo/step1_events/conv-26/queries.jsonl \
+  --output-dir outputs/conv26_test_binary \
+  --enable-judge \
+  --count 50 \
+  --concurrency 4
 ```
+
+输出内容：
+
+- `outputs/conv26_test_binary/benchmark_results_v2.json`：逐题结果（包含 binary label）；  
+- `outputs/conv26_test_binary/summary.csv`：整体/分任务/分维度正确率与检索指标。
 
 ---
 
-## 📈 Pipeline 流程图
+## 6. 模型选型一览
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    V3 Text Memory Pipeline                       │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  locomo10.json ─────┬──────────────────────────────────────┐    │
-│        │            │                                      │    │
-│        ▼            ▼                                      │    │
-│  ┌──────────┐  ┌──────────────┐                           │    │
-│  │ Step 1   │  │ Step 2 (V2)  │                           │    │
-│  │ Convert  │  │ Extract Facts│                           │    │
-│  │ Events   │  │ Few-Shot     │                           │    │
-│  └────┬─────┘  └──────┬───────┘                           │    │
-│       │               │                                    │    │
-│       │    events.jsonl + facts.jsonl                     │    │
-│       │               │                                    │    │
-│       └───────┬───────┘                                    │    │
-│               ▼                                            │    │
-│        ┌──────────────┐                                    │    │
-│        │ Step 3       │                                    │    │
-│        │ Build Graph  │  → UUID 转换                       │    │
-│        │              │  → 关系类型映射                    │    │
-│        └──────┬───────┘                                    │    │
-│               │                                            │    │
-│               ▼                                            │    │
-│        ┌──────────────┐                                    │    │
-│        │ Step 4       │                                    │    │
-│        │ Import to DB │  → Qdrant (向量)                   │    │
-│        │              │  → Neo4j (图)                      │    │
-│        └──────┬───────┘                                    │    │
-│               │                                            │    │
-│               ▼                                            │    │
-│        ┌──────────────┐                                    │    │
-│        │ Step 5       │                                    │    │
-│        │ Benchmark    │  → J-Score 评测                    │    │
-│        │              │  → 生成报告                        │    │
-│        └──────────────┘                                    │    │
-│                                                            │    │
-└─────────────────────────────────────────────────────────────────┘
-```
+- 抽取（Step2）：`google/gemini-2.5-flash`（OpenRouter）  
+- 检索 embedding：`openai/text-embedding-3-small`（OpenRouter，见 `modules/memory/config/memory.config.yaml`）  
+- QA：`qwen-plus`（DashScope 兼容模式，通过 adapter 配置）  
+- Judge：`openai/gpt-4o-mini`（OpenRouter，可通过环境变量覆盖）
 
----
+这些模型可以通过命令行参数或环境变量调整，但本 README 描述的是当前默认、经过验证的配置。
 
-## 📋 LoCoMo 任务类型说明
-
-| Category | 官方名称 | 说明 | conv-26 数量 |
-|----------|----------|------|--------------|
-| **L1** | Multi-Hop | 需要跨**多个 Session** 合成信息 | 32 (84% 跨 Session) |
-| **L2** | Temporal Reasoning | **时间相关**推理 | 37 |
-| **L3** | Open-Domain | 需要**常识/世界知识** | 13 |
-| **L4** | Single-Hop | **单 Session** 简单事实检索 | 70 |
-| **L5** | Adversarial | **对抗性问题** (答案为 None) | 47 |
-
----
-
-## 🔧 已解决的工程问题
-
-### 问题 1: 代理拦截
-
-```bash
-# 现象: 502 Bad Gateway
-# 解决: run_pipeline.sh 自动设置 NO_PROXY="*"
-```
-
-### 问题 2: Qdrant ID 格式
-
-```bash
-# 现象: "conv-26_session_1_ts is not a valid point ID"
-# 解决: Step 3 统一转换为 UUID，原始 ID 保留在 metadata
-```
-
-### 问题 3: 关系类型映射
-
-| 原类型 | 映射后 | 语义 |
-|--------|--------|------|
-| BELONGS_TO | OCCURS_AT | Event → TimeSlice |
-| DERIVED_FROM | REFERENCES | Fact → Event |
-| CONTAINS | PART_OF (反转) | Fact → TimeSlice |
-
-### 问题 4: 数据库脏数据
-
-```bash
-# 现象: 召回率越来越低
-# 解决: run_pipeline.sh 自动重置 Qdrant + Neo4j
-```
-
----
-
-## 🔬 V3 版本改进
-
-### Prompt 改进 (step2_extract_facts_v2.py)
-
-1. ✅ Few-Shot Example - `temporal_grounding` 稳定输出
-2. ✅ Speaker 使用具体名字 (Caroline/Melanie)
-3. ✅ 强制在 statement 中包含绝对日期
-4. ✅ 时间计算示例 ("last Friday" → "2023-05-06")
-
-### 效果对比
-
-| 指标 | V1 (lite) | V2 (flash) | V3 (Few-Shot) |
-|------|-----------|------------|---------------|
-| Facts 数量 | 105 | 154 | **165** |
-| temporal_grounding 有值 | 0% | 0% | **35.8%** |
-| Speaker 使用名字 | 0% | 混合 | **100%** |
-
----
-
-## 📚 相关文档
-
-- [评测报告](outputs/locomo_v3_clean/README.md) - 详细结果 + 竞品对比图表
-- [LoCoMo 官方](https://snap-research.github.io/locomo/) - 数据集说明
-- [MOYAN Memory API](../../modules/memory/README.md) - 内存服务文档
