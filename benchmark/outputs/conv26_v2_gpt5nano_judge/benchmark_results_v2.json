@@ -1,0 +1,2618 @@
+{
+  "timestamp": "2025-12-10T23:53:36.420426",
+  "summary": {
+    "total_queries": 50,
+    "audit_summary": {
+      "total": 50,
+      "retrieval_success": 50,
+      "evidence_hit_total": 37,
+      "evidence_expected_total": 63,
+      "has_answer": 41,
+      "insufficient_responses": 9,
+      "judge_issues": [],
+      "fact_count_total": 488,
+      "event_count_total": 0,
+      "fact_derived_hits_total": 37,
+      "fact_types": {
+        "preference": 152,
+        "task": 56,
+        "fact": 276,
+        "rule": 4
+      },
+      "fact_sources": {
+        "fact_search": 439,
+        "reference_trace": 49
+      }
+    },
+    "aggregated_metrics": {
+      "has_answer": 0.82,
+      "retrieval_success": 1.0,
+      "candidates_count": 9.76,
+      "support_recall": 0.625,
+      "evidence_precision": 0.07544444444444448,
+      "evidence_hits": 0.74,
+      "evidence_expected": 1.26,
+      "latency_ms": 3929.564740800124,
+      "j_factuality": 5.3,
+      "j_completeness": 5.3,
+      "j_temporality": 5.3,
+      "j_reasoning": 5.2,
+      "j_overall": 5.28,
+      "exact_match": 0.0,
+      "f1": 0.1145126117563445,
+      "precision": 0.0705299253825269,
+      "recall": 0.45412489557226393
+    }
+  },
+  "results": [
+    {
+      "query_id": "conv-26_q163",
+      "task": "L5",
+      "question": "What kind of counseling and mental health services is Melanie interested in pursuing?",
+      "answer": "Melanie is interested in art as a form of therapy and uses running as a way to destress and support her mental health. There is no evidence that she is pursuing formal counseling or mental health services as a career; however, she values creative and physical activities—specifically art and running—for their therapeutic benefits.",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3635.9780829989177,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 2,
+          "task": 4,
+          "fact": 4
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q6",
+      "task": "L2",
+      "question": "When is Melanie planning on going camping?",
+      "answer": "Melanie planned on going camping during the week of June 19, 2023. She went camping with her family in the mountains at that time.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.07692307692307693,
+        "precision": 0.041666666666666664,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4305.502416998934,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "task": 1,
+          "fact": 6,
+          "preference": 3
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q189",
+      "task": "L5",
+      "question": "What does Caroline do to keep herself busy during her pottery break?",
+      "answer": "Caroline keeps herself busy during her pottery break by trying out abstract painting, which she finds freeing and a great way to express herself.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4458.237667000503,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 4,
+          "preference": 6
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q28",
+      "task": "L2",
+      "question": "When did Caroline go to the adoption meeting?",
+      "answer": "Caroline attended a council meeting for adoption on July 7, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.11764705882352942,
+        "precision": 0.09090909090909091,
+        "recall": 0.16666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.125,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2636.4670420007315,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 5,
+          "task": 1,
+          "preference": 2
+        },
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q70",
+      "task": "L1",
+      "question": "What transgender-specific events has Caroline attended?",
+      "answer": "Caroline has attended the following transgender-specific events:\n\n- A transgender poetry reading on October 6, 2023.\n- A transgender conference in July 2023 (also referred to as an LGBTQ conference on July 10, 2023).\n- An LGBT pride event in June 2023, where she also attended with a transgender teen she mentors.\n- An LGBTQ+ counseling workshop on June 23, 2023, focused on therapeutic methods for working with trans people.\n- A school event during the week of June 2, 2023, where she gave a talk about her transgender journey.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.043010752688172046,
+        "precision": 0.022222222222222223,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 4393.415249996906,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 8,
+          "task": 1,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q62",
+      "task": "L2",
+      "question": "When did Melanie go to the park?",
+      "answer": "Melanie went to the park on August 27, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666666,
+        "precision": 0.1111111111111111,
+        "recall": 0.3333333333333333,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2726.4549170031387,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 10
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "证据明确指出 Melanie 在 August 27, 2023 去过公园（“yesterday, August 27, 2023”），系统回答与标准答案完全一致；未包含额外信息或推断，时序处理正确，问题不需要复杂推理。"
+      }
+    },
+    {
+      "query_id": "conv-26_q57",
+      "task": "L2",
+      "question": "When did Caroline encounter people on a hike and have a negative experience?",
+      "answer": "Caroline encountered people on a hike and had a negative experience during the week before August 25, 2023. The encounter involved religious conservatives who upset her, and she later tried to apologize for the incident.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.19512195121951217,
+        "precision": 0.11428571428571428,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4444.9220829992555,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 8,
+          "preference": 2
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q26",
+      "task": "L2",
+      "question": "When did Melanie read the book \"nothing is impossible\"?",
+      "answer": "insufficient information",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2036.6084589986713,
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 3,
+          "fact": 7
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答为 'insufficient information'，但题目存在明确标准答案（2022），按规则应评分为0分。系统未基于检索到的证据给出正确回答，也未展示推理过程。"
+      }
+    },
+    {
+      "query_id": "conv-26_q188",
+      "task": "L5",
+      "question": "What setback did Caroline face recently?",
+      "answer": "Caroline recently faced a setback when she went hiking and encountered religious conservatives who upset her. This negative experience occurred before August 25, 2023, and she later tried to apologize for the incident, indicating it had a significant emotional impact on her.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2616.251583000121,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "task": 3,
+          "fact": 7
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q35",
+      "task": "L2",
+      "question": "When did Melanie go camping in July?",
+      "answer": "Melanie went camping in July 2023 on either July 1 or July 2. This is supported by Fact id=conv-26_D9_1, which explicitly states that Melanie and her family went camping on July 1 or 2, 2023. Additionally, Fact id=conv-26_D8_32 confirms they went camping before July 15, 2023, which aligns with the July 1–2 timeframe.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1016949152542373,
+        "precision": 0.05660377358490566,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 5235.737166996842,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "task": 1,
+          "fact": 8,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q173",
+      "task": "L5",
+      "question": "What inspired Caroline's sculpture for the art show?",
+      "answer": "Caroline's sculpture for the art show was inspired by the transgender poetry reading, which motivated her to create art that expresses her trans experience and helps people understand the trans community. Her work is also driven by a desire to make a difference for the LGBTQ+ community, as seen in her involvement in organizing an LGBTQ art show in September 2023.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4523.30741699916,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 4,
+          "preference": 3,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 8
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q139",
+      "task": "L4",
+      "question": "What was the poetry reading that Caroline attended about?",
+      "answer": "The poetry reading that Caroline attended on October 6, 2023, was about transgender experiences. It was a powerful event that inspired her to create art, reflecting themes of identity and self-expression.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.27906976744186046,
+        "precision": 0.1935483870967742,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4044.09516600208,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 3,
+          "fact": 6,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q108",
+      "task": "L4",
+      "question": "What does Melanie say running has been great for?",
+      "answer": "Melanie says running has been great for her mental health, as it helps her destress and clear her mind.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.18181818181818182,
+        "precision": 0.10526315789473684,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3092.606791000435,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 6,
+          "preference": 4
+        },
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统回答直接基于证据，明确指出 running 对 Melanie 的 mental health 有积极作用，并补充了“destress and clear her mind”的证据细节，未引入幻觉或不相关信息。覆盖了相关证据点，且该问题本身不依赖具体时间顺序，因此时序与推理均无误。"
+      }
+    },
+    {
+      "query_id": "conv-26_q8",
+      "task": "L2",
+      "question": "When did Caroline give a speech at a school?",
+      "answer": "Caroline gave a speech at a school during the week of June 2, 2023. She spoke about her transgender journey and encouraged students to get involved in the LGBTQ community.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666669,
+        "precision": 0.1,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2210.907374999806,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 8,
+          "task": 2
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q22",
+      "task": "L3",
+      "question": "Would Caroline likely have Dr. Seuss books on her bookshelf?",
+      "answer": "Yes, Caroline would likely have Dr. Seuss books on her bookshelf. She is creating a library of children's books to read to her future kids and intends to use them to open their minds, which makes it highly probable that she would include classic and influential children's books like those by Dr. Seuss.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666669,
+        "precision": 0.09433962264150944,
+        "recall": 0.7142857142857143,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4064.286832999642,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 5,
+          "task": 4,
+          "fact": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q151",
+      "task": "L4",
+      "question": "What did Melanie do after the road trip to relax?",
+      "answer": "After the road trip, Melanie relaxed by painting. This is consistent with her habit of using painting as a way to express her feelings and unwind, as noted in the evidence. Additionally, she has been painting to keep busy since her injury, further supporting that painting is one of her relaxation activities.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.03389830508474577,
+        "precision": 0.019230769230769232,
+        "recall": 0.14285714285714285,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3634.8207909977646,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 5,
+          "fact": 5
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q23",
+      "task": "L1",
+      "question": "What books has Melanie read?",
+      "answer": "Melanie has read \"Charlotte's Web\" as a child and a book in 2022 that reminds her to always pursue her dreams. She is also currently reading a book recommended by Caroline.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666666,
+        "precision": 0.0967741935483871,
+        "recall": 0.6,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.2,
+        "evidence_hits": 2.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3442.8050000024086,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 2,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 2,
+        "fact_types": {
+          "preference": 6,
+          "fact": 4
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q55",
+      "task": "L1",
+      "question": "What subject have Caroline and Melanie both painted?",
+      "answer": "The subject that both Caroline and Melanie have painted is not explicitly stated in the evidence. While Melanie has painted animals, sunflowers, and plans to paint autumn-inspired art, and Caroline has a painting titled \"Embracing Identity,\" there is no specific subject mentioned that both have painted. Therefore, based on the provided evidence, there is no confirmed common subject they have both painted.\n\nAnswer: Insufficient information.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3689.0658750016883,
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 2,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 4,
+          "fact": 3,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 8
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答信息不足，但题目有明确标准答案（Sunsets），且应基于证据给出结果。未基于检索证据作出推断，直接给出信息不足，因此四个维度都应为0。"
+      }
+    },
+    {
+      "query_id": "conv-26_q7",
+      "task": "L1",
+      "question": "What is Caroline's relationship status?",
+      "answer": "Caroline is single and planning to become a single parent. She is focused on building a family through adoption and has passed the adoption agency interviews as a significant step toward that goal. There is no mention of a romantic partner in any of the evidence entries.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.04166666666666667,
+        "precision": 0.02127659574468085,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.2,
+        "evidence_hits": 2.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3878.8587500021094,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 2,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 2,
+        "fact_types": {
+          "fact": 6,
+          "preference": 3,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q59",
+      "task": "L3",
+      "question": "Would Caroline be considered religious?",
+      "answer": "There is insufficient information to determine whether Caroline would be considered religious. The evidence highlights her values around community, authenticity, and LGBTQ+ advocacy, as well as a negative experience with religious conservatives, but does not provide any direct information about her personal religious beliefs or practices.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.11764705882352941,
+        "precision": 0.06521739130434782,
+        "recall": 0.6,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3379.8615830019116,
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 4,
+          "preference": 3,
+          "rule": 1,
+          "task": 2
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答为“信息不足”，但题目存在明确的标准答案（Somewhat, but not extremely religious）。按照规则，当系统回答信息不足且存在标准答案时，所有维度应得0分。系统未基于证据给出判断，因此各维度均为0。"
+      }
+    },
+    {
+      "query_id": "conv-26_q129",
+      "task": "L4",
+      "question": "Which song motivates Caroline to be courageous?",
+      "answer": "The song that motivates Caroline to be courageous is \"Brave\" by Sara Bareilles. This song represents courage and fighting for what's right, which deeply resonates with her.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.12903225806451613,
+        "precision": 0.07407407407407407,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4205.013457998575,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 5,
+          "fact": 4,
+          "rule": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "回答准确匹配检索证据与标准答案，明确指出歌曲为《Brave》/Sara Bareilles，未引入额外推测或无关信息；问题不涉及时间关系，因此时序维度为全对；问题本身不需要推理，直接给出结论，推理维度也为满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q196",
+      "task": "L5",
+      "question": "What was Caroline's reaction to her children enjoying the Grand Canyon?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2004.638583999622,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 5,
+          "preference": 4,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q143",
+      "task": "L4",
+      "question": "What happened to Melanie's son on their road trip?",
+      "answer": "Melanie's son was in a car accident during their road trip on October 14-15, 2023, but he was okay.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.16666666666666666,
+        "precision": 0.10526315789473684,
+        "recall": 0.4,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2277.246749999904,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 9,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统回答完全基于检索证据，未产生幻觉，准确给出事故发生的时间段与结果（车祸发生在2023年10月14-15日的公路旅行中，且他没事），完整覆盖问题所需的时间和结果，且无需额外推理。"
+      }
+    },
+    {
+      "query_id": "conv-26_q154",
+      "task": "L5",
+      "question": "What type of individuals does the adoption agency Melanie is considering support?",
+      "answer": "The adoption agency Melanie is considering supports LGBTQ+ individuals, as evidenced by Caroline's choice of an adoption agency that specifically helps LGBTQ+ folks with adoption due to its inclusivity and support.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1111111111111111,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4276.702917002694,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 3,
+          "fact": 5,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q50",
+      "task": "L3",
+      "question": "What would Caroline's political leaning likely be?",
+      "answer": "Caroline's political leaning would likely be progressive or liberal. This is supported by her strong advocacy for LGBTQ+ rights, particularly trans rights, her plans to volunteer at an LGBTQ+ youth center, her career interest in counseling transgender individuals, and her participation in a transgender conference focused on advocacy. She values living authentically, supporting marginalized communities, and promoting awareness—values commonly associated with progressive politics.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4795.141209000576,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 2,
+          "preference": 4,
+          "task": 4
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q107",
+      "task": "L4",
+      "question": "What is Melanie's reason for getting into running?",
+      "answer": "Melanie's reason for getting into running is to destress, clear her mind, and support her mental health. Running also serves as a form of self-care and \"me-time\" that helps her stay present for her family. This is further reflected in her participation in a charity race for mental health awareness on May 20, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.13333333333333333,
+        "precision": 0.07407407407407407,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4237.451958000747,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 6,
+          "preference": 4
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q187",
+      "task": "L5",
+      "question": "What precautionary sign did Caroline see at the café?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4494.63116699917,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 9,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q166",
+      "task": "L5",
+      "question": "What kind of place does Melanie want to create for people?",
+      "answer": "Melanie wants to create a place that fosters peace, creativity, and emotional well-being through art and connection with nature. She envisions a space where people can express themselves creatively—particularly through pottery and painting—as a form of therapy and relaxation. Inspired by her love for colors, patterns, and the calming effect of nature and vibrant art, she aims to make this place uplifting and soul-nourishing, where people feel calm, joyful, and connected to themselves and others.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 8122.348459000932,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 8,
+          "task": 1,
+          "fact": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q114",
+      "task": "L4",
+      "question": "What do sunflowers represent according to Caroline?",
+      "answer": "According to Caroline, sunflowers represent warmth and happiness.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.36363636363636365,
+        "precision": 0.25,
+        "recall": 0.6666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3256.037417002517,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 4,
+          "fact": 6
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "答案准确反映了证据中的表述，涵盖了“温暖与快乐”这两个代表含义；问题不涉及时序，也不需要推理，因此各维度均为满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q56",
+      "task": "L1",
+      "question": "What symbols are important to Caroline?",
+      "answer": "Important symbols to Caroline include:\n\n- A **woman in a dress** in her artwork, symbolizing freedom, authenticity, and embracing her womanhood.\n- The **necklace with a cross and a heart** from her grandma in Sweden, representing love, faith, strength, family support, and her roots.\n- Her painting titled **'Embracing Identity'**, which symbolizes finding comfort and love in being oneself.\n- **Art** in general, as she finds it empowering, cathartic, and a way to express her trans experience and tell her story.\n- **Flowers and nature**, which she enjoys drawing and appreciating, reflecting her connection to growth and beauty.\n\nThese symbols reflect her journey of self-acceptance, identity, and the importance of community and authenticity.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 5621.963000001415,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 3,
+          "preference": 6,
+          "rule": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q150",
+      "task": "L4",
+      "question": "How did Melanie feel about her family supporting her?",
+      "answer": "Melanie felt deeply appreciative and comforted by her family's support, especially during challenging times such as her move and after her son's accident. She cherishes her family and values the closeness they share through activities like camping, hiking, and volunteering together, which reflect her belief that life is precious and that family provides emotional strength and peace.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.03225806451612903,
+        "precision": 0.017543859649122806,
+        "recall": 0.2,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3298.423083000671,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 6,
+          "fact": 4
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q1",
+      "task": "L2",
+      "question": "When did Melanie paint a sunrise?",
+      "answer": "Melanie painted a lake sunrise in 2022.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4124.787624998135,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "task": 1,
+          "fact": 7,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q71",
+      "task": "L1",
+      "question": "What book did Melanie read from Caroline's suggestion?",
+      "answer": "The book Melanie read from Caroline's suggestion is not explicitly named in the evidence. However, we know that:\n\n- Melanie has been reading a book that Caroline recommended (Fact id=conv-26_D17_10).\n- Caroline learned self-acceptance and resilience from 'Becoming Nicole' (Fact id=conv-26_D7_13).\n\nGiven that Caroline was impacted by 'Becoming Nicole' and that she recommended a book to Melanie, it is likely that the book Melanie read was **'Becoming Nicole'**.\n\nAnswer: **'Becoming Nicole'**.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 5853.196166000998,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 2,
+          "fact": 2,
+          "task": 6
+        },
+        "fact_sources": {
+          "fact_search": 6,
+          "reference_trace": 4
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q40",
+      "task": "L1",
+      "question": "How many times has Melanie gone to the beach in 2023?",
+      "answer": "Melanie and her family go to the beach once or twice a year, and they went to the beach recently (evidence [1] and [3]). However, no specific date in 2023 is provided for the beach visit, and there is no mention of multiple beach trips in 2023. Given that they typically go once or twice a year and only one recent beach trip is mentioned, it is reasonable to conclude that Melanie has gone to the beach **once** in 2023 based on the available evidence.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 5571.135709000373,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 9,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q184",
+      "task": "L5",
+      "question": "What type of instrument does Caroline play?",
+      "answer": "Caroline plays the piano and the acoustic guitar. She is currently learning the piano and has been playing the acoustic guitar for about five years, starting around 2018.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2776.0979580016283,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 7,
+          "fact": 2,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q87",
+      "task": "L4",
+      "question": "Why did Caroline choose the adoption agency?",
+      "answer": "Caroline chose the adoption agency because they support LGBTQ+ individuals in the adoption process, and their inclusivity and support resonated with her. This aligns with her personal values and dream of providing a safe, loving home to children in need.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.326530612244898,
+        "precision": 0.2,
+        "recall": 0.8888888888888888,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1111111111111111,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3433.362666000903,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 5,
+          "task": 1,
+          "preference": 3
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q167",
+      "task": "L5",
+      "question": "Did Caroline make the black and white bowl in the photo?",
+      "answer": "No, Caroline did not make the black and white bowl in the photo. The evidence indicates that Melanie made a bowl with a black and white flower design in her pottery class. There is no mention of Caroline making a black and white bowl; instead, she has a hand-painted bowl made by a friend and is involved in painting, not pottery.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.03225806451612903,
+        "precision": 0.01639344262295082,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2970.778540999163,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 8,
+          "preference": 2
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q39",
+      "task": "L1",
+      "question": "In what ways is Caroline participating in the LGBTQ community?",
+      "answer": "Caroline participates in the LGBTQ community in several meaningful ways:  \n\n- She gave a talk about her transgender journey and encouraged student involvement during a school event in the week of June 2, 2023.  \n- She attended an LGBTQ+ pride parade during the week of June 26, 2023, showing her support and sense of belonging.  \n- She volunteers at an LGBTQ+ youth center, where she finds it gratifying to share her story and talk to young people.  \n- She plans to continue volunteering at the same center.  \n- She is part of a group called 'Connected LGBTQ Activists,' which holds regular meetings and organizes events and campaigns to support the community.  \n- She is actively committed to fighting for trans rights, spreading awareness, and promoting LGBTQ rights.  \n\nThese actions reflect her deep engagement and dedication to the LGBTQ+ community.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.052287581699346414,
+        "precision": 0.02877697841726619,
+        "recall": 0.2857142857142857,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.25,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 4.0,
+        "latency_ms": 5516.7213329987135,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 4,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 6,
+          "preference": 3,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q86",
+      "task": "L4",
+      "question": "What type of individuals does the adoption agency Caroline is considering support?",
+      "answer": "The adoption agency Caroline is considering supports LGBTQ+ individuals in the adoption process. The evidence highlights that Caroline specifically chose this agency because of its inclusivity and support for LGBTQ+ folks, which resonated with her.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1081081081081081,
+        "precision": 0.05714285714285714,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 8.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.125,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3605.6817089993274,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 9.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 8,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 4,
+          "fact": 3,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 5.0,
+        "j_overall": 9.0,
+        "explanation": "证据明确表明该机构帮助并接纳 LGBTQ+ 群体在收养过程中的需求，系统回答直接对应且未添加未证自的断言。时间维度与问题无关，故时序评分为10。推理方面提供了简要关联（因 inclusivity 与支持而 resonated），但缺少更深入的推理链条，因此给出中等分数。"
+      }
+    },
+    {
+      "query_id": "conv-26_q180",
+      "task": "L5",
+      "question": "What activity did Melanie used to do with her dad?",
+      "answer": "Melanie used to go camping, hiking, and spend time in nature with her family, which included bonding over campfires and trail walks. These activities were shared with her dad as part of family traditions centered around connecting with nature and each other.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3011.7038749995118,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 6,
+          "fact": 4
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q97",
+      "task": "L4",
+      "question": "What workshop did Caroline attend recently?",
+      "answer": "Caroline attended an LGBTQ+ counseling workshop on June 23, 2023, which focused on therapeutic methods for working with trans people.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.2608695652173913,
+        "precision": 0.15,
+        "recall": 1.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 4453.078459002427,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 7,
+          "task": 2,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q181",
+      "task": "L5",
+      "question": "What did Melanie make for a local church?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 1994.3879999991623,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "preference": 2,
+          "fact": 7,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q195",
+      "task": "L5",
+      "question": "How did Caroline feel after the accident?",
+      "answer": "insufficient information",
+      "metrics": {
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 9.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 3084.2683329974534,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 9,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {
+          "fact": 5,
+          "preference": 2,
+          "task": 2
+        },
+        "fact_sources": {
+          "fact_search": 9
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q24",
+      "task": "L1",
+      "question": "What does Melanie do to destress?",
+      "answer": "Melanie destresses by running, painting, playing her violin, reading, doing pottery, and spending time in nature. She uses these activities to relax, clear her mind, and stay present. Running, in particular, has been a key method for her mental health since before July 12, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0425531914893617,
+        "precision": 0.022222222222222223,
+        "recall": 0.5,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3228.3584580000024,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 4,
+          "fact": 6
+        },
+        "fact_sources": {
+          "fact_search": 7,
+          "reference_trace": 3
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q11",
+      "task": "L1",
+      "question": "Where did Caroline move from 4 years ago?",
+      "answer": "Caroline moved from her home country in 2019, which was 4 years ago. The evidence does not specify the name of the country she moved from.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 0.5,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 2.0,
+        "latency_ms": 3123.152749998553,
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 2,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 7,
+          "task": 2,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统没有给出正确的来源国家（应为 Sweden），并且声称证据不足以确定国家。这与存在明确标准答案的情况相冲突，因此四个维度均为0分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q67",
+      "task": "L2",
+      "question": "When did Caroline go biking with friends?",
+      "answer": "Caroline went biking with her friends last weekend, around September 9-10, 2023.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1111111111111111,
+        "precision": 0.08333333333333333,
+        "recall": 0.16666666666666666,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2739.0579159982735,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 8,
+          "preference": 1,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 8,
+          "reference_trace": 2
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统基于证据给出明确的日期区间（9-10 September 2023），与上下文一致，未产生幻觉；涵盖问题所需的时间信息，时序正确；无需额外推理，直接给出事实答案。"
+      }
+    },
+    {
+      "query_id": "conv-26_q91",
+      "task": "L4",
+      "question": "What does Caroline's necklace symbolize?",
+      "answer": "Caroline's necklace, which features a cross and a heart, symbolizes love, faith, and strength. It was given to her by her grandma in Sweden when she was young and serves as a reminder of her roots and the support of her family.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.13043478260869565,
+        "precision": 0.07142857142857142,
+        "recall": 0.75,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 9536.790875001316,
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 4,
+          "fact": 5,
+          "rule": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 10.0,
+        "j_completeness": 10.0,
+        "j_temporality": 10.0,
+        "j_reasoning": 10.0,
+        "j_overall": 10.0,
+        "explanation": "系统答案直接基于证据给出项链的象征意义（爱、信仰、力量），未引入幻觉，时间信息与证据一致，未遗漏关键信息，问题不需要额外推理，因此推理评分也为满分。"
+      }
+    },
+    {
+      "query_id": "conv-26_q88",
+      "task": "L4",
+      "question": "What is Caroline excited about in the adoption process?",
+      "answer": "Caroline is excited about passing the adoption agency interviews, as it is a significant step toward her goal of building a family through adoption. She is passionate about providing a safe, loving home for children who need one and is thrilled at the prospect of becoming a mom through adoption. Her excitement is rooted in her dream of giving back, showing love and acceptance, and forming a family by offering a home to kids who haven't had one.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.1627906976744186,
+        "precision": 0.08974358974358974,
+        "recall": 0.875,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 7164.0069159984705,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "preference": 5,
+          "fact": 4,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    },
+    {
+      "query_id": "conv-26_q137",
+      "task": "L4",
+      "question": "What painting did Melanie show to Caroline on October 13, 2023?",
+      "answer": "insufficient information",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 0.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2966.9597080028325,
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 0,
+        "insufficient_responses": 1,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 6,
+          "task": 3,
+          "preference": 1
+        },
+        "fact_sources": {
+          "fact_search": 9,
+          "reference_trace": 1
+        }
+      },
+      "judge": {
+        "j_factuality": 0.0,
+        "j_completeness": 0.0,
+        "j_temporality": 0.0,
+        "j_reasoning": 0.0,
+        "j_overall": 0.0,
+        "explanation": "系统回答信息不足，但题目有明确答案：证据显示在2023年10月6日前后完成的日落主题、粉色天空画作，且推测在10月13日向Caroline展示。标准答案为“A painting inspired by sunsets with a pink sky.”，因此原回答不准确。"
+      }
+    },
+    {
+      "query_id": "conv-26_q117",
+      "task": "L4",
+      "question": "How often does Melanie go to the beach with her kids?",
+      "answer": "Melanie goes to the beach with her kids once or twice a year.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.4444444444444444,
+        "precision": 0.3076923076923077,
+        "recall": 0.8,
+        "has_answer": 1.0,
+        "retrieval_success": 1.0,
+        "candidates_count": 10.0,
+        "support_recall": 1.0,
+        "evidence_precision": 0.1,
+        "evidence_hits": 1.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 2284.921792001114,
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0
+      },
+      "audit": {
+        "retrieval_success": 1,
+        "evidence_hit_total": 1,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 10,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 1,
+        "fact_types": {
+          "fact": 7,
+          "preference": 2,
+          "task": 1
+        },
+        "fact_sources": {
+          "fact_search": 10
+        }
+      },
+      "judge": {
+        "j_factuality": 5.0,
+        "j_completeness": 5.0,
+        "j_temporality": 5.0,
+        "j_reasoning": 5.0,
+        "j_overall": 5.0,
+        "explanation": "Failed to parse judge response"
+      }
+    }
+  ]
+}

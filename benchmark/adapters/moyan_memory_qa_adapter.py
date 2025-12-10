@@ -221,14 +221,18 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
         start_time = time.perf_counter()
 
         # 1. 固定 3 路检索
+        search_start = time.perf_counter()
         evidence_items, executed_calls = self._execute_fixed_3way_search(query)
+        retrieval_latency_ms = (time.perf_counter() - search_start) * 1000
 
         # 伪 plan（仅用于 debug 记录）
         plan = {
             "api": "search_3way",
             "features": {},
             "thought": "No planner, fixed 3-way search.",
-            "latency_ms": (time.perf_counter() - start_time) * 1000,
+            # 保持向后兼容：latency_ms 视为“检索耗时”
+            "latency_ms": retrieval_latency_ms,
+            "retrieval_latency_ms": retrieval_latency_ms,
         }
 
         # 2. Rerank（如启用）
