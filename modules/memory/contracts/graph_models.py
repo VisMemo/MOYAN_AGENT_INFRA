@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,7 @@ class Evidence(Provenanced):
     span_start: Optional[int] = None
     span_end: Optional[int] = None
     subtype: Optional[str] = None
+    extras: Optional[Dict[str, Any]] = None
 
 
 class UtteranceEvidence(Provenanced):

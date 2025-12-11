@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+from pathlib import Path
+import os
 
 from modules.memorization_agent.domain.models import GraphEvidence
 
@@ -83,13 +85,20 @@ class VisionExtractor:
         for faces in (id2faces or {}).values():
             for idx, face in enumerate(faces):
                 try:
+                    # DEBUG: Check extra_data keys
+                    if idx == 0:
+                        print(f"[DEBUG] Face extra_data keys: {list(face.get('extra_data', {}).keys())}")
+                        if 'face_base64' in face.get('extra_data', {}):
+                            print(f"[DEBUG] face_base64 length: {len(face.get('extra_data', {})['face_base64'])}")
+                    
                     raw_cid = face.get("cluster_id")
                     try:
                         cid_int = int(raw_cid) if raw_cid is not None else None
                     except Exception:
                         cid_int = None
+                    # If clustering failed, still emit evidence with a fallback cluster id
                     if cid_int is None or cid_int < 0:
-                        continue
+                        cid_int = idx
                     fid = int(face.get("frame_id", -1))
                     bbox = face.get("bounding_box")
                     clip_id, seg_id = _clip_for_frame(segments, fid) if fid >= 0 else (None, None)
@@ -108,6 +117,26 @@ class VisionExtractor:
                         "version": "v1",
                         "subtype": "face",
                     }
+                    extras = {
+                        "cluster_id": ent_key,
+                        "matched_node": matched,
+                        "frame_id": fid,
+                        "face_base64": face.get("extra_data", {}).get("face_base64"),
+                    }
+                    face_b64 = extras.get("face_base64")
+                    keep_b64 = str(os.getenv("MEMA_KEEP_FACE_B64", "1")).lower() in ("1", "true", "yes")
+                    if face_b64 and not keep_b64:
+                        try:
+                            import base64
+                            thumb_root = Path(".artifacts/memorization/thumbnails")
+                            thumb_root.mkdir(parents=True, exist_ok=True)
+                            out_path = thumb_root / f"{det_id}.jpg"
+                            out_path.write_bytes(base64.b64decode(face_b64))
+                            extras["thumbnail_ref"] = str(out_path)
+                            extras.pop("face_base64", None)
+                        except Exception:
+                            pass
+                    face_det["extras"] = extras
                     face_dets.append(face_det)
                     clusters.setdefault(ent_key, {"id": ent_key, "type": "PERSON", "evidence_ids": []})
                     clusters[ent_key]["evidence_ids"].append(det_id)
@@ -128,10 +157,15 @@ class VisionExtractor:
                                 "cluster_id": ent_key,
                                 "matched_node": matched,
                                 "frame_id": fid,
+                                "face_base64": face.get("extra_data", {}).get("face_base64"),
                             },
                         )
                     )
-                except Exception:
+                except Exception as e:
+                    try:
+                        print(f"[DEBUG] face evidence build error: {type(e).__name__}: {e}")
+                    except Exception:
+                        pass
                     continue
 
         result = VisionExtractionResult(

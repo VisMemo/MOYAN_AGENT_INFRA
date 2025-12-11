@@ -52,6 +52,18 @@ def persist_stage_artifact(ctx: MutableMapping[str, Any], name: str, payload: An
     return path
 
 
+def health_summary() -> Dict[str, Any]:
+    """Lightweight health stub for embedders/assets readiness."""
+    components: Dict[str, Any] = {"graph_builder": "ok"}
+    try:
+        # check artifacts/cache dirs writable
+        ensure_dir(".artifacts/memorization")
+        ensure_dir(".cache/memorization")
+    except Exception as e:
+        components["graph_builder"] = f"degraded:{type(e).__name__}"
+    return {"status": "ok" if components.get("graph_builder") == "ok" else "degraded", "components": components}
+
+
 def log_stage(stage: str, *, status: str, latency_ms: int, counts: Mapping[str, Any] | None = None) -> None:
     counts = counts or {}
     payload = {

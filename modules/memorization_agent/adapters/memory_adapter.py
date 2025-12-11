@@ -10,7 +10,8 @@ import time
 from typing import Any, Dict, List, Mapping
 
 from modules.memorization_agent.application.metrics import inc, observe
-from typing import Any, Dict, List, Mapping
+from modules.memorization_agent.application.write_guard import guard_entries_edges
+from modules.memorization_agent.application.errors import AdapterError
 
 try:
     import anyio
@@ -156,6 +157,18 @@ class MemoryAdapter:
         raise last_err if last_err else RuntimeError("http_post_failed")
 
     async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
+        # Guard writes (three-keys + relation whitelist). Derive defaults from first entry metadata.
+        try:
+            defaults: Dict[str, Any] = {}
+            if entries:
+                md0 = getattr(entries[0], "metadata", {}) or {}
+                for k in ("user_id", "memory_domain", "run_id", "memory_scope"):
+                    if k in md0:
+                        defaults[k] = md0.get(k)
+            guard_entries_edges(entries, edges, defaults)
+        except Exception as e:
+            raise AdapterError(str(e))
+
         if self.mode == "local":
             # lazy import to avoid heavy deps at import time
             from modules.memory.api.server import create_service

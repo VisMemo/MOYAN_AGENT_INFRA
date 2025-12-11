@@ -15,7 +15,13 @@ from control_agent.adapters.llm.lite_llm_adapter import build_glm_adapter
 from control_agent.ports.memory_port import MemoryPort, SearchFilters, SearchResult
 from control_agent.ports.device_port import DevicePort, DeviceResult
 
-from test_glm_comprehensive_e2e import InteractionLogger, ObservableMemory, ObservableDevice, ObservableLLMAdapter
+# reuse observable stubs from comprehensive e2e in the same package
+from .test_glm_comprehensive_e2e import (
+    InteractionLogger,
+    ObservableDevice,
+    ObservableLLMAdapter,
+    ObservableMemory,
+)
 
 
 @dataclass

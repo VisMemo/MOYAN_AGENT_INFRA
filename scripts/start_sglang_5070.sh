@@ -68,8 +68,8 @@ fi
 # For FP8 quantization, SGLang needs nvcc (CUDA compiler) for JIT compilation
 # Find system CUDA installation (contains nvcc)
 detect_cuda_home() {
-    # Try common CUDA installation paths
-    for cuda_path in /usr/lib/nvidia-cuda-toolkit /usr/local/cuda /usr/local/cuda-12* /usr/local/cuda-11*; do
+    # Try common CUDA installation paths (prioritize newer versions)
+    for cuda_path in /usr/local/cuda-12* /usr/local/cuda /usr/local/cuda-11* /usr/lib/nvidia-cuda-toolkit; do
         if [ -d "$cuda_path" ] && [ -f "$cuda_path/bin/nvcc" ] 2>/dev/null; then
             echo "$cuda_path"
             return 0

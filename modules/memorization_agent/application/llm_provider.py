@@ -574,55 +574,6 @@ class M3StyleLLMProvider:
         except Exception:
             return str(text)[:max_len]
 
-    def _build_transcripts(self, ctx: Dict[str, Any], max_transcripts: int = 20) -> List[Dict[str, Any]]:
-        """Build transcript list from audio context with speaker_id.
-        
-        Returns list of dicts: [{speaker: "voice_1", text: "...", ts_start: 0.5, ts_end: 1.2}, ...]
-        """
-        transcripts: List[Dict[str, Any]] = []
-        try:
-            audio_data = ctx.get("audio", {}) or {}
-            id2audios = audio_data.get("id2audios", {}) or {}
-            
-            for voice_id, entries in id2audios.items():
-                speaker_tag = f"voice_{voice_id}"
-                for entry in (entries or []):
-                    asr_text = entry.get("asr") or ""
-                    if not asr_text.strip():
-                        continue
-                    
-                    # Parse timestamps (format: "MM:SS" or seconds)
-                    ts_start = None
-                    ts_end = None
-                    try:
-                        start_raw = entry.get("start_time")
-                        end_raw = entry.get("end_time")
-                        if isinstance(start_raw, str) and ":" in start_raw:
-                            parts = start_raw.split(":")
-                            ts_start = int(parts[0]) * 60 + int(parts[1])
-                        elif start_raw is not None:
-                            ts_start = float(start_raw)
-                        if isinstance(end_raw, str) and ":" in end_raw:
-                            parts = end_raw.split(":")
-                            ts_end = int(parts[0]) * 60 + int(parts[1])
-                        elif end_raw is not None:
-                            ts_end = float(end_raw)
-                    except Exception:
-                        pass
-                    
-                    transcripts.append({
-                        "speaker": speaker_tag,
-                        "text": self._denoise_text(asr_text, max_len=200),
-                        "ts_start": ts_start,
-                        "ts_end": ts_end,
-                    })
-            
-            # Sort by timestamp and limit
-            transcripts.sort(key=lambda x: x.get("ts_start") or 0)
-            return transcripts[:max_transcripts]
-        except Exception:
-            return []
-
     def generate_structured(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
         """返回结构化输出：{"episodic": [], "semantic": [], "equivalence": [["face_1","character_A"], ...]}"""
         # 最早诊断点：确认方法被调用
@@ -638,6 +589,89 @@ class M3StyleLLMProvider:
             return {"episodic": [], "semantic": [], "equivalence": []}
         vg = ctx.get("vg")
         frames = ctx.get("slice", {}).get("frames") or []
+        evidences = ctx.get("evidences") or []
+        asr_memories = ctx.get("asr_memories") or []
+
+        # --- Build overlay frames with face bbox/ids (best effort) ---
+        def _decode_img(img_val: Any) -> Optional[Any]:
+            try:
+                import base64 as _b64
+                import cv2  # type: ignore
+                import numpy as _np  # type: ignore
+                if isinstance(img_val, str):
+                    data = img_val
+                    if data.startswith("bytes://"):
+                        data = data.replace("bytes://", "")
+                    if "base64," in data:
+                        data = data.split("base64,", 1)[1]
+                    buf = _b64.b64decode(data)
+                    arr = _np.frombuffer(buf, dtype=_np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    return img
+                return None
+            except Exception:
+                return None
+
+        def _encode_img(img: Any) -> Optional[str]:
+            try:
+                import base64 as _b64
+                import cv2  # type: ignore
+                ok, buf = cv2.imencode(".jpg", img)
+                if not ok:
+                    return None
+                return _b64.b64encode(buf.tobytes()).decode("utf-8")
+            except Exception:
+                return None
+
+        def _overlay_frames(frames_in: List[Any]) -> List[str]:
+            try:
+                import cv2  # type: ignore
+            except Exception:
+                return []
+            face_by_fid: Dict[int, List[Dict[str, Any]]] = {}
+            for ev in evidences:
+                if not isinstance(ev, dict):
+                    continue
+                if str(ev.get("subtype", "")).lower() != "face":
+                    continue
+                extras = ev.get("extras") or {}
+                fid = extras.get("frame_id") or ev.get("frame_id")
+                if fid is None:
+                    continue
+                try:
+                    fid_int = int(fid)
+                except Exception:
+                    continue
+                face_by_fid.setdefault(fid_int, []).append(ev)
+
+            out: List[str] = []
+            for idx, img_val in enumerate(frames_in):
+                img = _decode_img(img_val)
+                if img is None:
+                    continue
+                faces = face_by_fid.get(idx, []) or face_by_fid.get(idx + 1, [])  # small guard
+                for f in faces:
+                    extras = f.get("extras") or {}
+                    bbox_raw = f.get("bbox") or extras.get("bbox")
+                    try:
+                        if isinstance(bbox_raw, str):
+                            import json as _json
+                            bbox = _json.loads(bbox_raw)
+                        else:
+                            bbox = bbox_raw
+                        x1, y1, x2, y2 = map(int, bbox)
+                    except Exception:
+                        continue
+                    label = extras.get("cluster_id") or f.get("id") or "face"
+                    color = (0, 200, 255)
+                    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+                    cv2.putText(img, str(label), (x1, max(0, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+                b64 = _encode_img(img)
+                if b64:
+                    out.append(f"bytes://{b64}")
+            return out
+
+        overlay_frames = _overlay_frames(frames) if frames else []
         vg_summary = self._summarize_vg(vg) if vg is not None else ""
         allowed_tags_opt: Optional[List[str]] = None
         tag_stats: Dict[str, int] = {}
@@ -646,23 +680,6 @@ class M3StyleLLMProvider:
             tags, stats = self._collect_allowed_tags_and_stats(vg)
             allowed_tags_opt, tag_stats = tags, stats
             tag_summaries = self._build_tag_summaries(vg, tags)
-        
-        # P0-3: Get face detections for frame annotation
-        face_detections_by_cluster: Dict[str, List[Dict[str, Any]]] = {}
-        co_occurrence_hints: List[Dict[str, Any]] = []
-        try:
-            vision_data = ctx.get("vision", {}) or {}
-            id2faces = vision_data.get("id2faces", {}) or {}
-            for cluster_id, faces in id2faces.items():
-                face_detections_by_cluster[str(cluster_id)] = faces or []
-            
-            # Build co-occurrence hints if voice_face_counts exists
-            vfc = ctx.get("voice_face_counts", {}) or {}
-            if vfc:
-                from modules.memorization_agent.ops.frame_annotator import build_co_occurrence_hints
-                co_occurrence_hints = build_co_occurrence_hints(vfc, min_overlap=2)
-        except Exception:
-            pass
         # 采样文本（少量）帮助模型对齐上下文
         # 读取可选参数：每类样本注入条数、样本文本长度上限
         llm_opts = (ctx.get("routing_ctx", {}) or {}).get("llm_semantic", {}) or {}
@@ -695,6 +712,24 @@ class M3StyleLLMProvider:
         from modules.memorization_agent.application.prompt_loader import PromptLoader
         prompt_loader = PromptLoader()
         prompt = prompt_loader.load_prompt(profile)
+        # 附加 ASR 文本 + 说话人/ID 信息，帮助 VLM 对齐语音-人脸
+        if asr_memories:
+            lines = []
+            for a in asr_memories:
+                try:
+                    spk = a.get("speaker") or a.get("speaker_id") or a.get("voice_id")
+                    ts = a.get("timestamp")
+                    txt = a.get("text")
+                    if not txt:
+                        continue
+                    if ts is not None:
+                        lines.append(f"[t={ts:.1f}s] speaker {spk or 'unknown'}: {txt}")
+                    else:
+                        lines.append(f"speaker {spk or 'unknown'}: {txt}")
+                except Exception:
+                    continue
+            if lines:
+                prompt = prompt + "\n\n[ASR transcripts]\n" + "\n".join(lines[:12])
         # 组装用户内容为 content parts：
         # - 首个文本分片：明确指令（原 system 提示词）
         # - 第二个文本分片：上下文（帧数/样本/标签等）
@@ -727,25 +762,6 @@ class M3StyleLLMProvider:
                 # 有图时：不再注入 frames=数量 / vg_summary / tag_summaries，避免输出元信息
                 if include_allowed_tags:
                     ctx_text_segs.append(f"allowed_tags={allowed_tags_opt or []}")
-            
-            # Inject transcripts with speaker_id (P0-0)
-            transcripts = self._build_transcripts(ctx)
-            if transcripts:
-                # Format: [ts] speaker: text
-                transcript_lines = []
-                for t in transcripts:
-                    ts = f"[{t['ts_start']:.1f}s]" if t.get('ts_start') is not None else ""
-                    transcript_lines.append(f"{ts} {t['speaker']}: {t['text']}")
-                ctx_text_segs.append(f"transcripts=[\n" + "\n".join(transcript_lines) + "\n]")
-            
-            # Inject co-occurrence hints (P0-3)
-            if co_occurrence_hints:
-                hints_str = ", ".join([
-                    f"({h['pair'][0]} ↔ {h['pair'][1]}: {h['overlap_count']})"
-                    for h in co_occurrence_hints[:10]
-                ])
-                ctx_text_segs.append(f"co_occurrence_hints=[{hints_str}]")
-            
             if ctx_text_segs:
                 parts.append({"type": "text", "text": "; ".join(ctx_text_segs)})
 
@@ -1118,7 +1134,12 @@ class M3StyleLLMProvider:
                 """单批次处理函数（无状态、纯函数，避免对ctx的并发访问）"""
                 # 构造 per-batch 用户消息（使用 frames_override，避免对 ctx 并发写）
                 user_mapping = _build_mapping_text(idx_list)
-                frames_subset = [frames[i] for i in idx_list]
+                frames_subset = []
+                for i in idx_list:
+                    if overlay_frames and i < len(overlay_frames):
+                        frames_subset.append(overlay_frames[i])
+                    else:
+                        frames_subset.append(frames[i])
                 u = _build_user_with_prompt(prompt, attach_frames_override=len(idx_list), frames_override=frames_subset)
                 # 注入映射文本到消息
                 u2 = {"role": "user", "content": list(u.get("content") or []) + [{"type": "text", "text": f"images_map: {user_mapping}"}]}
@@ -1322,7 +1343,9 @@ class M3StyleLLMProvider:
             print(f"[LLM semantic] Using SINGLE path (non-batch mode)")
         except Exception:
             pass
-        user = _build_user_with_prompt(prompt)
+        # 单批：优先使用已标注帧，避免再解码
+        frames_override = overlay_frames if overlay_frames else None
+        user = _build_user_with_prompt(prompt, attach_frames_override=images_per_batch, frames_override=frames_override)
 
         def _coerce_structured(data: Dict[str, Any]) -> Dict[str, Any]:
             """容错：将多种返回结构归一到 {episodic, semantic, equivalence}。
@@ -1379,6 +1402,25 @@ class M3StyleLLMProvider:
                 raw2 = self._adapter.generate([u], response_format={"type": "json_object"})
                 last_raw = raw2 if isinstance(raw2, str) else last_raw
                 data = _enhanced_parse_llm_response(raw2) if isinstance(raw2, str) else None
+
+                # DEBUG DUMP
+                try:
+                    import json
+                    import time
+                    import os
+                    debug_dir = "/home/boshenzh/.gemini/antigravity/brain/19b346b3-6b9e-46f8-a654-15a92a329021/vlm_viz"
+                    os.makedirs(debug_dir, exist_ok=True)
+                    dump_path = f"{debug_dir}/interaction_single_{int(time.time())}.json"
+                    debug_data = {
+                        "prompt": u.get("content"),
+                        "response": data,
+                        "raw_response": raw2 if isinstance(raw2, str) else str(raw2)
+                    }
+                    with open(dump_path, "w") as f:
+                        json.dump(debug_data, f, indent=2)
+                    print(f"[VLM Viz] Dumped interaction to {dump_path}")
+                except Exception as e:
+                    print(f"[VLM Viz] Failed to dump interaction: {e}")
             # 支持 v2：允许出现 version/schema_version 字段，内容键保持不变
             if isinstance(data, dict):
                 # 等价对置信阈（默认 0）

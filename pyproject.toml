@@ -40,6 +40,7 @@ dependencies = [
   "onnxruntime",
   "pyjwt>=2.10.1",
   "qdrant-client>=1.16.1",
+  "python-multipart>=0.0.20",
 ]
 
 [project.optional-dependencies]
@@ -110,3 +111,8 @@ warn_unused_configs = true
 check_untyped_defs = true
 ignore_missing_imports = true
 pretty = true
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.148.6",
+]

@@ -1,8 +1,12 @@
 import math
 from typing import Any, Dict, List
 
-from hypothesis import given, settings
-from hypothesis import strategies as st
+import pytest
+
+hypothesis = pytest.importorskip("hypothesis")
+given = hypothesis.given
+settings = hypothesis.settings
+st = hypothesis.strategies
 
 from modules.memorization_agent.adapters.vision_extractor import VisionExtractor
 

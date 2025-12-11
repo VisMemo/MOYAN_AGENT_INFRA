@@ -17,6 +17,20 @@ class GraphApiClient:
         tid = tenant_id or self.tenant_id
         url = f"{self.api_base}/graph/v0/upsert"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
+            # DEBUG: Dump graph upsert payload
+            try:
+                import json
+                import time
+                import os
+                debug_dir = "/home/boshenzh/.gemini/antigravity/brain/19b346b3-6b9e-46f8-a654-15a92a329021/vlm_viz"
+                os.makedirs(debug_dir, exist_ok=True)
+                dump_path = f"{debug_dir}/graph_upsert_{int(time.time())}.json"
+                with open(dump_path, "w") as f:
+                    json.dump(req.model_dump(mode="json"), f, indent=2)
+                print(f"[Graph Viz] Dumped graph upsert to {dump_path}")
+            except Exception as e:
+                print(f"[Graph Viz] Failed to dump graph upsert: {e}")
+
             resp = await client.post(
                 url,
                 json=req.model_dump(mode="json"),

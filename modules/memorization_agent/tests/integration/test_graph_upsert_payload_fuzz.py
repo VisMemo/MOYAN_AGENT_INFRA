@@ -2,8 +2,12 @@ import math
 from typing import Any, Dict, List, Tuple
 
 import pytest
-from hypothesis import HealthCheck, given, settings
-from hypothesis import strategies as st
+
+hypothesis = pytest.importorskip("hypothesis")
+HealthCheck = hypothesis.HealthCheck
+given = hypothesis.given
+settings = hypothesis.settings
+st = hypothesis.strategies
 
 from modules.memory import GraphUpsertRequest
 from modules.memorization_agent.application.pipeline_steps import step_write_memory

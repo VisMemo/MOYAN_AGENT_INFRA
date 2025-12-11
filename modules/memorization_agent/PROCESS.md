@@ -2,6 +2,94 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-11 P0 Graph Building Demo 验收标准落地
+
+## 2025-12-12 P0 写入防护可观测性与 Jian.mp4 DAG 冒烟
+
+- 目标
+  - 为三键/关系白名单 guard 增加可观测性，方便在 CI/运行时追踪拒写原因与关系分布。
+  - 用 Jian.mp4 + InMem 后端跑一次 stub DAG，验证 said_by/appears_in/located_in/describes 映射与三键写入闭环。
+- 实现
+  - `application/write_guard.py`：guard 统计写入/拒绝指标（按原因、关系类型），保持白名单与三键强约束。
+  - `application/metrics.py`：暴露 `counter_value/reset_metrics` 便于单测断言。
+  - 单测 `test_write_memory_guards` 覆盖指标增长；`test_real_dag_jian_stubbed` 继续验证轻量 DAG。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/unit/test_write_memory_guards.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/unit/test_scene_object_mapping.py modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py modules/memorization_agent/tests/integration/test_demo_video_pipeline.py modules/memorization_agent/tests/integration/test_real_dag_jian_stubbed.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/integration/test_real_dag_jian_real_ops.py -q`
+- 评估
+  - Guard 的可观测性补齐，能按拒绝原因/关系做监控；轻量 DAG 保持通过。注册 operator 的“真实 DAG + Jian.mp4”跑通（使用 InMem 后端、轻量 embed stub），验证了 appears_in/said_by/located_in/describes 全链路写入。真实算子链路、阶段级指标与健康检查端点仍待补。
+
+- 目标
+  - 为 graph building 工作 demo 定义可操作的验收标准，覆盖从中间表示到 Memory 写入的闭环，便于回归与对外展示。
+- 验收标准（需同时满足）
+  - 输入到图构建：给定探测后的切片与特征（人脸/物体/ASR/场景/时间戳），能稳定生成 VideoGraph 节点与关系，无空字段、无越界时间轴。
+  - 关系与三键：映射出的 MemoryEntry/Edge 仅使用白名单关系（appears_in|said_by|describes|located_in|executed|temporal_next|co_occurs），写入前自动补齐 metadata.user_id[]、metadata.memory_domain、metadata.run_id；缺失必拒绝并记录日志/审计。
+  - 去重与等价：同段内重复实体合并，不生成重复节点；等价/合并决策可在日志中追踪（merge_decider/merge_llm_decider 记录）。
+  - 边界条件：无语音、无视觉、单帧、极短/极长片段可正常建图；单算子失败时降级输出可用 VideoGraph，不阻断流程。
+  - 写入契约：MemoryEntry/Edge 映射阶段完成临时 ID 重写与边重连；批写尊重 chunk/bytes 上限，不丢条目、不爆内存。
+  - 可观测性：build_graph、map_to_memory、write_memory 阶段有耗时/条数/错误指标；采样日志包含节点/边数量、合并数、丢弃原因。
+  - 端到端校验：至少一条集成用例覆盖“预制切片 → VideoGraph → MemoryEntry/Edge 写入 → 回读验证节点/边数量及关系类型”，依赖 InMem 存储可在 CI 独立运行。
+  - 兼容性：Graph Builder 输出 schema 与 `schemas/*.json` 保持一致，对 Memory API 不破坏；新增字段向后兼容或有默认值。
+  - 性能与资源：默认配置下 demo 输入能在目标时间内完成建图（基线由文档指定），峰值内存受控，重试/回退策略可见生效。
+  - 文档与记录：demo 输入格式、运行命令、期望输出样例、常见故障收录至 README/docs；运行结果与测试记录更新至 PROCESS。
+- 测试验证
+  - 待补：选定集成用例（建议以 InMem stores 的 graph build+write 流程为准），完成后更新结果。
+- 评估
+  - 验收标准已明确，覆盖功能、边界、可靠性、可观测性与兼容性，后续可据此补齐测试与文档。
+
+## 2025-12-11 P0 写入防护与测试补强
+
+- 目标
+  - 在写入 Memory 前统一收紧三键与关系白名单，防止非法关系或缺失作用域的写入。
+  - 补充单测与轻量集成用例基础，便于后续真实 DAG 回归。
+- 实现
+  - `application/pipeline_steps.py` 增加关系白名单与三键校验（缺失 user_id/memory_domain/run_id 或非白名单关系直接拒绝）。
+  - 新增单测 `tests/unit/test_write_memory_guards.py` 覆盖三键缺失与非法关系错误路径。
+  - 保持 InMem 流水线用例（新建/现有）可通过校验。
+- 验证
+  - 受网络限制未跑全量，后续在有网环境运行：
+    - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/unit/test_write_memory_guards.py -q`
+    - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/integration/test_demo_video_pipeline.py -q`
+- 评估
+  - 写入 guard 就位，后续在真实 DAG 下需补充 E2E 覆盖。
+
+## 2025-12-11 P0 场景/物体/语音对齐映射补强
+
+- 目标
+  - 补齐 voice↔face 共现映射（character_mappings + said_by/appears_in）。
+  - 将 scene/object 结构节点默认映射到 located_in/describes，保持白名单内关系。
+- 实现
+  - `pipeline_steps.step_build_graph` 仅在 `_eager_map_for_tests` 时返回映射 entries/edges（避免生产重复映射），同时暴露 mapper。
+  - `videograph_to_memory`：补充 voice→img 映射 `said_by` 对称逻辑；支持 episodic/semantic → structured/semantic 节点携带 entity_type 时输出 located_in（room/scene/place）或 describes。
+  - `step_fusion` 生成 voice_face_counts 时同步填充 `vg.character_mappings`（auto_char_face_*），便于 mapper 注入 character_id。
+  - 新增/修复单测：
+    - `test_voice_face_said_by_mapping`：验证 said_by/appears_in 与 character_id 注入（测试模式开启 _eager_map_for_tests）。
+    - `test_scene_object_mapping`：验证 scene/object 结构映射到 located_in/describes 并能通过 guard 写入。
+  - fuzz 测试缺依赖改为 `pytest.importorskip("hypothesis")`，避免收集阶段阻塞。
+- 验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/memorization_agent/tests/unit/test_scene_object_mapping.py modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py -q`
+  - 通过（有环境警告可忽略）。
+- 评估
+  - 场景/物体/语音对齐映射闭环在 mapper 侧落地，关系均在白名单；生产路径未增加额外映射开销。
+  - 后续需在真实 DAG + Jian.mp4 跑 E2E，验证算子产出能触发这些映射，并补观测/降级。
+
+## 2025-12-10 P0 图构建逻辑审查与可视化对齐
+
+- 目标
+  - 复核 `pipeline_steps.py` / `videograph_to_memory.py` 的图构建路径与 `Graph_Builder_TODOs.md` 一致性。
+  - 对齐本地可视化产物 `pipeline_viz.html`（路径：`~/.gemini/antigravity/brain/19b346b3-6b9e-46f8-a654-15a92a329021/vlm_viz/pipeline_viz.html`）所展示的节点/边流向。
+- 检查点
+  - **节点**：MediaSegment / Evidence / Entity / Event / Place 生成与三键（user_id[], memory_domain, run_id）注入路径完备；metadata 中的时间/clip_id/source/scene/device/room 保留。
+  - **边**：`NEXT_SEGMENT`、`CONTAINS_EVIDENCE`、`BELONGS_TO_ENTITY`、`appears_in|said_by|describes|located_in|executed|co_occurs|temporal_next` 均由 `VideoGraphMapper.map`/`build_temporal_edges`/`build_located_in_edges`/`build_executed_edges` 挂载。
+  - **治理**：写入前批内去重（`merge_in_batch`）、路由头与三键通过 `routing_ctx` 注入、幂等键与重试在 Memory adapter 层已有覆盖。
+- 发现
+  - Graph Builder TODO 清单的 1-7 阶段均已在实现与测试中落地；与可视化展示的阶段一致。
+  - 语义增强回填路径（LLM 输出 → episodic contents）在 `step_write_memory` 已覆盖，同时保留缺省结构化 `semantic_objects` 兜底。
+  - 可观测性：阶段日志/指标/产物落盘已在 `step_build_graph/step_write_memory` 与 `observability.py` 中生效，可与可视化对照回放。
+- 后续
+  - 若更新可视化，请在 `docs/04-Pipeline.md` 附上导出截图或生成脚本入口，保持文档-产物对齐（无需代码改动）。
+
 ## 2025-12-05 SGLang 服务部署（RTX 5070 Blackwell 架构）
 
 - 目标

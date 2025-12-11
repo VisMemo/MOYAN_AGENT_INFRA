@@ -54,10 +54,12 @@ def _to_contract_evidence(ev: GraphEvidence | ContractEvidence) -> ContractEvide
         algorithm=ev.algorithm,
         algorithm_version=ev.algorithm_version,
         confidence=float(ev.confidence),
+        modality=getattr(ev, "modality", None),
         bbox=ev.bbox,
         offset_in_segment=ev.offset_in_segment,
         text=ev.text,
         subtype=ev.subtype,
+        extras=ev.extras or None,
     )
 
 

@@ -373,6 +373,20 @@ class VideoGraphMapper:
                 rel = "said_by"
             elif s_t == "semantic" and d_t == "episodic":
                 rel = "describes"
+            elif s_t == "img" and d_t == "voice":
+                # optional direct link from face to voice when fusion created edge
+                rel = "said_by"
+            elif s_t == "voice" and d_t == "img":
+                # symmetric to img->voice when only voice->face edge exists
+                rel = "said_by"
+            elif s_t in ("episodic", "semantic") and d_t in ("structured", "semantic"):
+                # structured or semantic nodes carrying entity_type represent room/scene/device/object
+                ent_type = (getattr(d, "metadata", {}) or {}).get("entity_type")
+                if ent_type:
+                    if ent_type in ("room", "scene", "place"):
+                        rel = "located_in"
+                    else:
+                        rel = "describes"
             # 其他组合暂不处理
             if rel:
                 edges.append(Edge(src_id=node_id_to_entry_id.get(src, f"tmp-{src}"), dst_id=node_id_to_entry_id.get(dst, f"tmp-{dst}"), rel_type=rel, weight=float(w or 1.0)))
@@ -499,6 +513,13 @@ class VideoGraphMapper:
         self._last_node_id_to_entry = dict(node_id_to_entry_id)
         self._last_location_entries = dict(location_to_entry_id)
         self._last_device_entries = dict(device_to_entry_id)
+        # Ensure all entries carry three-key scope (character/location/device may be added late)
+        for e in entries:
+            try:
+                md = dict(e.metadata or {})
+                e.metadata = self._apply_three_keys(md, defaults)
+            except Exception:
+                continue
         self._last_entries = entries
         return entries, edges
 
