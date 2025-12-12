@@ -24,6 +24,7 @@ from modules.memorization_agent.application.config import (
     build_routing_context,
     load_memorization_config,
 )
+from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
@@ -96,6 +97,8 @@ async def process_task(task: Dict[str, Any], orch: Orchestrator, cfg: Dict[str, 
         rctx["user_id"] = list(task["user_ids"])
     if task.get("memory_domain"):
         rctx["memory_domain"] = task["memory_domain"]
+    # Recompute routing headers after task-level overrides to keep HTTP attribution correct.
+    rctx["routing_headers"] = build_routing_headers(rctx)
     return await orch.process_video(path, routing_ctx=rctx, extra_ctx={"sampling_log": sampling_log})
 
 
