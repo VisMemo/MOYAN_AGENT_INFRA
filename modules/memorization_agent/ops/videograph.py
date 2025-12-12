@@ -22,7 +22,11 @@ import struct
 
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt  # type: ignore
+except Exception:  # pragma: no cover
+    # Matplotlib is optional; avoid import-time hard failure (e.g., NumPy ABI mismatch).
+    plt = None  # type: ignore
 import base64
 from io import BytesIO
 from PIL import Image

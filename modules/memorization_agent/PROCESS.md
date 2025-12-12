@@ -20,6 +20,49 @@
 - 评估
   - Guard 的可观测性补齐，能按拒绝原因/关系做监控；轻量 DAG 保持通过。注册 operator 的“真实 DAG + Jian.mp4”跑通（使用 InMem 后端、轻量 embed stub），验证了 appears_in/said_by/located_in/describes 全链路写入。真实算子链路、阶段级指标与健康检查端点仍待补。
 
+## 2025-12-12 P0 真实后端 E2E 回归固化（Qdrant/Neo4j/Memory HTTP）
+
+- 目标
+  - 将“真实后端（Qdrant/Neo4j）+ Memory HTTP 服务 + Memorization DAG”闭环固化为 CI 可跑的分层 e2e 测试。
+  - 保持 CI 可重复、离线友好：不依赖 GPU/大模型权重下载，后端由 CI service 启动。
+- 实现
+  - 新增 e2e 测试 `tests/integration/test_e2e_real_backends.py`：
+    - 启动本地 uvicorn Memory HTTP（FastAPI app）；
+    - 使用真实 Qdrant/Neo4j 服务写入；
+    - 复用 real DAG pipeline steps，但通过 stub vision/audio operator 与轻量 embedding 保证确定性；
+    - 写入后分别对 Qdrant collection 与 Neo4j 图做存在性断言。
+  - 新增 GitHub Actions workflow `.github/workflows/ci.yml`：
+    - 通过 `services` 起 Qdrant/Neo4j；
+    - 设置 `RUN_REAL_BACKENDS_E2E=1` 与后端连接 env；
+    - 默认跑 `pytest -m "not multimodal and not slow"`。
+- 测试验证
+  - 本地有 docker 后端时：
+    - `RUN_REAL_BACKENDS_E2E=1 QDRANT_HOST=127.0.0.1 QDRANT_PORT=6333 NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=password uv run pytest modules/memorization_agent/tests/integration/test_e2e_real_backends.py -q`
+  - CI 自动执行 workflow 中同等命令与环境。
+- 评估
+  - 真实存储/HTTP 链路的回归门禁建立，避免 InMem-only 的假阳性；stub ops 保证 CI 稳定与耗时可控。后续若需要“真实视觉/语音算子链”在 CI 中强制回归，可另起 P1 目标并引入权重缓存与慢测分组。
+
+## 2025-12-12 P0 本地/CI 兼容性修复与真实后端 E2E 可靠性补强
+
+- 目标
+  - 解决本地 NumPy2 与系统编译 CV/可视化依赖（matplotlib/cv2）ABI 冲突导致的导入期崩溃，保证测试收集与 e2e 跑通。
+  - 让真实后端 e2e 对本地代理环境与后端冷启动更健壮。
+- 实现
+  - `ops/videograph.py`、`ops/memory_processing.py`：`matplotlib` 改为可选懒加载，避免 import-time 崩溃。
+  - `ops/memory_processing.py`：去除导入期读取相对路径 `configs/processing_config.json`，统一走 `get_processing_config()`，消除副作用与路径不确定性。
+  - `adapters/memory_adapter.py`：HTTP 模式下 `httpx.AsyncClient(trust_env=False)`，避免本地 SOCKS 代理变量污染导致请求失败。
+  - `tests/integration/test_e2e_real_backends.py`：
+    - fixture 预检 Qdrant/Neo4j readiness；Memory HTTP 等端口打开后继续；
+    - 为本地 NumPy ABI 不兼容场景引入 `FakeVideoGraph` 与 stub probe/slice/vision/audio/fusion，聚焦真实写入闭环；
+    - 补齐 `X-Tenant-ID` 头，满足 Memory HTTP 无 auth 模式的硬租户要求。
+  - CI：新增 `.github/workflows/ci.yml` 用 GitHub Actions services 起 Qdrant/Neo4j，并自动跑真实后端 e2e。
+- 测试验证
+  - 本地 docker 后端：
+    - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 RUN_REAL_BACKENDS_E2E=1 QDRANT_HOST=127.0.0.1 QDRANT_PORT=6333 NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=password uv run pytest modules/memorization_agent/tests/integration/test_e2e_real_backends.py -rs`
+  - 结果：真实后端写入闭环通过（Qdrant points + Neo4j nodes/edges 断言成立）。
+- 评估
+  - 兼容性问题被约束在可视化/CV 依赖层，不再影响核心 pipeline 与 e2e 回归；真实后端 e2e 对本地环境/冷启动稳定，可作为 CI 质量门禁。
+
 - 目标
   - 为 graph building 工作 demo 定义可操作的验收标准，覆盖从中间表示到 Memory 写入的闭环，便于回归与对外展示。
 - 验收标准（需同时满足）

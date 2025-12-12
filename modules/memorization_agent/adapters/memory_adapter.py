@@ -126,7 +126,9 @@ class MemoryAdapter:
         start = time.perf_counter()
         for attempt in range(5):
             try:
-                async with httpx.AsyncClient(timeout=30, headers=hdrs) as client:
+                # Do not trust env proxies by default; local shells may inject SOCKS schemes
+                # that httpx does not support, and CI should be proxy-free.
+                async with httpx.AsyncClient(timeout=30, headers=hdrs, trust_env=False) as client:
                     r = await client.post(url, json=json_payload)
                     if r.status_code >= 500:
                         raise httpx.HTTPError(f"server_error:{r.status_code}")
@@ -287,7 +289,7 @@ class MemoryAdapter:
             import httpx
             if not self.base_url:
                 raise ValueError("base_url required for http mode")
-            async with httpx.AsyncClient(timeout=30, headers=self._headers()) as client:
+            async with httpx.AsyncClient(timeout=30, headers=self._headers(), trust_env=False) as client:
                 r = await client.post(f"{self.base_url}/rollback", json={"version": version})
                 if r.status_code >= 400:
                     return {"ok": False, "error": r.text}
