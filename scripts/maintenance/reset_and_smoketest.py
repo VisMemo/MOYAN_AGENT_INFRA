@@ -91,7 +91,11 @@ def clear_neo4j_http(neo4j_http: str, user: str, pwd: str) -> Dict[str, Any]:
 
 def ensure_collections(memory_base: str) -> Dict[str, Any]:
     try:
-        r = requests.post(f"{memory_base.rstrip('/')}/admin/ensure_collections", timeout=10)
+        headers = {
+            "X-Tenant-ID": "locomo_bench",
+            "X-Request-Signature": "benchmark",
+        }
+        r = requests.post(f"{memory_base.rstrip('/')}/admin/ensure_collections", headers=headers, timeout=10)
         if r.status_code == 200:
             return r.json() or {"ok": False}
         return {"ok": False, "status": r.status_code, "text": r.text[:200]}

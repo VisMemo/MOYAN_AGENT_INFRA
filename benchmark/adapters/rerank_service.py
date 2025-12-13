@@ -57,8 +57,8 @@ def _compute_final_score(
 ) -> float:
     """统一的分数融合逻辑。
     
-    final_score = w_base * norm(base_score)
-                + w_rerank * norm(rerank_score)
+    final_score = w_base * base_score_norm
+                + w_rerank * rerank_score_norm
                 + w_type * type_bias[evidence_type]
     
     这样"类型权重调整"、"是否使用 rerank score"、"仅使用 base_score 回退"
@@ -88,17 +88,23 @@ class NoopRerankService:
         candidates: List[RetrievalCandidate],
     ) -> List[RerankResult]:
         """直接按 base_score 排序，rerank_score = base_score。"""
+        if not candidates:
+            return []
+        base_scores = [c.base_score for c in candidates]
+        min_base = min(base_scores)
+        max_base = max(base_scores)
         results = []
         for candidate in candidates:
+            norm_base = _normalize_score(candidate.base_score, min_base, max_base)
             final_score = _compute_final_score(
-                base_score=candidate.base_score,
-                rerank_score=candidate.base_score,  # noop: rerank_score = base_score
+                base_score=norm_base,
+                rerank_score=norm_base,  # noop: rerank_score = base_score_norm
                 evidence_type=candidate.evidence_type,
                 config=self.config,
             )
             results.append(RerankResult(
                 candidate=candidate,
-                rerank_score=candidate.base_score,
+                rerank_score=norm_base,
                 final_score=final_score,
                 rank=0,  # 稍后填充
             ))
@@ -154,6 +160,10 @@ Example: {{"1": 0.9, "2": 0.3, "3": 0.7}}"""
         """使用 LLM 对候选重排。"""
         if not candidates:
             return []
+
+        base_scores_all = [c.base_score for c in candidates]
+        min_base = min(base_scores_all)
+        max_base = max(base_scores_all)
         
         # 只对 top_n 个候选做 rerank
         to_rerank = candidates[:self.config.top_n]
@@ -167,34 +177,46 @@ Example: {{"1": 0.9, "2": 0.3, "3": 0.7}}"""
         
         # 调用 LLM 获取分数
         prompt = self.RERANK_PROMPT.format(query=query, passages=passages_text)
+        llm_failed = False
         try:
             raw = self.llm.generate("", prompt)
             scores = self._parse_scores(raw, len(to_rerank))
+            if not scores:
+                # LLM 返回不可解析内容时视为失败，回退到 base_score 行为
+                llm_failed = True
+                scores = {i: c.base_score for i, c in enumerate(to_rerank)}
         except Exception as e:
             logger.warning(f"LLM rerank failed: {e}, falling back to base scores")
+            llm_failed = True
             scores = {i: c.base_score for i, c in enumerate(to_rerank)}
         
         # 计算 final_score
         results = []
         for i, candidate in enumerate(to_rerank):
             rerank_score = scores.get(i, candidate.base_score)
+            norm_base = _normalize_score(candidate.base_score, min_base, max_base)
+            if llm_failed:
+                norm_rerank = norm_base
+            else:
+                norm_rerank = _normalize_score(float(rerank_score), 0.0, 1.0)
             final_score = _compute_final_score(
-                base_score=candidate.base_score,
-                rerank_score=rerank_score,
+                base_score=norm_base,
+                rerank_score=norm_rerank,
                 evidence_type=candidate.evidence_type,
                 config=self.config,
             )
             results.append(RerankResult(
                 candidate=candidate,
-                rerank_score=rerank_score,
+                rerank_score=norm_rerank,
                 final_score=final_score,
                 rank=0,
             ))
         
         # 对未 rerank 的候选，直接用 base_score
         for candidate in rest:
+            norm_base = _normalize_score(candidate.base_score, min_base, max_base)
             final_score = _compute_final_score(
-                base_score=candidate.base_score,
+                base_score=norm_base,
                 rerank_score=0.0,  # 未 rerank，给低分
                 evidence_type=candidate.evidence_type,
                 config=self.config,

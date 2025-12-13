@@ -81,12 +81,22 @@ def make_timeslice_id(sample_id: str, session_num: int) -> str:
     return f"{sample_id}_session_{session_num}_ts"
 
 
-def convert_sample(sample: dict, tenant_id: str, user_id: str) -> tuple[list[dict], list[dict]]:
-    """转换单个样本，返回 (events, queries)"""
+def convert_sample(sample: dict, tenant_id: str, user_id_prefix: str) -> tuple[list[dict], list[dict]]:
+    """转换单个样本，返回 (events, queries)。
+
+    注意：为了支持全量导入 + 按 sample_id 隔离检索，
+    本模块默认将 user_id 设为 `{user_id_prefix}_{sample_id}`；
+    若传入的 `user_id_prefix` 已经以 `_{sample_id}` 结尾，则视为完整 user_id 并保持原样。
+    """
     events = []
     queries = []
     
     sample_id = sample.get('sample_id', 'conv-0')
+    base_user = (user_id_prefix or "locomo_user").rstrip("_")
+    if base_user.endswith(f"_{sample_id}"):
+        user_id = base_user
+    else:
+        user_id = f"{base_user}_{sample_id}"
     conv = sample.get('conversation', {})
     qa_list = sample.get('qa', [])
     
@@ -220,8 +230,12 @@ def main():
                         help="Only process specific sample (e.g., conv-26)")
     parser.add_argument("--tenant", type=str, default="locomo_bench",
                         help="Tenant ID")
-    parser.add_argument("--user", type=str, default="locomo_user",
-                        help="User ID")
+    parser.add_argument(
+        "--user",
+        type=str,
+        default="locomo_user",
+        help="User ID prefix. Actual user_id will be '{prefix}_{sample_id}'.",
+    )
     
     args = parser.parse_args()
     

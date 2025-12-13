@@ -294,6 +294,16 @@ def run_benchmark(
 
         latency_ms = (time.perf_counter() - t0) * 1000
 
+        # 分离延迟：从 adapter.debug.plan 读取（若存在），不破坏其它 adapter
+        plan_debug = (answer.get("debug") or {}).get("plan") if isinstance(answer, dict) else None
+        retrieval_latency_ms = None
+        qa_latency_ms = None
+        adapter_total_latency_ms = None
+        if isinstance(plan_debug, dict):
+            retrieval_latency_ms = plan_debug.get("retrieval_latency_ms")
+            qa_latency_ms = plan_debug.get("qa_latency_ms")
+            adapter_total_latency_ms = plan_debug.get("total_latency_ms")
+
         # 4. 审计回答
         answer_audit = audit_answer(answer, q_data)
         if answer_audit["is_insufficient_response"]:
@@ -318,16 +328,19 @@ def run_benchmark(
         j_score: dict = {}
         judge_audit: dict = {}
         binary_label: str | None = None
+        judge_latency_ms = None
         if judge:
             try:
                 # 独立二元 Judge（Backboard 风格），只看 Question / Gold / Answer
                 gold_answer = q_data.get("ground_truth", "")
                 try:
+                    j0 = time.perf_counter()
                     binary_res = judge.evaluate_binary(
                         question=query.text,
                         generated_answer=answer.get("answer", ""),
                         gold_answer=gold_answer,
                     )
+                    judge_latency_ms = (time.perf_counter() - j0) * 1000
                     binary_label = binary_res.label
                     metrics["binary_correct"] = binary_res.score
                     local_audit["binary_correct"] = int(binary_res.score)
@@ -339,6 +352,14 @@ def run_benchmark(
                 log(f"  Judge 评分失败: {e}", "ERROR")
 
         # 不再写入 j_* 软评分，后续只统计二元正确率
+        if retrieval_latency_ms is not None:
+            metrics["retrieval_latency_ms"] = float(retrieval_latency_ms)
+        if qa_latency_ms is not None:
+            metrics["qa_latency_ms"] = float(qa_latency_ms)
+        if adapter_total_latency_ms is not None:
+            metrics["adapter_total_latency_ms"] = float(adapter_total_latency_ms)
+        if judge_latency_ms is not None:
+            metrics["judge_latency_ms"] = float(judge_latency_ms)
         return idx, answer, metrics, local_audit, {"binary_label": binary_label}
 
     # 并发执行
@@ -392,6 +413,12 @@ def run_benchmark(
         + per_category_accuracy["Open-Domain"]
     ) / 4.0
 
+    # Question-level overall excluding L5 (Adversarial)
+    core_results = [r for r in results if (r.get("task") or "") != "L5"]
+    core_total = len(core_results)
+    core_correct = sum(r["audit"].get("binary_correct", 0) for r in core_results)
+    binary_correct_core = core_correct / core_total if core_total else 0.0
+
     audit_summary = {
         "total": len(queries),
         "retrieval_success": sum(1 for r in results if r["audit"]["retrieval_success"] > 0),
@@ -406,6 +433,7 @@ def run_benchmark(
         "fact_types": {},
         "fact_sources": {},
         "binary_correct_count": sum(r["audit"].get("binary_correct", 0) for r in results),
+        "binary_correct_core": binary_correct_core,
         "per_task_accuracy": per_task_accuracy,
         "per_category_accuracy": per_category_accuracy,
         "j_overall_binary": j_overall_binary,
@@ -428,6 +456,7 @@ def run_benchmark(
     if audit_summary["total"] > 0:
         log(f"二元评估 - 正确: {audit_summary['binary_correct_count']}/{audit_summary['total']} "
             f"({audit_summary['binary_correct_count'] / audit_summary['total']:.2%})")
+        log(f"二元评估（排除 L5）: {audit_summary['binary_correct_core'] * 100:.2f}%")
         log(f"J-Overall (binary, LoCoMo style): {audit_summary['j_overall_binary'] * 100:.2f}%")
     
     log("-" * 50)
@@ -468,6 +497,7 @@ def run_benchmark(
             for cat, acc in per_category_accuracy.items():
                 f.write(f"binary_{cat},{acc}\n")
             # 整体 J-Overall（二元正确率）
+            f.write(f"binary_correct_core,{binary_correct_core}\n")
             f.write(f"j_overall_binary,{j_overall_binary}\n")
         log(f"摘要已保存: {csv_path}", "OK")
     

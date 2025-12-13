@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -49,6 +51,47 @@ def _get_sorted_sessions(sample: Dict[str, Any]) -> List[tuple[int, str, List[Di
     return sessions
 
 
+def _normalize_reference_time(dt_str: str) -> str:
+    """将 LoCoMo 的 session date_time 规范为 'YYYY-MM-DD HH:MM'，失败则返回原字符串。"""
+    if not dt_str:
+        return ""
+    try:
+        match = re.match(
+            r"(\d+):(\d+)\s*(am|pm)\s+on\s+(\d+)\s+(\w+),?\s*(\d{4})",
+            dt_str.strip(),
+            re.I,
+        )
+        if match:
+            hour, minute, ampm, day, month_name, year = match.groups()
+            hour_i = int(hour)
+            minute_i = int(minute)
+            if ampm.lower() == "pm" and hour_i != 12:
+                hour_i += 12
+            elif ampm.lower() == "am" and hour_i == 12:
+                hour_i = 0
+
+            months = {
+                "january": 1,
+                "february": 2,
+                "march": 3,
+                "april": 4,
+                "may": 5,
+                "june": 6,
+                "july": 7,
+                "august": 8,
+                "september": 9,
+                "october": 10,
+                "november": 11,
+                "december": 12,
+            }
+            month_i = months.get(month_name.lower(), 1)
+            dt = datetime(int(year), month_i, int(day), hour_i, minute_i)
+            return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+    return dt_str.strip()
+
+
 def _build_session_batch_context(
     sample: Dict[str, Any],
     session_indices: List[int],
@@ -73,7 +116,8 @@ def _build_session_batch_context(
         if sess_idx not in session_map:
             continue
         date_time, turns = session_map[sess_idx]
-        parts.append(f"\n[Session {sess_idx}] (Reference Time: {date_time})")
+        ref_time = _normalize_reference_time(str(date_time))
+        parts.append(f"\n[Session {sess_idx}] (Reference Time: {ref_time})")
         for t in turns:
             dia_id = t.get("dia_id", "")
             speaker = t.get("speaker", "")

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import requests
@@ -150,9 +150,23 @@ Rules:
 2. Combine information from multiple evidence entries when needed.
 3. "Fact" entries contain summarized long-term memories - extract key information.
 4. "Event" entries contain original dialogue - quote relevant details.
-5. Only say "insufficient information" if NO evidence is even remotely related.
+5. Only say "insufficient information" if NO evidence provides any relevant signal.
+   For judgment/leaning questions, weak but clear directional signals should still yield a cautious leaning.
 6. Be concise but complete - include names, dates, actions found in evidence.
-7. Do NOT hallucinate details not present in the evidence."""
+7. Do NOT hallucinate details not present in the evidence.
+8. Judgment / leaning questions policy:
+   - If the question asks for a judgment, tendency, belief, preference, or likelihood
+     (e.g., "would", "considered", "likely", "is X?", "does Y prefer...?", "how would you describe...",
+     or Chinese equivalents like "是否/算不算/会不会/倾向于/你觉得"),
+     then when evidence contains a clear directional signal (even if not a perfect proof),
+     give a best-guess leaning such as "Likely yes/no" or "Probably X" and cite the specific evidence.
+   - Treat indirect but consistent signals as valid evidence (e.g., repeated behaviors, long-term plans,
+     expressed satisfaction/dissatisfaction, or sustained life choices). If such signals point in one direction,
+     prefer a cautious leaning over refusing to answer.
+   - If evidence is mixed or weak, state the leaning with uncertainty ("likely", "probably", "uncertain")
+     and explain why.
+   - Only use "insufficient information" when there is truly no relevant signal at all.
+   - Never introduce new facts beyond what evidence supports."""
 
 
 class MoyanMemoryQAAdapter(BenchmarkAdapter):
@@ -236,15 +250,22 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
         }
 
         # 2. Rerank（如启用）
+        # 注意：这里不能修改共享的 self._rerank_config（Step5 可能并发调用），否则会产生竞态。
         if self._rerank_config.enabled and evidence_items:
-            rerank_pool_size = getattr(self._rerank_config, "rerank_pool_size", 30)
-            original_top_n = self._rerank_config.top_n
-            self._rerank_config.top_n = rerank_pool_size
+            rerank_pool_size = int(getattr(self._rerank_config, "rerank_pool_size", 30) or 30)
+            original_top_n = int(self._rerank_config.top_n or 20)
+            pool_size = max(rerank_pool_size, original_top_n)
 
-            candidates = self._convert_to_candidates(query.text, evidence_items[:rerank_pool_size])
-            rerank_results = self._rerank_service.rerank(query.text, candidates)
+            candidates = self._convert_to_candidates(query.text, evidence_items[:pool_size])
 
-            self._rerank_config.top_n = original_top_n
+            # 为本次调用创建独立配置与服务，避免线程间共享状态
+            call_cfg = replace(self._rerank_config, top_n=pool_size)
+            call_service = create_rerank_service(
+                call_cfg,
+                llm_client=self._qa if call_cfg.model == "llm" else None,
+            )
+            rerank_results = call_service.rerank(query.text, candidates)
+
             evidence_items = self._convert_from_rerank(rerank_results)[:original_top_n]
 
             executed_calls.append(
@@ -256,7 +277,13 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
             )
 
         # 3. QA 生成
+        qa_start = time.perf_counter()
         answer_text = self._generate_answer(query, evidence_items)
+        qa_latency_ms = (time.perf_counter() - qa_start) * 1000
+
+        total_latency_ms = (time.perf_counter() - start_time) * 1000
+        plan["qa_latency_ms"] = qa_latency_ms
+        plan["total_latency_ms"] = total_latency_ms
 
         evidence_details = []
         for e in evidence_items:
@@ -301,6 +328,7 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
 
         # 1) Fact Search
         facts: List[Dict[str, Any]] = []
+        fact_error: str | None = None
         try:
             payload: Dict[str, Any] = {
                 "query": query_text,
@@ -324,9 +352,12 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
             )
             resp.raise_for_status()
             facts = self._extract_fact_hits_v2(resp.json().get("hits", []))
-        except Exception:
+        except Exception as exc:
             facts = []
-        executed_calls.append({"api": "fact_search", "count": len(facts)})
+            fact_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        executed_calls.append(
+            {"api": "fact_search", "count": len(facts), **({"error": fact_error} if fact_error else {})}
+        )
 
         # 2) Trace References
         refs: List[Dict[str, Any]] = []
@@ -350,6 +381,7 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
 
         # 3) Event Search
         events: List[Dict[str, Any]] = []
+        event_error: str | None = None
         try:
             payload_ev: Dict[str, Any] = {
                 "query": query_text,
@@ -372,9 +404,12 @@ class MoyanMemoryQAAdapter(BenchmarkAdapter):
             )
             resp_ev.raise_for_status()
             events = self._extract_event_hits_v2(resp_ev.json().get("hits", []))
-        except Exception:
+        except Exception as exc:
             events = []
-        executed_calls.append({"api": "event_search", "count": len(events)})
+            event_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        executed_calls.append(
+            {"api": "event_search", "count": len(events), **({"error": event_error} if event_error else {})}
+        )
 
         # 4) 融合 + 加权 + 去重
         all_hits: List[Dict[str, Any]] = []

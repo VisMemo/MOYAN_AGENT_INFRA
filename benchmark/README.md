@@ -59,6 +59,7 @@ LoCoMo 的题目带有任务标签 L1–L5，我们按官方定义映射为：
   - `events.jsonl`：  
     - `kind="event"`：逐轮对话，包含文本、时间戳、speaker、sample_id 等；  
     - `kind="timeslice"`：按 session 生成时间片节点；  
+    - `user_id` 默认为 `{user_prefix}_{sample_id}`（如 `locomo_user_conv-26`），用于全量导入后的按对话隔离检索；  
   - `queries.jsonl`：  
     - 每条包含 `query_id / text / ground_truth / evidence_ids / task / metadata`。  
 
@@ -261,4 +262,3 @@ python scripts/step5_run_benchmark.py \
 - Judge：`openai/gpt-4o-mini`（OpenRouter，可通过环境变量覆盖）
 
 这些模型可以通过命令行参数或环境变量调整，但本 README 描述的是当前默认、经过验证的配置。
-
