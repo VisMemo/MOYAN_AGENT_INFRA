@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Tuple
 
-from benchmark.adapters.base import Query
+from adapters.base import Query
 
 
 def _normalize_text(text: str | None) -> str:
@@ -56,13 +56,33 @@ def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, A
         metrics["f1"] = f1
         metrics["precision"] = precision
         metrics["recall"] = recall
-    metrics["has_answer"] = 1.0 if normalized_pred else 0.0
+    # has_answer: 只有当回答非空且不是"信息不足"类回答时才算 1.0
+    insufficient_patterns = [
+        "insufficient information",
+        "no relevant information",
+        "cannot answer",
+        "unable to answer",
+        "no evidence",
+        "don't have enough",
+        "do not have enough",
+        "cannot provide",
+        "unable to provide",
+        "cannot determine",
+        "unable to determine",
+    ]
+    is_insufficient = any(p in normalized_pred for p in insufficient_patterns)
+    metrics["has_answer"] = 1.0 if (normalized_pred and not is_insufficient) else 0.0
+    
+    # retrieval_success: 检索是否返回了非空结果
+    candidates = retrieval.get("candidates", []) if isinstance(retrieval, dict) else []
+    metrics["retrieval_success"] = 1.0 if len(candidates) > 0 else 0.0
+    metrics["candidates_count"] = float(len(candidates))
 
     # 计算 evidence 召回率
     # 支持多种格式: gold_event_ids, evidence (LoCoMo 格式如 "D1:3")
     gold_evidence = []
     if isinstance(metadata, dict):
-        gold_evidence = metadata.get("gold_event_ids") or metadata.get("evidence") or []
+        gold_evidence = metadata.get("gold_event_ids") or metadata.get("evidence") or metadata.get("evidence_ids") or []
     
     if gold_evidence:
         retrieved_ids = [
@@ -87,6 +107,17 @@ def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, A
                     hits += 1
                     break
         metrics["support_recall"] = hits / len(gold_evidence)
+        
+        # Evidence Precision: 检索到的候选中有多少命中了 gold evidence
+        # 这是 evidence-level 的精度指标，比 token-level 更合理
+        if retrieved_ids:
+            metrics["evidence_precision"] = hits / len(retrieved_ids)
+        else:
+            metrics["evidence_precision"] = 0.0
+        
+        # 同时记录原始数值，便于诊断
+        metrics["evidence_hits"] = float(hits)
+        metrics["evidence_expected"] = float(len(gold_evidence))
 
     return metrics
 

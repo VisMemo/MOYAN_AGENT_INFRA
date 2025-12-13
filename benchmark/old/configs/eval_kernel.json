@@ -1,0 +1,32 @@
+{
+  "benchmarks": [
+    {
+      "name": "LoCoMo_Kernel_Eval",
+      "dataset_path": "benchmark/datasets/converted/unified/events_unified.jsonl",
+      "queries_path": "benchmark/datasets/converted/unified/queries_unified.jsonl"
+    }
+  ],
+  "systems": [
+    {
+      "name": "moyan_kernel",
+      "adapter": "moyan_adapter",
+      "options": {
+        "base_url": "http://localhost:8000",
+        "tenant_id": "locomo_kernel",
+        "timeout": 15.0
+      }
+    }
+  ],
+  "judge": null,
+  "output": {
+    "dir": "benchmark/outputs/1. 纯内核评测",
+    "save_retrieval": true,
+    "save_answers": false,
+    "save_metrics": true,
+    "plot_metrics": [
+      "hit_rate",
+      "mrr",
+      "support_recall"
+    ]
+  }
+}

@@ -461,3 +461,24 @@
 > 简化总结：  
 > - v0.8/v0.9 负责把 22 条检索/推理场景从“理论对标”落地为“可执行的测试套件”；  
 > - v1.0 收尾负责冻结公共 API、配置与文档，把当前这套记忆系统包装成一个对小规模客户足够实用、对我们自己足够可维护的 MVP。 
+
+---
+
+## 6. 文档重构（V2：对话管线高层 API 合同补全）（2025-12-13）
+
+- 范围（Files）
+  - 新增/更新：`modules/memory/docs/00_INDEX.md`、`modules/memory/docs/API_QUICKSTART_v2.md`、`modules/memory/docs/GRAPH_v1.md`、`modules/memory/README.md`
+- 决策（Why）
+  - 停止在旧文档上“补丁式修修补补”，改为新增 V2 文档作为当前推荐入口，避免历史表述与现状实现长期漂移；
+  - 把后续要实现的 `session_write/retrieval` 先固化为“可施工的合同”（签名/返回/降级规则/隔离规范），再做代码落地，减少返工。
+- 关键补全点（What）
+  - 明确 Tenant 的现实约束：`X-Tenant-ID`（header）与 `filters.tenant_id`（body）必须同时具备，否则会出现跨租户召回风险；
+  - 明确 `dialog_v1` 的 3 路检索策略（Fact / Trace / Event）与融合/去重/rerank 的合同结构（对齐 benchmark 思路）；
+  - 补齐多端/设备隔离：不引入新字段，复用 `metadata.user_id[]` token 化承载 `u:`/`p:`/`d:`/`pub`，并给出推荐组合与 `user_match` 语义；
+  - 区分两类 key 的职责边界：
+    - 产品 APIK：用于跨 MCP 客户端/多设备的用户访问（鉴权/限流/审计），建议走 `X-API-Token` 并在生产开启 `auth/signing/limits`；
+    - BYOK：仅用于抽取/rerank（客户端库侧），后端 `/search`/`/write` 不接收也不保存用户模型 key。
+  - 明确现状实现的鉴权 header：默认读取 `X-API-Token`（可配置），不解析 `Authorization: Bearer ...`，避免线上接入误用。
+  - 补齐“外接 SaaS/IdP 未定”的兼容策略：冻结最小 claims 合同（`tenant_id` + `sub`），推荐在网关层归一化（签发内部 JWT），避免把 Memory 绑死在某一家 SaaS 的 token 形态上。
+- 验证（Test）
+  - 本周期为文档合同补全，未引入代码行为变更；代码落地与测试将作为下一周期交付项（见 TODO）。

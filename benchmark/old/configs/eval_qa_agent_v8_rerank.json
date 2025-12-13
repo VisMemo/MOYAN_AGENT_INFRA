@@ -1,0 +1,27 @@
+{
+  "adapter": "benchmark.adapters.moyan_memory_qa_adapter",
+  "base_url": "http://localhost:8000",
+  "tenant_id": "locomo_bench",
+  "timeout": 30.0,
+  "max_rounds": 2,
+  "planner": {
+    "backend": "dashscope",
+    "model": "qwen-turbo",
+    "temperature": 0.0,
+    "max_tokens": 512
+  },
+  "qa": {
+    "backend": "dashscope",
+    "model": "qwen-turbo",
+    "temperature": 0.0,
+    "max_tokens": 1024
+  },
+  "rerank": {
+    "enabled": false,
+    "model": "llm",
+    "top_n": 12,
+    "weight_base": 0.3,
+    "weight_rerank": 0.6,
+    "weight_type": 0.1
+  }
+}

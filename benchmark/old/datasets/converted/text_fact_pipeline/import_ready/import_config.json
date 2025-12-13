@@ -1,0 +1,8 @@
+{
+  "samples": [
+    "conv-26"
+  ],
+  "entries_count": 181,
+  "links_count": 811,
+  "source_dir": "benchmark/datasets/converted/text_fact_pipeline/v2_full_batch"
+}

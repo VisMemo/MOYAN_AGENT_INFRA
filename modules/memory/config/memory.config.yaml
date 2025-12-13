@@ -13,11 +13,12 @@ memory:
       clip_image: memory_clip_image
       face: memory_face
     embedding:              # 嵌入提供商（上游未给向量时兜底）
-      provider: qwen        # 使用 DashScope text-embedding-v4
-      model: text-embedding-v4   # 最新版本，区分度最高
-      dim: 2048             # 最高维度（打榜最佳）
+      provider: openrouter        # 通过 OpenRouter 使用 OpenAI 嵌入
+      model: openai/text-embedding-3-small   # LoCoMo 基准下区分度最佳
+      dim: 1536             # text-embedding-3-small 原生维度
+      api_key: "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"  # 本机测试用 OpenRouter key
       normalize: true       # L2 归一化
-      batch_size: 10        # DashScope 限制每批最多10条
+      batch_size: 32        # 文本嵌入批大小（OpenRouter 下可安全提升并发）
       distance: cosine      # 相似度度量：cosine/dot/euclid
       image:                # 图像嵌入（占位，后续可替换为真实）
         provider: clip

@@ -772,6 +772,7 @@ class WriteBody(BaseModel):
     entries: List[Dict[str, Any]]
     links: Optional[List[Dict[str, Any]]] = None
     upsert: bool = True
+    return_id_map: bool = False  # 是否返回 logical_id → UUID 映射
 
 
 class UpdateBody(BaseModel):
@@ -937,12 +938,33 @@ async def object_search(body: ObjectSearchBody, request: Request):
 
 @app.post("/write")
 async def write(body: WriteBody, request: Request):
-    await _enforce_security(request, require_signature=True)
+    # Enforce auth + signature and capture tenant for vector-store scoping.
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id") or "") if ctx else ""
     try:
         entries = [MemoryEntry.model_validate(e) for e in body.entries]
+        # Propagate tenant_id into metadata for all entries unless explicitly provided.
+        if tenant_id:
+            for ent in entries:
+                try:
+                    md = dict(ent.metadata or {})
+                    if not md.get("tenant_id"):
+                        md["tenant_id"] = tenant_id
+                    ent.metadata = md
+                except Exception:
+                    # Best-effort; do not block writes on metadata enrichment.
+                    pass
         links = [Edge.model_validate(l) for l in body.links] if body.links else None
-        ver = await svc.write(entries, links, upsert=body.upsert)
-        return ver.model_dump()
+        res = await svc.write(entries, links, upsert=body.upsert, return_id_map=body.return_id_map)
+        if body.return_id_map and isinstance(res, tuple):
+            ver, id_map = res
+            data = ver.model_dump()
+            data["id_map"] = id_map
+            return data
+        if isinstance(res, tuple):
+            # Should not happen unless caller forgot to set return_id_map; fall back gracefully.
+            res = res[0]
+        return res.model_dump()
     except Exception as e:
         # Expose underlying error to client to simplify diagnostics during experiments
         raise HTTPException(status_code=500, detail=str(e))

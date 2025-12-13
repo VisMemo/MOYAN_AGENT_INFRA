@@ -1,0 +1,49 @@
+{
+  "version": "v2_full_batch",
+  "created_at": "2024-12-07",
+  "description": "Full batch extraction - all sessions, no fact limit, batch_sessions=5",
+  
+  "extraction": {
+    "model": "google/gemini-2.5-flash-lite",
+    "batch_sessions": 5,
+    "max_sessions": 0,
+    "limit": 0,
+    "results": {
+      "samples_processed": 10,
+      "total_batches": 57,
+      "failed_batches": 2,
+      "facts_extracted": 2576
+    }
+  },
+  
+  "graph_mapping": {
+    "tenant": "locomo_bench",
+    "results": {
+      "fact_entries": 2576,
+      "total_links": 7449,
+      "derived_from_edges": 4519,
+      "contains_edges": 2930,
+      "missing_event_warnings": 4,
+      "missing_timeslice_warnings": 1
+    }
+  },
+  
+  "per_sample_stats": {
+    "conv-26": {"sessions": 19, "facts": 179},
+    "conv-30": {"sessions": 19, "facts": 190},
+    "conv-41": {"sessions": 32, "facts": 330},
+    "conv-42": {"sessions": 29, "facts": 265},
+    "conv-43": {"sessions": 29, "facts": 406},
+    "conv-44": {"sessions": 28, "facts": 223},
+    "conv-47": {"sessions": 31, "facts": 254},
+    "conv-48": {"sessions": 30, "facts": 233},
+    "conv-49": {"sessions": 25, "facts": 225},
+    "conv-50": {"sessions": 30, "facts": 271}
+  },
+  
+  "comparison_with_v1": {
+    "v1_facts": 150,
+    "v2_facts": 2576,
+    "improvement": "17x more facts"
+  }
+}

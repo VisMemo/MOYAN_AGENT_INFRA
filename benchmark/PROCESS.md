@@ -1,145 +1,61 @@
-# PROCESS
+# PROCESS - benchmark
 
-本周期目标：在仓库根目录下补齐可复现的评测基线，使 MOYAN 与竞品在同一考场可运行、可判分、可出报告。
+本文件记录 benchmark 模块的增量演进与验证情况。历史阶段性记录已归档在 `benchmark/old/`。
 
-## 已完成
+## Cycle 2025-12-12 — LoCoMo 隔离修复 + Rerank 稳定化
 
-### Phase 1: 基础设施
-- 增加 benchmark 包初始化，明确公共入口。
-- 增补评测流程文档与数据集说明，提供示例数据与配置，支持一键运行。
-- 实现可运行的本地适配器、指标计算与报告写出，形成最小闭环。
-- 为转换脚本与 runner 增加可执行逻辑与类型化接口。
-- 补充单元测试，验证示例配置可跑通，输出包含检索/答案/指标。
-- 将 MOYAN/Mem0/Zep 适配器切换为强制 HTTP 实现（需 base_url/api_key），禁止再用内存兜底；新增 live 配置模版。
-- 在 datasets 目录补充外部基准的获取与转换说明，转换脚本新增 LongMemEval 解析。
+目标：修复全量导入下的样本隔离错误，并确保启用 rerank 时行为可预期、可并发。
 
-### Phase 2: 竞品分数收集与 LLM-as-Judge (2025-01-17)
-- **竞品已发布分数收集** (`evaluation/published_scores.py`):
-  - Mem0: LoCoMo +26% vs OpenAI, 91% 延迟降低, 90% token 节省; LongMemEval 达成 91% recall
-  - Zep/Graphiti: DMR 94.8%, 查询 P99 < 70ms
-  - MemGPT/Letta: DMR 93.4%
-  - GraphRAG/LangMem/OpenAI Memory 基线数据
-  - 提供 `get_competitor_score()`, `get_all_scores_for_benchmark()` 等辅助函数
+已完成：
+- Step1 统一 `user_id` 生成规则为 `{user_prefix}_{sample_id}`，与 Step3/Adapter 过滤口径一致，避免 “Fact 能召回、Event 召回为 0” 的半残检索状态。
+- `MoyanMemoryQAAdapter.answer` 的 rerank 流程不再修改共享 `RerankConfig`，改为每次调用使用独立配置与服务，消除并发竞态。
+- `RerankService` 对 `base_score` 做 list-level 归一化，LLM rerank 分数与 base 分数在同一尺度融合；当 LLM 输出不可解析/空结果时回退为 noop 行为。
 
-- **LLM-as-Judge 模块** (`evaluation/llm_judge.py`):
-  - J-Score 四维评分: Factuality / Completeness / Temporality / Reasoning
-  - 支持 OpenAI, Anthropic, OpenRouter 多后端
-  - `create_judge_from_env()` 自动检测环境变量配置
-  - 集成进 runner.py，通过 `--enable-judge` 或配置文件启用
+测试：
+- 新增 `benchmark/tests/test_rerank_service.py`：
+  - Noop rerank 维持 base 排序。
+  - LLM rerank 按 LLM relevance 调整顺序。
+  - LLM 输出异常时回退为 base 排序。
+  - Adapter 调用 rerank 前后不改变共享配置。
 
-- **MOYAN 优势测试数据集** (`sample_data/moyan_advantage_*.jsonl`):
-  - 20 个事件 (3 天跨度)，带 NEXT_EVENT 边、状态追踪、关系标记
-  - 17 个查询覆盖 L1-L5:
-    - L2 (时序): "咖啡后做了什么" → 直接 NEXT_EVENT 边遍历
-    - L3 (多跳): 活动链推理
-    - L4 (比较): 周二 vs 周三比较
-    - L5 (否定): "没做某事" → TimeSlice 聚合验证
+结果：
+- `python -m pytest benchmark/tests`：9 passed
 
-- **对比报告生成器** (`reports/report_generator.py`):
-  - Markdown 表格输出 (多系统/多指标矩阵)
-  - PNG/SVG 柱状图 (matplotlib)
-  - 自动合并已发布分数与实测分数
+## Cycle 2025-12-12 — P1/P2: 检索可观测性 + 隔离回归 + Step2 时间规范化
 
-- **配置文件** (`configs/moyan_advantage.json`):
-  - 专门针对 MOYAN TKG 优势的测试配置
-  - 预配置 J-Score 评估与可视化指标
+目标：在不改 Memory API 的前提下提升 debug 能力与抽取稳定性。
 
-### Phase 3: J-Score ground truth 回退（2025-02-XX）
-- runner 的 ground_truth 解析增加 expected_answer/answer 回退，覆盖 lifelog_bench_v1 等仅给 expected_answer 的数据集，避免 J-Score 评估缺失参考答案。
-- 补充单测 `test_judge_uses_expected_answer_as_ground_truth`，确保 LLM Judge 能收到期望的 ground_truth。
+已完成：
+- `MoyanMemoryQAAdapter` 的 fact/event 两路检索在异常时不再静默吞掉：
+  - `executed_calls` 追加 `error="<ExceptionType>: <msg>"`，便于区分“系统差”与“请求挂”。
+- 增加按样本隔离的回归测试：
+  - `benchmark/tests/test_isolation_filters.py` 断言 `/search` payload 在有 `sample_id` 时使用 `user_id=["locomo_user_{sample_id}"]` 过滤；
+  - 无 `sample_id` 时不强制加 user 过滤。
+- Step2 session header 的 `Reference Time` 规范化为 `YYYY-MM-DD HH:MM`：
+  - 新增 `_normalize_reference_time`，对 LoCoMo 原始格式做解析/格式化，失败回退原字符串。
+  - 新增 `benchmark/tests/test_step2_reference_time.py` 做格式解析与回退验证。
 
-## 测试
-```bash
-# 单元测试
-python -m pytest benchmark/tests
+测试：
+- `python -m pytest benchmark/tests`：9 passed
 
-# 本次改动验证
-python -m pytest benchmark/tests/test_runner.py -k expected_answer  # 环境缺少 pytest，尚未安装未跑通
+## Cycle 2025-12-12 — Overall 口径补全 + 通用倾向策略加强
 
-# 本地流程验证 (不需要线上服务)
-python benchmark/scripts/runner.py --config benchmark/configs/sample_local.json
+目标：避免 overall 指标被 L5 拖偏，并降低判断类问题的保守拒答。
 
-# MOYAN 优势测试 (需要 MOYAN 服务 + LLM API)
-python benchmark/scripts/runner.py --config benchmark/configs/moyan_advantage.json --enable-judge
-```
+已完成：
+- Step5 统计增加 `binary_correct_core`（按题目平均，排除 L5），并写入 `summary.csv`，同时保留原 `binary_correct` 以避免破坏旧口径；官方 J‑Overall 仍以 `j_overall_binary`（四维平均，排除 L5）为准。
+- QA 通用 prompt 的倾向策略更明确：将“间接但一致的信号”视为可用证据，要求在存在方向性线索时给出谨慎 leaning，而非默认信息不足。
 
-## 使用方式
+## Cycle 2025-12-12 — 延迟拆分统计恢复
 
-### 1. 仅对比已发布分数 (无需服务)
-```python
-from benchmark.evaluation import (
-    ALL_PUBLISHED_SCORES,
-    get_comparison_table,
-    get_locomo_jscore_comparison,
-    get_dmr_accuracy_comparison,
-)
+目标：让 benchmark 输出可区分检索/QA/Judge 的耗时，解释全量跑延迟飙升原因。
 
-# 列出所有已收录的竞品
-print(list(ALL_PUBLISHED_SCORES.keys()))
-# ['mem0', 'openai_memory', 'zep', 'memgpt', 'full_context', 'graphrag', 'langmem']
-
-# 获取 LoCoMo J-Score 对比
-for sys, scores in get_locomo_jscore_comparison().items():
-    print(f"{sys}: {scores}")
-# Mem0: {'j_score_single_hop': 67.1, 'j_score_multi_hop': 51.1, 'j_score_temporal': 55.5}
-# OpenAI Memory: {'j_score_single_hop': 63.8, 'j_score_multi_hop': 42.9, 'j_score_temporal': 21.7}
-# ...
-
-# 获取 DMR 准确率对比
-for sys, val in get_dmr_accuracy_comparison().items():
-    print(f"{sys}: {val}%")
-# Zep: 94.8%
-# MemGPT: 93.4%
-```
-
-### 2. 生成对比报告 (已发布 + 实测)
-```python
-from benchmark.reports.report_generator import generate_comparison_report
-
-# 假设 MOYAN 实测分数
-moyan_scores = {"recall@5": 0.94, "latency_p95_ms": 45}
-
-# 生成 Markdown + 图表
-generate_comparison_report(
-    benchmark_name="LoCoMo",
-    moyan_scores=moyan_scores,
-    output_dir="benchmark_outputs/comparison",
-)
-```
-
-### 3. 使用 LLM-as-Judge
-```python
-from benchmark.evaluation import LLMJudge, JudgeConfig
-
-judge = LLMJudge(JudgeConfig(
-    provider="openai",
-    model="gpt-4o-mini",
-    api_key="sk-...",
-))
-
-score = judge.evaluate(
-    question="张三周二喝咖啡后做了什么?",
-    answer="张三周二喝咖啡后去了健身房",
-    ground_truth="张三喝完咖啡后去健身房锻炼了一小时",
-    task_type="L2",
-)
-print(score)  # JudgeScore(factuality=0.9, temporality=1.0, ...)
-```
-
-## 阻塞与下一步
-
-### 当前状态
-- ✅ 离线评测流程完整可用
-- ✅ 竞品分数已收集，可直接对比
-- ✅ LLM-as-Judge 集成完成
-- ✅ MOYAN 优势测试集已创建
-- 🔄 需要实际服务来获取 MOYAN 实测分数
-
-### 下一步
-1. **获取 MOYAN 实测分数**: 启动 MOYAN 服务 (Qdrant + Neo4j + API)，运行 `moyan_advantage.json` 配置。
-2. **LoCoMo→TKG 补图与健康检查 (P0)**: 用 `scripts/ingest_locomo_to_moyan.py` 将 LoCoMo 转为标准事件/图，统一 tenant/user，确保 Event→Entity/TimeSlice/TEMPORAL_NEXT 边完整；用 `scripts/check_locomo_graph_health.py` 抽样验证节点/边计数与时间轴连通性。
-3. **时间过滤修复 (P0)**: 转换阶段写入 `ts_unix` 数值时间戳，Qdrant/Neo4j 查询统一使用该字段，避免 ISO 字符串比较失效。
-4. **Lifelog-Bench v1 内部验收 (P0)**: 使用 `datasets/lifelog_bench_v1/events_mini.jsonl` + `queries_mini.jsonl` 和 `configs/lifelog_bench_local.json` 跑通 L1-L5 最小场景，作为 v1.0 的自验收基线。
-5. **扩展数据集转换 (P1)**: 完成 BAMBOO/InfiniteBench 的 LifeLog 格式转换，生成标准/mini 查询集。
-6. **CI 集成 (P1)**: 在 GitHub Actions 中自动运行 benchmark（离线指标部分）。
-7. **报告发布 (P1)**: 将对比结果整理成 README 中的 badge 和表格。
+已完成：
+- `MoyanMemoryQAAdapter` 在 `debug.plan` 中补齐：
+  - `retrieval_latency_ms`（固定 3 路检索耗时）
+  - `qa_latency_ms`（LLM QA 生成耗时）
+  - `total_latency_ms`（adapter 内部端到端耗时）
+- Step5 runner 读取上述 plan（若存在）并写入 per‑question metrics：
+  - `retrieval_latency_ms / qa_latency_ms / adapter_total_latency_ms`
+  - 另外单独计 `judge_latency_ms`（二元 Judge 调用耗时）
+- 新增回归测试 `benchmark/tests/test_latency_metrics.py` 验证 runner 能采集并输出拆分指标。

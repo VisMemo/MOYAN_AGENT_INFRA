@@ -1,0 +1,134 @@
+{
+  "timestamp": "2025-12-10T22:35:05.566776",
+  "summary": {
+    "total_queries": 3,
+    "audit_summary": {
+      "total": 3,
+      "retrieval_success": 0,
+      "evidence_hit_total": 0,
+      "evidence_expected_total": 3,
+      "has_answer": 3,
+      "insufficient_responses": 0,
+      "judge_issues": [],
+      "fact_count_total": 0,
+      "event_count_total": 0,
+      "fact_derived_hits_total": 0,
+      "fact_types": {},
+      "fact_sources": {}
+    },
+    "aggregated_metrics": {
+      "has_answer": 1.0,
+      "retrieval_success": 0.0,
+      "candidates_count": 0.0,
+      "support_recall": 0.0,
+      "evidence_precision": 0.0,
+      "evidence_hits": 0.0,
+      "evidence_expected": 1.0,
+      "latency_ms": 14.7580416657244,
+      "exact_match": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0
+    }
+  },
+  "results": [
+    {
+      "query_id": "conv-26_q163",
+      "task": "L5",
+      "question": "What kind of counseling and mental health services is Melanie interested in pursuing?",
+      "answer": "Unable to generate answer due to an error.",
+      "metrics": {
+        "has_answer": 1.0,
+        "retrieval_success": 0.0,
+        "candidates_count": 0.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 15.15554199795588
+      },
+      "audit": {
+        "retrieval_success": 0,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 0,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {}
+      },
+      "judge": {}
+    },
+    {
+      "query_id": "conv-26_q6",
+      "task": "L2",
+      "question": "When is Melanie planning on going camping?",
+      "answer": "Unable to generate answer due to an error.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 0.0,
+        "candidates_count": 0.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 13.723000000027241
+      },
+      "audit": {
+        "retrieval_success": 0,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 0,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {}
+      },
+      "judge": {}
+    },
+    {
+      "query_id": "conv-26_q28",
+      "task": "L2",
+      "question": "When did Caroline go to the adoption meeting?",
+      "answer": "Unable to generate answer due to an error.",
+      "metrics": {
+        "exact_match": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "has_answer": 1.0,
+        "retrieval_success": 0.0,
+        "candidates_count": 0.0,
+        "support_recall": 0.0,
+        "evidence_precision": 0.0,
+        "evidence_hits": 0.0,
+        "evidence_expected": 1.0,
+        "latency_ms": 15.395582999190083
+      },
+      "audit": {
+        "retrieval_success": 0,
+        "evidence_hit_total": 0,
+        "evidence_expected_total": 1,
+        "has_answer": 1,
+        "insufficient_responses": 0,
+        "judge_issues": [],
+        "fact_count_total": 0,
+        "event_count_total": 0,
+        "fact_derived_hits_total": 0,
+        "fact_types": {},
+        "fact_sources": {}
+      },
+      "judge": {}
+    }
+  ]
+}

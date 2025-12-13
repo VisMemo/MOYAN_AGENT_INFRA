@@ -39,6 +39,7 @@ dependencies = [
   "aiofiles>=23.0.0",
   "onnxruntime",
   "pyjwt>=2.10.1",
+  "qdrant-client>=1.16.1",
 ]
 
 [project.optional-dependencies]

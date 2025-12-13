@@ -1,195 +1,51 @@
+"""
+MoyanMemoryQAAdapter (No Planner / 3-Way Search)
+------------------------------------------------
+
+简化版 Adapter，用于在 **不使用 Planner LLM / 高阶 API** 的前提下评测：
+- 固定 3 路检索：Fact Search（semantic）+ Trace References（回溯 Event）+ Event Search（episodic）
+- 自带 QA / Rerank / evidence 格式与 debug 结构，与旧版评估口径保持一致，但实现完全独立
+
+配套脚本：benchmark/scripts/step5_run_benchmark.py
+"""
+
 from __future__ import annotations
 
-"""
-MoyanMemoryQAAdapter
---------------------
-
-System-level QA adapter that wraps a lower-level memory adapter (e.g. HTTP
-MoyanAdapter or LocalAdapter) with:
-
-- A lightweight "planner" LLM that maps natural language questions to a
-  sequence of memory tool calls (search / timeline / graph).
-- A QA LLM that reads the gathered evidence and produces a final answer.
-
-This allows running LoCoMo / LongMemEval style benchmarks in a way that
-matches how Mem0/Zep report end-to-end scores, while keeping the memory
-infrastructure itself independent of any specific LLM.
-
-Design goals:
-- The adapter still conforms to BenchmarkAdapter (ingest_events /
-  retrieve_raw / answer).
-- Planner/QA LLMs are pluggable; for tests we can inject dummy clients.
-- When no planner/QA config is provided, the adapter degrades to a simple
-  "single-round search" behaviour so it can be used without external APIs.
-"""
-
 import json
+import os
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import requests
 
 from .base import BenchmarkAdapter, Query
-from .local_adapter import LocalAdapter
 from .moyan_adapter import MoyanAdapter
+from .rerank_types import RetrievalCandidate, RerankConfig, EvidenceType
+from .rerank_service import RerankService, NoopRerankService, create_rerank_service
 
 
 class LLMClient(Protocol):
     """Minimal LLM client abstraction."""
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:  # pragma: no cover - interface
-        ...
+    def generate(self, system_prompt: str, user_prompt: str) -> str: ...
 
 
 @dataclass
 class DummyLLMClient:
-    """Deterministic LLM client for tests / offline runs.
+    """Deterministic LLM client for tests / offline runs."""
 
-    - Planner mode: returns a single-round search plan on the original query.
-    - QA mode: returns the first evidence snippet or a fallback string.
-    """
-
-    mode: str = "planner"  # "planner" or "qa"
+    mode: str = "qa"
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
-        if self.mode == "planner":
-            # Return a trivial JSON plan: single search with the question itself.
-            # The adapter will parse this and call the underlying adapter once.
-            return json.dumps(
-                {
-                    "calls": [
-                        {
-                            "op": "search_basic",
-                            "args": {
-                                "query": self._extract_query_text(user_prompt),
-                                "topk": 10,
-                            },
-                        }
-                    ]
-                }
-            )
-        # QA mode: very simple echo behaviour; the adapter will still package
-        # this into an answer dict.
-        return "Based on the provided evidence, I cannot provide a precise answer in dummy mode."
-
-    @staticmethod
-    def _extract_query_text(user_prompt: str) -> str:
-        # Best-effort extraction: look for a line starting with "Question:".
-        for line in user_prompt.splitlines():
-            line = line.strip()
-            if line.lower().startswith("question:"):
-                return line.split(":", 1)[1].strip()
-        return user_prompt.strip()
-
-
-@dataclass
-class HTTPPlannerClient:
-    """Planner LLM client using an OpenAI-compatible HTTP endpoint.
-
-    This is intentionally simple and does not depend on the `openai` Python
-    package to keep the benchmark environment lean. It can talk to OpenAI,
-    OpenRouter, or any compatible "/v1/chat/completions" endpoint.
-    """
-
-    api_base: str
-    api_key: str
-    model: str
-    temperature: float = 0.0
-    max_tokens: int = 1024
-
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-        }
-        resp = requests.post(
-            f"{self.api_base.rstrip('/')}/chat/completions",
-            headers=headers,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            timeout=60,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        # Assume first choice, simplest shape
-        return data["choices"][0]["message"]["content"]
-
-
-class HTTPQAClient(HTTPPlannerClient):
-    """QA LLM client uses the same implementation as planner."""
-
-    # No extra behaviour for now; kept separate for clarity / future tuning.
-    pass
-
-
-@dataclass
-class GeminiLLMClient:
-    """LLM client for Google Gemini API.
-
-    Uses the Gemini REST API directly without requiring the google-generativeai
-    package, keeping the benchmark environment lean.
-    """
-
-    api_key: str
-    model: str = "gemini-2.5-flash-lite"
-    temperature: float = 0.0
-    max_tokens: int = 1024
-
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        # Gemini uses a different API format than OpenAI
-        # https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        headers = {
-            "Content-Type": "application/json",
-        }
-        # Gemini uses contents array with parts, and systemInstruction for system prompt
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": user_prompt}],
-                }
-            ],
-            "systemInstruction": {
-                "parts": [{"text": system_prompt}]
-            },
-            "generationConfig": {
-                "temperature": self.temperature,
-                "maxOutputTokens": self.max_tokens,
-            },
-        }
-        resp = requests.post(
-            url,
-            headers=headers,
-            params={"key": self.api_key},
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            timeout=60,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        # Gemini response structure: candidates[0].content.parts[0].text
-        try:
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError) as e:
-            raise ValueError(f"Unexpected Gemini response format: {data}") from e
+        if self.mode == "qa":
+            return "Unable to answer in dummy mode."
+        return "{}"
 
 
 @dataclass
 class DashScopeLLMClient:
-    """LLM client for Alibaba DashScope (通义千问) API.
-
-    Uses the OpenAI-compatible endpoint for simplicity and high concurrency.
-    DashScope supports up to 100 QPS for qwen-turbo.
-    """
+    """LLM client for Alibaba DashScope (通义千问) API."""
 
     api_key: str
     model: str = "qwen-turbo"
@@ -197,7 +53,6 @@ class DashScopeLLMClient:
     max_tokens: int = 1024
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
-        # DashScope OpenAI-compatible endpoint
         url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -223,70 +78,123 @@ class DashScopeLLMClient:
         return data["choices"][0]["message"]["content"]
 
 
+@dataclass
+class OpenRouterLLMClient:
+    """LLM client for OpenRouter API."""
+
+    api_key: str
+    model: str = "google/gemini-2.5-flash"
+    temperature: float = 0.0
+    max_tokens: int = 2048
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        resp = requests.post(
+            url,
+            headers=headers,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            timeout=90,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
+
+
 def _build_llm_client(options: Dict[str, Any], key: str, default_mode: str) -> LLMClient:
+    """Build LLM client from configuration (独立实现，不依赖 V1）。"""
     cfg = options.get(key) or {}
     backend = cfg.get("backend")
     if not backend:
-        # Fallback to dummy client when not configured.
         return DummyLLMClient(mode=default_mode)
-    if backend == "openai-compatible":
-        return HTTPPlannerClient(
-            api_base=cfg.get("api_base", "https://api.openai.com/v1"),
-            api_key=cfg.get("api_key", ""),
-            model=cfg.get("model", "gpt-4o-mini"),
-            temperature=cfg.get("temperature", 0.0),
-            max_tokens=cfg.get("max_tokens", 1024),
-        )
-    if backend == "gemini":
-        return GeminiLLMClient(
-            api_key=cfg.get("api_key", ""),
-            model=cfg.get("model", "gemini-2.5-flash-lite"),
-            temperature=cfg.get("temperature", 0.0),
-            max_tokens=cfg.get("max_tokens", 1024),
-        )
+
     if backend == "dashscope":
+        api_key = cfg.get("api_key") or os.environ.get("DASHSCOPE_API_KEY", "")
         return DashScopeLLMClient(
-            api_key=cfg.get("api_key", ""),
+            api_key=api_key,
             model=cfg.get("model", "qwen-turbo"),
             temperature=cfg.get("temperature", 0.0),
             max_tokens=cfg.get("max_tokens", 1024),
         )
-    # Unknown backend → dummy
+
+    if backend == "openrouter":
+        api_key = cfg.get("api_key") or os.environ.get("OPENROUTER_API_KEY", "")
+        return OpenRouterLLMClient(
+            api_key=api_key,
+            model=cfg.get("model", "google/gemini-2.5-flash"),
+            temperature=cfg.get("temperature", 0.0),
+            max_tokens=cfg.get("max_tokens", 2048),
+        )
+
     return DummyLLMClient(mode=default_mode)
 
 
-class MoyanMemoryQAAdapter:
-    """System-level QA adapter for MOYAN memory.
+# QA system prompts（与 V1 口径兼容，V2 目前使用 GENERAL）
+QA_SYSTEM_PROMPT_GENERAL = """You are a QA assistant for a temporal memory system.
+Your task is to answer the question based on the provided evidence.
 
-    This adapter supports multi-round retrieval driven by a planner LLM:
+Rules:
+1. If ANY evidence is related to the question, provide the best possible answer.
+2. Combine information from multiple evidence entries when needed.
+3. "Fact" entries contain summarized long-term memories - extract key information.
+4. "Event" entries contain original dialogue - quote relevant details.
+5. Only say "insufficient information" if NO evidence provides any relevant signal.
+   For judgment/leaning questions, weak but clear directional signals should still yield a cautious leaning.
+6. Be concise but complete - include names, dates, actions found in evidence.
+7. Do NOT hallucinate details not present in the evidence.
+8. Judgment / leaning questions policy:
+   - If the question asks for a judgment, tendency, belief, preference, or likelihood
+     (e.g., "would", "considered", "likely", "is X?", "does Y prefer...?", "how would you describe...",
+     or Chinese equivalents like "是否/算不算/会不会/倾向于/你觉得"),
+     then when evidence contains a clear directional signal (even if not a perfect proof),
+     give a best-guess leaning such as "Likely yes/no" or "Probably X" and cite the specific evidence.
+   - Treat indirect but consistent signals as valid evidence (e.g., repeated behaviors, long-term plans,
+     expressed satisfaction/dissatisfaction, or sustained life choices). If such signals point in one direction,
+     prefer a cautious leaning over refusing to answer.
+   - If evidence is mixed or weak, state the leaning with uncertainty ("likely", "probably", "uncertain")
+     and explain why.
+   - Only use "insufficient information" when there is truly no relevant signal at all.
+   - Never introduce new facts beyond what evidence supports."""
 
-    - Round 1: planner reads the question and emits a JSON plan describing
-      one or more memory tool calls (`search_basic`, `search_temporal`, etc.).
-    - Adapter executes those calls via either:
-        * a live HTTP memory service (MoyanAdapter), or
-        * a local in-memory adapter (e.g. LocalAdapter) for tests.
-    - Round 2 (optional): planner can refine its plan given initial evidence
-      (not implemented yet; reserved via `max_rounds`).
-    - QA LLM consumes question + structured evidence and produces the final
-      answer text.
-    """
 
-    name = "moyan_memory_qa"
+class MoyanMemoryQAAdapter(BenchmarkAdapter):
+    """No-Planner 3-way search + QA adapter。"""
+
+    name = "moyan_memory_qa_no_planner"
+
+    # Tuned weights for 3-way fusion
+    SOURCE_BOOST: Dict[str, float] = {
+        "fact_search": 2.0,
+        "reference_trace": 1.8,
+        "event_search": 1.0,
+    }
 
     def __init__(
         self,
-        inner_adapter: Optional[BenchmarkAdapter] = None,
+        inner_adapter: Optional[MoyanAdapter] = None,
         *,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         tenant_id: Optional[str] = None,
-        timeout: float = 15.0,
-        planner_client: Optional[LLMClient] = None,
+        timeout: float = 30.0,
         qa_client: Optional[LLMClient] = None,
-        max_rounds: int = 2,
+        rerank_config: Optional[RerankConfig] = None,
+        rerank_service: Optional[RerankService] = None,
     ) -> None:
         if inner_adapter is None and not base_url:
-            raise ValueError("Either inner_adapter or base_url must be provided for MoyanMemoryQAAdapter")
+            raise ValueError("Either inner_adapter or base_url must be provided")
 
         self._inner = inner_adapter or MoyanAdapter(
             base_url=base_url or "",
@@ -294,242 +202,397 @@ class MoyanMemoryQAAdapter:
             tenant_id=tenant_id,
             timeout=timeout,
         )
-        self._base_url = base_url
+        self._base_url = base_url or (inner_adapter._inner.base_url if inner_adapter else "")
         self._tenant_id = tenant_id
         self._timeout = timeout
-
-        self._planner = planner_client or DummyLLMClient(mode="planner")
         self._qa = qa_client or DummyLLMClient(mode="qa")
-        self._max_rounds = max(1, max_rounds)
 
-    # --- BenchmarkAdapter API -------------------------------------------------
+        self._rerank_config = rerank_config or RerankConfig.default()
+        self._rerank_service = rerank_service or NoopRerankService(self._rerank_config)
+
+    # -------------------------------------------------------------------------
+    # 基础 HTTP / 代理接口
+    # -------------------------------------------------------------------------
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if self._tenant_id:
+            headers["X-Tenant-ID"] = self._tenant_id
+        return headers
 
     def ingest_events(self, events: List[Dict[str, Any]]) -> None:
-        # Delegate to the underlying adapter (HTTP MoyanAdapter or LocalAdapter).
         self._inner.ingest_events(events)
 
     def retrieve_raw(self, query: Query) -> Dict[str, Any]:
-        # For compatibility with existing runner / metrics, we return the
-        # raw retrieval from the underlying adapter using the original query.
         return self._inner.retrieve_raw(query)
 
+    # -------------------------------------------------------------------------
+    # 主入口：固定 3 路检索 + Rerank + QA
+    # -------------------------------------------------------------------------
+
     def answer(self, query: Query) -> Dict[str, Any]:
-        # 1) Plan memory tool calls using the planner LLM.
-        plan = self._plan_calls(query)
+        """Execute fixed 3-way search -> optional rerank -> QA."""
+        start_time = time.perf_counter()
 
-        # 2) Execute the plan, collect evidence items as a flat list.
-        executed_calls, evidence_items = self._execute_plan(plan, query)
+        # 1. 固定 3 路检索
+        search_start = time.perf_counter()
+        evidence_items, executed_calls = self._execute_fixed_3way_search(query)
+        retrieval_latency_ms = (time.perf_counter() - search_start) * 1000
 
-        # 3) Let QA LLM synthesize an answer from question + evidence.
-        answer_text = self._run_qa_llm(query, evidence_items)
+        # 伪 plan（仅用于 debug 记录）
+        plan = {
+            "api": "search_3way",
+            "features": {},
+            "thought": "No planner, fixed 3-way search.",
+            # 保持向后兼容：latency_ms 视为“检索耗时”
+            "latency_ms": retrieval_latency_ms,
+            "retrieval_latency_ms": retrieval_latency_ms,
+        }
+
+        # 2. Rerank（如启用）
+        # 注意：这里不能修改共享的 self._rerank_config（Step5 可能并发调用），否则会产生竞态。
+        if self._rerank_config.enabled and evidence_items:
+            rerank_pool_size = int(getattr(self._rerank_config, "rerank_pool_size", 30) or 30)
+            original_top_n = int(self._rerank_config.top_n or 20)
+            pool_size = max(rerank_pool_size, original_top_n)
+
+            candidates = self._convert_to_candidates(query.text, evidence_items[:pool_size])
+
+            # 为本次调用创建独立配置与服务，避免线程间共享状态
+            call_cfg = replace(self._rerank_config, top_n=pool_size)
+            call_service = create_rerank_service(
+                call_cfg,
+                llm_client=self._qa if call_cfg.model == "llm" else None,
+            )
+            rerank_results = call_service.rerank(query.text, candidates)
+
+            evidence_items = self._convert_from_rerank(rerank_results)[:original_top_n]
+
+            executed_calls.append(
+                {
+                    "api": "rerank",
+                    "before": len(candidates),
+                    "after": len(evidence_items),
+                }
+            )
+
+        # 3. QA 生成
+        qa_start = time.perf_counter()
+        answer_text = self._generate_answer(query, evidence_items)
+        qa_latency_ms = (time.perf_counter() - qa_start) * 1000
+
+        total_latency_ms = (time.perf_counter() - start_time) * 1000
+        plan["qa_latency_ms"] = qa_latency_ms
+        plan["total_latency_ms"] = total_latency_ms
+
+        evidence_details = []
+        for e in evidence_items:
+            evidence_details.append(
+                {
+                    "event_id": e.get("event_id", ""),
+                    "fact_id": e.get("fact_id"),
+                    "fact_type": e.get("fact_type"),
+                    "source": e.get("source"),
+                    "text": (e.get("text") or "")[:200],
+                    "score": e.get("score"),
+                }
+            )
 
         return {
             "query_id": query.query_id,
             "answer": answer_text,
             "evidence": [e.get("event_id") for e in evidence_items if e.get("event_id")],
+            "evidence_details": evidence_details,
             "adapter": self.name,
             "debug": {
                 "plan": plan,
                 "executed_calls": executed_calls,
+                "evidence_count": len(evidence_items),
             },
         }
 
-    # --- Planning & execution helpers ----------------------------------------
+    # -------------------------------------------------------------------------
+    # 3 路检索实现
+    # -------------------------------------------------------------------------
 
-    def _plan_calls(self, query: Query) -> Dict[str, Any]:
-        """Use planner LLM to generate a JSON plan. On failure, fall back to a
-        single `search_basic` call on the original question text.
-        """
-        system_prompt = (
-            "You are a planner that chooses how to query a temporal memory system for QA.\n"
-            "The memory already knows about time and graph structure; you do not need to pass explicit timestamps.\n"
-            "\n"
-            "Your job is to output a JSON object with a `calls` array. Each call has:\n"
-            "  - `op`: one of:\n"
-            "      * `search_basic`   — standard semantic search over the episodic memory.\n"
-            "      * `search_temporal` — semantic search for time-related questions (same API, but used for L2 tasks).\n"
-            "  - `args`: an object with fields required by that op, typically:\n"
-            "      {\"query\": \"...\", \"topk\": 10}\n"
-            "\n"
-            "Guidelines by task type:\n"
-            "- L1 (basic facts): usually a single `search_basic` is enough.\n"
-            "- L2 (temporal/state): prefer one or two `search_temporal` calls, focusing on time expressions.\n"
-            "- L3 (multi-hop/indirect): you may issue two `search_basic` calls with different phrasings to gather more evidence.\n"
-            "- L4/L5: can be treated like L3 for now.\n"
-            "\n"
-            "You MUST ONLY output a single JSON object, no extra commentary."
-        )
-        user_prompt = f"Task: {query.task}\nQuestion: {query.text}\n"
-        try:
-            raw = self._planner.generate(system_prompt, user_prompt)
-            json_start = raw.find("{")
-            json_end = raw.rfind("}") + 1
-            if json_start == -1 or json_end <= json_start:
-                raise ValueError("planner output has no JSON object")
-            plan = json.loads(raw[json_start:json_end])
-            if not isinstance(plan, dict) or "calls" not in plan:
-                raise ValueError("planner output missing `calls`")
-            if not isinstance(plan["calls"], list) or not plan["calls"]:
-                raise ValueError("planner `calls` is empty")
-            return plan
-        except Exception:
-            # Fallback: single basic search using original question.
-            return {
-                "calls": [
-                    {
-                        "op": "search_basic",
-                        "args": {
-                            "query": query.text,
-                            "topk": query.top_k or 10,
-                        },
-                    }
-                ]
-            }
-
-    def _execute_plan(
+    def _execute_fixed_3way_search(
         self,
-        plan: Dict[str, Any],
         query: Query,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        calls = plan.get("calls") or []
-        executed: List[Dict[str, Any]] = []
-        evidence_items: List[Dict[str, Any]] = []
+        """Fact Search + Trace References + Event Search."""
+        query_text = query.text
+        topk = query.top_k or 30
+        sample_id = (query.metadata or {}).get("sample_id")
 
-        # Limit number of rounds/calls to avoid unbounded planner errors.
-        max_calls = min(len(calls), self._max_rounds)
+        executed_calls: List[Dict[str, Any]] = []
 
-        for call in calls[:max_calls]:
-            op = call.get("op")
-            args = call.get("args") or {}
-            if op == "search_basic":
-                res = self._execute_search_basic(query, args)
-                executed.append({"op": op, "args": args, "result_size": len(res)})
-                evidence_items.extend(res)
-            elif op == "search_temporal":
-                res = self._execute_search_temporal(query, args)
-                executed.append({"op": op, "args": args, "result_size": len(res)})
-                evidence_items.extend(res)
-            else:
-                # Unknown op → skip but record.
-                executed.append({"op": op or "UNKNOWN", "args": args, "result_size": 0})
+        # 1) Fact Search
+        facts: List[Dict[str, Any]] = []
+        fact_error: str | None = None
+        try:
+            payload: Dict[str, Any] = {
+                "query": query_text,
+                "topk": topk,
+                "expand_graph": False,
+                "filters": {
+                    "memory_type": ["semantic"],
+                    "memory_domain": "dialog",
+                    "source": ["locomo_text_pipeline"],
+                },
+            }
+            if sample_id:
+                payload["filters"]["user_id"] = [f"locomo_user_{sample_id}"]
+                payload["filters"]["user_match"] = "all"
 
-        return executed, evidence_items
-
-    def _execute_search_basic(self, query: Query, args: Dict[str, Any]) -> List[Dict[str, Any]]:
-        text = str(args.get("query") or query.text)
-        topk = int(args.get("topk") or query.top_k or 10)
-        q = Query(
-            query_id=f"{query.query_id}__search_basic",
-            text=text,
-            task=query.task,
-            metadata=query.metadata,
-            filters=query.filters,
-            top_k=topk,
+            resp = requests.post(
+                f"{self._base_url}/search",
+                headers=self._headers(),
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            facts = self._extract_fact_hits_v2(resp.json().get("hits", []))
+        except Exception as exc:
+            facts = []
+            fact_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        executed_calls.append(
+            {"api": "fact_search", "count": len(facts), **({"error": fact_error} if fact_error else {})}
         )
-        retrieval = self._inner.retrieve_raw(q)
-        return self._extract_candidates(retrieval)
 
-    def _execute_search_temporal(self, query: Query, args: Dict[str, Any]) -> List[Dict[str, Any]]:
-        # For now this is the same as basic search but uses a potentially
-        # different query text; in future we can map to `/timeline_summary` or
-        # add time filters derived from args["time_hint"].
-        return self._execute_search_basic(query, args)
+        # 2) Trace References
+        refs: List[Dict[str, Any]] = []
+        seen_refs: set[str] = set()
+        for f in facts:
+            for eid in f.get("event_ids", []):
+                if eid and eid not in seen_refs:
+                    refs.append(
+                        {
+                            "event_ids": [eid],
+                            "event_id": eid,
+                            "fact_id": f.get("fact_id", ""),
+                            "fact_type": f.get("fact_type"),
+                            "text": f.get("text", ""),
+                            "score": f.get("score", 0) * 0.9,
+                            "source": "reference_trace",
+                        }
+                    )
+                    seen_refs.add(eid)
+        executed_calls.append({"api": "trace_references", "count": len(refs)})
 
-    @staticmethod
-    def _extract_candidates(retrieval: Dict[str, Any]) -> List[Dict[str, Any]]:
-        candidates = retrieval.get("candidates") or []
-        out: List[Dict[str, Any]] = []
-        for item in candidates:
-            if not isinstance(item, dict):
-                continue
-            out.append(
+        # 3) Event Search
+        events: List[Dict[str, Any]] = []
+        event_error: str | None = None
+        try:
+            payload_ev: Dict[str, Any] = {
+                "query": query_text,
+                "topk": topk,
+                "expand_graph": True,
+                "filters": {
+                    "memory_type": ["episodic"],
+                    "memory_domain": "dialog",
+                },
+            }
+            if sample_id:
+                payload_ev["filters"]["user_id"] = [f"locomo_user_{sample_id}"]
+                payload_ev["filters"]["user_match"] = "all"
+
+            resp_ev = requests.post(
+                f"{self._base_url}/search",
+                headers=self._headers(),
+                data=json.dumps(payload_ev, ensure_ascii=False).encode("utf-8"),
+                timeout=self._timeout,
+            )
+            resp_ev.raise_for_status()
+            events = self._extract_event_hits_v2(resp_ev.json().get("hits", []))
+        except Exception as exc:
+            events = []
+            event_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        executed_calls.append(
+            {"api": "event_search", "count": len(events), **({"error": event_error} if event_error else {})}
+        )
+
+        # 4) 融合 + 加权 + 去重
+        all_hits: List[Dict[str, Any]] = []
+        for item in facts:
+            item["_final_score"] = (item.get("score") or 0.0) * self.SOURCE_BOOST["fact_search"]
+            all_hits.append(item)
+        for item in refs:
+            item["_final_score"] = (item.get("score") or 0.0) * self.SOURCE_BOOST["reference_trace"]
+            all_hits.append(item)
+        for item in events:
+            item["_final_score"] = (item.get("score") or 0.0) * self.SOURCE_BOOST["event_search"]
+            all_hits.append(item)
+
+        all_hits.sort(key=lambda x: x.get("_final_score", 0.0), reverse=True)
+
+        deduped: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for hit in all_hits:
+            eid = hit.get("event_id")
+            fid = hit.get("fact_id")
+            key = f"event:{eid}" if eid else f"fact:{fid}"
+            if key and key not in seen_ids:
+                deduped.append(hit)
+                seen_ids.add(key)
+
+        return deduped[:topk], executed_calls
+
+    # -------------------------------------------------------------------------
+    # Rerank 适配
+    # -------------------------------------------------------------------------
+
+    def _convert_to_candidates(self, query: str, evidence_items: List[Dict[str, Any]]) -> List[RetrievalCandidate]:
+        candidates: List[RetrievalCandidate] = []
+        for e in evidence_items:
+            candidates.append(
+                RetrievalCandidate(
+                    query_text=query,
+                    evidence_text=e.get("text", ""),
+                    evidence_type=EvidenceType.from_source(e.get("source", "")),
+                    event_id=e.get("event_id", ""),
+                    base_score=e.get("_final_score") or e.get("score") or 0.0,
+                    fact_id=e.get("fact_id"),
+                    timestamp=e.get("timestamp"),
+                    importance=e.get("importance", "medium"),
+                    metadata=e,
+                )
+            )
+        return candidates
+
+    def _convert_from_rerank(self, results: List[Any]) -> List[Dict[str, Any]]:
+        evidence_items: List[Dict[str, Any]] = []
+        for r in results:
+            item = dict(r.candidate.metadata)
+            item["_rerank_score"] = r.rerank_score
+            item["_final_score"] = r.final_score
+            item["_rank"] = r.rank
+            evidence_items.append(item)
+        return evidence_items
+
+    # -------------------------------------------------------------------------
+    # Hits 提取
+    # -------------------------------------------------------------------------
+
+    def _extract_fact_hits_v2(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for hit in hits:
+            entry = hit.get("entry", {})
+            meta = entry.get("metadata", {})
+            contents = entry.get("contents", [])
+
+            turn_ids = meta.get("source_turn_ids", [])
+            sample_id = meta.get("source_sample_id", "")
+            event_ids: List[str] = []
+            for tid in turn_ids:
+                normalized = tid.replace(":", "_")
+                if sample_id:
+                    event_ids.append(f"{sample_id}_{normalized}")
+                else:
+                    event_ids.append(normalized)
+
+            results.append(
                 {
-                    "event_id": item.get("event_id"),
-                    "text": item.get("text"),
-                    "timestamp": item.get("timestamp"),
-                    "score": item.get("score"),
+                    "fact_id": hit.get("id"),
+                    "event_ids": event_ids,
+                    "event_id": event_ids[0] if event_ids else None,
+                    "text": contents[0] if contents else "",
+                    "score": hit.get("score", 0.0),
+                    "source": "fact_search",
+                    "fact_type": meta.get("fact_type"),
                 }
             )
-        return out
+        return results
 
-    def _run_qa_llm(self, query: Query, evidence_items: Sequence[Dict[str, Any]]) -> str:
-        if not evidence_items:
-            # With no evidence, ask QA model to be conservative.
+    def _extract_event_hits_v2(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for hit in hits:
+            entry = hit.get("entry", {})
+            meta = entry.get("metadata", {})
+            contents = entry.get("contents", [])
+
+            eid = meta.get("event_id") or meta.get("dia_id") or hit.get("id")
+            results.append(
+                {
+                    "event_id": eid,
+                    "event_ids": [eid] if eid else [],
+                    "text": contents[0] if contents else "",
+                    "score": hit.get("score", 0.0),
+                    "source": "event_search",
+                }
+            )
+        return results
+
+    # -------------------------------------------------------------------------
+    # QA 生成（V2：统一使用 GENERAL prompt）
+    # -------------------------------------------------------------------------
+
+    def _generate_answer(self, query: Query, evidence: List[Dict[str, Any]]) -> str:
+        """Generate answer using QA LLM (V2: 不区分任务类型，一律 GENERAL prompt)。"""
+        if not evidence:
             user_prompt = (
                 f"Question: {query.text}\n\n"
-                "No evidence was retrieved from memory. "
-                "Answer with a short sentence explaining that there is insufficient information."
+                "No evidence was retrieved. Answer that there is insufficient information."
             )
         else:
-            # Build a compact evidence list for the QA model.
-            lines = []
-            for idx, e in enumerate(evidence_items[:20], start=1):
-                eid = e.get("event_id") or f"e{idx}"
+            lines: List[str] = []
+            for idx, e in enumerate(evidence[:15], 1):
+                eid = e.get("event_id", f"e{idx}")
                 ts = e.get("timestamp")
-                text = (e.get("text") or "")[:512]
-                lines.append(f"- [{idx}] id={eid}, ts={ts}, text={text}")
+                text = (e.get("text") or "")[:400]
+                source = e.get("source", "unknown")
+                if source == "fact_search":
+                    entry_type = "Fact"
+                elif source == "reference_trace":
+                    entry_type = "Reference"
+                else:
+                    entry_type = "Event"
+                if text:
+                    lines.append(f"[{idx}] ({entry_type}) id={eid}, ts={ts}\n    {text}")
             ev_text = "\n".join(lines)
             user_prompt = (
                 f"Question: {query.text}\n"
                 f"Task type: {query.task}\n\n"
-                "Evidence from memory (ordered by relevance):\n"
+                "Evidence from memory (Fact=summarized memory, Event=original dialogue):\n"
                 f"{ev_text}\n\n"
-                "Based only on the evidence above, provide the best possible answer in one or two sentences. "
-                "If the evidence is insufficient, explicitly say that you cannot answer."
+                "Based on the evidence above, provide the best answer. Focus on facts and details mentioned."
             )
 
-        system_prompt = (
-            "You are a QA assistant sitting on top of a temporal memory system. "
-            "You MUST base your answer only on the provided evidence."
-        )
-
+        system_prompt = QA_SYSTEM_PROMPT_GENERAL
         try:
             return self._qa.generate(system_prompt, user_prompt).strip()
         except Exception:
-            # Last-resort fallback to avoid breaking the benchmark pipeline.
-            if evidence_items:
-                return (evidence_items[0].get("text") or "").strip()
-            return ""
+            return "Unable to generate answer due to an error."
 
 
 def build_adapter(options: Dict[str, Any]) -> BenchmarkAdapter:
-    """Factory for use by benchmark.scripts.runner.
-
-    Example options (HTTP mode):
-    {
-        "base_url": "http://localhost:8000",
-        "api_key": "...",
-        "tenant_id": "locomo_bench",
-        "timeout": 30.0,
-        "planner": {
-            "backend": "openai-compatible",
-            "api_base": "https://api.openai.com/v1",
-            "api_key": "...",
-            "model": "gpt-4o-mini"
-        },
-        "qa": {
-            "backend": "openai-compatible",
-            "api_base": "https://api.openai.com/v1",
-            "api_key": "...",
-            "model": "gpt-4o-mini"
-        }
-    }
-    """
+    """Factory for MoyanMemoryQAAdapter（No Planner / 3-Way Search）。"""
     base_url = options.get("base_url")
     api_key = options.get("api_key")
     tenant_id = options.get("tenant_id")
-    timeout = float(options.get("timeout", 15.0))
+    timeout = float(options.get("timeout", 30.0))
 
-    planner_client = _build_llm_client(options, "planner", default_mode="planner")
     qa_client = _build_llm_client(options, "qa", default_mode="qa")
 
-    # HTTP-backed inner adapter by default; tests may construct the class
-    # directly with a LocalAdapter instead.
     inner = MoyanAdapter(
         base_url=base_url or "",
         api_key=api_key,
         tenant_id=tenant_id,
         timeout=timeout,
+    )
+
+    rerank_opts = options.get("rerank", {})
+    rerank_config = RerankConfig(
+        enabled=rerank_opts.get("enabled", False),
+        model=rerank_opts.get("model", "noop"),
+        top_n=rerank_opts.get("top_n", 20),
+        weight_base=rerank_opts.get("weight_base", 0.4),
+        weight_rerank=rerank_opts.get("weight_rerank", 0.5),
+        weight_type=rerank_opts.get("weight_type", 0.1),
+    )
+
+    rerank_service = create_rerank_service(
+        rerank_config,
+        llm_client=qa_client if rerank_config.model == "llm" else None,
     )
 
     return MoyanMemoryQAAdapter(
@@ -538,7 +601,7 @@ def build_adapter(options: Dict[str, Any]) -> BenchmarkAdapter:
         api_key=api_key,
         tenant_id=tenant_id,
         timeout=timeout,
-        planner_client=planner_client,
         qa_client=qa_client,
-        max_rounds=int(options.get("max_rounds", 2)),
+        rerank_config=rerank_config,
+        rerank_service=rerank_service,
     )

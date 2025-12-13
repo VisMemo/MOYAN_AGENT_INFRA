@@ -21,16 +21,19 @@ SUPPORTED_BACKENDS = ["openai", "openrouter", "anthropic", "gemini", "dashscope"
 
 @dataclass
 class JudgeScore:
-    """LLM 裁判的评分结果。"""
+    """LLM 裁判的评分结果（多维 J-Score + 二元标签）。"""
+
     j_factuality: float      # 0-10
     j_completeness: float    # 0-10
     j_temporality: float     # 0-10
     j_reasoning: float       # 0-10
     j_overall: float         # 加权平均
     explanation: str         # 裁判的解释
+    binary_label: Optional[str] = None  # "CORRECT" / "WRONG" / None
+    binary_correct: Optional[float] = None  # 1.0 / 0.0 / None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "j_factuality": self.j_factuality,
             "j_completeness": self.j_completeness,
             "j_temporality": self.j_temporality,
@@ -38,12 +41,17 @@ class JudgeScore:
             "j_overall": self.j_overall,
             "explanation": self.explanation,
         }
+        if self.binary_label is not None:
+            data["binary_label"] = self.binary_label
+        if self.binary_correct is not None:
+            data["binary_correct"] = self.binary_correct
+        return data
 
 
 @dataclass
 class JudgeConfig:
     """LLM 裁判配置。"""
-    backend: str = "openai"          # openai, openrouter, anthropic, gemini
+    backend: str = "openai"          # openai, openrouter, anthropic, gemini, dashscope
     model: str = "gpt-4o"            # 模型名称
     api_key: Optional[str] = None    # API Key（可从环境变量读取）
     base_url: Optional[str] = None   # 自定义 base URL
@@ -70,31 +78,55 @@ class JudgeConfig:
 
 JUDGE_SYSTEM_PROMPT = """你是一个专业的 AI 记忆系统评估专家。你的任务是评估记忆检索与问答系统的输出质量。
 
-请根据以下四个维度对系统输出进行 0-10 分的评分：
+**全局硬规则**：
+- 如果系统回答“信息不足”“无法回答”“没有相关信息”等，且问题有明确的标准答案，则所有维度一律评 0 分。
+- 只有当系统真正尝试基于证据回答问题时，才根据以下标准打分。
+
+**统一打分刻度（离散分档，所有维度通用）**：
+- 10 分：完全满足该维度要求；没有实质性问题。
+- 8 分：基本满足；只有极少、轻微的细节问题，不影响核心结论。
+- 6 分：大部分满足；存在明显但次要的问题（如小范围遗漏 / 轻微表达不清）。
+- 4 分：部分满足；只有一部分内容是对的，缺失或错误较多。
+- 2 分：极少满足；仅有少量零散的相关信息，大体上是错的或跑题。
+- 0 分：完全不满足；答非所问、严重幻觉，或在有标准答案时回答“信息不足”。
+
+请根据以下四个维度分别打分（只能使用上述 0 / 2 / 4 / 6 / 8 / 10 六个档位）：
 
 1. **J-Factuality（事实性）**：答案是否忠实于提供的证据/Context，是否存在幻觉或编造。
-   - 10分：完全基于证据，无任何幻觉
-   - 5分：大部分正确，但有少量推测
-   - 0分：严重幻觉或编造事实
+   - 10：所有关键事实均与证据一致且无额外编造。
+   - 8：核心事实正确，只有非常轻微的表述或细节偏差。
+   - 6：主要事实正确，但有若干细节错误或模糊推断。
+   - 4：只有部分事实与证据一致，其余明显错误或臆测。
+   - 2：大部分内容与证据不符，仅有极少数片段相关。
+   - 0：几乎全部为幻觉 / 编造，或在有证据时声称“信息不足”。
 
-2. **J-Completeness（完整性）**：答案是否完整覆盖了问题的所有约束条件（时间、地点、人物等）。
-   - 10分：完整覆盖所有约束
-   - 5分：覆盖了主要约束，遗漏次要部分
-   - 0分：遗漏关键约束
+2. **J-Completeness（完整性）**：答案是否完整覆盖了问题的所有约束条件（时间、地点、人物、数量等）。
+   - 10：覆盖问题中的所有约束和子问题，无明显遗漏。
+   - 8：覆盖了绝大部分约束，仅遗漏非常次要的点。
+   - 6：覆盖了主要约束，但遗漏了一个或多个次重要点。
+   - 4：只回答了问题的一部分，遗漏多个关键约束。
+   - 2：只涉及问题的边缘内容，与核心约束基本不匹配。
+   - 0：几乎完全没有回答到问题本身，或直接“信息不足”。
 
-3. **J-Temporality（时序性）**：答案是否正确处理了时间关系（之前/之后、先/后、过去/现在）。
-   - 10分：时序完全正确
-   - 5分：大部分时序正确，有小错误
-   - 0分：时序严重混乱
-   - N/A：问题不涉及时序（给 10 分）
+3. **J-Temporality（时序性）**：答案是否正确处理了时间关系（之前/之后、先/后、过去/现在、具体日期）。
+   - 如问题不涉及时序，请直接给该维度 10 分（视为“无时序问题”）。
+   - 10：所有时间点和先后关系均正确，无歧义。
+   - 8：整体时序正确，仅有轻微、局部表述问题，不影响总体判断。
+   - 6：主要时序关系正确，但有一处或少量时间点/顺序错误。
+   - 4：多处时间点或先后顺序错误，时序理解不可靠。
+   - 2：时序几乎完全混乱，仅能看出非常粗糙的时间方向。
+   - 0：时序理解完全错误，或在有标准答案时以“时间不清楚”为由拒绝作答。
 
-4. **J-Reasoning（推理深度）**：对于需要推理的问题，是否展示了正确的推导过程。
-   - 10分：推理链完整且正确
-   - 5分：推理大致正确但有跳跃
-   - 0分：推理错误或无推理
-   - N/A：问题不需要推理（给 10 分）
+4. **J-Reasoning（推理深度）**：对于需要推理的问题，是否展示了正确且清晰的推导过程。
+   - 如问题不需要推理（只需直接查事实），可以给 10 分。
+   - 10：推理链条完整、条理清晰，每一步都与证据对应且逻辑严谨。
+   - 8：推理基本正确，只有轻微跳步或略微省略中间过程。
+   - 6：大致推理路径正确，但有明显跳跃或部分环节解释不足。
+   - 4：推理中对证据的使用较弱，结论勉强相关或缺少关键环节。
+   - 2：推理过程基本错误，仅在个别点上碰巧对了一点。
+   - 0：没有任何合理推理，或直接给出与证据无关的结论。
 
-请以 JSON 格式输出评分结果。"""
+请严格按照上述档位打分，并以 JSON 格式输出评分结果。"""
 
 JUDGE_USER_TEMPLATE = """请评估以下记忆系统的输出：
 
@@ -118,13 +150,58 @@ JUDGE_USER_TEMPLATE = """请评估以下记忆系统的输出：
 请输出 JSON 格式的评分：
 ```json
 {{
-  "j_factuality": <0-10>,
-  "j_completeness": <0-10>,
-  "j_temporality": <0-10>,
-  "j_reasoning": <0-10>,
+  "j_factuality": <0|2|4|6|8|10>,
+  "j_completeness": <0|2|4|6|8|10>,
+  "j_temporality": <0|2|4|6|8|10>,
+  "j_reasoning": <0|2|4|6|8|10>,
   "explanation": "<简要解释你的评分理由>"
 }}
 ```"""
+
+
+# ============================================================
+# 二元 CORRECT/WRONG 判定（LoCoMo Backboard 风格）
+# ============================================================
+
+BINARY_JUDGE_SYSTEM_PROMPT = """Your task is to label an answer to a question as 'CORRECT' or 'WRONG'. You will be given the following data:
+    (1) a question (posed by one user to another user), 
+    (2) a 'gold' (ground truth) answer, 
+    (3) a generated answer
+which you will score as CORRECT/WRONG.
+
+The point of the question is to ask about something one user should know about the other user based on their prior conversations.
+The gold answer will usually be a concise and short answer that includes the referenced topic, for example:
+Question: Do you remember what I got the last time I went to Hawaii?
+Gold answer: A shell necklace
+The generated answer might be much longer, but you should be generous with your grading - as long as it touches on the same topic as the gold answer, it should be counted as CORRECT. 
+
+For time related questions, the gold answer will be a specific date, month, year, etc. The generated answer might be much longer or use relative time references (like "last Tuesday" or "next month"), but you should be generous with your grading - as long as it refers to the same date or time period as the gold answer, it should be counted as CORRECT. Even if the format differs (e.g., "May 7th" vs "7 May"), consider it CORRECT if it's the same date.
+
+First, provide a short (one sentence) explanation of your reasoning, then finish with CORRECT or WRONG. 
+Do NOT include both CORRECT and WRONG in your response, or it will break the evaluation script.
+
+Return your response in JSON format with two keys: "reasoning" for your explanation and "label" for CORRECT or WRONG."""
+
+BINARY_JUDGE_USER_TEMPLATE = """Now it's time for the real question:
+Question: {question}
+Gold answer: {expected_answer}
+Generated answer: {ai_response}"""
+
+
+@dataclass
+class BinaryJudgeResult:
+    """二元判定结果：CORRECT / WRONG。"""
+
+    reasoning: str
+    label: str  # "CORRECT" or "WRONG"
+
+    @property
+    def score(self) -> float:
+        """将标签映射为 1/0，便于统计准确率。"""
+        return 1.0 if self.label.upper() == "CORRECT" else 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"reasoning": self.reasoning, "label": self.label}
 
 
 def _call_openai(config: JudgeConfig, system: str, user: str) -> str:
@@ -151,6 +228,8 @@ def _call_openai(config: JudgeConfig, system: str, user: str) -> str:
         ],
         temperature=config.temperature,
         max_tokens=config.max_tokens,
+        # 强制 JSON 输出，避免解析失败（OpenAI / OpenRouter 均支持）
+        response_format={"type": "json_object"},
     )
     return response.choices[0].message.content or ""
 
@@ -262,6 +341,8 @@ def _parse_judge_response(response: str) -> JudgeScore:
             j_reasoning=j_reasoning,
             j_overall=round(j_overall, 2),
             explanation=data.get("explanation", ""),
+            binary_label=None,
+            binary_correct=None,
         )
     except (json.JSONDecodeError, ValueError, KeyError) as e:
         return JudgeScore(
@@ -271,6 +352,32 @@ def _parse_judge_response(response: str) -> JudgeScore:
             j_reasoning=5.0,
             j_overall=5.0,
             explanation=f"Parse error: {e}",
+            binary_label=None,
+            binary_correct=None,
+        )
+
+
+def _parse_binary_judge_response(response: str) -> BinaryJudgeResult:
+    """解析二元 CORRECT/WRONG 裁判响应。"""
+    json_start = response.find("{")
+    json_end = response.rfind("}") + 1
+    if json_start == -1 or json_end == 0:
+        return BinaryJudgeResult(
+            reasoning="Failed to parse judge response; defaulting to WRONG.",
+            label="WRONG",
+        )
+
+    try:
+        data = json.loads(response[json_start:json_end])
+        reasoning = str(data.get("reasoning") or "").strip()
+        label = str(data.get("label") or "").strip().upper()
+        if label not in ("CORRECT", "WRONG"):
+            label = "WRONG"
+        return BinaryJudgeResult(reasoning=reasoning or "No reasoning provided.", label=label)
+    except (json.JSONDecodeError, ValueError, TypeError) as e:
+        return BinaryJudgeResult(
+            reasoning=f"Parse error: {e}; defaulting to WRONG.",
+            label="WRONG",
         )
 
 
@@ -318,7 +425,44 @@ class LLMJudge:
         else:
             raise ValueError(f"Unsupported backend: {self.config.backend}")
         
-        return _parse_judge_response(response)
+        score = _parse_judge_response(response)
+
+        # 收紧空答/无证据场景的得分上限，避免“信息不足”给满分
+        answer_lower = (answer or "").lower()
+        no_evidence = not evidence
+        insufficient_answer = any(
+            phrase in answer_lower
+            for phrase in [
+                "cannot determine",
+                "cannot decide",
+                "no relevant",
+                "insufficient",
+                "无法确定",
+                "无法判断",
+                "信息不足",
+            ]
+        ) or not answer_lower.strip()
+
+        if no_evidence or insufficient_answer:
+            # 限制单项与总体不超过 6 分
+            score.j_factuality = min(score.j_factuality, 6.0)
+            score.j_completeness = min(score.j_completeness, 6.0)
+            score.j_temporality = min(score.j_temporality, 6.0)
+            score.j_reasoning = min(score.j_reasoning, 6.0)
+            score.j_overall = min(
+                6.0,
+                round(
+                    (
+                        score.j_factuality * 0.3
+                        + score.j_completeness * 0.25
+                        + score.j_temporality * 0.25
+                        + score.j_reasoning * 0.2
+                    ),
+                    2,
+                ),
+        )
+
+        return score
     
     def evaluate_batch(
         self,
@@ -339,6 +483,40 @@ class LLMJudge:
             )
             results.append(score)
         return results
+
+    # ------------------------------------------------------------
+    # 二元 CORRECT/WRONG 评估接口（LoCoMo Backboard 风格）
+    # ------------------------------------------------------------
+
+    def evaluate_binary(
+        self,
+        question: str,
+        generated_answer: str,
+        gold_answer: str,
+    ) -> BinaryJudgeResult:
+        """按 LoCoMo Backboard 口径，输出 CORRECT/WRONG 判定（独立二元 Judge 调用）。
+
+        - 不依赖检索 evidence，只看问题 / 标准答案 / 生成答案三者关系。
+        - 仍然使用当前 JudgeConfig 中配置的同一模型与后端。
+        """
+        user_prompt = BINARY_JUDGE_USER_TEMPLATE.format(
+            question=question,
+            expected_answer=gold_answer or "",
+            ai_response=generated_answer or "",
+        )
+
+        if self.config.backend in ("openai", "openrouter"):
+            response = _call_openai(self.config, BINARY_JUDGE_SYSTEM_PROMPT, user_prompt)
+        elif self.config.backend == "anthropic":
+            response = _call_anthropic(self.config, BINARY_JUDGE_SYSTEM_PROMPT, user_prompt)
+        elif self.config.backend == "gemini":
+            response = _call_gemini(self.config, BINARY_JUDGE_SYSTEM_PROMPT, user_prompt)
+        elif self.config.backend == "dashscope":
+            response = _call_dashscope(self.config, BINARY_JUDGE_SYSTEM_PROMPT, user_prompt)
+        else:
+            raise ValueError(f"Unsupported backend: {self.config.backend}")
+
+        return _parse_binary_judge_response(response)
 
 
 def create_judge_from_env() -> Optional[LLMJudge]:

@@ -1,0 +1,44 @@
+{
+  "run_id": "run_20241207_gemini_flash_lite",
+  "created_at": "2024-12-07",
+  "description": "Full batch text fact extraction from LoCoMo 10 samples",
+  
+  "step_1_extraction": {
+    "script": "benchmark/text_pipeline_locomo/locomo_fact_extractor.py",
+    "input": "benchmark/datasets/raw/locomo/dataset/locomo10.json",
+    "output": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/1_extraction/facts_raw.jsonl",
+    "model": "google/gemini-2.5-flash-lite",
+    "max_sessions": 0,
+    "limit": 0,
+    "results": {
+      "samples_processed": 10,
+      "facts_extracted": 150,
+      "facts_per_sample": 15
+    }
+  },
+  
+  "step_2_graph_mapping": {
+    "script": "benchmark/text_pipeline_locomo/locomo_fact_to_graph.py",
+    "input_facts": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/1_extraction/facts_raw.jsonl",
+    "input_events": "benchmark/datasets/converted/unified/events_unified.jsonl",
+    "output_entries": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/2_graph_mapping/fact_entries.jsonl",
+    "output_links": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/2_graph_mapping/fact_links.jsonl",
+    "tenant": "locomo_bench",
+    "results": {
+      "fact_entries": 150,
+      "total_links": 1134,
+      "derived_from_edges": 721,
+      "contains_edges": 413,
+      "missing_event_warnings": 4
+    }
+  },
+  
+  "step_3_import": {
+    "script": "benchmark/text_pipeline_locomo/import_locomo_facts.py",
+    "input_entries": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/3_import_ready/fact_entries.jsonl",
+    "input_links": "benchmark/outputs/text_fact_pipeline/run_20241207_gemini_flash_lite/3_import_ready/fact_links.jsonl",
+    "base_url": "http://localhost:8000",
+    "tenant": "locomo_bench",
+    "status": "ready_to_run"
+  }
+}
