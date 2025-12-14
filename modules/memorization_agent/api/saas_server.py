@@ -193,6 +193,12 @@ def create_app(
     async def health() -> Dict[str, Any]:
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
 
+    def _memory_client(tenant_id: str) -> GraphApiClient:
+        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
+        if not base:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
+        return GraphApiClient(base, tenant_id)
+
     @app.post("/v1/admin/api_keys")
     async def admin_create_api_key(body: Dict[str, Any], request: Request) -> Dict[str, Any]:
         _admin_guard(request)
@@ -330,29 +336,96 @@ def create_app(
     @app.get("/v1/identity/pending")
     async def list_pending_equivs(request: Request, tenant_id: str = Depends(auth)) -> Any:
         _admin_guard(request)
-        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
-        if not base:
-            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
-        client = GraphApiClient(base, tenant_id)
-        return await client.equiv_pending_list(tenant_id=tenant_id)
+        return await _memory_client(tenant_id).equiv_pending_list(tenant_id=tenant_id)
 
     @app.post("/v1/identity/pending/{pending_id}/approve")
     async def approve_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
         _admin_guard(request)
-        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
-        if not base:
-            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
-        client = GraphApiClient(base, tenant_id)
-        return await client.equiv_approve(tenant_id=tenant_id, pending_id=pending_id)
+        return await _memory_client(tenant_id).equiv_approve(tenant_id=tenant_id, pending_id=pending_id)
 
     @app.post("/v1/identity/pending/{pending_id}/reject")
     async def reject_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
         _admin_guard(request)
-        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
-        if not base:
-            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
-        client = GraphApiClient(base, tenant_id)
-        return await client.equiv_reject(tenant_id=tenant_id, pending_id=pending_id)
+        return await _memory_client(tenant_id).equiv_reject(tenant_id=tenant_id, pending_id=pending_id)
+
+    # ---- Read-only graph query proxy (simple SaaS mode) ----
+    @app.get("/v1/graph/segments")
+    async def graph_segments(
+        tenant_id: str = Depends(auth),
+        source_id: str | None = None,
+        start: float | None = None,
+        end: float | None = None,
+        modality: str | None = None,
+        limit: int = 100,
+    ) -> Any:
+        limit = max(1, min(int(limit), 500))
+        return await _memory_client(tenant_id).segments(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            start=start,
+            end=end,
+            modality=modality,
+            limit=limit,
+        )
+
+    @app.get("/v1/graph/entities/{entity_id}/timeline")
+    async def graph_entity_timeline(entity_id: str, tenant_id: str = Depends(auth), limit: int = 200) -> Any:
+        limit = max(1, min(int(limit), 500))
+        return await _memory_client(tenant_id).entity_timeline(tenant_id=tenant_id, entity_id=entity_id, limit=limit)
+
+    @app.get("/v1/graph/events")
+    async def graph_events(
+        tenant_id: str = Depends(auth),
+        segment_id: str | None = None,
+        entity_id: str | None = None,
+        place_id: str | None = None,
+        source_id: str | None = None,
+        limit: int = 100,
+    ) -> Any:
+        limit = max(1, min(int(limit), 500))
+        return await _memory_client(tenant_id).events(
+            tenant_id=tenant_id,
+            segment_id=segment_id,
+            entity_id=entity_id,
+            place_id=place_id,
+            source_id=source_id,
+            limit=limit,
+        )
+
+    @app.get("/v1/graph/events/{event_id}")
+    async def graph_event_detail(event_id: str, tenant_id: str = Depends(auth)) -> Any:
+        return await _memory_client(tenant_id).event_detail(tenant_id=tenant_id, event_id=event_id)
+
+    @app.get("/v1/graph/places")
+    async def graph_places(
+        tenant_id: str = Depends(auth),
+        name: str | None = None,
+        segment_id: str | None = None,
+        limit: int = 100,
+    ) -> Any:
+        limit = max(1, min(int(limit), 500))
+        return await _memory_client(tenant_id).places(tenant_id=tenant_id, name=name, segment_id=segment_id, limit=limit)
+
+    @app.get("/v1/graph/places/{place_id}")
+    async def graph_place_detail(place_id: str, tenant_id: str = Depends(auth)) -> Any:
+        return await _memory_client(tenant_id).place_detail(tenant_id=tenant_id, place_id=place_id)
+
+    @app.get("/v1/graph/timeslices")
+    async def graph_timeslices(
+        tenant_id: str = Depends(auth),
+        kind: str | None = None,
+        covers_segment: str | None = None,
+        covers_event: str | None = None,
+        limit: int = 100,
+    ) -> Any:
+        limit = max(1, min(int(limit), 500))
+        return await _memory_client(tenant_id).timeslices(
+            tenant_id=tenant_id,
+            kind=kind,
+            covers_segment=covers_segment,
+            covers_event=covers_event,
+            limit=limit,
+        )
 
     @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
     async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(auth)):

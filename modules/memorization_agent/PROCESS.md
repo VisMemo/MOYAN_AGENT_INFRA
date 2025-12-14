@@ -192,6 +192,26 @@
 - 评估
   - 该实现先在 memorization_agent 侧提供“最小可用”的 canonicalization/rollback，避免把业务强行绑死在 Memory 的内部实现；
   - 生产级仍需：将 merge 决策与 Memory 的 EQUIV / PendingEquiv 审批流程打通（以服务端 registry 为真相源），并补齐跨视频自动候选生成（声纹/人脸）。
+
+## 2025-12-14 P1 SaaS 查询面（A）：代理 Memory Graph 查询接口
+
+- 目标
+  - 先走最简单路线：SaaS 不重写查询逻辑，只做租户鉴权与参数收敛，直接代理 Memory Graph 的只读查询接口。
+  - 保证 tenant 隔离：所有查询都带 `X-Tenant-ID`，并限制 `limit` 上限，避免被滥用打穿后端。
+- 实现
+  - `api/graph_client.py`：补齐只读查询方法：
+    - `segments()`、`entity_timeline()`、`events()`、`event_detail()`、`places()`、`place_detail()`、`timeslices()`
+  - `api/saas_server.py`：新增只读代理端点（需 `MEMA_MEMORY_API_BASE`）：
+    - `GET /v1/graph/segments`
+    - `GET /v1/graph/entities/{entity_id}/timeline`
+    - `GET /v1/graph/events`、`GET /v1/graph/events/{event_id}`
+    - `GET /v1/graph/places`、`GET /v1/graph/places/{place_id}`
+    - `GET /v1/graph/timeslices`
+  - 所有端点统一 clamp：`limit ∈ [1,500]`；HTTP 客户端 `trust_env=False`。
+- 测试验证
+  - `tests/unit/test_saas_graph_proxy.py`：启动一个最小 Memory stub（uvicorn），验证 SaaS 代理会正确传递 `X-Tenant-ID` 并透传参数。
+- 评估
+  - 该方案最快形成“可用查询面”，但依赖 Memory 服务的查询契约稳定性；后续若需要更强的聚合/权限控制，可以在 SaaS 层逐步加入缓存与 query shaping，而不是一上来重造查询引擎。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 
