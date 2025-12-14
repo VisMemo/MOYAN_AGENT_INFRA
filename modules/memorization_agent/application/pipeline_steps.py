@@ -2238,11 +2238,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         asr_memories = ctx.get("asr_memories") or []
         audio_data = ctx.get("audio", {}) or {}
         id2audios = audio_data.get("id2audios", {}) or {}
-        
-        # Build voice_id -> speaker_track_id mapping from id2audios
-        voice_id_to_speaker: Dict[int, str] = {}
-        for voice_id, entries in id2audios.items():
-            voice_id_to_speaker[int(voice_id) if isinstance(voice_id, str) and voice_id.isdigit() else voice_id] = f"voice_{voice_id}"
+
+        from modules.memorization_agent.application.services.speaker_tracks import infer_speaker_track_id
         
         for idx, asr_item in enumerate(asr_memories):
             try:
@@ -2264,12 +2261,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 if clip_idx is not None:
                     seg_id = clip_to_segment_id.get(clip_idx)
                 
-                # Look up speaker_id from asr_item or infer from voice_id
-                speaker_track_id = asr_item.get("speaker_id")
-                if not speaker_track_id:
-                    voice_id = asr_item.get("voice_id")
-                    if voice_id is not None:
-                        speaker_track_id = voice_id_to_speaker.get(voice_id, f"voice_{voice_id}")
+                speaker_track_id = infer_speaker_track_id(asr_item)
                 
                 # Generate stable ID for utterance using deterministic hash
                 import hashlib
@@ -2286,7 +2278,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         raw_text=text,
                         t_media_start=t_start,
                         t_media_end=t_end,
-                        speaker_track_id=str(speaker_track_id) if speaker_track_id else None,
+                        speaker_track_id=str(speaker_track_id),
                         asr_model_version="whisper-v1",
                         lang=asr_item.get("lang"),
                         segment_id=str(seg_id) if seg_id else None,

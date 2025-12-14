@@ -121,6 +121,25 @@
   - 输入面完成最小闭环，但仍是“本机落盘”实现；生产环境需接对象存储并加：
     - 上传大小限制/类型校验/病毒扫描（可选）；
     - 生命周期与 TTL（避免磁盘爆）。
+
+## 2025-12-14 P1 音频证据闭环（阶段A）：稳定 speaker_track_id + UnknownSpeaker 兜底
+
+- 目标
+  - 在没有 diarization/声纹模型的前提下，仍保证音频侧产出的 `UtteranceEvidence` 是“一等证据”：
+    - 每条 utterance 必须有稳定的 `speaker_track_id`；
+    - 图构建阶段必须能把 utterance 通过 `SPOKEN_BY` 绑定到 `Entity(Person)`（无法识别时绑定到 UnknownSpeaker）。
+  - 为后续阶段B（引入真实 diarization/声纹）预留接口，不污染 pipeline 的边界。
+- 实现
+  - 新增纯函数 `application/services/speaker_tracks.py::infer_speaker_track_id`：
+    - 优先 `speaker_id`（若未来 diarization 提供）；
+    - 其次 `voice_id → voice_<id>`（兼容现有 `character_mappings` 的 voice 标签）；
+    - 最后兜底 `unknown_speaker`。
+  - `application/pipeline_steps.py` 构建 `UtteranceEvidence` 时统一调用 `infer_speaker_track_id`，不再允许 `speaker_track_id=None`。
+- 测试验证
+  - 单测 `tests/unit/test_speaker_tracks.py` 覆盖优先级与兜底行为。
+- 评估
+  - 阶段A不试图“猜是谁”，只确保数据结构可演绎、可查询、可治理：
+    - 之后引入 diarization/声纹时，只需让 `asr_item.speaker_id`/`voice_id` 更可靠即可，无需改图谱契约。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 
