@@ -81,6 +81,23 @@
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 
+## 2025-12-14 P1 对齐 TKG-Graph-v1.0：TimeSlice/Utterance/Event 绑定
+
+- 目标
+  - 以 `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/TKG-Graph-v1.0-Ultimate.md` 为契约源，对齐两条检索关键链路：
+    - 时间：`TimeSlice -[:TEMPORALLY_CONTAINS]-> UtteranceEvidence`
+    - 语义：`Event -[:SUPPORTED_BY]-> UtteranceEvidence`
+- 实现
+  - 新增 `application/services/temporal_binding.py::build_timeslices_and_temporal_edges`：
+    - `src#ts_all` + `seg#ts` 两级 TimeSlice；
+    - `COVERS_SEGMENT` 与 `TEMPORALLY_CONTAINS` 边生成（按 segment_id 对齐 utterance）。
+  - 新增 `application/services/event_support.py::build_event_supported_by_utterances`：
+    - 基于 (event_id, segment_id) 与 utterance.segment_id 生成 `SUPPORTED_BY` 边。
+  - `application/pipeline_steps.py::step_write_memory` 集成上述两类边/节点构建（GraphUpsertRequest）。
+- 测试验证
+  - `tests/unit/test_tkg_v1_temporal_binding.py`
+  - `tests/unit/test_tkg_v1_event_support.py`
+
 - 目标
   - 为 graph building 工作 demo 定义可操作的验收标准，覆盖从中间表示到 Memory 写入的闭环，便于回归与对外展示。
 - 验收标准（需同时满足）

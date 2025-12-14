@@ -2560,6 +2560,22 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     )
                 )
 
+            # Event/Utterance binding: Event SUPPORTED_BY UtteranceEvidence (v1.0 schema).
+            try:
+                from modules.memorization_agent.application.services.event_support import (
+                    build_event_supported_by_utterances,
+                )
+
+                ev_pairs = [(str(ev.id), getattr(ev, "segment_id", None)) for ev in detection_events]
+                for e in build_event_supported_by_utterances(
+                    tenant_id=str(tenant_id),
+                    events=ev_pairs,
+                    utterances=graph_utterances,
+                ):
+                    _add_graph_edge(e)
+            except Exception:
+                pass
+
             # Add event edges (SUMMARIZES, INVOLVES, OCCURS_AT from detection)
             for edge in det_edges:
                 _add_graph_edge(edge)
@@ -2622,34 +2638,23 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 except Exception:
                     continue
 
-        # TimeSlice wrapper per source (v0.2) + COVERS_SEGMENT edges
+        # TimeSlice wrapper per source (v1.0) + COVERS_SEGMENT + TEMPORALLY_CONTAINS edges
         if graph_segments:
             try:
-                ts_start = min(s.t_media_start for s in graph_segments)
-                ts_end = max(s.t_media_end for s in graph_segments)
-                ts_id = f"{slice_source}#ts_all"
-                graph_time_slices.append(
-                    GTimeSlice(
-                        id=ts_id,
-                        tenant_id=tenant_id,
-                        kind="media",
-                        t_media_start=ts_start,
-                        t_media_end=ts_end,
-                        time_origin="media",
-                    )
+                from modules.memorization_agent.application.services.temporal_binding import (
+                    build_timeslices_and_temporal_edges,
                 )
-                for seg in graph_segments:
-                    graph_edges.append(
-                        GEdge(
-                            src_id=ts_id,
-                            dst_id=seg.id,
-                            rel_type="COVERS_SEGMENT",
-                            tenant_id=tenant_id,
-                            src_type="TimeSlice",
-                            dst_type="MediaSegment",
-                            layer="fact",
-                        )
-                    )
+
+                ts_nodes, ts_edges = build_timeslices_and_temporal_edges(
+                    tenant_id=str(tenant_id),
+                    slice_source=str(slice_source),
+                    segments=graph_segments,
+                    utterances=graph_utterances,
+                )
+                if ts_nodes:
+                    graph_time_slices.extend(ts_nodes)
+                for e in ts_edges:
+                    _add_graph_edge(e)
             except Exception:
                 pass
 
