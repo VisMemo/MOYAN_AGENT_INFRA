@@ -98,6 +98,24 @@
   - `tests/unit/test_tkg_v1_temporal_binding.py`
   - `tests/unit/test_tkg_v1_event_support.py`
 
+## 2025-12-14 P1 身份治理：UnknownSpeaker + EQUIV_PENDING
+
+- 目标
+  - 对齐 v1.0 “身份绑定不确定性”的要求：
+    - 说话人无法稳定识别时，`UtteranceEvidence` 仍可落边到 `UnknownSpeaker` 占位实体；
+    - 声纹/人脸/名字等对齐先落 `EQUIV_PENDING`（PendingEquiv 记录），不做硬合并。
+- 实现
+  - `application/services/person_entities.py`：
+    - 支持同一 `speaker_track_id` 对应多个候选 person（多条 `SPOKEN_BY`，均分 `confidence`）；
+    - 无映射时创建 `person::<tenant>::unknown_speaker` 并以低置信 `SPOKEN_BY(confidence=0.1)` 连接。
+  - `application/services/identity_pending.py`：
+    - 从 `vg.character_mappings` 生成 `PendingEquiv`（`entity_id=person::<tenant>::<character_id>`，`candidate_id=face_*/voice_*`，`status=pending`）。
+  - `application/pipeline_steps.py::step_write_memory`：
+    - 将 pending_equivs 写入 `GraphUpsertRequest.pending_equivs`，交给 Memory 的 EquivStore 落库。
+- 测试验证
+  - `tests/unit/test_person_entity_builder.py` 增加 UnknownSpeaker 回归。
+  - `tests/unit/test_identity_pending.py` 覆盖 PendingEquiv 生成稳定性与字段正确性。
+
 - 目标
   - 为 graph building 工作 demo 定义可操作的验收标准，覆盖从中间表示到 Memory 写入的闭环，便于回归与对外展示。
 - 验收标准（需同时满足）

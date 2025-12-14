@@ -1944,6 +1944,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             GraphUpsertRequest,
             TimeSlice as GTimeSlice,
             UtteranceEvidence as GUtterance,
+            PendingEquiv as GPendingEquiv,
         )
         graph_segments: list[GMediaSegment] = []
         graph_evidences: list[GEvidence] = []
@@ -1953,6 +1954,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         graph_edges: list[GEdge] = []
         graph_time_slices: list[GTimeSlice] = []
         graph_utterances: list[GUtterance] = []
+        graph_pending: list[GPendingEquiv] = []
         edge_keys: set[tuple[str, str, str]] = set()
 
         def _add_graph_edge(src: str | GEdge, dst: str | None = None, rel: str | None = None, weight: float | None = None) -> None:
@@ -2326,6 +2328,21 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 graph_entities.extend(new_people)
             for e in person_edges:
                 _add_graph_edge(e)
+        except Exception:
+            pass
+
+        # Identity governance: emit pending equivalences for registry (v1.0 EQUIV_PENDING).
+        try:
+            from modules.memorization_agent.application.services.identity_pending import (
+                build_pending_equivs_from_character_mappings,
+            )
+            if char_map:
+                graph_pending.extend(
+                    build_pending_equivs_from_character_mappings(
+                        tenant_id=str(tenant_id),
+                        character_mappings=char_map,
+                    )
+                )
         except Exception:
             pass
 
@@ -2724,6 +2741,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     time_slices=graph_time_slices,
                     utterances=graph_utterances,
                     edges=graph_edges,
+                    pending_equivs=graph_pending,
                 )
                 graph_edges_written = len(graph_edges)
                 try:

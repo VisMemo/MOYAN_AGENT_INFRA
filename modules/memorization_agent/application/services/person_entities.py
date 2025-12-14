@@ -25,6 +25,10 @@ def _person_id(tenant_id: str | None, character_id: str) -> str:
     tenant = str(tenant_id or "default")
     return f"person::{tenant}::{character_id}"
 
+def _unknown_speaker_person_id(tenant_id: str | None) -> str:
+    tenant = str(tenant_id or "default")
+    return f"person::{tenant}::unknown_speaker"
+
 
 def build_person_entities_and_edges(
     *,
@@ -44,8 +48,8 @@ def build_person_entities_and_edges(
     existing_entities = list(existing_entities or [])
     existing_ids = {e.id for e in existing_entities if getattr(e, "id", None)}
 
-    # Build voice_tag -> person_id index
-    voice_to_person: Dict[str, str] = {}
+    # Build voice_tag -> person_id(s) index (support multiple candidates)
+    voice_to_people: Dict[str, List[str]] = {}
     person_ids: Dict[str, str] = {}
     for character_id, tags in char_map.items():
         try:
@@ -61,7 +65,9 @@ def build_person_entities_and_edges(
             if not t:
                 continue
             if t.startswith("voice_"):
-                voice_to_person[t] = pid
+                voice_to_people.setdefault(t, [])
+                if pid not in voice_to_people[t]:
+                    voice_to_people[t].append(pid)
 
     new_entities: List[GEntity] = []
     for cid, pid in person_ids.items():
@@ -81,7 +87,7 @@ def build_person_entities_and_edges(
     edges: List[GEdge] = []
     edge_keys: set[tuple[str, str, str]] = set()
 
-    def _add_edge(src_id: str, dst_id: str, rel_type: str) -> None:
+    def _add_edge(src_id: str, dst_id: str, rel_type: str, *, confidence: float | None = None) -> None:
         k = (src_id, dst_id, rel_type)
         if k in edge_keys:
             return
@@ -95,6 +101,7 @@ def build_person_entities_and_edges(
                 dst_type="Entity",
                 layer="identity",
                 role="speaker",
+                confidence=confidence,
             )
         )
         edge_keys.add(k)
@@ -104,10 +111,27 @@ def build_person_entities_and_edges(
             voice_tag = _normalize_voice_tag(getattr(utt, "speaker_track_id", None))
             if not voice_tag:
                 continue
-            pid = voice_to_person.get(voice_tag)
-            if not pid:
+            pids = voice_to_people.get(voice_tag) or []
+            if pids:
+                conf = 1.0 / float(len(pids)) if len(pids) > 0 else None
+                for pid in pids:
+                    _add_edge(str(utt.id), pid, "SPOKEN_BY", confidence=conf)
                 continue
-            _add_edge(str(utt.id), pid, "SPOKEN_BY")
+
+            # No resolved identity: bind to UnknownSpeaker placeholder (doc allows this).
+            unknown_pid = _unknown_speaker_person_id(tenant_id)
+            if unknown_pid not in existing_ids:
+                new_entities.append(
+                    GEntity(
+                        id=unknown_pid,
+                        tenant_id=tenant_id,
+                        type="PERSON",
+                        cluster_label="UnknownSpeaker",
+                        manual_name=None,
+                    )
+                )
+                existing_ids.add(unknown_pid)
+            _add_edge(str(utt.id), unknown_pid, "SPOKEN_BY", confidence=0.1)
         except Exception:
             continue
 

@@ -54,3 +54,26 @@ def test_build_person_entities_and_edges_skips_existing_person_entity():
     assert ents == []
     rels = {(e.src_id, e.dst_id, e.rel_type) for e in edges}
     assert ("utt_2", "person::t::char_A", "SPOKEN_BY") in rels
+
+
+def test_build_person_entities_and_edges_falls_back_to_unknown_speaker():
+    utterances = [
+        GUtterance(
+            id="utt_x",
+            raw_text="...",
+            t_media_start=0.0,
+            t_media_end=1.0,
+            speaker_track_id="voice_999",
+            tenant_id="t",
+        )
+    ]
+    ents, edges = build_person_entities_and_edges(
+        tenant_id="t",
+        character_mappings={"char_A": ["voice_1"]},
+        utterances=utterances,
+        existing_entities=[],
+    )
+    ids = {e.id for e in ents}
+    assert "person::t::unknown_speaker" in ids
+    rels = {(e.src_id, e.dst_id, e.rel_type) for e in edges}
+    assert ("utt_x", "person::t::unknown_speaker", "SPOKEN_BY") in rels
