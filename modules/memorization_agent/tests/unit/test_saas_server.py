@@ -7,6 +7,7 @@ from typing import Any, Dict
 import pytest
 from fastapi.testclient import TestClient
 
+from modules.memorization_agent.adapters.blob_store import LocalBlobStore
 from modules.memorization_agent.adapters.job_store import InMemoryJobStore
 from modules.memorization_agent.api.saas_server import TenantAuth, create_app
 
@@ -19,6 +20,7 @@ def test_saas_auth_required(tmp_path):
     app = create_app(
         auth=TenantAuth({"k1": "t1"}),
         job_store=InMemoryJobStore(),
+        blob_store=LocalBlobStore(str(tmp_path / "uploads")),
         pipeline_runner=runner,  # never used (auth should fail before handler)
         cfg={},
     )
@@ -38,6 +40,7 @@ def test_saas_job_lifecycle_success(tmp_path, monkeypatch):
     app = create_app(
         auth=TenantAuth({"k1": "tenant_a"}),
         job_store=InMemoryJobStore(),
+        blob_store=LocalBlobStore(str(tmp_path / "uploads")),
         pipeline_runner=runner,
         cfg={},
     )
@@ -74,6 +77,7 @@ def test_saas_job_tenant_isolation(tmp_path):
     app = create_app(
         auth=TenantAuth({"k1": "tenant_a", "k2": "tenant_b"}),
         job_store=store,
+        blob_store=LocalBlobStore(str(tmp_path / "uploads")),
         pipeline_runner=runner,
         cfg={},
     )
@@ -84,3 +88,29 @@ def test_saas_job_tenant_isolation(tmp_path):
 
     other = client.get(f"/v1/jobs/{job_id}", headers={"x-api-key": "k2"})
     assert other.status_code == 404
+
+
+@pytest.mark.unit
+def test_saas_upload_then_ingest(tmp_path):
+    async def runner(_video_path: str, _routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return {"ok": True}
+
+    app = create_app(
+        auth=TenantAuth({"k1": "tenant_a"}),
+        job_store=InMemoryJobStore(),
+        blob_store=LocalBlobStore(str(tmp_path / "uploads")),
+        pipeline_runner=runner,
+        cfg={},
+    )
+    client = TestClient(app)
+
+    r = client.post(
+        "/v1/uploads/video",
+        headers={"x-api-key": "k1"},
+        files={"file": ("a.mp4", b"123", "video/mp4")},
+    )
+    assert r.status_code == 200
+    upload_id = r.json()["upload_id"]
+
+    r2 = client.post("/v1/jobs/ingest", headers={"x-api-key": "k1"}, json={"upload_id": upload_id})
+    assert r2.status_code == 200

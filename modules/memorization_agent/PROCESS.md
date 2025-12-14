@@ -101,6 +101,26 @@
     - 上传/对象存储（替代 server-local path）；
     - job 状态持久化、重试与幂等；
     - 查询 API（Entity/Event/TimeSlice/Evidence）与索引策略（Qdrant ↔ Neo4j）。
+
+## 2025-12-14 P1 SaaS v0 输入面：上传视频 → upload_id → 提交 job
+
+- 目标
+  - 按顺序推进里程碑：先把输入面从“服务器本地路径”升级为“上传得到 upload_id”，避免把文件系统路径暴露给 SaaS 用户。
+  - 实现先落地本地存储适配器（LocalBlobStore），后续可无痛替换成对象存储（S3/OSS）。
+- 实现
+  - 新增 `adapters/blob_store.py`：
+    - `BlobStore` 协议：`put_bytes()`、`resolve_path()`；
+    - `LocalBlobStore(root_dir)`：按 `tenant/kind/blob_id` 落盘。
+  - `api/saas_server.py`：
+    - `POST /v1/uploads/video`：multipart 上传，返回 `{upload_id,size_bytes}`；
+    - `POST /v1/jobs/ingest`：支持 `upload_id`（优先）与 `video_path`（兼容）。
+- 测试验证
+  - 单测 `tests/unit/test_saas_server.py`：
+    - upload → ingest 端到端冒烟（不依赖真实模型/后端）。
+- 评估
+  - 输入面完成最小闭环，但仍是“本机落盘”实现；生产环境需接对象存储并加：
+    - 上传大小限制/类型校验/病毒扫描（可选）；
+    - 生命周期与 TTL（避免磁盘爆）。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 

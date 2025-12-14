@@ -5,9 +5,10 @@ import json
 import os
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from modules.memorization_agent.adapters.blob_store import BlobStore, LocalBlobStore, StoredBlob
 from modules.memorization_agent.adapters.job_store import InMemoryJobStore, JobStore
 from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
 from modules.memorization_agent.application.services.routing import build_routing_headers
@@ -49,7 +50,8 @@ class TenantAuth(Callable[[Request], str]):
 
 
 class IngestJobRequest(BaseModel):
-    video_path: str = Field(..., description="Server-local path (SaaS v0).")
+    video_path: Optional[str] = Field(None, description="Server-local path (legacy; prefer upload_id).")
+    upload_id: Optional[str] = Field(None, description="Upload id returned by /v1/uploads/video.")
     user_ids: Optional[List[str]] = None
     memory_domain: Optional[str] = None
     run_id: Optional[str] = None
@@ -138,11 +140,13 @@ def create_app(
     *,
     auth: Optional[TenantAuth] = None,
     job_store: Optional[JobStore] = None,
+    blob_store: Optional[BlobStore] = None,
     pipeline_runner: Optional[PipelineRunner] = None,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
     auth = auth or TenantAuth.from_env()
     job_store = job_store or InMemoryJobStore()
+    blob_store = blob_store or LocalBlobStore(os.getenv("MEMA_UPLOAD_DIR", ".cache/memorization/uploads"))
 
     if pipeline_runner is None or cfg is None:
         runner, loaded_cfg = _default_pipeline_runner()
@@ -155,9 +159,27 @@ def create_app(
     async def health() -> Dict[str, Any]:
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
 
+    @app.post("/v1/uploads/video")
+    async def upload_video(file: UploadFile = File(...), tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+        raw = await file.read()
+        blob: StoredBlob = blob_store.put_bytes(
+            tenant_id=tenant_id,
+            kind="video",
+            content=raw,
+            filename=file.filename,
+        )
+        return {"upload_id": blob.blob_id, "size_bytes": blob.size_bytes}
+
     @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
     async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(auth)):
-        if not os.path.exists(req.video_path):
+        video_path = req.video_path
+        if req.upload_id:
+            video_path = blob_store.resolve_path(tenant_id=tenant_id, blob_id=req.upload_id, kind="video")
+            if not video_path:
+                raise HTTPException(status_code=400, detail="upload_not_found")
+        if not video_path:
+            raise HTTPException(status_code=400, detail="missing_video_input")
+        if not os.path.exists(video_path):
             raise HTTPException(status_code=400, detail="video_path_not_found")
 
         payload = req.model_dump()
@@ -168,7 +190,7 @@ def create_app(
         routing_ctx = _build_routing_ctx(
             cfg,
             tenant_id=tenant_id,
-            video_path=req.video_path,
+            video_path=video_path,
             run_id=req.run_id or rec.job_id,
             trace_id=req.trace_id,
             user_ids=req.user_ids,
@@ -177,7 +199,7 @@ def create_app(
 
         async def _worker():
             try:
-                res = await pipeline_runner(req.video_path, routing_ctx)
+                res = await pipeline_runner(video_path, routing_ctx)
                 await job_store.update(rec.job_id, status="succeeded", result=res)
             except Exception as e:  # pragma: no cover
                 await job_store.update(rec.job_id, status="failed", error=str(e))
@@ -211,4 +233,3 @@ def main() -> None:  # pragma: no cover
 
 if __name__ == "__main__":  # pragma: no cover
     main()
-
