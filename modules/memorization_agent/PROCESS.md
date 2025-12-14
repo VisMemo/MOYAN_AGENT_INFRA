@@ -63,6 +63,24 @@
 - 评估
   - 兼容性问题被约束在可视化/CV 依赖层，不再影响核心 pipeline 与 e2e 回归；真实后端 e2e 对本地环境/冷启动稳定，可作为 CI 质量门禁。
 
+## 2025-12-14 P1 Person(Entity) 聚合节点（检索友好）
+
+- 目标
+  - 将当前隐式的 `character_id` 聚合升级为图中的 `Entity(type=PERSON)` 节点，作为检索与图扩展的稳定入口。
+  - 维持向后兼容：不删除现有 `character_id`/voice/img 结构，仅在 GraphUpsert 层增量补齐 Person 与边。
+- 实现
+  - 新增纯函数 `application/services/person_entities.py::build_person_entities_and_edges`：
+    - `person::<tenant>::<character_id>` 稳定 id；
+    - 从 `vg.character_mappings` 中解析 `voice_<id>` → person；
+    - 将 `UtteranceEvidence.speaker_track_id` 关联到 person，写入 `BELONGS_TO_ENTITY` 与 `SUPPORTED_BY` 边。
+  - `application/pipeline_steps.py::step_write_memory` 在组装 `GraphUpsertRequest` 时注入 Person entities 与边。
+- 测试验证
+  - 单测 `tests/unit/test_person_entity_builder.py` 覆盖：
+    - utterance → person 关联；
+    - 已存在 person entity 时不重复创建。
+- 评估
+  - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
+
 - 目标
   - 为 graph building 工作 demo 定义可操作的验收标准，覆盖从中间表示到 Memory 写入的闭环，便于回归与对外展示。
 - 验收标准（需同时满足）

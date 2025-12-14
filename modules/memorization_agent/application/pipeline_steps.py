@@ -2298,6 +2298,35 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
+        # P1: PERSON entity nodes derived from character mappings (voice↔face cooccurrence / governance)
+        try:
+            from modules.memorization_agent.application.services.person_entities import (
+                build_person_entities_and_edges,
+            )
+
+            char_map = {}
+            try:
+                vg_local = ctx.get("vg")
+                if vg_local is not None:
+                    cm = getattr(vg_local, "character_mappings", None)
+                    if isinstance(cm, dict):
+                        char_map = cm
+            except Exception:
+                char_map = {}
+
+            new_people, person_edges = build_person_entities_and_edges(
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
+                character_mappings=char_map,
+                utterances=graph_utterances,
+                existing_entities=graph_entities,
+            )
+            if new_people:
+                graph_entities.extend(new_people)
+            for e in person_edges:
+                _add_graph_edge(e)
+        except Exception:
+            pass
+
         # =================================================================
         # Two-Layer Event Synthesis (L1: Detection, L2: Semantic)
         # =================================================================
