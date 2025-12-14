@@ -102,6 +102,9 @@ docs/.doctrees/
 # Backup files
 *.bak
 *.backup
+
+# Stray tool logs / accidental artifacts (e.g. "=4.48.0")
+=*
 .artifacts/diagnosis/embedding_connectivity_report.json
 .artifacts/diagnosis/memory_quality_report.json
 .artifacts/optimization/comprehensive_optimization_results.json
