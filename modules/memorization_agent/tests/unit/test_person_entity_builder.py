@@ -28,8 +28,7 @@ def test_build_person_entities_and_edges_links_utterance_to_person():
     )
     assert [e.id for e in ents] == ["person::t::char_A"]
     rels = {(e.src_id, e.dst_id, e.rel_type) for e in edges}
-    assert ("utt_1", "person::t::char_A", "BELONGS_TO_ENTITY") in rels
-    assert ("person::t::char_A", "utt_1", "SUPPORTED_BY") in rels
+    assert ("utt_1", "person::t::char_A", "SPOKEN_BY") in rels
 
 
 def test_build_person_entities_and_edges_skips_existing_person_entity():
@@ -54,5 +53,4 @@ def test_build_person_entities_and_edges_skips_existing_person_entity():
     )
     assert ents == []
     rels = {(e.src_id, e.dst_id, e.rel_type) for e in edges}
-    assert ("utt_2", "person::t::char_A", "BELONGS_TO_ENTITY") in rels
-
+    assert ("utt_2", "person::t::char_A", "SPOKEN_BY") in rels

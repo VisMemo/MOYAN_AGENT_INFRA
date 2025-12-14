@@ -72,7 +72,7 @@
   - 新增纯函数 `application/services/person_entities.py::build_person_entities_and_edges`：
     - `person::<tenant>::<character_id>` 稳定 id；
     - 从 `vg.character_mappings` 中解析 `voice_<id>` → person；
-    - 将 `UtteranceEvidence.speaker_track_id` 关联到 person，写入 `BELONGS_TO_ENTITY` 与 `SUPPORTED_BY` 边。
+    - 将 `UtteranceEvidence.speaker_track_id` 关联到 person，写入 `SPOKEN_BY` 边（对齐 TKG-Graph-v1.0-Ultimate）。
   - `application/pipeline_steps.py::step_write_memory` 在组装 `GraphUpsertRequest` 时注入 Person entities 与边。
 - 测试验证
   - 单测 `tests/unit/test_person_entity_builder.py` 覆盖：

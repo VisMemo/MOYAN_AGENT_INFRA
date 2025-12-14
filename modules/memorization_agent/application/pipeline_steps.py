@@ -1974,8 +1974,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             graph_edges.append(edge)
             edge_keys.add(key)
 
-        # Derive tenant from routing_ctx; if absent, skip graph write
-        tenant_id = (rctx.get("tenant_id") or rctx.get("user_id") or rctx.get("memory_domain"))
+        # Derive tenant from routing_ctx; schema requires tenant_id.
+        tenant_id = str(rctx.get("tenant_id") or "default")
         try:
             GraphUpsertRequest.model_rebuild()
         except Exception:
@@ -2292,8 +2292,10 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     )
                 )
                 
-                # Add CONTAINS_UTTERANCE edge from segment to utterance
+                # Time binding: MediaSegment CONTAINS UtteranceEvidence (v1.0 schema).
+                # Keep legacy CONTAINS_UTTERANCE for backward-compatibility.
                 if seg_id:
+                    _add_graph_edge(str(seg_id), utt_id, "CONTAINS")
                     _add_graph_edge(str(seg_id), utt_id, "CONTAINS_UTTERANCE")
             except Exception:
                 continue

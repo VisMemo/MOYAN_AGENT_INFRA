@@ -37,8 +37,7 @@ def build_person_entities_and_edges(
 
     - Person entity id is stable: person::<tenant>::<character_id>
     - Adds:
-      - UtteranceEvidence -> Person : BELONGS_TO_ENTITY
-      - Person -> UtteranceEvidence : SUPPORTED_BY
+      - UtteranceEvidence -> Entity(Person) : SPOKEN_BY
     """
 
     char_map = dict(character_mappings or {})
@@ -92,10 +91,10 @@ def build_person_entities_and_edges(
                 dst_id=dst_id,
                 rel_type=rel_type,
                 tenant_id=tenant_id,
-                src_type="UtteranceEvidence" if src_id.startswith("utt_") else "Entity",
-                dst_type="Entity" if dst_id.startswith("person::") else "UtteranceEvidence",
+                src_type="UtteranceEvidence",
+                dst_type="Entity",
                 layer="identity",
-                role="primary",
+                role="speaker",
             )
         )
         edge_keys.add(k)
@@ -108,8 +107,7 @@ def build_person_entities_and_edges(
             pid = voice_to_person.get(voice_tag)
             if not pid:
                 continue
-            _add_edge(str(utt.id), pid, "BELONGS_TO_ENTITY")
-            _add_edge(pid, str(utt.id), "SUPPORTED_BY")
+            _add_edge(str(utt.id), pid, "SPOKEN_BY")
         except Exception:
             continue
 
@@ -117,4 +115,3 @@ def build_person_entities_and_edges(
 
 
 __all__ = ["build_person_entities_and_edges"]
-
