@@ -168,6 +168,30 @@
     - `tests/unit/test_saas_server.py`：Person 命名 API roundtrip（SQLite registry）。
 - 评估
   - A/B 仍是“最小可用安全面”：生产还需补配额/限流/取消/断点重试、对象存储（替代本地落盘）、以及更严格的上传内容校验。
+
+## 2025-12-14 P1 Person “完成”验收（跨视频稳定 + 命名贯穿 + 可回滚）
+
+- 验收标准（用户确认）
+  1. **跨视频同人收敛**：在阈值/人工确认后，同一人跨 2 个视频会落到同一 `person_id`（canonical id）。
+  2. **命名贯穿写入/查询**：人被命名后，后续写入会把 `manual_name` 注入图谱节点，并可在查询端展示。
+  3. **错误合并可回滚**：误合并可以回滚，且有审计记录，不破坏历史数据（“Never break userspace”）。
+
+- 实现
+  - `adapters/sqlite_identity_registry.py`：新增本地 Identity Registry（SQLite）
+    - `merge(merged_person_id → canonical_person_id)` + `rollback()` + 审计表 `merge_audit`；
+    - `get_active_redirects()` 为 pipeline 提供 merged→canonical 的重定向映射。
+  - `application/services/identity_merge.py`：纯函数 `remap_person_ids()`，在 GraphUpsert 装配阶段对 PERSON 节点与边做 id 重写（保证后续写入直接落 canonical id）。
+  - `api/saas_server.py`（admin gate）：
+    - `POST /v1/admin/identity/merge`、`POST /v1/admin/identity/rollback`、`GET /v1/admin/identity/merges`；
+    - job 提交时把 `person_id_map`（active redirects）注入到 `routing_ctx`，供 pipeline 使用。
+
+- 测试验证
+  - `tests/unit/test_identity_registry.py`：merge/resolve/rollback 行为。
+  - `tests/unit/test_identity_merge.py`：PERSON id 重写会同时作用于 entities 与 edges。
+
+- 评估
+  - 该实现先在 memorization_agent 侧提供“最小可用”的 canonicalization/rollback，避免把业务强行绑死在 Memory 的内部实现；
+  - 生产级仍需：将 merge 决策与 Memory 的 EQUIV / PendingEquiv 审批流程打通（以服务端 registry 为真相源），并补齐跨视频自动候选生成（声纹/人脸）。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 

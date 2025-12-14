@@ -2321,6 +2321,17 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             for e in person_edges:
                 _add_graph_edge(e)
 
+            # Optional: apply person_id canonicalization map from SaaS identity registry.
+            try:
+                from modules.memorization_agent.application.services.identity_merge import remap_person_ids
+
+                rctx_local = ctx.get("routing_ctx") or {}
+                pid_map = rctx_local.get("person_id_map") or {}
+                if isinstance(pid_map, dict) and pid_map:
+                    remap_person_ids(edges=graph_edges, entities=graph_entities, person_id_map=pid_map)
+            except Exception:
+                pass
+
             # Optional: apply manual person names from SaaS registry (Apple Photos-like UX).
             try:
                 from modules.memorization_agent.application.services.person_naming import apply_person_name_overrides

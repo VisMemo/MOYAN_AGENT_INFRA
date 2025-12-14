@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from modules.memorization_agent.adapters.blob_store import BlobStore, LocalBlobStore, StoredBlob
 from modules.memorization_agent.adapters.job_store import InMemoryJobStore, JobStore
 from modules.memorization_agent.adapters.sqlite_api_key_store import SqliteApiKeyStore
+from modules.memorization_agent.adapters.sqlite_identity_registry import SqliteIdentityRegistry
 from modules.memorization_agent.adapters.sqlite_job_store import SqliteJobStore
 from modules.memorization_agent.adapters.sqlite_person_registry import SqlitePersonRegistry
 from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
@@ -165,6 +166,7 @@ def create_app(
     job_store: Optional[JobStore] = None,
     blob_store: Optional[BlobStore] = None,
     person_registry: Optional[SqlitePersonRegistry] = None,
+    identity_registry: Optional[SqliteIdentityRegistry] = None,
     pipeline_runner: Optional[PipelineRunner] = None,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
@@ -178,6 +180,7 @@ def create_app(
     job_store = job_store or (SqliteJobStore(db_path) if db_path else InMemoryJobStore())
     blob_store = blob_store or LocalBlobStore(os.getenv("MEMA_UPLOAD_DIR", ".cache/memorization/uploads"))
     person_registry = person_registry or (SqlitePersonRegistry(db_path) if db_path else None)
+    identity_registry = identity_registry or (SqliteIdentityRegistry(db_path) if db_path else None)
 
     if pipeline_runner is None or cfg is None:
         runner, loaded_cfg = _default_pipeline_runner()
@@ -282,6 +285,48 @@ def create_app(
             raise HTTPException(status_code=404, detail="person_not_named")
         return {"person_id": rec.person_id, "manual_name": rec.manual_name, "updated_at": rec.updated_at}
 
+    @app.post("/v1/admin/identity/merge")
+    async def admin_merge_persons(body: Dict[str, Any], request: Request, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+        _admin_guard(request)
+        if identity_registry is None:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        canonical = str(body.get("canonical_person_id") or "").strip()
+        merged = str(body.get("merged_person_id") or "").strip()
+        reason = str(body.get("reason") or "").strip()
+        if not canonical or not merged:
+            raise HTTPException(status_code=400, detail="missing_person_ids")
+        dec = await identity_registry.merge(
+            tenant_id=tenant_id,
+            canonical_person_id=canonical,
+            merged_person_id=merged,
+            reason=reason,
+        )
+        return {
+            "merge_id": dec.merge_id,
+            "canonical_person_id": dec.canonical_person_id,
+            "merged_person_id": dec.merged_person_id,
+            "created_at": dec.created_at,
+        }
+
+    @app.post("/v1/admin/identity/rollback")
+    async def admin_rollback_person(body: Dict[str, Any], request: Request, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+        _admin_guard(request)
+        if identity_registry is None:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        merged = str(body.get("merged_person_id") or "").strip()
+        reason = str(body.get("reason") or "").strip()
+        if not merged:
+            raise HTTPException(status_code=400, detail="missing_merged_person_id")
+        await identity_registry.rollback(tenant_id=tenant_id, merged_person_id=merged, reason=reason)
+        return {"ok": True}
+
+    @app.get("/v1/admin/identity/merges")
+    async def admin_list_merges(request: Request, tenant_id: str = Depends(auth)) -> Any:
+        _admin_guard(request)
+        if identity_registry is None:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        return await identity_registry.list_merges(tenant_id=tenant_id)
+
     @app.get("/v1/identity/pending")
     async def list_pending_equivs(request: Request, tenant_id: str = Depends(auth)) -> Any:
         _admin_guard(request)
@@ -329,6 +374,12 @@ def create_app(
         person_name_overrides: Dict[str, str] = {}
         if person_registry is not None:
             person_name_overrides = await person_registry.get_all_names(tenant_id=tenant_id)
+        person_id_map: Dict[str, str] = {}
+        if identity_registry is not None:
+            try:
+                person_id_map = await identity_registry.get_active_redirects(tenant_id=tenant_id)
+            except Exception:
+                person_id_map = {}
 
         routing_ctx = _build_routing_ctx(
             cfg,
@@ -340,6 +391,7 @@ def create_app(
             memory_domain=req.memory_domain,
         )
         routing_ctx["person_name_overrides"] = person_name_overrides
+        routing_ctx["person_id_map"] = person_id_map
 
         async def _worker():
             try:
