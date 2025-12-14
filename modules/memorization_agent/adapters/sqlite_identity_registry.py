@@ -71,7 +71,7 @@ class SqliteIdentityRegistry:
             con.close()
 
     async def resolve_canonical(self, *, tenant_id: str, person_id: str) -> str:
-        def _read() -> str:
+        def _read(pid: str) -> str:
             con = self._connect()
             try:
                 cur = con.execute(
@@ -80,30 +80,30 @@ class SqliteIdentityRegistry:
                     FROM person_merges
                     WHERE tenant_id=? AND merged_person_id=?
                     """,
-                    (tenant_id, person_id),
+                    (tenant_id, pid),
                 )
                 row = cur.fetchone()
             finally:
                 con.close()
             if not row:
-                return person_id
+                return pid
             canonical, rolled_back_at = row
             if rolled_back_at is not None:
-                return person_id
+                return pid
             return str(canonical)
 
         # Follow chains defensively.
         seen = set()
-        cur = person_id
+        cur_id = person_id
         for _ in range(16):
-            if cur in seen:
+            if cur_id in seen:
                 return person_id
-            seen.add(cur)
-            nxt = await asyncio.to_thread(_read)
-            if nxt == cur:
-                return cur
-            cur = nxt
-        return cur
+            seen.add(cur_id)
+            nxt = await asyncio.to_thread(_read, cur_id)
+            if nxt == cur_id:
+                return cur_id
+            cur_id = nxt
+        return cur_id
 
     async def merge(
         self,
