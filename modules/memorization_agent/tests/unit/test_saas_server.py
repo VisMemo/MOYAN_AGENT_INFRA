@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from modules.memorization_agent.adapters.blob_store import LocalBlobStore
 from modules.memorization_agent.adapters.job_store import InMemoryJobStore
+from modules.memorization_agent.adapters.sqlite_person_registry import SqlitePersonRegistry
 from modules.memorization_agent.api.saas_server import TenantAuth, create_app
 
 
@@ -114,3 +115,30 @@ def test_saas_upload_then_ingest(tmp_path):
 
     r2 = client.post("/v1/jobs/ingest", headers={"x-api-key": "k1"}, json={"upload_id": upload_id})
     assert r2.status_code == 200
+
+
+@pytest.mark.unit
+def test_saas_person_naming_roundtrip(tmp_path):
+    async def runner(_video_path: str, _routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return {"ok": True}
+
+    reg = SqlitePersonRegistry(str(tmp_path / "saas.db"))
+    app = create_app(
+        auth=TenantAuth({"k1": "tenant_a"}),
+        job_store=InMemoryJobStore(),
+        blob_store=LocalBlobStore(str(tmp_path / "uploads")),
+        person_registry=reg,
+        pipeline_runner=runner,
+        cfg={},
+    )
+    client = TestClient(app)
+
+    r = client.put(
+        "/v1/persons/person::tenant_a::char_A",
+        headers={"x-api-key": "k1"},
+        json={"manual_name": "Jian"},
+    )
+    assert r.status_code == 200
+    g = client.get("/v1/persons/person::tenant_a::char_A", headers={"x-api-key": "k1"})
+    assert g.status_code == 200
+    assert g.json()["manual_name"] == "Jian"

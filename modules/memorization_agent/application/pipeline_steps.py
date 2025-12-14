@@ -2320,6 +2320,17 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 graph_entities.extend(new_people)
             for e in person_edges:
                 _add_graph_edge(e)
+
+            # Optional: apply manual person names from SaaS registry (Apple Photos-like UX).
+            try:
+                from modules.memorization_agent.application.services.person_naming import apply_person_name_overrides
+
+                rctx_local = ctx.get("routing_ctx") or {}
+                overrides = rctx_local.get("person_name_overrides") or {}
+                if isinstance(overrides, dict) and overrides:
+                    apply_person_name_overrides(graph_entities, overrides)
+            except Exception:
+                pass
         except Exception:
             pass
 

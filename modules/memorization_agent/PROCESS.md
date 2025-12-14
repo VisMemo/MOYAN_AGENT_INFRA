@@ -140,6 +140,34 @@
 - 评估
   - 阶段A不试图“猜是谁”，只确保数据结构可演绎、可查询、可治理：
     - 之后引入 diarization/声纹时，只需让 `asr_item.speaker_id`/`voice_id` 更可靠即可，无需改图谱契约。
+
+## 2025-12-14 P1 SaaS 安全底盘（A）+ Person 命名与身份治理入口（B）
+
+- 目标
+  - SaaS 端把“能跑”升级到“基本安全可控”：
+    - 鉴权可运营（不再只能靠 env 静态 key）；
+    - 上传有硬限制与可清理；
+    - 作业可持久化（避免进程重启丢状态）。
+  - Person 侧补齐 Apple Photos 类能力：用户能给聚类出来的人命名，并在后续写入图时注入 `manual_name`。
+  - 身份治理（PendingEquiv）提供最小管理入口（list/approve/reject），但保持 admin gate，默认不开放。
+- 实现
+  - `adapters/sqlite_api_key_store.py`：SQLite API key store（active/disabled），用于多租户鉴权与 key 轮换/禁用。
+  - `adapters/sqlite_job_store.py`：SQLite JobStore（queued/running/succeeded/failed），替代 InMemory（可选，`MEMA_SAAS_DB` 开启）。
+  - `adapters/sqlite_person_registry.py`：Person 命名注册表（tenant_id+person_id → manual_name）。
+  - `api/saas_server.py`：
+    - 上传安全：`MEMA_MAX_UPLOAD_BYTES` + MIME 白名单；新增 `/v1/admin/uploads/cleanup`（dry_run 默认 true）。
+    - admin gate：`MEMA_ADMIN_KEY` + `X-Admin-Key` 才能操作 admin 端点。
+    - API key 管理：`/v1/admin/api_keys`、`/v1/admin/api_keys/disable`（需 `MEMA_SAAS_DB`）。
+    - Person 命名：`PUT/GET /v1/persons/{person_id}`（需 `MEMA_SAAS_DB` 或显式传入 registry）。
+    - PendingEquiv 管理入口：`/v1/identity/pending`、`/approve`、`/reject`（代理 Memory Graph admin 端点，需 `MEMA_MEMORY_API_BASE` + admin gate）。
+  - `application/services/person_naming.py`：把 `person_name_overrides` 应用到 `Entity(PERSON).manual_name` 的纯函数；`pipeline_steps.py` 在 build graph 阶段注入（从 routing_ctx 读取）。
+  - `api/graph_client.py`：删除硬编码本地 dump 副作用；`httpx trust_env=False`；补齐 equiv admin 调用方法（用于治理入口）。
+- 测试验证
+  - 单测新增：
+    - `tests/unit/test_person_naming.py`：命名覆盖逻辑。
+    - `tests/unit/test_saas_server.py`：Person 命名 API roundtrip（SQLite registry）。
+- 评估
+  - A/B 仍是“最小可用安全面”：生产还需补配额/限流/取消/断点重试、对象存储（替代本地落盘）、以及更严格的上传内容校验。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 

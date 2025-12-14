@@ -10,8 +10,12 @@ from pydantic import BaseModel, Field
 
 from modules.memorization_agent.adapters.blob_store import BlobStore, LocalBlobStore, StoredBlob
 from modules.memorization_agent.adapters.job_store import InMemoryJobStore, JobStore
+from modules.memorization_agent.adapters.sqlite_api_key_store import SqliteApiKeyStore
+from modules.memorization_agent.adapters.sqlite_job_store import SqliteJobStore
+from modules.memorization_agent.adapters.sqlite_person_registry import SqlitePersonRegistry
 from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
 from modules.memorization_agent.application.services.routing import build_routing_headers
+from modules.memorization_agent.api.graph_client import GraphApiClient
 
 
 class TenantAuth(Callable[[Request], str]):
@@ -47,6 +51,25 @@ class TenantAuth(Callable[[Request], str]):
         if not tenant_id:
             raise HTTPException(status_code=401, detail="unauthorized")
         return tenant_id
+
+
+class SqliteTenantAuth:
+    def __init__(self, store: SqliteApiKeyStore) -> None:
+        self._store = store
+
+    def __call__(self, req: Request) -> str:
+        api_key = req.headers.get("x-api-key") or ""
+        tenant_id = self._store.resolve_tenant(api_key=api_key)
+        if not tenant_id:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return tenant_id
+
+
+def _admin_guard(req: Request) -> None:
+    want = os.getenv("MEMA_ADMIN_KEY", "").strip()
+    got = (req.headers.get("x-admin-key") or "").strip()
+    if not want or got != want:
+        raise HTTPException(status_code=403, detail="forbidden")
 
 
 class IngestJobRequest(BaseModel):
@@ -138,15 +161,23 @@ def _build_routing_ctx(
 
 def create_app(
     *,
-    auth: Optional[TenantAuth] = None,
+    auth: Optional[Callable[[Request], str]] = None,
     job_store: Optional[JobStore] = None,
     blob_store: Optional[BlobStore] = None,
+    person_registry: Optional[SqlitePersonRegistry] = None,
     pipeline_runner: Optional[PipelineRunner] = None,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
-    auth = auth or TenantAuth.from_env()
-    job_store = job_store or InMemoryJobStore()
+    db_path = os.getenv("MEMA_SAAS_DB", "").strip()
+    if auth is None:
+        if db_path:
+            auth = SqliteTenantAuth(SqliteApiKeyStore(db_path))
+        else:
+            auth = TenantAuth.from_env()
+
+    job_store = job_store or (SqliteJobStore(db_path) if db_path else InMemoryJobStore())
     blob_store = blob_store or LocalBlobStore(os.getenv("MEMA_UPLOAD_DIR", ".cache/memorization/uploads"))
+    person_registry = person_registry or (SqlitePersonRegistry(db_path) if db_path else None)
 
     if pipeline_runner is None or cfg is None:
         runner, loaded_cfg = _default_pipeline_runner()
@@ -159,16 +190,124 @@ def create_app(
     async def health() -> Dict[str, Any]:
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
 
+    @app.post("/v1/admin/api_keys")
+    async def admin_create_api_key(body: Dict[str, Any], request: Request) -> Dict[str, Any]:
+        _admin_guard(request)
+        if not db_path:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        tenant_id = str(body.get("tenant_id") or "").strip()
+        api_key = str(body.get("api_key") or "").strip()
+        if not tenant_id:
+            raise HTTPException(status_code=400, detail="missing_tenant_id")
+        store = SqliteApiKeyStore(db_path)
+        if not api_key:
+            api_key = store.generate_key()
+        store.upsert(api_key=api_key, tenant_id=tenant_id, status="active")
+        return {"api_key": api_key, "tenant_id": tenant_id}
+
+    @app.post("/v1/admin/api_keys/disable")
+    async def admin_disable_api_key(body: Dict[str, Any], request: Request) -> Dict[str, Any]:
+        _admin_guard(request)
+        if not db_path:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        api_key = str(body.get("api_key") or "").strip()
+        if not api_key:
+            raise HTTPException(status_code=400, detail="missing_api_key")
+        SqliteApiKeyStore(db_path).disable(api_key=api_key)
+        return {"ok": True}
+
     @app.post("/v1/uploads/video")
     async def upload_video(file: UploadFile = File(...), tenant_id: str = Depends(auth)) -> Dict[str, Any]:
-        raw = await file.read()
-        blob: StoredBlob = blob_store.put_bytes(
-            tenant_id=tenant_id,
-            kind="video",
-            content=raw,
-            filename=file.filename,
-        )
+        max_bytes = int(os.getenv("MEMA_MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))
+        allowed = {
+            "video/mp4",
+            "video/quicktime",
+            "video/x-matroska",
+            "video/webm",
+            "application/octet-stream",
+        }
+        ctype = (file.content_type or "").lower()
+        if ctype and ctype not in allowed:
+            raise HTTPException(status_code=415, detail="unsupported_media_type")
+
+        total = 0
+        chunks: list[bytes] = []
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail="upload_too_large")
+            chunks.append(chunk)
+        if hasattr(blob_store, "put_bytes_streaming"):
+            blob = blob_store.put_bytes_streaming(  # type: ignore[attr-defined]
+                tenant_id=tenant_id, kind="video", filename=file.filename, chunks=chunks
+            )
+        else:
+            raw = b"".join(chunks)
+            blob = blob_store.put_bytes(
+                tenant_id=tenant_id,
+                kind="video",
+                content=raw,
+                filename=file.filename,
+            )
         return {"upload_id": blob.blob_id, "size_bytes": blob.size_bytes}
+
+    @app.post("/v1/admin/uploads/cleanup")
+    async def admin_cleanup_uploads(body: Dict[str, Any], request: Request) -> Dict[str, Any]:
+        _admin_guard(request)
+        seconds = float(body.get("older_than_seconds") or 7 * 24 * 3600)
+        dry_run = bool(body.get("dry_run", True))
+        if not hasattr(blob_store, "cleanup_older_than"):
+            raise HTTPException(status_code=400, detail="blob_store_no_cleanup")
+        return blob_store.cleanup_older_than(seconds=seconds, dry_run=dry_run)  # type: ignore[attr-defined]
+
+    @app.put("/v1/persons/{person_id}")
+    async def set_person_name(person_id: str, body: Dict[str, Any], tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+        if person_registry is None:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        manual_name = str(body.get("manual_name") or "").strip()
+        if not manual_name:
+            raise HTTPException(status_code=400, detail="missing_manual_name")
+        rec = await person_registry.set_name(tenant_id=tenant_id, person_id=person_id, manual_name=manual_name)
+        return {"person_id": rec.person_id, "manual_name": rec.manual_name, "updated_at": rec.updated_at}
+
+    @app.get("/v1/persons/{person_id}")
+    async def get_person_name(person_id: str, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+        if person_registry is None:
+            raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
+        rec = await person_registry.get_name(tenant_id=tenant_id, person_id=person_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="person_not_named")
+        return {"person_id": rec.person_id, "manual_name": rec.manual_name, "updated_at": rec.updated_at}
+
+    @app.get("/v1/identity/pending")
+    async def list_pending_equivs(request: Request, tenant_id: str = Depends(auth)) -> Any:
+        _admin_guard(request)
+        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
+        if not base:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
+        client = GraphApiClient(base, tenant_id)
+        return await client.equiv_pending_list(tenant_id=tenant_id)
+
+    @app.post("/v1/identity/pending/{pending_id}/approve")
+    async def approve_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
+        _admin_guard(request)
+        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
+        if not base:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
+        client = GraphApiClient(base, tenant_id)
+        return await client.equiv_approve(tenant_id=tenant_id, pending_id=pending_id)
+
+    @app.post("/v1/identity/pending/{pending_id}/reject")
+    async def reject_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
+        _admin_guard(request)
+        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
+        if not base:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
+        client = GraphApiClient(base, tenant_id)
+        return await client.equiv_reject(tenant_id=tenant_id, pending_id=pending_id)
 
     @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
     async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(auth)):
@@ -187,6 +326,10 @@ def create_app(
         rec = await job_store.create(tenant_id=tenant_id, payload=payload)
         await job_store.update(rec.job_id, status="running")
 
+        person_name_overrides: Dict[str, str] = {}
+        if person_registry is not None:
+            person_name_overrides = await person_registry.get_all_names(tenant_id=tenant_id)
+
         routing_ctx = _build_routing_ctx(
             cfg,
             tenant_id=tenant_id,
@@ -196,6 +339,7 @@ def create_app(
             user_ids=req.user_ids,
             memory_domain=req.memory_domain,
         )
+        routing_ctx["person_name_overrides"] = person_name_overrides
 
         async def _worker():
             try:
