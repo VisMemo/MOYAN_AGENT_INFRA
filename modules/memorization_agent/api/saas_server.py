@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from modules.memorization_agent.adapters.job_store import InMemoryJobStore, JobStore
+from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
+from modules.memorization_agent.application.services.routing import build_routing_headers
+
+
+class TenantAuth(Callable[[Request], str]):
+    """Very small auth shim.
+
+    Env format:
+      - MEMA_API_KEYS_JSON='{"api_key_1":"tenant_a","api_key_2":"tenant_b"}'
+    """
+
+    def __init__(self, key_to_tenant: Dict[str, str]) -> None:
+        self._key_to_tenant = dict(key_to_tenant)
+
+    @classmethod
+    def from_env(cls) -> "TenantAuth":
+        raw = os.getenv("MEMA_API_KEYS_JSON", "").strip()
+        if not raw:
+            return cls({})
+        try:
+            data = json.loads(raw)
+        except Exception as e:  # pragma: no cover
+            raise RuntimeError(f"invalid_MEMA_API_KEYS_JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise RuntimeError("invalid_MEMA_API_KEYS_JSON: expected object")
+        mapping: Dict[str, str] = {}
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, str) and k and v:
+                mapping[k] = v
+        return cls(mapping)
+
+    def __call__(self, req: Request) -> str:
+        api_key = req.headers.get("x-api-key") or ""
+        tenant_id = self._key_to_tenant.get(api_key)
+        if not tenant_id:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return tenant_id
+
+
+class IngestJobRequest(BaseModel):
+    video_path: str = Field(..., description="Server-local path (SaaS v0).")
+    user_ids: Optional[List[str]] = None
+    memory_domain: Optional[str] = None
+    run_id: Optional[str] = None
+    trace_id: Optional[str] = None
+
+
+class IngestJobResponse(BaseModel):
+    job_id: str
+    status: str
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    status: str
+    tenant_id: str
+    created_at: float
+    updated_at: float
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+PipelineRunner = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
+
+
+def _default_pipeline_runner() -> Tuple[PipelineRunner, Dict[str, Any]]:
+    from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
+    from modules.memorization_agent.application import pipeline_steps as steps
+
+    cfg_path = os.getenv("MEMA_CONFIG")
+    cfg = load_memorization_config(cfg_path)
+    pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
+    orch_cfg = OrchestratorConfig(
+        concurrency=int(pipe_cfg.get("concurrency", 1)),
+        max_retries=int(pipe_cfg.get("max_retries", 2)),
+        backoff_base_ms=int(pipe_cfg.get("backoff_base_ms", 200)),
+        backoff_max_ms=int(pipe_cfg.get("backoff_max_ms", 1500)),
+        cache_dir=str(pipe_cfg.get("cache_dir", ".cache/memorization")),
+        artifacts_dir=str(pipe_cfg.get("artifacts_dir", ".artifacts/memorization")),
+        summary_enabled=True,
+        summary_sample=float(pipe_cfg.get("summary_sample", 1.0)),
+    )
+    orch = Orchestrator(orch_cfg)
+    orch.define_dag(
+        [
+            ("probe", lambda ctx: steps.step_probe(ctx), []),
+            ("slice", lambda ctx: steps.step_slice(ctx), ["probe"]),
+            ("vision", lambda ctx: steps.step_vision(ctx), ["slice"]),
+            ("audio", lambda ctx: steps.step_audio(ctx), ["slice"]),
+            ("semantic_enhance", lambda ctx: steps.step_semantic_enhance(ctx), ["vision", "audio"]),
+            ("fusion", lambda ctx: steps.step_fusion(ctx), ["vision", "audio"]),
+            ("build_graph", lambda ctx: steps.step_build_graph(ctx), ["fusion", "semantic_enhance"]),
+            ("write_memory", lambda ctx: steps.step_write_memory(ctx), ["build_graph"]),
+            ("report", lambda ctx: steps.step_report(ctx), ["write_memory"]),
+        ]
+    )
+
+    async def _runner(video_path: str, routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx={})
+
+    return _runner, cfg
+
+
+def _build_routing_ctx(
+    cfg: Dict[str, Any],
+    *,
+    tenant_id: str,
+    video_path: str,
+    run_id: Optional[str],
+    trace_id: Optional[str],
+    user_ids: Optional[List[str]],
+    memory_domain: Optional[str],
+) -> Dict[str, Any]:
+    rctx = build_routing_context(cfg, video_path, run_id=run_id, trace_id=trace_id, tenant_id=tenant_id)
+    data = rctx.as_dict()
+    if user_ids is not None:
+        data["user_id"] = list(user_ids)
+    if memory_domain:
+        data["memory_domain"] = memory_domain
+    data["routing_headers"] = build_routing_headers(
+        {"tenant_id": data.get("tenant_id"), "run_id": data.get("run_id"), "user_id": data.get("user_id")}
+    )
+    return data
+
+
+def create_app(
+    *,
+    auth: Optional[TenantAuth] = None,
+    job_store: Optional[JobStore] = None,
+    pipeline_runner: Optional[PipelineRunner] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> FastAPI:
+    auth = auth or TenantAuth.from_env()
+    job_store = job_store or InMemoryJobStore()
+
+    if pipeline_runner is None or cfg is None:
+        runner, loaded_cfg = _default_pipeline_runner()
+        pipeline_runner = pipeline_runner or runner
+        cfg = cfg or loaded_cfg
+
+    app = FastAPI(title="Memorization Agent SaaS API", version="v0")
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
+
+    @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
+    async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(auth)):
+        if not os.path.exists(req.video_path):
+            raise HTTPException(status_code=400, detail="video_path_not_found")
+
+        payload = req.model_dump()
+        payload["tenant_id"] = tenant_id
+        rec = await job_store.create(tenant_id=tenant_id, payload=payload)
+        await job_store.update(rec.job_id, status="running")
+
+        routing_ctx = _build_routing_ctx(
+            cfg,
+            tenant_id=tenant_id,
+            video_path=req.video_path,
+            run_id=req.run_id or rec.job_id,
+            trace_id=req.trace_id,
+            user_ids=req.user_ids,
+            memory_domain=req.memory_domain,
+        )
+
+        async def _worker():
+            try:
+                res = await pipeline_runner(req.video_path, routing_ctx)
+                await job_store.update(rec.job_id, status="succeeded", result=res)
+            except Exception as e:  # pragma: no cover
+                await job_store.update(rec.job_id, status="failed", error=str(e))
+
+        asyncio.create_task(_worker())
+        return IngestJobResponse(job_id=rec.job_id, status="running")
+
+    @app.get("/v1/jobs/{job_id}", response_model=JobStatusResponse)
+    async def get_job(job_id: str, tenant_id: str = Depends(auth)):
+        rec = await job_store.get(job_id)
+        if rec is None or rec.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        return JobStatusResponse(
+            job_id=rec.job_id,
+            status=rec.status,
+            tenant_id=rec.tenant_id,
+            created_at=rec.created_at,
+            updated_at=rec.updated_at,
+            result=rec.result,
+            error=rec.error,
+        )
+
+    return app
+
+
+def main() -> None:  # pragma: no cover
+    import uvicorn
+
+    uvicorn.run(create_app(), host="0.0.0.0", port=int(os.getenv("PORT", "8082")))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
+

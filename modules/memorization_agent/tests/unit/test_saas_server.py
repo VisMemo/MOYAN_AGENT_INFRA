@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Dict
+
+import pytest
+from fastapi.testclient import TestClient
+
+from modules.memorization_agent.adapters.job_store import InMemoryJobStore
+from modules.memorization_agent.api.saas_server import TenantAuth, create_app
+
+
+@pytest.mark.unit
+def test_saas_auth_required(tmp_path):
+    async def runner(_p: str, _r: Dict[str, Any]) -> Dict[str, Any]:
+        return {"ok": True}
+
+    app = create_app(
+        auth=TenantAuth({"k1": "t1"}),
+        job_store=InMemoryJobStore(),
+        pipeline_runner=runner,  # never used (auth should fail before handler)
+        cfg={},
+    )
+    client = TestClient(app)
+    r = client.get("/v1/jobs/does-not-exist")
+    assert r.status_code == 401
+
+
+@pytest.mark.unit
+def test_saas_job_lifecycle_success(tmp_path, monkeypatch):
+    video = tmp_path / "a.mp4"
+    video.write_bytes(b"x")
+
+    async def runner(_video_path: str, _routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return {"ok": True}
+
+    app = create_app(
+        auth=TenantAuth({"k1": "tenant_a"}),
+        job_store=InMemoryJobStore(),
+        pipeline_runner=runner,
+        cfg={},
+    )
+    client = TestClient(app)
+
+    r = client.post(
+        "/v1/jobs/ingest",
+        headers={"x-api-key": "k1"},
+        json={"video_path": str(video), "user_ids": ["u1"], "memory_domain": "demo"},
+    )
+    assert r.status_code == 200
+    job_id = r.json()["job_id"]
+
+    for _ in range(50):
+        s = client.get(f"/v1/jobs/{job_id}", headers={"x-api-key": "k1"})
+        assert s.status_code == 200
+        if s.json()["status"] == "succeeded":
+            assert s.json()["result"] == {"ok": True}
+            return
+        time.sleep(0.01)
+
+    raise AssertionError("job did not succeed in time")
+
+
+@pytest.mark.unit
+def test_saas_job_tenant_isolation(tmp_path):
+    video = tmp_path / "a.mp4"
+    video.write_bytes(b"x")
+
+    async def runner(_video_path: str, _routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return {"ok": True}
+
+    store = InMemoryJobStore()
+    app = create_app(
+        auth=TenantAuth({"k1": "tenant_a", "k2": "tenant_b"}),
+        job_store=store,
+        pipeline_runner=runner,
+        cfg={},
+    )
+    client = TestClient(app)
+
+    r = client.post("/v1/jobs/ingest", headers={"x-api-key": "k1"}, json={"video_path": str(video)})
+    job_id = r.json()["job_id"]
+
+    other = client.get(f"/v1/jobs/{job_id}", headers={"x-api-key": "k2"})
+    assert other.status_code == 404

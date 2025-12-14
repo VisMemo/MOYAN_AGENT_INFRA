@@ -78,6 +78,29 @@
   - 单测 `tests/unit/test_person_entity_builder.py` 覆盖：
     - utterance → person 关联；
     - 已存在 person entity 时不重复创建。
+
+## 2025-12-14 P1 SaaS v0 门面：多租户鉴权 + 作业提交/状态查询
+
+- 目标
+  - 基于 TKG v1.0 的“对外统一视图”原则，先补齐 SaaS 必需的最小外壳：鉴权（租户隔离）+ 异步作业接口（提交/查询）。
+  - 不把重模型算子/存储实现细节暴露给用户；对外只承诺 job 级契约（status/result/error）。
+- 实现
+  - 新增 `adapters/job_store.py`：定义 `JobStore` 协议与 `InMemoryJobStore`（后续可替换 Redis/Postgres，不改 API 层）。
+  - 新增 `api/saas_server.py`：
+    - `MEMA_API_KEYS_JSON` 映射 `api_key -> tenant_id`，通过 `X-API-Key` 强制鉴权；
+    - `POST /v1/jobs/ingest` 创建作业并后台执行 pipeline；
+    - `GET /v1/jobs/{job_id}` 返回作业状态，强制 tenant 隔离。
+  - 保持现有 `api/server.py` 作为内网 ops server，不混用公网契约。
+- 测试验证
+  - 单测 `tests/unit/test_saas_server.py` 覆盖：
+    - 未鉴权 401；
+    - 成功 job 跑完并可查询 result；
+    - 跨 tenant 无法读取他人 job（404）。
+- 评估
+  - 这一步只解决“能作为 SaaS 接口对外提供”的最小骨架；后续仍需落地：
+    - 上传/对象存储（替代 server-local path）；
+    - job 状态持久化、重试与幂等；
+    - 查询 API（Entity/Event/TimeSlice/Evidence）与索引策略（Qdrant ↔ Neo4j）。
 - 评估
   - Person 成为图中“第一类入口”，支持后续查询链路：语义检索命中 utterance → person → segments/events 的图扩展；并为未来治理（PendingEquiv/人工确认）留出位置。
 
