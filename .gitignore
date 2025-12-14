@@ -96,6 +96,9 @@ scripts/temp_*
 docs/_build/
 docs/.doctrees/
 
+# Node.js
+**/node_modules/
+
 # Backup files
 *.bak
 *.backup
@@ -119,3 +122,8 @@ Experiment/sigma-js-project/js/layout-graph.js
 Experiment/sigma-js-project/js/neighborhood-graph.js
 Experiment/sigma-js-project/js/template-manager.js
 Experiment/sigma-js-project/js/timeline-graph.js
+
+qdrant_storage/
+
+# Local-only scratch/context
+infra_context.md

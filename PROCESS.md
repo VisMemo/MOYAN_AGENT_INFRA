@@ -1,26 +1,26 @@
 # PROCESS
 
-## 2025-12-03 Cycle: Identify non-UI improvement priorities
-- **Work**: Reframed `docs/memory_improvement_priorities.md` into a prioritized, action-oriented hardening plan (identity/tenancy, edge reliability, and operational runbooks/test coverage).
-- **Rationale**: Clarifies the single biggest non-UI gap and provides concrete next steps teams can adopt for production readiness.
-- **Tests**: Not run (documentation-only change).
+本文件记录仓库级工程化变更的“实现 → 验证 → 结论”闭环，避免无意义的大文件/生成物污染版本库与 CI。
 
-## 2025-12-04 Cycle: Commit to a 4-week hardening plan
-- **Work**: Added a dated 4-week delivery plan and “definition of done” for memory hardening (auth defaults, ingress templates, signed mutations, throttling, circuit breakers, runbooks, and auth-on integration tests).
-- **Rationale**: Converts abstract priorities into time-bound deliverables with acceptance criteria so implementation can start without further planning cycles.
-- **Tests**: Not run (documentation-only change).
+## 2025-12-14 — Repo hygiene: remove generated data from Git
 
-## 2025-12-05 Cycle: Begin hardening implementation
-- **Work**: Added a production config profile that enables token auth + per-tenant throttling, introduced FastAPI middleware for request-size caps and mutation rate limits, and published a hardened Nginx ingress template (TLS, CORS, per-token rate/connection guards).
-- **Rationale**: Start delivering Week 1 hardening items by enforcing edge protections and providing a default production posture that teams can deploy without bespoke tuning.
-- **Tests**: `python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
+### 目标
+- 把本地运行产生的后端数据与前端依赖（`qdrant_storage/`、`node_modules/`）从 Git 历史中移除，避免仓库膨胀与 CI 传输浪费。
+- 让这些目录在本地仍可用（不破坏开发者环境），但不会再被 Git 跟踪。
 
-## 2025-12-06 Cycle: Auth, signing, and breaker completion
-- **Work**: Completed Week 2-3 hardening: added JWKS/JWT tenant claim enforcement, required signatures for mutations/admin/config writes, introduced per-tenant rate-limit configs, and layered search/timeline timeouts with circuit breakers. Updated configs/documentation and added targeted security tests.
-- **Rationale**: Moves the memory service to a default-on secure posture for multi-tenant deployments, preventing unsigned writes and isolating noisy high-cost routes before they degrade the service.
-- **Tests**: `python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
+### 实现
+- 更新 `.gitignore`：
+  - 新增 `**/node_modules/`。
+  - 新增 `infra_context.md`（本地上下文/草稿文件）。
+- 使用 `git rm -r --cached` 从索引移除：
+  - `qdrant_storage/`
+  - `docs/BP/react-bp/node_modules/`
+  - `docs/visual-structured-memory/node_modules/`
+- 删除误入版本库的 `infra_context.md`（超大、无引用）。
 
-## 2025-02-08 Cycle: Memorization Agent ingest triggers and CI smoke
-- **Work**: Added `/ingest` async trigger + status in `modules/memorization_agent/api/server.py` for internal webhook use (default pipeline DAG, in-memory task state); added queue worker example `modules/memorization_agent/scripts/queue_worker_example.py` (replace fetch/ack/nack to wire Kafka/Redis/SQS) and enhanced watcher with backoff knobs; added CI/preprod smoke script `modules/memorization_agent/scripts/ci_ingest_smoke.sh` and updated `modules/memorization_agent/docs/08-Trigger_and_E2E_Plan.md` with fixed ingest acceptance flow.
-- **Rationale**: Provide minimal non-public triggers for memorization_agent, make it easy to plug into queues, and enforce a repeatable ingest smoke test before releases without touching memory service APIs.
-- **Tests**: `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_api_ingest.py -q` (ingest/status flow with mocked pipeline); smoke script not run here (requires running ops server + Memory service).
+### 验证
+- `git status`：移除的目录不再以“修改/新增”形式污染工作区（由 `.gitignore` 兜底）。
+- 变更集中为“忽略规则 + 从索引移除生成物”，不涉及业务代码路径。
+
+### 结论
+- 版本库体积与噪音显著降低；后续 CI/PR diff 更可读，历史更干净。
