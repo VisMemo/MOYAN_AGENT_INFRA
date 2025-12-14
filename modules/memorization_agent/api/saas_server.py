@@ -380,6 +380,9 @@ def create_app(
         entity_id: str | None = None,
         place_id: str | None = None,
         source_id: str | None = None,
+        relation: str | None = None,
+        layer: str | None = None,
+        status: str | None = None,
         limit: int = 100,
     ) -> Any:
         limit = max(1, min(int(limit), 500))
@@ -389,6 +392,9 @@ def create_app(
             entity_id=entity_id,
             place_id=place_id,
             source_id=source_id,
+            relation=relation,
+            layer=layer,
+            status=status,
             limit=limit,
         )
 
@@ -401,10 +407,17 @@ def create_app(
         tenant_id: str = Depends(auth),
         name: str | None = None,
         segment_id: str | None = None,
+        covers_timeslice: str | None = None,
         limit: int = 100,
     ) -> Any:
         limit = max(1, min(int(limit), 500))
-        return await _memory_client(tenant_id).places(tenant_id=tenant_id, name=name, segment_id=segment_id, limit=limit)
+        return await _memory_client(tenant_id).places(
+            tenant_id=tenant_id,
+            name=name,
+            segment_id=segment_id,
+            covers_timeslice=covers_timeslice,
+            limit=limit,
+        )
 
     @app.get("/v1/graph/places/{place_id}")
     async def graph_place_detail(place_id: str, tenant_id: str = Depends(auth)) -> Any:

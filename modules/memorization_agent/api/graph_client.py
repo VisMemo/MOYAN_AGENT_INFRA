@@ -81,6 +81,9 @@ class GraphApiClient:
         entity_id: str | None = None,
         place_id: str | None = None,
         source_id: str | None = None,
+        relation: str | None = None,
+        layer: str | None = None,
+        status: str | None = None,
         limit: int = 100,
     ):
         tid = tenant_id or self.tenant_id
@@ -94,6 +97,12 @@ class GraphApiClient:
             params["place_id"] = place_id
         if source_id is not None:
             params["source_id"] = source_id
+        if relation is not None:
+            params["relation"] = relation
+        if layer is not None:
+            params["layer"] = layer
+        if status is not None:
+            params["status"] = status
         headers = {"X-Tenant-ID": tid}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -115,7 +124,15 @@ class GraphApiClient:
                 raise RuntimeError(f"event_detail failed: {resp.status_code} {resp.text}")
             return resp.json()
 
-    async def places(self, *, tenant_id: str | None = None, name: str | None = None, segment_id: str | None = None, limit: int = 100):
+    async def places(
+        self,
+        *,
+        tenant_id: str | None = None,
+        name: str | None = None,
+        segment_id: str | None = None,
+        covers_timeslice: str | None = None,
+        limit: int = 100,
+    ):
         tid = tenant_id or self.tenant_id
         url = f"{self.api_base}/graph/v0/places"
         params: dict[str, object] = {"limit": int(limit)}
@@ -123,6 +140,8 @@ class GraphApiClient:
             params["name"] = name
         if segment_id is not None:
             params["segment_id"] = segment_id
+        if covers_timeslice is not None:
+            params["covers_timeslice"] = covers_timeslice
         headers = {"X-Tenant-ID": tid}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
