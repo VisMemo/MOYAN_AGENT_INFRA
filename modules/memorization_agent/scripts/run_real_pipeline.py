@@ -1,4 +1,11 @@
 
+import sys
+from pathlib import Path
+
+# Add project root to sys.path to allow importing modules
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(PROJECT_ROOT))
+
 import asyncio
 import os
 import logging
@@ -11,7 +18,6 @@ from modules.memorization_agent.api.graph_client import GraphApiClient
 from modules.memorization_agent.application.llm_provider import M3StyleLLMProvider
 
 import json
-import os
 import requests
 
 # Force CPU for InsightFace (avoids CUDA issues on RTX 5070)
@@ -134,10 +140,12 @@ async def run_pipeline():
     ])
 
     # 4. Prepare Input
-    video_path = os.path.abspath("demo/data/Jian.mp4")
-    if not os.path.exists(video_path):
+    # Update path to point to demo data relative to project root
+    video_path = PROJECT_ROOT / "demo/data/Jian.mp4"
+    if not video_path.exists():
         print(f"Error: Video file not found at {video_path}")
         return
+    video_path = str(video_path)
 
     routing_ctx = {
         "tenant_id": "test_tenant",

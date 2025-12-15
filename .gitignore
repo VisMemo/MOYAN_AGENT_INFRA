@@ -99,6 +99,13 @@ docs/.doctrees/
 # Node.js
 **/node_modules/
 
+# Local feature branches / tooling (keep out of VCS)
+modules/demo/
+.agent/
+.cursor/
+.github/
+.uv_cache/
+
 # Backup files
 *.bak
 *.backup
