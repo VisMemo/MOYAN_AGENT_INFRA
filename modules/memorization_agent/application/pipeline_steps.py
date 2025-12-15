@@ -8,14 +8,22 @@ Notes:
 - Audio/diarization step is optional; only imported if enabled in config to avoid heavy deps before adaptation.
 """
 
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Set
 from contextlib import contextmanager
 import os
+import json
 import logging
 import hashlib
 import re
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
+from modules.memorization_agent.adapters import (
+    AudioExtractor,
+    VisionExtractor,
+    VisionExtractionResult,
+)
 from modules.memorization_agent.application.videograph_to_memory import VideoGraphMapper
 from modules.memorization_agent.adapters.memory_adapter import MemoryAdapter
 from modules.memorization_agent.application.llm_provider import LLMProvider, DefaultLLMProvider, M3StyleLLMProvider
@@ -26,15 +34,27 @@ from modules.memorization_agent.application.operators import get_operator
 from modules.memorization_agent.application.merge_llm_decider import LLMMergeDecider
 from modules.memorization_agent.application.config import get_processing_config
 from modules.memorization_agent.application.vg_access import iter_nodes as vg_iter_nodes, iter_edges as vg_iter_edges
+from modules.memorization_agent.application.services.observability import (
+    log_stage,
+    persist_stage_artifact,
+    stage_span,
+)
+from modules.memorization_agent.application.services.routing import build_routing_headers
+from modules.memorization_agent.application.services.events import (
+    synthesize_detection_events,
+    merge_semantic_events,
+    link_events,
+)
+from modules.memorization_agent.domain.models import GraphEvent, GraphEvidence, GraphEntity
 from modules.memory.application import runtime_config as rtconf
 from modules.memory import MemoryEntry
 from modules.memory.application.config import load_memory_config
 from modules.memorization_agent.application.config import load_memorization_config
-from shared.infra.blob_store import enforce_retention
+from modules.shared.infra.blob_store import enforce_retention
 from modules.memory.application.embedding_adapter import build_image_embedding_from_settings
-from shared.infra.blob_store import save_bytes, ensure_dir
-from shared.infra.blob_store import build_blob_store, FSBlobStore
-from shared.lib.image_hash import average_hash_b64, is_similar
+from modules.shared.infra.blob_store import save_bytes, ensure_dir
+from modules.shared.infra.blob_store import build_blob_store, FSBlobStore
+from modules.shared.lib.image_hash import average_hash_b64, is_similar
 from .errors import SlicingError
 
 logger = logging.getLogger(__name__)
@@ -115,21 +135,18 @@ def _parse_timecode(tc: Optional[str]) -> Optional[float]:
 @contextmanager
 def _suppress_native_output():
     import os as _os
+    devnull = open(_os.devnull, 'w')
+    old_out, old_err = _os.dup(1), _os.dup(2)
+    _os.dup2(devnull.fileno(), 1)
+    _os.dup2(devnull.fileno(), 2)
     try:
-        devnull = open(_os.devnull, 'w')
-        old_out, old_err = _os.dup(1), _os.dup(2)
-        _os.dup2(devnull.fileno(), 1)
-        _os.dup2(devnull.fileno(), 2)
-        try:
-            yield
-        finally:
-            _os.dup2(old_out, 1)
-            _os.dup2(old_err, 2)
-            _os.close(old_out)
-            _os.close(old_err)
-            devnull.close()
-    except Exception:
         yield
+    finally:
+        _os.dup2(old_out, 1)
+        _os.dup2(old_err, 2)
+        _os.close(old_out)
+        _os.close(old_err)
+        devnull.close()
 
 
 def step_probe(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -476,6 +493,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     # Prefer explicit face-sized frames if available
     frames = (ctx.get("slice") or {}).get("frames_face") or (ctx.get("slice") or {}).get("frames") or []
+    segments = _segments_from_ctx(ctx)
+    sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
     if not frames:
         ctx["vision"] = {"id2faces": {}, "semantic_nodes": []}
         return ctx["vision"]
@@ -493,28 +512,25 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
 
-    from modules.memorization_agent.ops import face_processing
-
-    # Vision tuning from config (stride/limits)
     mema_cfg = load_memorization_config()
     vision_cfg = ((mema_cfg.get("pipeline") or {}).get("vision") or {})
     face_stride = int(vision_cfg.get("face_stride", 1))
     face_max_per_seg = int(vision_cfg.get("face_max_frames_per_segment", 0))
-    segs_for_faces = _segments_from_ctx(ctx)
 
-    # suppress native outputs from onnxruntime/insightface during heavy init
+    extractor = VisionExtractor()
     try:
         with _suppress_native_output():
-            id2faces = face_processing.process_faces(
-                vg,
-                frames,
-                save_path,
-                preprocessing=[],
-                segments=segs_for_faces,
+            face_result = extractor.detect_faces(
+                vg=vg,
+                frames=frames,
+                segments=segments,
+                cache_path=save_path,
+                sample_fps=sample_fps,
                 stride=face_stride,
                 max_frames_per_segment=face_max_per_seg,
             )
     except Exception as e:
+        print(f"[DEBUG] Face detection error: {type(e).__name__}: {e}")
         try:
             logger.error(
                 "mema.vision.faces.error",
@@ -529,64 +545,23 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             )
         except Exception:
             pass
-        try:
-            import logging as _rootlog
-            _rootlog.error("mema.vision.faces.error")
-        except Exception:
-            pass
-        id2faces = {}
-    segments = _segments_from_ctx(ctx)
-    sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
-    semantic_nodes: List[Dict[str, Any]] = []
-    rctx = ctx.get("routing_ctx", {}) or {}
+        face_result = VisionExtractionResult()
 
-    # Bridge: convert face clusters to detections/clusters for downstream graph write
+    id2faces = face_result.id2faces
+    dets = ctx.setdefault("detections", {})
+    for det_type, arr in (face_result.detections or {}).items():
+        dets.setdefault(det_type, [])
+        dets[det_type].extend(arr)
+    if face_result.clusters:
+        ctx["clusters"] = face_result.clusters
+    evidence_accum: List[Any] = list(face_result.evidences)
     try:
-        face_dets: List[Dict[str, Any]] = []
-        clusters: Dict[str, Dict[str, Any]] = {}
-        for faces in id2faces.values():
-            for i, face in enumerate(faces):
-                try:
-                    raw_cid = face.get("cluster_id")
-                    try:
-                        cid_int = int(raw_cid) if raw_cid is not None else None
-                    except Exception:
-                        cid_int = None
-                    # cluster id -1 / None 表示未聚类，跳过
-                    if cid_int is None or cid_int < 0:
-                        continue
-                    fid = int(face.get("frame_id", -1))
-                    bbox = face.get("bounding_box")
-                    seg_info = _clip_for_frame(segments, fid) if fid >= 0 else None
-                    clip_id = seg_info[0] if seg_info else None
-                    seg_id = seg_info[1].get("segment_id") if seg_info else None
-                    # 使用 matched_node 优先作为实体 ID，保持稳定；否则回退 cluster_id
-                    matched = face.get("matched_node")
-                    ent_key = f"face_{matched}" if matched is not None else f"cluster_{cid_int}"
-                    det_id = f"face_{ent_key}_{i}"
-                    det = {
-                        "id": det_id,
-                        "clip_id": clip_id,
-                        "segment_id": seg_id,
-                        "bbox": bbox,
-                        "timestamp": (fid / sample_fps) if (fid >= 0 and sample_fps > 0) else None,
-                        "score": float(face.get("extra_data", {}).get("face_detection_score", 0.0)),
-                        "model": "face_cluster",
-                        "version": "v1",
-                        "subtype": "face",
-                    }
-                    face_dets.append(det)
-                    clusters.setdefault(ent_key, {"id": ent_key, "type": "PERSON", "evidence_ids": []})
-                    clusters[ent_key]["evidence_ids"].append(det_id)
-                except Exception:
-                    continue
-        if face_dets:
-            dets = ctx.setdefault("detections", {})
-            dets["face"] = face_dets
-        if clusters:
-            ctx["clusters"] = list(clusters.values())
+        face_det_count = len((face_result.detections or {}).get("face", []))
+        print(f"[DEBUG] face_result evidences={len(evidence_accum)}, face_dets={face_det_count}")
     except Exception:
         pass
+    semantic_nodes: List[Dict[str, Any]] = []
+    rctx = ctx.get("routing_ctx", {}) or {}
 
     def _register_semantic(label: str, meta: Dict[str, Any]) -> None:
         metadata = dict(meta)
@@ -613,14 +588,18 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     enable_objects = rctx.get("enable_object")
     if enable_objects is None:
         enable_objects = True
+    object_detection_output: Dict[str, List[Dict[str, Any]]] = {}
+    source_id = (ctx.get("slice") or {}).get("source_id") or (ctx.get("video_path") or "unknown")
     if bool(enable_objects):
         try:
             obj_op = get_operator("objects")
         except Exception:
             obj_op = None
+        extractor_for_objects = extractor
         if callable(obj_op):
             try:
                 objects_result = obj_op(ctx) or {}
+                extractor_for_objects = VisionExtractor(object_detector=lambda _ctx: objects_result)
             except Exception as e:
                 try:
                     logger.error(
@@ -636,38 +615,16 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     )
                 except Exception:
                     pass
-                try:
-                    import logging as _rootlog
-                    _rootlog.error("mema.vision.objects.error")
-                except Exception:
-                    pass
                 objects_result = {}
-        else:
-            try:
-                from modules.memorization_agent.ops.object_detection_yolo import yolo_objects_operator
-
-                objects_result = yolo_objects_operator(ctx) or {}
-            except Exception as e:
-                try:
-                    logger.error(
-                        "mema.vision.objects.error",
-                        extra={
-                            "event": "mema.vision.objects.error",
-                            "entity": "vision",
-                            "verb": "objects",
-                            "status": "error",
-                            "reason": str(e),
-                        },
-                        exc_info=True,
-                    )
-                except Exception:
-                    pass
-                try:
-                    import logging as _rootlog
-                    _rootlog.error("mema.vision.objects.error")
-                except Exception:
-                    pass
-                objects_result = {}
+        object_result = extractor_for_objects.detect_objects(
+            ctx=ctx,
+            segments=segments,
+            sample_fps=sample_fps,
+            source_id=source_id,
+        )
+        object_detection_output = object_result.detections
+        evidence_accum.extend(object_result.evidences)
+        objects_result = {"detections": object_result.detections.get("object", [])}
         for det in objects_result.get("detections", []) or []:
             label = det.get("label")
             if not label:
@@ -675,9 +632,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             frame_id = int(det.get("frame_id", -1))
             clip_info = _clip_for_frame(segments, frame_id) if frame_id >= 0 else None
             clip_id = clip_info[0] if clip_info else None
-            timestamp = None
-            if frame_id >= 0 and sample_fps > 0:
-                timestamp = frame_id / sample_fps
+            timestamp = det.get("timestamp")
             meta = {
                 "contents": [str(label)],
                 "score": float(det.get("score", 0.0)),
@@ -691,11 +646,10 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 meta["frame_id"] = frame_id
             _register_semantic(str(label), meta)
 
-    # bridge: expose object detections for downstream graph write if not already present
     try:
         dets = ctx.setdefault("detections", {})
-        if "object" not in dets and objects_result.get("detections"):
-            dets["object"] = list(objects_result.get("detections") or [])
+        if "object" not in dets and object_detection_output.get("object"):
+            dets["object"] = list(object_detection_output.get("object") or [])
     except Exception:
         pass
 
@@ -972,7 +926,16 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         pass
 
-    vision_out = {"id2faces": id2faces, "semantic_nodes": semantic_nodes}
+    if evidence_accum:
+        ctx.setdefault("evidences", []).extend(evidence_accum)
+    vision_out = {
+        "id2faces": id2faces,
+        "semantic_nodes": semantic_nodes,
+        "detections": ctx.get("detections"),
+        "evidences": ctx.get("evidences"),
+        "clusters": ctx.get("clusters"),
+        "segments": ctx.get("segments"),
+    }
     # Debug: 打印语义标签与场景的概要（帮助定位检索词是否与图谱一致）
     try:
         vg = _ensure_videograph(ctx)
@@ -1065,23 +1028,24 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     # Allow test/dry-run override to avoid heavy deps
     vp_override = ctx.get("voice_processing_override")
-    if not callable(vp_override):
-        from modules.memorization_agent.ops import voice_processing  # local import to avoid import-time deps
-        vp_override = voice_processing.process_voices
+    extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
 
     vg = _ensure_videograph(ctx)
     cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
     os.makedirs(cache_dir, exist_ok=True)
     save_path = os.path.join(cache_dir, "audios.json")
     try:
-        id2audios = vp_override(
-            vg,
-            audio_b64,
-            ctx.get("slice", {}).get("video_b64"),
-            save_path,
-            preprocessing=[],
-            rctx=rctx,
+        audio_result = extractor.extract(
+            vg=vg,
+            audio_b64=audio_b64,
+            video_b64=ctx.get("slice", {}).get("video_b64"),
+            cache_path=save_path,
+            segments=_segments_from_ctx(ctx),
+            routing_ctx=rctx,
         )
+        id2audios = audio_result.id2audios
+        if audio_result.evidences:
+            ctx.setdefault("evidences", []).extend(audio_result.evidences)
     except Exception as e:
         try:
             logger.error(
@@ -1352,63 +1316,140 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
     ctx["fusion"] = fus
     if vf_counts:
         ctx["voice_face_counts"] = vf_counts
+        # 关键：把“共现统计 → character_mappings”的推导放在融合阶段（纯领域推导），
+        # 让后续 mapper 可以在 map() 时注入 character_id；写入层只负责 IO。
+        try:
+            char_map = getattr(vg, "character_mappings", None)
+            if not isinstance(char_map, dict):
+                char_map = {}
+                setattr(vg, "character_mappings", char_map)
+            for vid, row in vf_counts.items():
+                best_face = None
+                best_cnt = -1
+                for fid, cnt in (row or {}).items():
+                    if int(cnt) > best_cnt:
+                        best_cnt = int(cnt)
+                        best_face = int(fid)
+                if best_face is None or best_cnt <= 0:
+                    continue
+                face_tag = f"face_{best_face}"
+                voice_tag = f"voice_{int(vid)}"
+                auto_char = f"auto_char_face_{best_face}"
+                tags = char_map.setdefault(auto_char, [])
+                if face_tag not in tags:
+                    tags.append(face_tag)
+                if voice_tag not in tags:
+                    tags.append(voice_tag)
+        except Exception:
+            pass
     return fus
 
 
 def step_build_graph(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    vg = ctx.get("vg")
-    if vg is None:
-        from modules.memorization_agent.ops import videograph as vg_mod
+    with stage_span("build_graph", ctx=ctx) as record:
+        vg = ctx.get("vg")
+        if vg is None:
+            from modules.memorization_agent.ops import videograph as vg_mod
 
-        vg = vg_mod.VideoGraph()
-        ctx["vg"] = vg
-    vg_nodes = dict(getattr(vg, "nodes", {}) or {})
-    vg_edges = dict(getattr(vg, "edges", {}) or {})
+            vg = vg_mod.VideoGraph()
+            ctx["vg"] = vg
+        vg_nodes = dict(getattr(vg, "nodes", {}) or {})
+        vg_edges = dict(getattr(vg, "edges", {}) or {})
 
-    node_count = len(vg_nodes)
-    node_types: Dict[str, int] = {}
-    for node in vg_nodes.values():
-        ntype = getattr(node, "type", "unknown")
-        node_types[ntype] = node_types.get(ntype, 0) + 1
+        node_count = len(vg_nodes)
+        node_types: Dict[str, int] = {}
+        for node in vg_nodes.values():
+            ntype = getattr(node, "type", "unknown")
+            node_types[ntype] = node_types.get(ntype, 0) + 1
 
-    seen_pairs: set[Tuple[int, int]] = set()
-    edge_types: Dict[str, int] = {}
-    unique_edges = 0
+        seen_pairs: set[Tuple[int, int]] = set()
+        edge_types: Dict[str, int] = {}
+        unique_edges = 0
 
-    for (src, dst), weight in vg_edges.items():
-        if src == dst:
-            continue
-        key = (int(src), int(dst))
-        rev_key = (int(dst), int(src))
-        if key in seen_pairs or rev_key in seen_pairs:
-            continue
-        seen_pairs.add(key)
-        seen_pairs.add(rev_key)
-        unique_edges += 1
+        for (src, dst), weight in vg_edges.items():
+            if src == dst:
+                continue
+            key = (int(src), int(dst))
+            rev_key = (int(dst), int(src))
+            if key in seen_pairs or rev_key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            seen_pairs.add(rev_key)
+            unique_edges += 1
 
-        src_node = vg_nodes.get(int(src))
-        dst_node = vg_nodes.get(int(dst))
-        src_type = getattr(src_node, "type", "unknown") if src_node else "unknown"
-        dst_type = getattr(dst_node, "type", "unknown") if dst_node else "unknown"
-        edge_label = f"{src_type}->{dst_type}"
-        edge_types[edge_label] = edge_types.get(edge_label, 0) + 1
+            src_node = vg_nodes.get(int(src))
+            dst_node = vg_nodes.get(int(dst))
+            src_type = getattr(src_node, "type", "unknown") if src_node else "unknown"
+            dst_type = getattr(dst_node, "type", "unknown") if dst_node else "unknown"
+            edge_label = f"{src_type}->{dst_type}"
+            edge_types[edge_label] = edge_types.get(edge_label, 0) + 1
 
-    graph_density = 0.0
-    if node_count > 1:
-        graph_density = (2.0 * unique_edges) / (node_count * (node_count - 1))
+        graph_density = 0.0
+        if node_count > 1:
+            graph_density = (2.0 * unique_edges) / (node_count * (node_count - 1))
 
-    return {
-        "vg_nodes": node_count,
-        "vg_edges": len(vg_edges),
-        "nodes_created": node_count,
-        "edges_created": unique_edges,
-        "graph_density": graph_density,
-        "node_types": node_types,
-        "edge_types": edge_types,
-    }
+        record(nodes=node_count, edges=unique_edges)
+        snapshot = {
+            "vg_nodes": node_count,
+            "vg_edges": len(vg_edges),
+            "nodes_created": node_count,
+            "edges_created": unique_edges,
+            "graph_density": graph_density,
+            "node_types": node_types,
+            "edge_types": edge_types,
+        }
+        persist_stage_artifact(ctx, "graph_stage_build", snapshot)
+        return snapshot
 
 
 def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
+    def _load_semantic_mock() -> Optional[Dict[str, Any]]:
+        mock_path_env = os.getenv("MEMA_SEMANTIC_MOCK_FILE")
+        if mock_path_env:
+            mock_path = Path(mock_path_env).expanduser().resolve()
+        else:
+            mock_path = Path(__file__).resolve().parents[3] / ".artifacts/memorization/interaction_single_mock.json"
+        if not mock_path.exists():
+            print(f"[LLM semantic][mock] file not found: {mock_path}")
+            return None
+        try:
+            with mock_path.open("r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except Exception as exc:
+            print(f"[LLM semantic][mock] failed to load {mock_path}: {exc}")
+            return None
+        semantic = list(data.get("semantic", []) or [])
+        episodic = list(data.get("episodic", []) or [])
+        eq_pairs = list(data.get("equivalence", []) or [])
+        timeline = data.get("semantic_timeline") or data.get("events") or []
+        if timeline and isinstance(timeline, list):
+            ctx["semantic_objects"] = timeline
+        ctx["semantic_memories"] = semantic
+        ctx["episodic_memories"] = episodic
+        ctx["semantic_fallback_memories"] = []
+        ctx["semantic_llm_debug"] = {
+            "mode": "mock",
+            "mock_path": str(mock_path),
+            "facts": list(semantic),
+            "timeline_count": len(timeline) if isinstance(timeline, list) else 0,
+        }
+        return {
+            "semantic_enhance": True,
+            "semantic_count": len(semantic),
+            "episodic_count": len(episodic),
+            "equivalence_pairs": len(eq_pairs),
+            "source": "mock",
+        }
+
+    mock_enabled = bool(
+        str(os.getenv("MEMA_SEMANTIC_MOCK", "")).lower() in ("1", "true", "yes")
+        or (ctx.get("routing_ctx", {}).get("llm_semantic", {}) or {}).get("mock")
+    )
+    if mock_enabled:
+        mock_res = _load_semantic_mock()
+        if mock_res is not None:
+            return mock_res
+
     # 可通过 routing_ctx.enable_llm_semantic 控制是否启用
     enable = bool(ctx.get("routing_ctx", {}).get("enable_llm_semantic", False))
     if not enable:
@@ -1460,7 +1501,12 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
             episodic = out.get("episodic", []) or []
             semantic = out.get("semantic", []) or []
             # 对于批处理模式，semantic_timeline 包含实际的事件描述（字典格式）
+            # 单次调用模式下，semantic_timeline 可能在 _raw 中（_coerce_structured 只提取 episodic/semantic/equivalence）
             semantic_timeline = out.get("semantic_timeline", []) or []
+            if not semantic_timeline:
+                # 尝试从 _raw 中提取原始结构
+                raw_out = out.get("_raw", {}) or {}
+                semantic_timeline = raw_out.get("semantic_timeline", []) or raw_out.get("events", []) or []
             if semantic_timeline and not semantic:
                 # 从timeline字典中提取text字段作为语义描述字符串列表
                 semantic = [str(ev.get("text", "")).strip() for ev in semantic_timeline if ev.get("text")]
@@ -1495,18 +1541,30 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     print(f"[LLM semantic] dropped {dropped_eq} invalid equivalence items from provider output")
                 except Exception:
                     pass
-            ctx["semantic_llm_debug"] = {
-                "mode": "structured",
-                "raw": out,
-                "facts": list(semantic),
-                "semantic_timeline_count": len(semantic_timeline),
-            }
+            # Preserve provider-populated debug fields (e.g. batched raw_batches / attach indices).
+            dbg_prev = ctx.get("semantic_llm_debug") or {}
+            dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+            dbg_new.update(
+                {
+                    "mode": "structured",
+                    "raw": out.get("_raw", out),  # 使用 _raw 保留完整结构（包含 semantic_timeline）
+                    "facts": list(semantic),
+                    "semantic_timeline_count": len(semantic_timeline),
+                }
+            )
+            ctx["semantic_llm_debug"] = dbg_new
         except Exception as exc:
             semantic = provider.generate_semantic_memories(ctx)
-            ctx["semantic_llm_debug"] = {"mode": "structured_error", "error": str(exc), "facts": list(semantic)}
+            dbg_prev = ctx.get("semantic_llm_debug") or {}
+            dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+            dbg_new.update({"mode": "structured_error", "error": str(exc), "facts": list(semantic)})
+            ctx["semantic_llm_debug"] = dbg_new
     else:
         semantic = provider.generate_semantic_memories(ctx)
-        ctx["semantic_llm_debug"] = {"mode": "simple", "facts": list(semantic)}
+        dbg_prev = ctx.get("semantic_llm_debug") or {}
+        dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+        dbg_new.update({"mode": "simple", "facts": list(semantic)})
+        ctx["semantic_llm_debug"] = dbg_new
     ctx["episodic_memories"] = episodic
     # Fallback: if semantic is empty and enabled, synthesize sentence-like facts from tags
     semantic_fallback = bool((ctx.get("routing_ctx", {}).get("llm_semantic", {}) or {}).get("fallback_from_tags", False))
@@ -1733,6 +1791,13 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     - Evidence + CONTAINS_EVIDENCE from detection results (faces/objects/voice/ocr)
     - Entity + BELONGS_TO_ENTITY from clustering
     """
+    print(f"[DEBUG] step_write_memory called")
+    rctx = ctx.get("routing_ctx", {}) or {}
+    print(f"[DEBUG] tenant_id: {rctx.get('tenant_id')}")
+    print(f"[DEBUG] enable_graph_write: {rctx.get('enable_graph_write', True)}")
+
+    stage_started = time.perf_counter()
+    graph_edges_written = 0
     vg = ctx.get("vg")
     mapper = VideoGraphMapper()
     # derive three keys from routing_ctx
@@ -1916,6 +1981,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             GraphEdge as GEdge,
             GraphUpsertRequest,
             TimeSlice as GTimeSlice,
+            UtteranceEvidence as GUtterance,
+            PendingEquiv as GPendingEquiv,
         )
         graph_segments: list[GMediaSegment] = []
         graph_evidences: list[GEvidence] = []
@@ -1924,24 +1991,35 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         graph_places: list[GPlace] = []
         graph_edges: list[GEdge] = []
         graph_time_slices: list[GTimeSlice] = []
+        graph_utterances: list[GUtterance] = []
+        graph_pending: list[GPendingEquiv] = []
         edge_keys: set[tuple[str, str, str]] = set()
 
-        def _add_graph_edge(src: str, dst: str, rel: str) -> None:
-            key = (src, dst, rel)
+        def _add_graph_edge(src: str | GEdge, dst: str | None = None, rel: str | None = None, weight: float | None = None) -> None:
+            # Accept either a prebuilt GraphEdge or bare components; preserve weight/metadata
+            if isinstance(src, GEdge):
+                edge = src
+            else:
+                edge = GEdge(
+                    src_id=src,
+                    dst_id=dst or "",
+                    rel_type=rel or "",
+                    weight=weight,
+                )
+            if edge.tenant_id is None:
+                edge.tenant_id = tenant_id
+            key = (edge.src_id, edge.dst_id, edge.rel_type)
             if key in edge_keys:
                 return
-            graph_edges.append(
-                GEdge(
-                    src_id=src,
-                    dst_id=dst,
-                    rel_type=rel,
-                    tenant_id=tenant_id,
-                )
-            )
+            graph_edges.append(edge)
             edge_keys.add(key)
 
-        # Derive tenant from routing_ctx; if absent, skip graph write
-        tenant_id = (rctx.get("tenant_id") or rctx.get("user_id") or rctx.get("memory_domain"))
+        # Derive tenant from routing_ctx; schema requires tenant_id.
+        tenant_id = str(rctx.get("tenant_id") or "default")
+        try:
+            GraphUpsertRequest.model_rebuild()
+        except Exception:
+            pass
 
         # MediaSegment from slicing metadata in ctx
         slices = _segments_from_ctx(ctx)
@@ -1988,6 +2066,13 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         # Evidence from detections
         dets = ctx.get("detections") or {}
         evidence_to_segment: Dict[str, str] = {}
+        # Debug counts
+        try:
+            det_total = sum(len(v) for v in dets.values() if isinstance(v, list))
+            ctx_ev_len = len(ctx.get("evidences") or [])
+            print(f"[DEBUG] detections_total={det_total}, ctx_evidences_len={ctx_ev_len}, detection_keys={list(dets.keys())}")
+        except Exception:
+            pass
         for det_type, arr in dets.items():
             if not isinstance(arr, list):
                 continue
@@ -2014,6 +2099,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         text=str(item.get("text")) if item.get("text") is not None else None,
                         utterance_id=str(item.get("utterance_id")) if item.get("utterance_id") is not None else None,
                         subtype=det_type,
+                        extras=item.get("extras") or None,
                     )
                     graph_evidences.append(ev_obj)
                     if seg_ref:
@@ -2022,10 +2108,94 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 except Exception:
                     continue
 
+        # Also merge evidences from extractors (audio, vision) stored in ctx["evidences"]
+        # These are GraphEvidence domain objects created by AudioExtractor and VisionExtractor
+        ctx_evidences = ctx.get("evidences") or []
+        for ev in ctx_evidences:
+            try:
+                # Convert domain GraphEvidence to GEvidence contract model
+                ev_id = str(getattr(ev, "id", None) or f"evidence_{len(graph_evidences)}")
+                seg_id = getattr(ev, "segment_id", None)
+                graph_evidences.append(
+                    GEvidence(
+                        id=ev_id,
+                        tenant_id=tenant_id,
+                        source_id=str(getattr(ev, "source_id", None) or slice_source),
+                        algorithm=str(getattr(ev, "algorithm", None) or "extractor"),
+                        algorithm_version=str(getattr(ev, "algorithm_version", None) or "v1"),
+                        confidence=float(getattr(ev, "confidence", 0.0) or 0.0),
+                        bbox=str(getattr(ev, "bbox", None)) if getattr(ev, "bbox", None) is not None else None,
+                        offset_in_segment=float(getattr(ev, "offset_in_segment", None)) if getattr(ev, "offset_in_segment", None) is not None else None,
+                        text=str(getattr(ev, "text", None)) if getattr(ev, "text", None) is not None else None,
+                        subtype=str(getattr(ev, "subtype", None) or "unknown"),
+                        extras=getattr(ev, "extras", None),
+                    )
+                )
+                if seg_id:
+                    _add_graph_edge(str(seg_id), ev_id, "CONTAINS_EVIDENCE")
+                    evidence_to_segment[ev_id] = str(seg_id)
+            except Exception:
+                continue
+
+        # Fallback: if graph_evidences still empty but we had ctx_evidences, force import all
+        if not graph_evidences and ctx_evidences:
+            print("[DEBUG] graph_evidences empty after merge; forcing import of ctx_evidences")
+            for ev in ctx_evidences:
+                try:
+                    ev_id = str(getattr(ev, "id", None) or f"evidence_{len(graph_evidences)}")
+                    seg_id = getattr(ev, "segment_id", None)
+                    graph_evidences.append(
+                        GEvidence(
+                            id=ev_id,
+                            tenant_id=tenant_id,
+                            source_id=str(getattr(ev, "source_id", None) or slice_source),
+                            algorithm=str(getattr(ev, "algorithm", None) or "extractor"),
+                            algorithm_version=str(getattr(ev, "algorithm_version", None) or "v1"),
+                            confidence=float(getattr(ev, "confidence", 0.0) or 0.0),
+                            bbox=str(getattr(ev, "bbox", None)) if getattr(ev, "bbox", None) is not None else None,
+                            offset_in_segment=float(getattr(ev, "offset_in_segment", None)) if getattr(ev, "offset_in_segment", None) is not None else None,
+                            text=str(getattr(ev, "text", None)) if getattr(ev, "text", None) is not None else None,
+                            subtype=str(getattr(ev, "subtype", None) or "unknown"),
+                            extras=getattr(ev, "extras", None),
+                        )
+                    )
+                    if seg_id:
+                        _add_graph_edge(str(seg_id), ev_id, "CONTAINS_EVIDENCE")
+                        evidence_to_segment[ev_id] = str(seg_id)
+                except Exception:
+                    continue
+
         # Entities from clustering
         clusters = ctx.get("clusters") or []
         entity_clip_map: Dict[str, set[int]] = {}
         clip_to_entities: Dict[int, set[str]] = {}
+        
+        # Also create entities from unique object labels (e.g., "laptop", "phone", "car")
+        # This allows objects to be entities, not just faces
+        object_dets = dets.get("object", []) or []
+        object_labels_seen: set[str] = set()
+        for det in object_dets:
+            label = det.get("label")
+            if label and label not in object_labels_seen:
+                object_labels_seen.add(label)
+                ent_id = f"object_{label}"
+                graph_entities.append(
+                    GEntity(
+                        id=ent_id,
+                        tenant_id=tenant_id,
+                        type="OBJECT",
+                        cluster_label=label,
+                        manual_name=label,
+                    )
+                )
+                # Track clip presence for object entities
+                clip_idx = det.get("clip_id")
+                if clip_idx is not None:
+                    try:
+                        clip_to_entities.setdefault(int(clip_idx), set()).add(ent_id)
+                    except Exception:
+                        pass
+        
         for j, c in enumerate(clusters):
             try:
                 ent_id = str(c.get("id") or c.get("entity_id") or f"entity_{j}")
@@ -2102,79 +2272,458 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
-        # Events from semantic_objects with SUMMARIZES / INVOLVES / OCCURS_AT edges
-        semantic_objects = ctx.get("semantic_objects") or []
-        for obj in semantic_objects:
+        # P0-1: Utterances from ASR memories
+        asr_memories = ctx.get("asr_memories") or []
+        audio_data = ctx.get("audio", {}) or {}
+        id2audios = audio_data.get("id2audios", {}) or {}
+
+        from modules.memorization_agent.application.services.speaker_tracks import infer_speaker_track_id
+        
+        for idx, asr_item in enumerate(asr_memories):
             try:
-                text = str(obj.get("text") or "").strip()
+                text = str(asr_item.get("text") or "").strip()
                 if not text:
                     continue
-                clip_val = obj.get("clip_id")
+                
+                timestamp = asr_item.get("timestamp")
+                clip_val = asr_item.get("clip_id")
                 clip_idx = None
                 if clip_val is not None:
                     try:
                         clip_idx = int(clip_val)
-                    except Exception:
-                        clip_idx = None
-                event_id = obj.get("id")
-                if not event_id:
-                    event_id = _stable_event_id(tenant_id, slice_source, clip_idx, obj.get("start"), obj.get("timestamp"), text)
-                start_sec = obj.get("start")
-                if start_sec is None and obj.get("timestamp") is not None:
-                    start_sec = obj.get("timestamp")
-                end_sec = obj.get("end")
-                graph_events.append(
-                    GEvent(
-                        id=event_id,
-                        tenant_id=tenant_id,
-                        summary=text,
-                        t_abs_start=_seconds_to_datetime(start_sec),
-                        t_abs_end=_seconds_to_datetime(end_sec),
-                        time_origin="media",
-                        importance=obj.get("importance"),
-                        source=obj.get("time_source"),
-                    )
-                )
+                    except (ValueError, TypeError):
+                        pass
+                
+                # Find segment_id from clip_idx
+                seg_id = None
                 if clip_idx is not None:
                     seg_id = clip_to_segment_id.get(clip_idx)
-                    if seg_id:
-                        _add_graph_edge(event_id, seg_id, "SUMMARIZES")
-                    for ent_id in clip_to_entities.get(clip_idx, set()):
-                        _add_graph_edge(event_id, ent_id, "INVOLVES")
-                    place_id = clip_to_place.get(clip_idx)
-                    if place_id:
-                        _add_graph_edge(event_id, place_id, "OCCURS_AT")
+                
+                speaker_track_id = infer_speaker_track_id(asr_item)
+                
+                # Generate stable ID for utterance using deterministic hash
+                import hashlib
+                text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+                utt_id = f"utt_{slice_source}_{idx}_{text_hash}"
+                
+                # Estimate time range (if we have timestamp, assume ~3 seconds per utterance)
+                t_start = float(timestamp) if timestamp is not None else 0.0
+                t_end = t_start + 3.0  # Default duration
+                
+                graph_utterances.append(
+                    GUtterance(
+                        id=utt_id,
+                        raw_text=text,
+                        t_media_start=t_start,
+                        t_media_end=t_end,
+                        speaker_track_id=str(speaker_track_id),
+                        asr_model_version="whisper-v1",
+                        lang=asr_item.get("lang"),
+                        segment_id=str(seg_id) if seg_id else None,
+                        tenant_id=tenant_id,  # Required for graph uniqueness constraint
+                    )
+                )
+                
+                # Time binding: MediaSegment CONTAINS UtteranceEvidence (v1.0 schema).
+                # Keep legacy CONTAINS_UTTERANCE for backward-compatibility.
+                if seg_id:
+                    _add_graph_edge(str(seg_id), utt_id, "CONTAINS")
+                    _add_graph_edge(str(seg_id), utt_id, "CONTAINS_UTTERANCE")
             except Exception:
                 continue
 
-        # TimeSlice wrapper per source (v0.2) + COVERS_SEGMENT edges
-        if graph_segments:
+        # P1: PERSON entity nodes derived from character mappings (voice↔face cooccurrence / governance)
+        try:
+            from modules.memorization_agent.application.services.person_entities import (
+                build_person_entities_and_edges,
+            )
+
+            char_map = {}
             try:
-                ts_start = min(s.t_media_start for s in graph_segments)
-                ts_end = max(s.t_media_end for s in graph_segments)
-                ts_id = f"{slice_source}#ts_all"
-                graph_time_slices.append(
-                    GTimeSlice(
-                        id=ts_id,
-                        tenant_id=tenant_id,
-                        kind="media",
-                        t_media_start=ts_start,
-                        t_media_end=ts_end,
-                        time_origin="media",
+                vg_local = ctx.get("vg")
+                if vg_local is not None:
+                    cm = getattr(vg_local, "character_mappings", None)
+                    if isinstance(cm, dict):
+                        char_map = cm
+            except Exception:
+                char_map = {}
+
+            new_people, person_edges = build_person_entities_and_edges(
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
+                character_mappings=char_map,
+                utterances=graph_utterances,
+                existing_entities=graph_entities,
+            )
+            if new_people:
+                graph_entities.extend(new_people)
+            for e in person_edges:
+                _add_graph_edge(e)
+
+            # Optional: apply person_id canonicalization map from SaaS identity registry.
+            try:
+                from modules.memorization_agent.application.services.identity_merge import remap_person_ids
+
+                rctx_local = ctx.get("routing_ctx") or {}
+                pid_map = rctx_local.get("person_id_map") or {}
+                if isinstance(pid_map, dict) and pid_map:
+                    remap_person_ids(edges=graph_edges, entities=graph_entities, person_id_map=pid_map)
+            except Exception:
+                pass
+
+            # Optional: apply manual person names from SaaS registry (Apple Photos-like UX).
+            try:
+                from modules.memorization_agent.application.services.person_naming import apply_person_name_overrides
+
+                rctx_local = ctx.get("routing_ctx") or {}
+                overrides = rctx_local.get("person_name_overrides") or {}
+                if isinstance(overrides, dict) and overrides:
+                    apply_person_name_overrides(graph_entities, overrides)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        # Identity governance: emit pending equivalences for registry (v1.0 EQUIV_PENDING).
+        try:
+            from modules.memorization_agent.application.services.identity_pending import (
+                build_pending_equivs_from_character_mappings,
+            )
+            if char_map:
+                graph_pending.extend(
+                    build_pending_equivs_from_character_mappings(
+                        tenant_id=str(tenant_id),
+                        character_mappings=char_map,
                     )
                 )
-                for seg in graph_segments:
-                    graph_edges.append(
-                        GEdge(
-                            src_id=ts_id,
-                            dst_id=seg.id,
-                            rel_type="COVERS_SEGMENT",
+        except Exception:
+            pass
+
+        # =================================================================
+        # Two-Layer Event Synthesis (L1: Detection, L2: Semantic)
+        # =================================================================
+        # L1: Synthesize events from Evidence aggregation (guaranteed baseline)
+        # L2: Enhance with LLM semantic descriptions (optional, graceful degradation)
+
+        try:
+            # Build domain evidences for event synthesis
+            domain_evidences: list[GraphEvidence] = []
+            for ev in graph_evidences:
+                domain_evidences.append(
+                    GraphEvidence(
+                        id=ev.id,
+                        segment_id=evidence_to_segment.get(ev.id),
+                        source_id=ev.source_id,
+                        algorithm=ev.algorithm,
+                        algorithm_version=ev.algorithm_version,
+                        confidence=ev.confidence,
+                        modality=ev.subtype or "unknown",
+                        text=ev.text,
+                        subtype=ev.subtype,
+                    )
+                )
+
+            # Build domain entities for event synthesis
+            domain_entities: list[GraphEntity] = []
+            for ent in graph_entities:
+                # Collect evidence IDs from edges
+                ev_ids = [
+                    edge.src_id for edge in graph_edges
+                    if edge.dst_id == ent.id and edge.rel_type == "BELONGS_TO_ENTITY"
+                ]
+                domain_entities.append(
+                    GraphEntity(
+                        id=ent.id,
+                        type=ent.type,
+                        evidence_ids=tuple(ev_ids),
+                        label=ent.cluster_label,
+                        name=ent.manual_name,
+                    )
+                )
+
+            # Build places_by_segment mapping (segment_id -> place_id)
+            places_by_segment: Dict[str, str] = {}
+            for clip_idx, place_id in clip_to_place.items():
+                seg_id = clip_to_segment_id.get(clip_idx)
+                if seg_id:
+                    places_by_segment[seg_id] = place_id
+
+            # L1: Synthesize detection events from evidences
+            detection_events, det_edges = synthesize_detection_events(
+                segments=slices,
+                evidences=domain_evidences,
+                entities=domain_entities,
+                places_by_segment=places_by_segment,
+            )
+
+            # L2: Enhance with semantic descriptions (if available)
+            semantic_objects = ctx.get("semantic_objects") or []
+            if semantic_objects:
+                # Helper function to create a semantic-only event
+                def _create_semantic_event(obj: Dict[str, Any]) -> Optional[GraphEvent]:
+                    text = str(obj.get("text") or "").strip()
+                    if not text:
+                        return None
+                    clip_val = obj.get("clip_id")
+                    clip_idx = None
+                    if clip_val is not None:
+                        try:
+                            clip_idx = int(clip_val)
+                        except (ValueError, TypeError):
+                            pass
+                    seg_id = obj.get("segment_id")
+                    if seg_id is None and clip_idx is not None:
+                        seg_id = clip_to_segment_id.get(clip_idx)
+                    # Use explicit None check to preserve valid 0.0 start times
+                    start_sec = obj.get("start")
+                    if start_sec is None:
+                        start_sec = obj.get("timestamp")
+                    end_sec = obj.get("end")
+                    event_id = obj.get("id") or _stable_event_id(
+                        tenant_id, slice_source, clip_idx, start_sec, obj.get("timestamp"), text
+                    )
+                    # Extract importance with explicit None check to preserve valid 0.0
+                    raw_importance = obj.get("importance")
+                    importance_val = float(raw_importance) if raw_importance is not None else 0.5
+                    
+                    # P0-2: Extract VLM structured output fields
+                    event_type = obj.get("event_type")
+                    if event_type and str(event_type).lower() in ("null", "none", ""):
+                        event_type = None
+                    action = obj.get("action")
+                    if action and str(action).lower() in ("null", "none", ""):
+                        action = None
+                    actor_tag = obj.get("actor_tag")
+                    if actor_tag and str(actor_tag).lower() in ("null", "none", ""):
+                        actor_tag = None
+                    # actor_tag is a tag like "face_1" or "voice_2", not an entity_id yet
+                    # We'll map it to entity_id later if needed
+                    
+                    return GraphEvent(
+                        id=event_id,
+                        summary=text,
+                        segment_id=str(seg_id) if seg_id else None,
+                        t_media_start=float(start_sec) if start_sec is not None else None,
+                        t_media_end=float(end_sec) if end_sec is not None else None,
+                        importance=importance_val,
+                        source="llm",
+                        event_type=str(event_type) if event_type else None,
+                        action=str(action) if action else None,
+                        actor_id=str(actor_tag) if actor_tag else None,  # Store actor_tag in actor_id for now
+                    )
+
+                def _add_semantic_event_edges(event_id: str, seg_id: Optional[str], clip_idx: Optional[int]) -> None:
+                    # Build SUMMARIZES edge if segment exists
+                    # Note: Using GEdge (alias for GraphEdge from contracts) to avoid import issues
+                    if seg_id:
+                        det_edges.append(GEdge(src_id=event_id, dst_id=str(seg_id), rel_type="SUMMARIZES", weight=1.0))
+                    # Build INVOLVES edges for entities in this clip
+                    if clip_idx is not None:
+                        for ent_id in clip_to_entities.get(clip_idx, set()):
+                            det_edges.append(GEdge(src_id=event_id, dst_id=ent_id, rel_type="INVOLVES", weight=0.5))
+                    # Build OCCURS_AT edge if place exists
+                    if clip_idx is not None:
+                        place_id = clip_to_place.get(clip_idx)
+                        if place_id:
+                            det_edges.append(GEdge(src_id=event_id, dst_id=place_id, rel_type="OCCURS_AT", weight=0.5))
+
+                if detection_events:
+                    # Merge semantic descriptions into existing detection events
+                    detection_events = merge_semantic_events(detection_events, semantic_objects)
+
+                    # CRITICAL: Also create events for semantic objects in clips WITHOUT detections
+                    # This prevents data loss in mixed videos where some clips have detections and others don't
+                    segments_with_detections: Set[str] = {
+                        ev.segment_id for ev in detection_events if ev.segment_id
+                    }
+                    clips_with_detections: Set[int] = set()
+                    for ev in detection_events:
+                        if ev.segment_id:
+                            # Extract clip_id from segment_id pattern (e.g., "video.mp4#0" -> 0)
+                            parts = ev.segment_id.rsplit("#", 1)
+                            if len(parts) == 2:
+                                try:
+                                    clips_with_detections.add(int(parts[1]))
+                                except (ValueError, TypeError):
+                                    pass
+
+                    for obj in semantic_objects:
+                        # Check if this semantic object belongs to a segment/clip without detections
+                        obj_seg_id = obj.get("segment_id")
+                        obj_clip_val = obj.get("clip_id")
+                        obj_clip_idx: Optional[int] = None
+                        if obj_clip_val is not None:
+                            try:
+                                obj_clip_idx = int(obj_clip_val)
+                            except (ValueError, TypeError):
+                                pass
+
+                        # Determine the segment_id for this object
+                        effective_seg_id = obj_seg_id
+                        if effective_seg_id is None and obj_clip_idx is not None:
+                            effective_seg_id = clip_to_segment_id.get(obj_clip_idx)
+
+                        # Skip if this segment/clip already has a detection event
+                        if effective_seg_id and effective_seg_id in segments_with_detections:
+                            continue
+                        if obj_clip_idx is not None and obj_clip_idx in clips_with_detections:
+                            continue
+
+                        # Create semantic-only event for this clip without detections
+                        sem_event = _create_semantic_event(obj)
+                        if sem_event:
+                            detection_events.append(sem_event)
+                            _add_semantic_event_edges(sem_event.id, sem_event.segment_id, obj_clip_idx)
+                else:
+                    # No detection events at all - create events from ALL semantic_objects
+                    for obj in semantic_objects:
+                        sem_event = _create_semantic_event(obj)
+                        if sem_event:
+                            clip_val = obj.get("clip_id")
+                            clip_idx = None
+                            if clip_val is not None:
+                                try:
+                                    clip_idx = int(clip_val)
+                                except (ValueError, TypeError):
+                                    pass
+                            detection_events.append(sem_event)
+                            _add_semantic_event_edges(sem_event.id, sem_event.segment_id, clip_idx)
+
+            # Sort events chronologically before building NEXT_EVENT chain to avoid reversed order
+            def _event_sort_key(ev: GraphEvent) -> tuple[int, float, str]:
+                t = ev.t_media_start
+                # Extract clip index if present; this becomes the primary key when time is missing
+                clip_idx = None
+                if ev.segment_id:
+                    parts = ev.segment_id.rsplit("#", 1)
+                    if len(parts) == 2:
+                        try:
+                            clip_idx = int(parts[1])
+                        except (ValueError, TypeError):
+                            clip_idx = None
+                clip_key = clip_idx if clip_idx is not None else 10**9
+                t_key = t if t is not None else float("inf")
+                # Sort primarily by clip order; fall back to time within clip; finally by segment_id
+                return (clip_key, t_key, ev.segment_id or "")
+
+            detection_events = sorted(detection_events, key=_event_sort_key)
+
+            # Generate NEXT_EVENT chain edges
+            event_chain_edges = link_events(detection_events)
+
+            # Convert domain events to contract models and add to graph
+            for ev in detection_events:
+                graph_events.append(
+                    GEvent(
+                        id=ev.id,
+                        tenant_id=tenant_id,
+                        summary=ev.summary,
+                        t_abs_start=_seconds_to_datetime(ev.t_media_start),
+                        t_abs_end=_seconds_to_datetime(ev.t_media_end),
+                        time_origin="media",
+                        importance=ev.importance,
+                        source=ev.source,
+                        # P0-2: Propagate VLM structured output fields
+                        event_type=getattr(ev, "event_type", None),
+                        action=getattr(ev, "action", None),
+                        actor_id=getattr(ev, "actor_id", None),
+                    )
+                )
+
+            # Event/Utterance binding: Event SUPPORTED_BY UtteranceEvidence (v1.0 schema).
+            try:
+                from modules.memorization_agent.application.services.event_support import (
+                    build_event_supported_by_utterances,
+                )
+
+                ev_pairs = [(str(ev.id), getattr(ev, "segment_id", None)) for ev in detection_events]
+                for e in build_event_supported_by_utterances(
+                    tenant_id=str(tenant_id),
+                    events=ev_pairs,
+                    utterances=graph_utterances,
+                ):
+                    _add_graph_edge(e)
+            except Exception:
+                pass
+
+            # Add event edges (SUMMARIZES, INVOLVES, OCCURS_AT from detection)
+            for edge in det_edges:
+                _add_graph_edge(edge)
+
+            # Add NEXT_EVENT chain edges
+            for edge in event_chain_edges:
+                _add_graph_edge(edge)
+
+            # Log event synthesis stats
+            ctx.setdefault("_diag", {}).update({
+                "events_synthesized": len(detection_events),
+                "event_edges": len(det_edges) + len(event_chain_edges),
+                "semantic_enhanced": sum(1 for ev in detection_events if ev.source == "llm"),
+            })
+
+        except Exception as e:
+            logging.warning(f"Event synthesis failed, falling back to legacy: {e}")
+            # Fallback to legacy semantic_objects-only approach
+            semantic_objects = ctx.get("semantic_objects") or []
+            for obj in semantic_objects:
+                try:
+                    text = str(obj.get("text") or "").strip()
+                    if not text:
+                        continue
+                    clip_val = obj.get("clip_id")
+                    clip_idx = None
+                    if clip_val is not None:
+                        try:
+                            clip_idx = int(clip_val)
+                        except Exception:
+                            clip_idx = None
+                    event_id = obj.get("id")
+                    if not event_id:
+                        event_id = _stable_event_id(tenant_id, slice_source, clip_idx, obj.get("start"), obj.get("timestamp"), text)
+                    start_sec = obj.get("start")
+                    if start_sec is None and obj.get("timestamp") is not None:
+                        start_sec = obj.get("timestamp")
+                    end_sec = obj.get("end")
+                    graph_events.append(
+                        GEvent(
+                            id=event_id,
                             tenant_id=tenant_id,
-                            src_type="TimeSlice",
-                            dst_type="MediaSegment",
-                            layer="fact",
+                            summary=text,
+                            t_abs_start=_seconds_to_datetime(start_sec),
+                            t_abs_end=_seconds_to_datetime(end_sec),
+                            time_origin="media",
+                            importance=obj.get("importance"),
+                            source=obj.get("time_source"),
                         )
                     )
+                    if clip_idx is not None:
+                        seg_id = clip_to_segment_id.get(clip_idx)
+                        if seg_id:
+                            _add_graph_edge(event_id, seg_id, "SUMMARIZES")
+                        for ent_id in clip_to_entities.get(clip_idx, set()):
+                            _add_graph_edge(event_id, ent_id, "INVOLVES")
+                        place_id = clip_to_place.get(clip_idx)
+                        if place_id:
+                            _add_graph_edge(event_id, place_id, "OCCURS_AT")
+                except Exception:
+                    continue
+
+        # TimeSlice wrapper per source (v1.0) + COVERS_SEGMENT + TEMPORALLY_CONTAINS edges
+        if graph_segments:
+            try:
+                from modules.memorization_agent.application.services.temporal_binding import (
+                    build_timeslices_and_temporal_edges,
+                )
+
+                ts_nodes, ts_edges = build_timeslices_and_temporal_edges(
+                    tenant_id=str(tenant_id),
+                    slice_source=str(slice_source),
+                    segments=graph_segments,
+                    utterances=graph_utterances,
+                )
+                if ts_nodes:
+                    graph_time_slices.extend(ts_nodes)
+                for e in ts_edges:
+                    _add_graph_edge(e)
             except Exception:
                 pass
 
@@ -2213,6 +2762,16 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             pass
 
         # Only attempt graph write when tenant_id exists and there is content
+        print(f"[DEBUG] Checking write condition: tenant_id={tenant_id}")
+        print(f"[DEBUG] segments={len(graph_segments)}")
+        print(f"[DEBUG] evidences={len(graph_evidences)}")
+        print(f"[DEBUG] entities={len(graph_entities)}")
+        print(f"[DEBUG] events={len(graph_events)}")
+        print(f"[DEBUG] places={len(graph_places)}")
+        print(f"[DEBUG] edges={len(graph_edges)}")
+        print(f"[DEBUG] time_slices={len(graph_time_slices)}")
+        print(f"[DEBUG] utterances={len(graph_utterances)}")
+
         if tenant_id and (
             graph_segments
             or graph_evidences
@@ -2221,6 +2780,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             or graph_places
             or graph_edges
             or graph_time_slices
+            or graph_utterances
         ):
             try:
                 from modules.memory import GraphUpsertRequest as _Req
@@ -2231,8 +2791,15 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     events=graph_events,
                     places=graph_places,
                     time_slices=graph_time_slices,
+                    utterances=graph_utterances,
                     edges=graph_edges,
+                    pending_equivs=graph_pending,
                 )
+                graph_edges_written = len(graph_edges)
+                try:
+                    persist_stage_artifact(ctx, "graph_upsert_request", req.model_dump())
+                except Exception:
+                    pass
                 # Best-effort: call memory graph if available in ctx
                 mem_client = ctx.get("memory_client")
                 if mem_client and hasattr(mem_client, "graph_upsert_v0"):
@@ -2247,18 +2814,22 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             httpx = None  # type: ignore
                         if httpx:
                             url = f"{api_base}/graph/v0/upsert"
-                            headers = {}
+                            headers = {"Content-Type": "application/json"}
                             if ctx.get("memory_api_token"):
                                 headers["X-API-Token"] = str(ctx.get("memory_api_token"))
-                            # only fall back to explicit tenant when auth disabled
-                            if ctx.get("memory_api_tenant"):
-                                headers["X-Tenant-ID"] = str(ctx.get("memory_api_tenant"))
+                            # Use explicit tenant OR fallback to routing_ctx tenant
+                            effective_tenant = ctx.get("memory_api_tenant") or tenant_id
+                            if effective_tenant:
+                                headers["X-Tenant-ID"] = str(effective_tenant)
                             async with httpx.AsyncClient(timeout=10.0) as client:
-                                await client.post(url, json=req.model_dump(), headers=headers)
-            except Exception:
-                pass
-    except Exception:
-        pass
+                                # Use mode="json" to handle datetime serialization
+                                resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
+                                if resp.status_code != 200:
+                                    logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
+            except Exception as e:
+                logging.warning(f"Graph upsert exception: {e}")
+    except Exception as e:
+        logging.warning(f"Graph v0.1 assembly exception: {e}")
 
     # 🔧 创建semantic_objects（供Inspector使用）
     # 从所有episodic节点（包括已填充的）创建时间序列数据
@@ -2909,6 +3480,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     mode = str(rctx.get("memory_mode", "local"))
     base = rctx.get("memory_base_url")
     adapter = ctx.get("memory_adapter") or MemoryAdapter(mode=mode, base_url=base)
+    adapter.set_routing_headers(build_routing_headers(rctx))
+    ctx["memory_adapter"] = adapter
 
     applied_versions: list[str] = []
     if isinstance(existing_entries, list) and existing_entries:
@@ -3080,6 +3653,22 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             })
         except Exception:
             pass
+    latency_ms = int((time.perf_counter() - stage_started) * 1000)
+    try:
+        log_stage(
+            "write_memory",
+            status="ok",
+            latency_ms=latency_ms,
+            counts={
+                "entries": len(entries),
+                "edges": len(edges),
+                "graph_edges": graph_edges_written,
+                "pending_equiv": len(pendings),
+                "written": result.get("count", len(entries)),
+            },
+        )
+    except Exception:
+        pass
 
     return True, {
         "written": result.get("count", len(entries)),

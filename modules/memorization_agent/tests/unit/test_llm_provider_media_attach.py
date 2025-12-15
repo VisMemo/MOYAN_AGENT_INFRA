@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any, Dict, List, Optional
 
 from modules.memorization_agent.application.llm_provider import M3StyleLLMProvider
+from modules.memorization_agent.tests.llm_testkit import count_user_images, get_user_content_parts
 
 
 class DummyAdapter:
@@ -17,12 +19,14 @@ class DummyAdapter:
 
 def test_media_attachments_injected_when_enabled():
     prov = M3StyleLLMProvider(adapter=DummyAdapter())
-    frames = ["BASE64_A", "BASE64_B"]
-    out = prov.generate_structured({"vg": None, "slice": {"frames": frames}})
+    b64_a = base64.b64encode(b"a" * 64).decode("ascii")
+    b64_b = base64.b64encode(b"b" * 64).decode("ascii")
+    frames = [f"data:image/jpeg;base64,{b64_a}", f"data:image/jpeg;base64,{b64_b}"]
+    _ = prov.generate_structured({"vg": None, "slice": {"frames": frames}})
     # inspect last messages in adapter
     msgs = prov._adapter.last_messages  # type: ignore[attr-defined]
-    # find user message
-    user = [m for m in msgs if m.get("role") == "user"][0]
-    media = user.get("media") or []
-    assert len(media) == 2
-    assert all(m.get("type") == "image" and str(m.get("data_url")).startswith("data:image/jpeg;base64,") for m in media)
+    assert count_user_images(msgs) == 2
+    parts = get_user_content_parts(msgs)
+    urls = [p.get("image_url", {}).get("url") for p in parts if isinstance(p, dict) and p.get("type") == "image_url"]
+    assert len(urls) == 2
+    assert all(isinstance(u, str) and u.startswith("data:image/jpeg;base64,") for u in urls)

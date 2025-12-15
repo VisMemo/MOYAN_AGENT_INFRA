@@ -20,29 +20,11 @@ class _VG:
         self.nodes[2] = e2
         self.edges: Dict[tuple[int, int], float] = {}
 
-
-class CaptureAdapter:
-    def __init__(self):
-        self.entries: List[Any] = []
-        self.edges: List[Any] = []
-
-    async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
-        self.entries = list(entries)
-        self.edges = list(edges)
-        return {"version": "v", "count": len(entries)}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):
-        return {"version": "v2"}
-
-
-def test_extra_edges_are_built_before_merge() -> None:
+async def test_extra_edges_are_built_before_merge(mock_memory_adapter) -> None:
     ctx: Dict[str, Any] = {
         "vg": _VG(),
         "routing_ctx": {"user_id": ["u"], "memory_domain": "d", "run_id": "r", "enable_llm_semantic": True},
-        "memory_adapter": CaptureAdapter(),
+        "memory_adapter": mock_memory_adapter,
         # structured semantic with clip_id to trigger DESCRIBES
         "semantic_objects": [
             {"text": "summary text", "timestamp": 12.0, "clip_id": 1, "time_source": "llm_inferred"}
@@ -56,9 +38,9 @@ def test_extra_edges_are_built_before_merge() -> None:
         "segment_clip_image": {1: [0.01, 0.02]},
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
-    ad: CaptureAdapter = ctx["memory_adapter"]  # type: ignore
+    ad = ctx["memory_adapter"]
 
     # Build id->entry map for inspection
     id2e = {e.id: e for e in ad.entries if getattr(e, "id", None)}
@@ -94,4 +76,3 @@ def test_extra_edges_are_built_before_merge() -> None:
         if s.kind == "episodic" and d.modality == "image" and (d.metadata or {}).get("source") == "thumbnail":
             ok_app += 1
     assert ok_app >= 1
-

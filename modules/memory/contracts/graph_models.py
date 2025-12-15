@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,7 @@ class Evidence(Provenanced):
     span_start: Optional[int] = None
     span_end: Optional[int] = None
     subtype: Optional[str] = None
+    extras: Optional[Dict[str, Any]] = None
 
 
 class UtteranceEvidence(Provenanced):
@@ -108,6 +109,10 @@ class Event(Provenanced):
     t_abs_start: Optional[datetime] = None
     t_abs_end: Optional[datetime] = None
     source: Optional[str] = None
+    # P0-2: VLM structured output fields
+    event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
+    action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"
+    actor_id: Optional[str] = None  # Entity ID of the actor
 
 
 class Place(Provenanced):

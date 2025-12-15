@@ -96,9 +96,22 @@ scripts/temp_*
 docs/_build/
 docs/.doctrees/
 
+# Node.js
+**/node_modules/
+
+# Local feature branches / tooling (keep out of VCS)
+modules/demo/
+.agent/
+.cursor/
+.github/
+.uv_cache/
+
 # Backup files
 *.bak
 *.backup
+
+# Stray tool logs / accidental artifacts (e.g. "=4.48.0")
+=*
 .artifacts/diagnosis/embedding_connectivity_report.json
 .artifacts/diagnosis/memory_quality_report.json
 .artifacts/optimization/comprehensive_optimization_results.json
@@ -119,3 +132,8 @@ Experiment/sigma-js-project/js/layout-graph.js
 Experiment/sigma-js-project/js/neighborhood-graph.js
 Experiment/sigma-js-project/js/template-manager.js
 Experiment/sigma-js-project/js/timeline-graph.js
+
+qdrant_storage/
+
+# Local-only scratch/context
+infra_context.md

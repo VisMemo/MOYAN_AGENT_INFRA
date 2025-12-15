@@ -34,12 +34,19 @@ def test_ops_prompts_and_chat_api_import():
 
 def test_import_voice_processing_if_deps_present():
     pytest.importorskip("torch")
-    pytest.importorskip("torchaudio")
+    try:
+        import torchaudio  # noqa: F401
+    except Exception as exc:
+        pytest.skip(f"torchaudio not usable in this environment: {exc}")
     import modules.memorization_agent.ops.voice_processing as vp  # noqa: F401
     assert hasattr(vp, "process_voices")
+    assert hasattr(vp, "asr_transcribe_with_adapt")
 
 
 def test_import_face_processing_if_deps_present():
-    insightface = pytest.importorskip("insightface")
+    try:
+        insightface = pytest.importorskip("insightface")
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"insightface not usable in this environment: {exc}")
     import modules.memorization_agent.ops.face_processing as fp  # noqa: F401
     assert hasattr(fp, "process_faces")

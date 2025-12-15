@@ -5,7 +5,7 @@ import asyncio
 from modules.memorization_agent.application.pipeline_steps import step_fusion, step_write_memory
 
 
-def test_voice_face_cooccurrence_generates_character_mapping(monkeypatch):
+async def test_voice_face_cooccurrence_generates_character_mapping(monkeypatch, mock_memory_adapter):
     # minimal ctx with segments
     ctx = {
         "routing_ctx": {"user_id": ["u"], "memory_domain": "g", "run_id": "r"},
@@ -29,19 +29,9 @@ def test_voice_face_cooccurrence_generates_character_mapping(monkeypatch):
     step_fusion(ctx)
     assert ctx.get("voice_face_counts")
 
-    # stub memory adapter for write
-    class _FakeAdapter:
-        async def write(self, entries, edges):
-            return {"version": "v1", "count": len(entries)}
-        async def link(self, *args, **kwargs):
-            return {"ok": True}
-        async def update(self, *args, **kwargs):
-            return {"ok": True, "version": "v2"}
-
-    ctx["memory_adapter"] = _FakeAdapter()
+    ctx["memory_adapter"] = mock_memory_adapter
     # ensure vision/audio context present for write step
-    res = asyncio.get_event_loop().run_until_complete(step_write_memory(ctx))
+    res = await step_write_memory(ctx)
     # character_mappings should be present on vg
     char_map = getattr(ctx["vg"], "character_mappings", {})
     assert char_map, "expected character_mappings created from voice-face counts"
-

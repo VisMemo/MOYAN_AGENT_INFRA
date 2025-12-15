@@ -7,24 +7,7 @@ from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memory.contracts.memory_models import MemoryEntry
 
 
-class DummyAdapter:
-    def __init__(self):
-        self.updates: List[Dict[str, Any]] = []
-
-    async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
-        # pretend written
-        return {"version": "v-test", "count": len(entries)}
-
-    async def update(self, memory_id: str, patch: Dict[str, Any], *, reason: str | None = None, confirm: bool | None = None) -> Dict[str, Any]:
-        v = f"v-UPDATE-{memory_id}"
-        self.updates.append({"id": memory_id, "patch": patch, "version": v})
-        return {"ok": True, "version": v}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": False}
-
-
-def test_step_write_memory_builds_existing_index_and_backfills_source(monkeypatch):
+async def test_step_write_memory_builds_existing_index_and_backfills_source(monkeypatch, mock_memory_adapter):
     # Stub out heavy VideoGraphMapper.map to avoid model loading
     class DummyMapper:
         @staticmethod
@@ -132,10 +115,10 @@ def test_step_write_memory_builds_existing_index_and_backfills_source(monkeypatc
         # no existing_index provided -> pipeline should build one from existing_entries
         "existing_entries": [old],
         "asr_memories": [{"text": "hello world", "timestamp": 0.0, "clip_id": 1}],
-        "memory_adapter": DummyAdapter(),
+        "memory_adapter": mock_memory_adapter,
     }
 
-    ok, out = asyncio.get_event_loop().run_until_complete(steps.step_write_memory(ctx))
+    ok, out = await steps.step_write_memory(ctx)
     assert ok is True
     # Debug: print what happened
     print(f"\n=== DEBUG ===")

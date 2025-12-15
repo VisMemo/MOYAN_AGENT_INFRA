@@ -22,8 +22,11 @@ import struct
 
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.cluster import DBSCAN
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt  # type: ignore
+except Exception:  # pragma: no cover
+    # Matplotlib is optional; avoid import-time hard failure (e.g., NumPy ABI mismatch).
+    plt = None  # type: ignore
 import base64
 from io import BytesIO
 from PIL import Image
@@ -164,22 +167,63 @@ class VideoGraph:
         return np.mean(similarities)
     
     def _cluster_semantic_nodes(self, nodes, threshold=0.9):
-        # cluster the nodes using cosine similarity
-        # return a list of clusters, each cluster is a list of node ids
-        # each node id is a string
-        
-        # calculate pairwise cosine similarities between all nodes
-        embeddings = [self.nodes[node_id].embeddings[0] for node_id in nodes]
+        # Delegated to domain.identity for immutable clustering semantics
+        try:
+            from modules.memorization_agent.domain.identity import cluster_semantic_nodes
+            from modules.memorization_agent.domain.models import GraphEvidence
+        except ImportError as e:
+            logger.warning(
+                "memorization.videograph._cluster_semantic_nodes.import_failed",
+                extra={"error_type": type(e).__name__, "error": str(e), "fallback": "identity_clusters"},
+            )
+            return [i for i, _ in enumerate(nodes)]
 
-        similarities = cosine_similarity(embeddings)
-        
-        # Convert similarity matrix to distance matrix
-        distances = 1 - similarities
-        distances[distances < 0] = 0
-
-        dbscan_model = DBSCAN(eps=(1 - threshold), min_samples=1, metric='precomputed')
-        clusters = dbscan_model.fit_predict(distances)
-        return clusters
+        try:
+            evidences = []
+            for node_id in nodes:
+                node = self.nodes.get(node_id)
+                if not node:
+                    continue
+                emb = None
+                try:
+                    emb = tuple(node.embeddings[0]) if node.embeddings else None
+                except (IndexError, AttributeError, TypeError) as e:
+                    logger.debug(
+                        "memorization.videograph._cluster_semantic_nodes.embedding_extraction_failed",
+                        extra={"node_id": node_id, "error_type": type(e).__name__},
+                    )
+                    emb = None
+                text = None
+                try:
+                    text = (node.metadata.get("contents") or [None])[0]
+                except (IndexError, AttributeError, TypeError, KeyError) as e:
+                    logger.debug(
+                        "memorization.videograph._cluster_semantic_nodes.text_extraction_failed",
+                        extra={"node_id": node_id, "error_type": type(e).__name__},
+                    )
+                    text = None
+                evidences.append(
+                    GraphEvidence(
+                        id=str(node_id),
+                        segment_id=None,
+                        source_id="videograph",
+                        algorithm="semantic_cluster",
+                        algorithm_version="v1",
+                        confidence=1.0,
+                        modality="text",
+                        embedding=tuple(emb) if emb is not None else None,
+                        text=str(text) if text is not None else None,
+                        subtype="semantic",
+                    )
+                )
+            return cluster_semantic_nodes(evidences, threshold=threshold)
+        except Exception as e:
+            logger.warning(
+                "memorization.videograph._cluster_semantic_nodes.clustering_failed",
+                extra={"error_type": type(e).__name__, "error": str(e), "fallback": "identity_clusters"},
+                exc_info=True,
+            )
+            return [i for i, _ in enumerate(nodes)]
 
     # ---- Node/edge modification & search (minimal set used by ops.*) ----
 

@@ -18,17 +18,25 @@ from io import BytesIO
 import re
 
 import numpy as np
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt  # type: ignore
+except Exception:  # pragma: no cover
+    plt = None  # type: ignore
 from PIL import Image, ImageDraw
 
 from .utils.chat_api import parallel_get_embedding, generate_messages, get_response_with_retry
 from .utils.general import validate_and_fix_python_list
 from .prompts import prompt_generate_captions_with_ids, prompt_generate_thinkings_with_ids
 
-processing_config = json.load(open("configs/processing_config.json"))
-logging_level = processing_config["logging"]
+# Unified processing config via application.config.get_processing_config()
+try:
+    from modules.memorization_agent.application.config import get_processing_config
+    _processing_config = get_processing_config()
+except Exception:  # pragma: no cover
+    _processing_config = {}
 
-MAX_RETRIES = processing_config["max_retries"]
+logging_level = _processing_config.get("logging", "INFO")
+MAX_RETRIES = int(_processing_config.get("max_retries", 5))
 logger = logging.getLogger(__name__)
     
 def parse_video_caption(video_graph, video_caption):
@@ -55,4 +63,3 @@ def parse_video_caption(video_graph, video_caption):
     entities = [verify_entity(video_graph, entity_str) for entity_str in entity_strs]
     entities = [entity for entity in entities if entity is not None]
     return entities
-

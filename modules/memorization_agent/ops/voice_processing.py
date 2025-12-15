@@ -219,6 +219,84 @@ def get_audio_embeddings(audio_segments):
         return list(executor.map(_run, audio_segments))
 
 
+def _audio_duration_seconds(b64_audio: bytes) -> float:
+    try:
+        import base64 as _b64, io as _io
+        from pydub import AudioSegment as _AudioSegment  # type: ignore
+
+        raw = _b64.b64decode(b64_audio)
+        bio = _io.BytesIO(raw)
+        audio = _AudioSegment.from_wav(bio)
+        return max(0.0, float(len(audio)) / 1000.0)
+    except Exception:
+        return 0.0
+
+
+def asr_transcribe_with_adapt(base64_audio: bytes, *, rctx: dict | None = None) -> tuple[list[dict], str]:
+    """Transcribe via local/hybrid policy with RTF-based adaptation.
+
+    Public API used by tests and audio pipeline; keep stable.
+    Returns (segments, model_used).
+    """
+
+    mode = str(((rctx or {}).get("asr") or {}).get("mode", "local")).lower()
+    model_size = str(((rctx or {}).get("asr") or {}).get("model_size", "small"))
+    device = str(((rctx or {}).get("asr") or {}).get("device", "auto"))
+    max_segment_s = float(((rctx or {}).get("asr") or {}).get("max_segment_s", 15.0))
+    rtf_threshold = float(((rctx or {}).get("asr") or {}).get("rtf_threshold", 0.0))
+    fallback_model = ((rctx or {}).get("asr") or {}).get("fallback_model")
+
+    import time as _t
+
+    dur_s = _audio_duration_seconds(base64_audio)
+    t0 = _t.perf_counter()
+    segs = transcribe_audio_b64(
+        base64_audio,
+        language=None,
+        model_size=model_size,
+        device=device,
+        max_segment_s=max_segment_s,
+        strict=(mode == "local"),
+    )
+    dt = _t.perf_counter() - t0
+    try:
+        from modules.memorization_agent.application.metrics import observe
+
+        if dur_s > 0:
+            observe("mema_asr_rtf", dt / dur_s, labels={"mode": mode, "model": model_size})
+    except Exception:
+        pass
+
+    if (
+        mode == "hybrid"
+        and rtf_threshold
+        and dur_s > 0
+        and (dt / dur_s) > rtf_threshold
+        and fallback_model
+        and str(fallback_model) != model_size
+    ):
+        t1 = _t.perf_counter()
+        segs = transcribe_audio_b64(
+            base64_audio,
+            language=None,
+            model_size=str(fallback_model),
+            device=device,
+            max_segment_s=max_segment_s,
+            strict=False,
+        )
+        dt2 = _t.perf_counter() - t1
+        try:
+            from modules.memorization_agent.application.metrics import observe, inc
+
+            observe("mema_asr_rtf", dt2 / dur_s, labels={"mode": mode, "model": str(fallback_model)})
+            inc("mema_asr_rtf_adapt_total", 1)
+        except Exception:
+            pass
+        return segs, str(fallback_model)
+
+    return segs, model_size
+
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -267,69 +345,6 @@ def process_voices(video_graph, base64_audio, base64_video, save_path, preproces
             audio_segments.append(base64.b64encode(segment_buffer.getvalue()))
         
         return audio_segments
-
-    def _audio_duration_seconds(b64_audio: bytes) -> float:
-        try:
-            import base64 as _b64, io as _io
-            from pydub import AudioSegment  # type: ignore
-            raw = _b64.b64decode(b64_audio)
-            bio = _io.BytesIO(raw)
-            audio = AudioSegment.from_wav(bio)
-            return max(0.0, float(len(audio)) / 1000.0)
-        except Exception:
-            return 0.0
-
-    def asr_transcribe_with_adapt(base64_audio: bytes, *, rctx: dict | None = None) -> tuple[list[dict], str]:
-        """Transcribe via local/hybrid policy with RTF-based adaptation.
-
-        Returns (segments, model_used)
-        """
-        mode = str(((rctx or {}).get("asr") or {}).get("mode", "local")).lower()
-        model_size = str(((rctx or {}).get("asr") or {}).get("model_size", "small"))
-        device = str(((rctx or {}).get("asr") or {}).get("device", "auto"))
-        max_segment_s = float(((rctx or {}).get("asr") or {}).get("max_segment_s", 15.0))
-        rtf_threshold = float(((rctx or {}).get("asr") or {}).get("rtf_threshold", 0.0))
-        fallback_model = ((rctx or {}).get("asr") or {}).get("fallback_model")
-        # first try
-        import time as _t
-        dur_s = _audio_duration_seconds(base64_audio)
-        t0 = _t.perf_counter()
-        segs = transcribe_audio_b64(
-            base64_audio,
-            language=None,
-            model_size=model_size,
-            device=device,
-            max_segment_s=max_segment_s,
-            strict=(mode == "local"),
-        )
-        dt = _t.perf_counter() - t0
-        # record RTF
-        try:
-            from modules.memorization_agent.application.metrics import observe
-            if dur_s > 0:
-                observe("mema_asr_rtf", dt / dur_s, labels={"mode": mode, "model": model_size})
-        except Exception:
-            pass
-        # adaptation (hybrid only): if RTF exceeds threshold, retry with fallback model once
-        if mode == "hybrid" and rtf_threshold and dur_s > 0 and (dt / dur_s) > rtf_threshold and fallback_model and str(fallback_model) != model_size:
-            t1 = _t.perf_counter()
-            segs = transcribe_audio_b64(
-                base64_audio,
-                language=None,
-                model_size=str(fallback_model),
-                device=device,
-                max_segment_s=max_segment_s,
-                strict=False,
-            )
-            dt2 = _t.perf_counter() - t1
-            try:
-                from modules.memorization_agent.application.metrics import observe, inc
-                observe("mema_asr_rtf", dt2 / dur_s, labels={"mode": mode, "model": str(fallback_model)})
-                inc("mema_asr_rtf_adapt_total", 1)
-            except Exception:
-                pass
-            return segs, str(fallback_model)
-        return segs, model_size
 
     def diarize_audio(base64_video, filter=None, *, base64_audio=None, rctx=None):
         # Prefer local ASR unless explicitly configured otherwise

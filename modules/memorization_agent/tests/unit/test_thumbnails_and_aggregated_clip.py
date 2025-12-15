@@ -34,7 +34,7 @@ def _mk_ctx_with_frames(n: int = 9):
     }
 
 
-def test_thumbnails_and_segment_clip_vector_written(tmp_path, monkeypatch):
+async def test_thumbnails_and_segment_clip_vector_written(tmp_path, monkeypatch, mock_memory_adapter):
     # ensure artifacts dir uses tmp
     art_dir = tmp_path / "artifacts"
     os.makedirs(art_dir, exist_ok=True)
@@ -50,18 +50,8 @@ def test_thumbnails_and_segment_clip_vector_written(tmp_path, monkeypatch):
     # thumbnail file exists
     assert os.path.exists(seg_thumbs[0][0])
 
-    # stub memory adapter to avoid network
-    class _FakeAdapter:
-        async def write(self, entries, edges):
-            return {"version": "v1", "count": len(entries)}
-        async def link(self, *args, **kwargs):
-            return {"ok": True}
-        async def update(self, *args, **kwargs):
-            return {"ok": True, "version": "v2"}
-
-    ctx["memory_adapter"] = _FakeAdapter()
+    ctx["memory_adapter"] = mock_memory_adapter
 
     # step_write_memory should include one image entry with vectors.clip_image
-    res = asyncio.get_event_loop().run_until_complete(step_write_memory(ctx))
+    res = await step_write_memory(ctx)
     assert isinstance(res, tuple) or res is True or res is not None
-

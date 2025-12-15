@@ -4,7 +4,7 @@ import asyncio
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_orchestrator_pipeline_with_retries():
+async def test_orchestrator_pipeline_with_retries():
     cfg = OrchestratorConfig(concurrency=1, max_retries=2, backoff_base_ms=1, backoff_max_ms=2)
     orch = Orchestrator(cfg)
 
@@ -57,7 +57,7 @@ def test_orchestrator_pipeline_with_retries():
         report=report,
     )
 
-    res = asyncio.run(orch.process_video("/tmp/x.mp4"))
+    res = await orch.process_video("/tmp/x.mp4")
     assert res["ok"] is True
     # ensure order is respected and vision retried
     assert order[0:2] == ["probe", "slice"]

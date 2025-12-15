@@ -39,6 +39,27 @@ graph TD
 - **流程**: `Probe` → `切片` → 并行执行`视觉/音频子流程` → `融合` → `VideoGraph`生成 → `Memory`写入 → `校验/报告`。
 - **产物**: 每个阶段都会在缓存目录中生成中间产物 (如 `probe.json`, `shots.json`)，支持断点续跑；最终产出可供回放的 `videograph.pkl` 和写入 Memory 后返回的版本号。
 
+### 媒体探测与时间骨架
+
+- `MediaProbeAdapter` 将 `ffprobe/scenedetect` 的输出规整为有序的时间轴骨架：`MediaSegmentRecord` 列表与相邻的 `NEXT_SEGMENT` 边，包含 `t_media_start/end`、`frame_rate`、`modality` 等字段。
+- 段 ID 由 `source_id|start|end|modality` 的稳定哈希生成，避免重试导致的重复写入；零/负时长片段会在归一化过程中被滤除。
+
+### 路由上下文与多租户头传递
+
+```mermaid
+sequenceDiagram
+    participant Watcher
+    participant Router as Routing Context Builder
+    participant Pipeline
+    participant Memory as Memory Adapter
+    Watcher->>Router: video_path
+    Router-->>Pipeline: routing_ctx {tenant_id, user_id[], memory_domain, run_id, trace_id}
+    Pipeline-->>Memory: HTTP write/link/update with X-Tenant-ID/X-Run-ID/X-User-ID
+```
+
+- 路由上下文由 `application/services/routing.py::build_routing_context` 纯函数生成，字段包含 `tenant_id`、`user_id[]`、`memory_domain`、`run_id`、`trace_id`，并附带可直接复用的 `routing_headers`。
+- `MemoryAdapter`（HTTP 模式）自动附加 `X-Tenant-ID`、`X-Run-ID`、`X-User-ID` 头，确保三键贯穿写入/更新/等价候选调用。
+
 ## 二、阶段与 I/O 契约
 
 | 阶段 | 输入 | 输出 | 中间产物 | 可观测指标 |

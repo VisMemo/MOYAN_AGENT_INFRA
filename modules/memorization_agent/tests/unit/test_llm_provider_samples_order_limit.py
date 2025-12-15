@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from modules.memorization_agent.application.llm_provider import M3StyleLLMProvider
+from modules.memorization_agent.tests.llm_testkit import flatten_text_from_parts
 
 
 class VGOrder:
@@ -38,16 +39,18 @@ class CatchAdapter:
             if m.get("role") == "user":
                 self.last_user_content = m.get("content")
                 break
-        return json.dumps({"episodic": [], "semantic": [], "equivalence": []})
+        # Avoid provider's fallback second call by returning >=2 semantic facts.
+        return json.dumps({"episodic": [], "semantic": ["ok1", "ok2"], "equivalence": []})
 
 
 def test_samples_are_time_sorted_and_limited():
     adapter = CatchAdapter()
     p = M3StyleLLMProvider(adapter=adapter)
     vg = VGOrder()
-    _ = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
+    _ = p.generate_structured({"vg": vg, "slice": {"frames": []}, "routing_ctx": {"llm_semantic": {"attach_frames": 0}}})
 
-    content = adapter.last_user_content or ""
+    parts = adapter.last_user_content
+    content = flatten_text_from_parts(parts if isinstance(parts, list) else ([parts] if parts is not None else []))
     # 仅保留最多 3 条（统计关键词出现次数）
     assert content.count("episodic clip=") <= 3
     assert content.count("semantic clip=") <= 3

@@ -77,3 +77,19 @@ def metrics_text() -> str:
             _emit("count", int(h.get("count", 0.0)))
     return "\n".join(lines) + "\n"
 
+
+def counter_value(name: str, labels: Dict[str, str] | None = None) -> float:
+    """Return current counter value for assertions/diagnostics."""
+    key = (name, _norm_labels(labels))
+    with _lock:
+        return _counters.get(key, 0.0)
+
+
+def reset_metrics() -> None:
+    """Clear in-memory registry (test-only)."""
+    with _lock:
+        _counters.clear()
+        _histograms.clear()
+
+
+__all__ = ["inc", "observe", "metrics_text", "counter_value", "reset_metrics"]

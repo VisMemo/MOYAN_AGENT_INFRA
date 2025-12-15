@@ -16,6 +16,11 @@ import struct
 from modules.memory import MemoryEntry, Edge
 from modules.memorization_agent.application.runtime_config import get_cooccurs
 from modules.memorization_agent.application.metrics import inc
+from modules.memorization_agent.application.services.events import build_temporal_edges
+from modules.memorization_agent.application.services.semantic_linker import (
+    build_executed_edges,
+    build_located_in_edges,
+)
 from modules.memorization_agent.application.vg_access import iter_nodes, iter_edges
 from modules.memory.application.config import load_memory_config
 from modules.memory.application.embedding_adapter import (
@@ -368,116 +373,31 @@ class VideoGraphMapper:
                 rel = "said_by"
             elif s_t == "semantic" and d_t == "episodic":
                 rel = "describes"
+            elif s_t == "img" and d_t == "voice":
+                # optional direct link from face to voice when fusion created edge
+                rel = "said_by"
+            elif s_t == "voice" and d_t == "img":
+                # symmetric to img->voice when only voice->face edge exists
+                rel = "said_by"
+            elif s_t in ("episodic", "semantic") and d_t in ("structured", "semantic"):
+                # structured or semantic nodes carrying entity_type represent room/scene/device/object
+                ent_type = (getattr(d, "metadata", {}) or {}).get("entity_type")
+                if ent_type:
+                    if ent_type in ("room", "scene", "place"):
+                        rel = "located_in"
+                    else:
+                        rel = "describes"
             # 其他组合暂不处理
             if rel:
                 edges.append(Edge(src_id=node_id_to_entry_id.get(src, f"tmp-{src}"), dst_id=node_id_to_entry_id.get(dst, f"tmp-{dst}"), rel_type=rel, weight=float(w or 1.0)))
 
-        # 3) temporal_next：依据 event_sequence_by_clip（主策略）+ timestamp降级（备用策略）
-        seqs = getattr(videograph, "event_sequence_by_clip", {}) or {}
-
-        # 主策略：基于 event_sequence_by_clip
-        used_edge_keys = set()  # 避免重复边
-        temporal_edge_count = 0
-
-        for clip_id, seq in seqs.items():
-            # seq 是按时间排序的事件节点 id
-            for i in range(len(seq) - 1):
-                a = int(seq[i])
-                b = int(seq[i + 1])
-                if a in node_id_to_entry_id and b in node_id_to_entry_id:
-                    src_id = node_id_to_entry_id[a]
-                    dst_id = node_id_to_entry_id[b]
-                    edge_key = (src_id, dst_id, "temporal_next")
-                    if edge_key not in used_edge_keys:
-                        edges.append(
-                            Edge(
-                                src_id=src_id,
-                                dst_id=dst_id,
-                                rel_type="temporal_next",
-                                weight=1.0,
-                            )
-                        )
-                        used_edge_keys.add(edge_key)
-                        temporal_edge_count += 1
-
-        # 降级策略：如果没有 event_sequence_by_clip 或没有生成任何边，仅在“同 clip 内”按时间戳生成相邻 TEMPORAL_NEXT
-        if temporal_edge_count == 0:
-            # 分 clip 收集 episodic 节点（忽略无 clip 的节点，避免跨 clip 误联）
-            episodic_by_clip: Dict[Any, List[tuple[int, float]]] = {}
-            # 从 entries 中反查对应的 VG nid，并按 clip_ID 分组
-            for entry in entries:
-                if entry.kind != "episodic":
-                    continue
-                md = entry.metadata or {}
-                clip = md.get("clip_id")
-                ts = md.get("timestamp")
-                if clip is None or ts is None:
-                    continue
-                # 通过 entry_id 找回 nid
-                nid = None
-                for k, v in node_id_to_entry_id.items():
-                    if v == entry.id:
-                        nid = k
-                        break
-                if nid is None:
-                    continue
-                try:
-                    episodic_by_clip.setdefault(clip, []).append((int(nid), float(ts)))
-                except Exception:
-                    continue
-
-            # 按 clip 内时间排序，相邻生成 TEMPORAL_NEXT 边（主降级）
-            for clip, seq in episodic_by_clip.items():
-                if len(seq) < 2:
-                    continue
-                seq.sort(key=lambda x: x[1])
-                for i in range(len(seq) - 1):
-                    a_id = seq[i][0]
-                    b_id = seq[i + 1][0]
-                    if a_id in node_id_to_entry_id and b_id in node_id_to_entry_id:
-                        src_id = node_id_to_entry_id[a_id]
-                        dst_id = node_id_to_entry_id[b_id]
-                        edge_key = (src_id, dst_id, "temporal_next")
-                        if edge_key in used_edge_keys:
-                            continue
-                        edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="temporal_next", weight=1.0))
-                        used_edge_keys.add(edge_key)
-                        temporal_edge_count += 1
-
-            # 若仍未生成任何时序边，作为最后降级：按 clip 顺序使用每个 clip 的最早事件进行跨 clip 串联
-            if temporal_edge_count == 0 and episodic_by_clip:
-                try:
-                    all_clips = []
-                    for clip, seq in episodic_by_clip.items():
-                        if not seq:
-                            continue
-                        seq.sort(key=lambda x: x[1])
-                        all_clips.append((clip, seq[0]))  # 取每 clip 最早事件
-                    # clip 排序：优先使用数值大小；若不可比，按 str 排序
-                    def _clip_key(c):
-                        try:
-                            return (0, int(c))
-                        except Exception:
-                            return (1, str(c))
-                    all_clips.sort(key=lambda x: _clip_key(x[0]))
-                    for i in range(len(all_clips) - 1):
-                        (clip_a, (nid_a, _tsa)) = all_clips[i]
-                        (clip_b, (nid_b, _tsb)) = all_clips[i + 1]
-                        if nid_a in node_id_to_entry_id and nid_b in node_id_to_entry_id:
-                            src_id = node_id_to_entry_id[nid_a]
-                            dst_id = node_id_to_entry_id[nid_b]
-                            k1 = (src_id, dst_id, "temporal_next")
-                            if k1 not in used_edge_keys:
-                                edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="temporal_next", weight=1.0))
-                                used_edge_keys.add(k1)
-                                temporal_edge_count += 1
-                            # 同步添加 AFTER 语义边（方便下游统计）
-                            k2 = (src_id, dst_id, "after")
-                            if k2 not in used_edge_keys:
-                                edges.append(Edge(src_id=src_id, dst_id=dst_id, rel_type="after", weight=1.0))
-                                used_edge_keys.add(k2)
-                except Exception:
-                    pass
+        temporal_edges, _ = build_temporal_edges(
+            videograph=videograph,
+            node_id_to_entry_id=node_id_to_entry_id,
+            node_id_to_clip=node_id_to_clip,
+            entries=entries,
+        )
+        edges.extend(temporal_edges)
 
         # 4) describes（clip 内 semantic→episodic）
         # 反向索引 clip -> nodes by type
@@ -502,38 +422,22 @@ class VideoGraphMapper:
                     )
 
         # 5) located_in：若节点 metadata 带 room/scene，则建立到位置实体的边
-        for nid, node in iter_nodes(videograph):
-            md = dict(getattr(node, "metadata", {}) or {})
-            for key in ("room", "scene"):
-                val = md.get(key)
-                if val is None:
-                    continue
-                loc_key = f"{key}:{val}"
-                loc_eid = location_to_entry_id.get(loc_key)
-                if not loc_eid:
-                    continue
-                src_eid = node_id_to_entry_id.get(int(nid))
-                if not src_eid:
-                    continue
-                edges.append(Edge(src_id=src_eid, dst_id=loc_eid, rel_type="located_in", weight=1.0))
+        edges.extend(
+            build_located_in_edges(
+                nodes=iter_nodes(videograph),
+                location_to_entry_id=location_to_entry_id,
+                node_id_to_entry_id=node_id_to_entry_id,
+            )
+        )
 
         # 6) executed：若 episodic 节点 metadata 带 device，则建立事件→设备 executed 边
-        for nid, node in iter_nodes(videograph):
-            ntype = getattr(node, "type", None)
-            if ntype != "episodic":
-                continue
-            md = dict(getattr(node, "metadata", {}) or {})
-            dev = md.get("device")
-            if dev is None:
-                continue
-            dkey = f"device:{dev}"
-            dev_eid = device_to_entry_id.get(dkey)
-            if not dev_eid:
-                continue
-            src_eid = node_id_to_entry_id.get(int(nid))
-            if not src_eid:
-                continue
-            edges.append(Edge(src_id=src_eid, dst_id=dev_eid, rel_type="executed", weight=1.0))
+        edges.extend(
+            build_executed_edges(
+                nodes=iter_nodes(videograph),
+                device_to_entry_id=device_to_entry_id,
+                node_id_to_entry_id=node_id_to_entry_id,
+            )
+        )
 
         # 7) co_occurs：同 clip_id 内的 episodic 文本节点之间互相 co_occurs
         # 7) co_occurs：同 clip_id 内的 episodic 文本节点之间互相 co_occurs（受限于窗口与实体重叠，可配置）
@@ -609,6 +513,13 @@ class VideoGraphMapper:
         self._last_node_id_to_entry = dict(node_id_to_entry_id)
         self._last_location_entries = dict(location_to_entry_id)
         self._last_device_entries = dict(device_to_entry_id)
+        # Ensure all entries carry three-key scope (character/location/device may be added late)
+        for e in entries:
+            try:
+                md = dict(e.metadata or {})
+                e.metadata = self._apply_three_keys(md, defaults)
+            except Exception:
+                continue
         self._last_entries = entries
         return entries, edges
 

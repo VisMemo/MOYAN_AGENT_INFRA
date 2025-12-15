@@ -7,6 +7,8 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
+from modules.memorization_agent.tests.mocks import MockMemoryAdapter, InProcessMemoryAdapter
+
 
 @pytest.fixture(scope="session")
 def project_root() -> Path:
@@ -34,3 +36,13 @@ def config_dir(memorization_agent_dir: Path) -> Path:
 def test_dir(memorization_agent_dir: Path) -> Path:
     """Return memorization_agent tests directory."""
     return memorization_agent_dir / "tests"
+
+
+@pytest.fixture
+def mock_memory_adapter() -> MockMemoryAdapter:
+    return MockMemoryAdapter()
+
+
+@pytest.fixture
+def inprocess_memory_adapter() -> InProcessMemoryAdapter:
+    return InProcessMemoryAdapter()

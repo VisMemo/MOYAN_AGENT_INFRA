@@ -80,6 +80,16 @@ python test_glm_e2e.py
 pytest -q modules/control_agent/tests/integration/test_glm_e2e.py -v -s
 ```
 
+## Pytest 插件屏蔽与推荐运行方式
+
+在带有 ROS/ament 插件的环境中，pytest 收集可能触发未知 hook 错误。建议运行本目录或全量测试时先禁用自动插件加载，并指定本地 uv 缓存目录：
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.cache/uv uv run pytest modules/control_agent/tests/integration -q
+```
+
+如需联动其他模块测试（如 memorization_agent），保持相同环境变量，追加路径或使用 `-k` 过滤即可。
+
 ## 架构说明
 
 ### LiteLLM 集成

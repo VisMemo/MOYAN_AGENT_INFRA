@@ -7,20 +7,6 @@ from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memory.contracts.memory_models import MemoryEntry
 
 
-class DummyMemAdapter:
-    def __init__(self):
-        self.written_entries: List[Any] = []
-        self.updated: List[Dict[str, Any]] = []
-
-    async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
-        self.written_entries = list(entries)
-        return {"version": "v", "count": len(entries)}
-
-    async def update(self, memory_id: str, patch: Dict[str, Any], *, reason: str | None = None, confirm: bool | None = None) -> Dict[str, Any]:
-        self.updated.append({"id": memory_id, "patch": patch, "reason": reason})
-        return {"ok": True, "version": "v2"}
-
-
 class FakeLLMDecider:
     def decide_batch(self, existing_entries: List[Any], new_entries: List[Any], routing_ctx: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
         suggs: List[Dict[str, Any]] = []
@@ -38,7 +24,7 @@ class FakeLLMDecider:
         return suggs
 
 
-def test_llm_decider_suggestions_applied_and_update_sent():
+async def test_llm_decider_suggestions_applied_and_update_sent(mock_memory_adapter):
     # routing & merge policy
     rctx = {
         "user_id": ["u"],
@@ -53,14 +39,14 @@ def test_llm_decider_suggestions_applied_and_update_sent():
     hist = MemoryEntry(id="HIST1", kind="semantic", modality="text", contents=["OldFact"], metadata={"user_id": ["u"], "memory_domain": "work"})
     ctx["existing_entries"] = [hist]
     # inject dummy memory adapter and fake decider
-    mem = DummyMemAdapter()
+    mem = mock_memory_adapter
     ctx["memory_adapter"] = mem
     ctx["merge_decider"] = FakeLLMDecider()
 
     # run step_write_memory
-    res = asyncio.run(steps.step_write_memory(ctx))
+    res = await steps.step_write_memory(ctx)
     # auto-apply update should result in one update call using NewFact as contents
-    assert any(u["id"] == "HIST1" and (u["patch"].get("contents") == ["NewFact"]) for u in mem.updated)
+    assert any(u["id"] == "HIST1" and (u["patch"].get("contents") == ["NewFact"]) for u in mem.updates)
     # The new entry should have been folded and not written (count 0 or does not contain 'NewFact')
     assert all((e.contents or []) != ["NewFact"] for e in mem.written_entries)
     # suggestions should include our UPDATE

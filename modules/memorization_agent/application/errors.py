@@ -20,3 +20,7 @@ class AudioProcessingError(MemorizationError):
 class LLMSemanticError(MemorizationError):
     """Raised when LLM semantic provider fails unexpectedly."""
 
+
+class AdapterError(MemorizationError):
+    """Raised when adapter layer operations fail (IO, network, external service)."""
+

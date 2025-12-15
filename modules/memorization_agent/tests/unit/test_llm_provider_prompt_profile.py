@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from modules.memorization_agent.application.llm_provider import M3StyleLLMProvider
+from modules.memorization_agent.tests.llm_testkit import flatten_user_text
 
 
 class CatchAdapter:
@@ -17,7 +18,8 @@ class CatchAdapter:
                 self.last_sys = m
             if m.get("role") == "user":
                 self.last_user = m
-        return json.dumps({"episodic": [], "semantic": [], "equivalence": []})
+        # Avoid provider's fallback second call by returning >=2 semantic facts.
+        return json.dumps({"episodic": [], "semantic": ["ok1", "ok2"], "equivalence": []})
 
 
 def test_prompt_profile_strict_json():
@@ -25,8 +27,8 @@ def test_prompt_profile_strict_json():
     p = M3StyleLLMProvider(adapter=adapter)
     ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "strict_json"}}}
     _ = p.generate_structured(ctx)
-    sys = (adapter.last_sys or {}).get("content") or ""
-    assert "Profile: strict_json" in sys
+    user_text = flatten_user_text([adapter.last_user] if adapter.last_user else [])
+    assert "Profile: strict_json" in user_text
 
 
 def test_prompt_profile_rich_context():
@@ -34,8 +36,8 @@ def test_prompt_profile_rich_context():
     p = M3StyleLLMProvider(adapter=adapter)
     ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "rich_context"}}}
     _ = p.generate_structured(ctx)
-    sys = (adapter.last_sys or {}).get("content") or ""
-    assert "Profile: rich_context" in sys
+    user_text = flatten_user_text([adapter.last_user] if adapter.last_user else [])
+    assert "Profile: rich_context" in user_text
 
 
 def test_prompt_profile_equivalence_focus():
@@ -43,5 +45,5 @@ def test_prompt_profile_equivalence_focus():
     p = M3StyleLLMProvider(adapter=adapter)
     ctx = {"slice": {"frames": ["F"]}, "routing_ctx": {"llm_semantic": {"prompt_profile": "equivalence_focus"}}}
     _ = p.generate_structured(ctx)
-    sys = (adapter.last_sys or {}).get("content") or ""
-    assert "Profile: equivalence_focus" in sys
+    user_text = flatten_user_text([adapter.last_user] if adapter.last_user else [])
+    assert "Profile: equivalence_focus" in user_text

@@ -51,9 +51,9 @@ def test_mapper_image_and_audio_vectors_generated_when_missing():
 
     assert img_entries and aud_entries
 
-    ivec = (img_entries[0].vectors or {}).get("image")
+    # Production mapper uses CLIP-aligned image vectors under "clip_image".
+    ivec = (img_entries[0].vectors or {}).get("clip_image")
     avec = (aud_entries[0].vectors or {}).get("audio")
 
     assert isinstance(ivec, list) and len(ivec) == img_dim
     assert isinstance(avec, list) and len(avec) == aud_dim
-

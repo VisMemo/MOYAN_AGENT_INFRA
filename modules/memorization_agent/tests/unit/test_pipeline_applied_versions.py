@@ -6,23 +6,7 @@ from typing import Any, Dict, List
 from modules.memorization_agent.application import pipeline_steps as steps
 
 
-class DummyAdapter:
-    def __init__(self):
-        self.updates: List[Dict[str, Any]] = []
-
-    async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
-        return {"version": "batch-test", "count": len(entries)}
-
-    async def update(self, memory_id: str, patch: Dict[str, Any], *, reason: str | None = None, confirm: bool | None = None) -> Dict[str, Any]:
-        v = f"v-UPDATE-{memory_id}"
-        self.updates.append({"id": memory_id, "patch": patch, "version": v})
-        return {"ok": True, "version": v}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": False}
-
-
-def test_step_write_memory_records_applied_versions(monkeypatch):
+async def test_step_write_memory_records_applied_versions(monkeypatch, mock_memory_adapter):
     # Construct a minimal VG mapper state by stubbing map()
     class DummyMapper:
         @staticmethod
@@ -54,10 +38,10 @@ def test_step_write_memory_records_applied_versions(monkeypatch):
         "vg": object(),
         "routing_ctx": {"user_id": ["u"], "memory_domain": "work", "run_id": "r1", "merge_policy": {"auto_apply_update": True}},
         "existing_entries": [existing],
-        "memory_adapter": DummyAdapter(),
+        "memory_adapter": mock_memory_adapter,
     }
 
-    ok, out = asyncio.run(steps.step_write_memory(ctx))
+    ok, out = await steps.step_write_memory(ctx)
     assert ok is True
     assert isinstance(out.get("applied_versions"), list)
     assert len(out["applied_versions"]) >= 1

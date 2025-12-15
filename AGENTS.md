@@ -376,3 +376,10 @@ uv remove package-name --script script.py
 uv sync --script script.py
 ```
     
+## Memorization Agent 的定位
+
+  - 核心职责：监听/处理多模态媒体（视频、音频），切片与分析（视觉、语音）、构建中间表示
+    VideoGraph，再映射为统一的 MemoryEntry/Edge 写入 Memory 服务。它是“记忆生成前置层”，把原
+    始感知数据转成可检索、可推理的结构化记忆。
+  - 目标形态：作为可编排的记忆生成引擎，而不是单纯的存储。它承担多模态特征提取、对齐、建图、
+    治理（三键/域隔离/批写）、可观测性等重工作。

@@ -115,14 +115,18 @@ def clip_scene_operator(ctx: Dict[str, Any]) -> Dict[str, Any]:
     labels = list(scfg.get("labels") or ["living room","kitchen","bedroom","bathroom"])
     max_frames = int(scfg.get("max_frames") or 200)
 
-    model, preprocess, tokenizer = _get_clip(model_name, pretrained)
     device = 'cpu'
     try:
         if torch.cuda.is_available():
             device = 'cuda'
     except Exception:
         device = 'cpu'
-    model = model.to(device)
+    model, preprocess, tokenizer = _get_clip(model_name, pretrained)
+    try:
+        model = model.to(device)
+    except Exception:
+        device = 'cpu'
+        model = model.to(device)
 
     # prepare text features
     prompts = [f"a photo of a {l}" for l in labels]

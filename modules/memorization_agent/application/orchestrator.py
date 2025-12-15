@@ -165,15 +165,26 @@ class Orchestrator:
             raise last_exc
 
         try:
+            ctx: Dict[str, Any] = {}
             meta = await _call_with_retry("probe", self._steps["probe"], video_path)
+            ctx.update(meta or {})
             sliced = await _call_with_retry("slice", self._steps["slice"], video_path, meta)
-            vres = await _call_with_retry("vision", self._steps["vision"], sliced)
-            ares = await _call_with_retry("audio", self._steps["audio"], sliced)
-            fused = await _call_with_retry("fusion", self._steps["fusion"], vres, ares)
-            vg = await _call_with_retry("build_graph", self._steps["build_graph"], fused)
-            ok, wr = await _call_with_retry("write_memory", self._steps["write_memory"], vg)
+            ctx.update(sliced or {})
+            vres = await _call_with_retry("vision", self._steps["vision"], ctx)
+            if isinstance(vres, dict):
+                ctx.update(vres)
+            ares = await _call_with_retry("audio", self._steps["audio"], ctx)
+            if isinstance(ares, dict):
+                ctx.update(ares)
+            fused = await _call_with_retry("fusion", self._steps["fusion"], ctx, ctx)
+            if isinstance(fused, dict):
+                ctx.update(fused)
+            vg = await _call_with_retry("build_graph", self._steps["build_graph"], ctx)
+            if isinstance(vg, dict):
+                ctx.update(vg)
+            ok, wr = await _call_with_retry("write_memory", self._steps["write_memory"], ctx)
             stats["write_ok"] = bool(ok)
-            rep = await _call_with_retry("report", self._steps["report"], {**stats, **wr})
+            rep = await _call_with_retry("report", self._steps["report"], {**stats, **(wr or {})})
             run_dt_ms = int((_time.perf_counter() - run_t0_perf) * 1000)
             return {"ok": True, "summary": {**rep, "trace_id": trace_id, "run_started_at": run_t0_wall, "run_finished_at": _time.time(), "run_latency_ms": run_dt_ms}}
         except Exception as e:

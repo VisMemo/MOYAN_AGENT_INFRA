@@ -1,0 +1,8 @@
+{
+  "data_dir": ".artifacts/memorization,.artifacts/mema_dev/graph_builder",
+  "output_dir": "docs/visualizations",
+  "graph_pattern": "graph_upsert_*.json",
+  "vlm_pattern": "interaction_single_*.json",
+  "output": "pipeline_viz.html"
+}
+

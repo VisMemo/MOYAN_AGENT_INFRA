@@ -7,7 +7,7 @@ import os
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_trace_id_and_timeline_in_summary_and_sampling_log(tmp_path):
+async def test_trace_id_and_timeline_in_summary_and_sampling_log(tmp_path):
     cfg = OrchestratorConfig(concurrency=1, max_retries=1, backoff_base_ms=1, backoff_max_ms=2, summary_sample=1.0)
     orch = Orchestrator(cfg)
 
@@ -24,7 +24,7 @@ def test_trace_id_and_timeline_in_summary_and_sampling_log(tmp_path):
 
     log_path = tmp_path / "agent.jsonl"
     extra_ctx = {"sampling_log": {"enabled": True, "path": str(log_path), "sample_rate": 1.0, "max_bytes": 5_000_000}}
-    res = asyncio.run(orch.process_video("/tmp/video.mp4", extra_ctx=extra_ctx))
+    res = await orch.process_video("/tmp/video.mp4", extra_ctx=extra_ctx)
     assert res["ok"] is True
     summary = res["summary"]
     assert "trace_id" in summary and isinstance(summary["trace_id"], str)

@@ -40,6 +40,7 @@ dependencies = [
   "onnxruntime",
   "pyjwt>=2.10.1",
   "qdrant-client>=1.16.1",
+  "python-multipart>=0.0.20",
 ]
 
 [project.optional-dependencies]
@@ -52,6 +53,7 @@ dev = [
   "import-linter>=2.0",
   "types-PyYAML>=6.0.12.20240808",
   "types-requests>=2.32.0.20240914",
+  "hypothesis>=6.148.6",
 ]
 
 # PyTorch生态系统 - 需要GPU支持
@@ -109,3 +111,8 @@ warn_unused_configs = true
 check_untyped_defs = true
 ignore_missing_imports = true
 pretty = true
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.148.6",
+]

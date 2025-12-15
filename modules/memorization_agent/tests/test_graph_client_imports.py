@@ -1,26 +1,46 @@
 from __future__ import annotations
 
+import pytest
+
 from modules.memorization_agent.api.graph_client import GraphApiClient
 from modules.memory.contracts.graph_models import GraphUpsertRequest
 
 
-def test_graph_client_init_and_call_stub(monkeypatch):
+@pytest.mark.asyncio
+async def test_graph_client_init_and_call_stub(monkeypatch):
     calls = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
-        calls["url"] = url
-        calls["headers"] = headers
-        calls["json"] = json
-        calls["timeout"] = timeout
-        class R:
-            status_code = 200
-        return R()
+    class FakeResponse:
+        status_code = 200
+        text = '{"ok": true}'
+        
+        def json(self):
+            return {"ok": True}
+        
+        def raise_for_status(self):
+            pass
 
-    monkeypatch.setattr("requests.post", fake_post)
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            calls["client_kwargs"] = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, json=None, headers=None, **kwargs):
+            calls["url"] = url
+            calls["headers"] = headers
+            calls["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr("httpx.AsyncClient", FakeAsyncClient)
 
     client = GraphApiClient(api_base="http://localhost:8001", tenant_id="t1")
     req = GraphUpsertRequest()
-    client.graph_upsert_v0(req)
+    await client.graph_upsert_v0(req)
 
     assert calls["url"].endswith("/graph/v0/upsert")
     assert calls["headers"].get("X-Tenant-ID") == "t1"

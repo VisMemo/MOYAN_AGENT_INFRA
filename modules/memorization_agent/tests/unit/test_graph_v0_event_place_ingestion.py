@@ -7,17 +7,6 @@ from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memorization_agent.ops import videograph as vg_mod
 
 
-class _MemoryAdapterStub:
-    async def write(self, entries, edges):  # type: ignore[no-untyped-def]
-        return {"version": "v0"}
-
-    async def link(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        return {"version": "v1"}
-
-
 class _GraphCapture:
     def __init__(self) -> None:
         self.calls: List[Tuple[Any, Any]] = []
@@ -26,7 +15,7 @@ class _GraphCapture:
         self.calls.append((req, tenant_id))
 
 
-def test_graph_ingestion_builds_events_places_and_edges() -> None:
+async def test_graph_ingestion_builds_events_places_and_edges(mock_memory_adapter) -> None:
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
         "routing_ctx": {"tenant_id": "tenant-alpha"},
@@ -65,15 +54,15 @@ def test_graph_ingestion_builds_events_places_and_edges() -> None:
                 "text": "Person sits on the sofa",
                 "start": 1.0,
                 "end": 4.0,
-                "clip_id": 0,
+                "clip_id": 0,  # Match via clip_id extraction from segment_id
                 "time_source": "llm",
             }
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -91,4 +80,3 @@ def test_graph_ingestion_builds_events_places_and_edges() -> None:
     assert any(rel[0] == "SUMMARIZES" for rel in rels), "event should summarize a segment"
     assert any(rel[0] == "INVOLVES" for rel in rels), "event should involve an entity"
     assert any(rel[0] == "OCCURS_AT" for rel in rels), "event should occur at a place"
-

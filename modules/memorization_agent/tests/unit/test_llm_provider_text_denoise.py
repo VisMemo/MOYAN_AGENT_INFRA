@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from modules.memorization_agent.application.llm_provider import M3StyleLLMProvider
+from modules.memorization_agent.tests.llm_testkit import flatten_text_from_parts
 
 
 class VGNoise:
@@ -28,15 +29,17 @@ class CaptureAdapter:
             if m.get("role") == "user":
                 self.last_user_content = m.get("content")
                 break
-        return json.dumps({"episodic": [], "semantic": [], "equivalence": []})
+        # Avoid provider's fallback second call by returning >=2 semantic facts.
+        return json.dumps({"episodic": [], "semantic": ["ok1", "ok2"], "equivalence": []})
 
 
 def test_denoise_and_truncate_in_prompt():
     adapter = CaptureAdapter()
     p = M3StyleLLMProvider(adapter=adapter)
     vg = VGNoise()
-    _ = p.generate_structured({"vg": vg, "slice": {"frames": [1]}})
-    content = adapter.last_user_content or ""
+    _ = p.generate_structured({"vg": vg, "slice": {"frames": []}, "routing_ctx": {"llm_semantic": {"attach_frames": 0}}})
+    parts = adapter.last_user_content
+    content = flatten_text_from_parts(parts if isinstance(parts, list) else ([parts] if parts is not None else []))
     # 仅检查样本片段中不包含换行/制表符与过长重复
     start = content.find("episodic_samples=")
     assert start != -1

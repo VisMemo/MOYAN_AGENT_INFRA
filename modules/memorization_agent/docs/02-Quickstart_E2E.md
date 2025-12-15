@@ -14,24 +14,24 @@
 
 - **校验开发环境配置**:
   ```bash
-  python -m modules.memorization_agent.scripts.mema_validate_config --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.dev.yaml
+  python -m modules.memorization_agent.scripts.mema_validate_config --config modules/memorization_agent/config/profile.dev.yaml
   ```
 - **校验生产环境配置**:
   ```bash
-  python -m modules.memorization_agent.scripts.mema_validate_config --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.prod.yaml
+  python -m modules.memorization_agent.scripts.mema_validate_config --config modules/memorization_agent/config/profile.prod.yaml
   ```
 
 ## 三、运行端到端示例
 
 - **处理单个视频**:
   ```bash
-  python -m modules.memorization_agent.scripts.e2e_minimal_demo /path/to/video.mp4 --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.dev.yaml --summary-out .artifacts/mema_summary.json
+  python -m modules.memorization_agent.scripts.e2e_minimal_demo /path/to/video.mp4 --config modules/memorization_agent/config/profile.dev.yaml --summary-out .artifacts/mema_summary.json
   ```
   *注：在开发配置中，视觉/音频算子是懒加载的，并且 `diarization` (说话人分离) 默认关闭。*
 
 - **监听模式 (单次运行)**:
   ```bash
-  python -m modules.memorization_agent.scripts.watch_and_run --config MOYAN_Agent_Infra/modules/memorization_agent/config/profile.dev.yaml --once
+  python -m modules.memorization_agent.scripts.watch_and_run --config modules/memorization_agent/config/profile.dev.yaml --once
   ```
 
 ## 四、实用技巧
