@@ -7,7 +7,7 @@ from modules.memorization_agent.application.orchestrator import Orchestrator, Or
 from modules.memorization_agent.application.metrics import metrics_text
 
 
-def test_orchestrator_exception_metrics():
+async def test_orchestrator_exception_metrics():
     cfg = OrchestratorConfig(concurrency=1, max_retries=1)
     orch = Orchestrator(cfg)
 
@@ -22,7 +22,7 @@ def test_orchestrator_exception_metrics():
         ("bad", bad, ["probe"]),
     ])
 
-    res = asyncio.run(orch.process_video("/dev/null"))
+    res = await orch.process_video("/dev/null")
     assert res["ok"] is False
     text = metrics_text()
     assert "mema_step_failures_total{step=\"bad\"}" in text or "mema_step_exception_total{step=\"bad\"" in text

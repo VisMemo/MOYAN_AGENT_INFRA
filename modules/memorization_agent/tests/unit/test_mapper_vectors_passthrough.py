@@ -42,11 +42,11 @@ async def test_vectors_passthrough_image_and_audio():
 
     e_img = mods["image"]
     assert isinstance(e_img.vectors, dict)
-    assert "image" in e_img.vectors
-    assert e_img.vectors["image"] == pytest.approx(img_emb)
+    # Production mapper uses "face" for identity embeddings, and "clip_image" for CLIP-aligned vectors.
+    assert "face" in e_img.vectors
+    assert e_img.vectors["face"] == pytest.approx(img_emb)
 
     e_aud = mods["audio"]
     assert isinstance(e_aud.vectors, dict)
     assert "audio" in e_aud.vectors
     assert e_aud.vectors["audio"] == pytest.approx(aud_vec)
-

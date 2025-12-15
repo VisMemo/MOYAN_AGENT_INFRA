@@ -4,7 +4,7 @@ import asyncio
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_orchestrator_dag_parallel_order():
+async def test_orchestrator_dag_parallel_order():
     cfg = OrchestratorConfig(concurrency=2, max_retries=2, backoff_base_ms=1, backoff_max_ms=2, summary_sample=1.0)
     orch = Orchestrator(cfg)
 
@@ -57,7 +57,7 @@ def test_orchestrator_dag_parallel_order():
         ("report", report, ["write_memory"]),
     ])
 
-    res = asyncio.run(orch.process_video("/tmp/demo.mp4"))
+    res = await orch.process_video("/tmp/demo.mp4")
     assert res["ok"] is True
     # Ensure vision/audio both executed after slice, fusion after both
     assert order.index("slice") < order.index("vision")

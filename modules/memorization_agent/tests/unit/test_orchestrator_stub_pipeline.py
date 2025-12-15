@@ -31,7 +31,7 @@ def _defaults() -> Dict[str, Any]:
     return {"user_id": ["u"], "memory_domain": "demo", "run_id": "run-stub"}
 
 
-def test_orchestrator_stub_pipeline_runs(tmp_path: Path):
+async def test_orchestrator_stub_pipeline_runs(tmp_path: Path):
     video_path = tmp_path / "Jian.mp4"
     video_path.write_bytes(b"dummy")  # content not used by stub steps
 
@@ -88,7 +88,7 @@ def test_orchestrator_stub_pipeline_runs(tmp_path: Path):
         ]
     )
 
-    res = asyncio.run(orch._run_dag(str(video_path), routing_ctx=_defaults()))
+    res = await orch._run_dag(str(video_path), routing_ctx=_defaults())
     assert res["ok"] is True
     summary = res["summary"]
     assert summary["run_latency_ms"] >= 0

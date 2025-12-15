@@ -23,7 +23,7 @@ class FakeGeminiAdapter:
 
 
 @pytest.mark.asyncio
-async def test_batched_timeline_maps_to_semantic_objects():
+async def test_batched_timeline_maps_to_semantic_objects(mock_memory_adapter):
     # ctx with frames and segments (4 frames to trigger batching since images_per_batch=3)
     ctx: Dict[str, Any] = {
         "routing_ctx": {
@@ -50,16 +50,7 @@ async def test_batched_timeline_maps_to_semantic_objects():
 
     # step_write_memory should consume semantic_objects
     # inject dummy memory adapter to capture entries
-    class DummyMemoryAdapter:
-        async def write(self, entries, edges):
-            self.entries = list(entries)
-            return {"version": "v", "count": len(entries)}
-        async def link(self, *a, **k):
-            return {"ok": True}
-        async def update(self, *a, **k):
-            return {"ok": True}
-
-    ctx["memory_adapter"] = DummyMemoryAdapter()
+    ctx["memory_adapter"] = mock_memory_adapter
     ok, res = await steps.step_write_memory(ctx)
     assert ok is True
     # verify semantic_objects exists and has time mapping

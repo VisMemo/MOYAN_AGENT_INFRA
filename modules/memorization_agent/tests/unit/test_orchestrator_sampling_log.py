@@ -7,7 +7,7 @@ from typing import Any, Dict
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_orchestrator_sampling_log(tmp_path):
+async def test_orchestrator_sampling_log(tmp_path):
     cfg = OrchestratorConfig(concurrency=1, summary_enabled=True, summary_sample=1.0)
     orch = Orchestrator(cfg)
 
@@ -20,7 +20,7 @@ def test_orchestrator_sampling_log(tmp_path):
     ])
 
     path = tmp_path / "slog.jsonl"
-    res = asyncio.run(orch.process_video("/dev/null", extra_ctx={"sampling_log": {"enabled": True, "path": str(path), "sample_rate": 1.0}}))
+    res = await orch.process_video("/dev/null", extra_ctx={"sampling_log": {"enabled": True, "path": str(path), "sample_rate": 1.0}})
     assert res["ok"] is True
     # verify log file written
     with open(path, "r", encoding="utf-8") as f:

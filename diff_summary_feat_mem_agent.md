@@ -131,15 +131,60 @@
 
 ## 5. 当前测试状态与下一步 (Current Test Status & Next Steps)
 
-**主要挑战**: `modules/memory` 服务端模块测试全通过 (✅)，但 `modules/memorization_agent` 核心模块目前存在大量单元测试失败 (❌)。
+**最新进展 (2025-12-15)**:
+*   ✅ **Event Loop 问题已彻底解决**: 所有的同步测试用例 (`asyncio.run`/`run_until_complete`) 均已迁移为原生 `async def test_...`，消除了所有 `RuntimeError: There is no current event loop`。
+*   ❌ **剩余错误 (52 Failed)**: 在解决了运行环境问题后，暴露出了真正的逻辑与接口不匹配问题。
 
-**失败概况 (51 Failed)**:
-1.  **Event Loop Issues**: `RuntimeError: There is no current event loop` (pytest-asyncio 配置与代码异步调用混用导致)。
-2.  **Mock Mismatches**: `DummyMemoryAdapter` 等测试替身滞后于最新的 TKG v1.0 数据契约变更。
-3.  **Environment**: 刚刚修复了 `pydub` 缺失问题，但仍需排查其他环境依赖。
+**具体错误分类**:
+
+1.  **Adapter 接口缺失 (`AttributeError`)**:
+    *   `step_write_memory` 等管线步骤调用了 Adapter 的新方法（如 `set_routing_headers` 或 Graph API），但测试用的 `FakeAdapter`/`DummyAdapter` 是旧版的，未实现这些方法。
+    *   涉及文件: `test_voice_face_cooccurrence.py`, `test_write_memory_with_vectors.py` 等。
+
+2.  **逻辑断言失败 (`AssertionError`)**:
+    *   在 `test_voice_face_said_by_mapping.py`, `test_step_slice_streaming.py` 等文件中，业务逻辑的输出与预期不符。
+    *   这可能源于 TKG v1.0 的数据结构变更导致的映射逻辑变化。
+
+3.  **Collection Errors**:
+    *   `test_orchestrator_sampling_log.py` 曾出现语法错误，已修复。
 
 **下一步行动 (Test Engineering)**:
-1.  **修复 Event Loop**: 统一 `pytest-asyncio` 的 scope 配置，确保异步测试夹具正确注入。
-2.  **更新 Mocks**: 升级 `DummyMemoryAdapter` 以匹配 `VideoGraphMapper` 和 `step_write_memory` 的最新调用签名。
-3.  **全量绿灯**: 目标是让 `modules/memorization_agent` 的测试通过率达到 100%，消除所有 `FAILED` 和 `ERROR`。
-4.  **最终提交**: 在测试全绿且目录干净后，发起 PR。
+1.  **修复 Mock Adapter**: 统一升级所有单元测试中的 `FakeAdapter`，为其补充缺失的方法（`set_routing_headers`, `graph_upsert_v0` 等）。
+2.  **修复业务逻辑**: 逐个分析 `AssertionError`，确认是代码逻辑错误还是测试期望过时。如果是代码逻辑错误，依据 TKG v1.0 标准进行修正。
+3.  **全量回归**: 确保持续集成通过，无隐患。
+4.  **最终提交**: 代码库干净，测试全绿 --> 发起 PR。
+
+---
+
+### 5.1 进一步更新：测试“收敛与标准化”落地 (2025-12-15)
+
+> 说明：上面的 “52 Failed” 是我们最初暴露问题时的快照；目前已经把“契约漂移/测试基础设施”类问题收敛掉了，剩下的是需要你拍板的设计/逻辑边界问题。
+
+**阶段成果（A 类：契约/基础设施问题）**
+
+- ✅ **私房 Mock 退出历史舞台**：新增标准化测试替身 `modules/memorization_agent/tests/mocks.py`，集中实现 `MockMemoryAdapter`（覆盖 `set_routing_headers/write/link/update/rollback_version` 等当前接口面），并在 `modules/memorization_agent/tests/conftest.py` 里统一接管注入，避免几十个测试文件各写各的过期 `_FakeAdapter`。
+- ✅ **测试工具链对齐新消息格式**：新增 `modules/memorization_agent/tests/llm_testkit.py`，专门处理 LLM “content parts” 结构（文本/图片混合），让 LLM 相关测试不再对底层消息结构做脆弱假设。
+- ✅ **API/依赖注入契约修复**：`modules/memorization_agent/api/saas_server.py` 修复 `Depends(auth)` 导致的 422（改为显式 `_tenant_id(Request)->str`），把“测试参数错位”问题消掉。
+- ✅ **LLM 结构化输出的防御性规范化**：`modules/memorization_agent/application/llm_provider.py` 修复缩进错误并增强 `_validate_structured()`：过滤掉纯数字噪声（例如 `"123"`），避免写入无意义的语义条目；同时修正 “attach_frames 被 images_per_batch 意外覆盖” 导致的图片数量异常问题。
+- ✅ **ASR 接口对齐**：`modules/memorization_agent/ops/voice_processing.py` 补齐 `asr_transcribe_with_adapt` 的模块级导出，解决测试侧 `AttributeError`。
+- ✅ **配置兼容**：`modules/memorization_agent/application/config_validation.py` 放行历史遗留 key（`pipeline.semantic` / `pipeline.llm_semantic.fallback_from_tags`），避免配置校验把旧 profile 直接判死刑。
+- ✅ **导入时副作用收敛**：`modules/memorization_agent/__init__.py` 调整为 lazy exports，降低 import-time 副作用（例如 Neo4j schema ensure 噪声）对测试启动的干扰。
+
+**当前测试结论（你本机最新一次跑出来的结果）**
+
+- ✅ 通过：220
+- ❌ 失败：4
+- ⏭️ 跳过：7
+
+**剩余 4 个失败（B 类 / AB 边界：需要对齐“设计目标 vs 测试期望”）**
+
+- `modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py::test_hot_reload_cooccurs_params`：默认配置时间窗与测试预期不一致（偏“配置/设计选择”）。
+- `modules/memorization_agent/tests/unit/test_image_hash_utils.py::test_average_hash_and_distance`：当前 aHash 对纯色图像不可区分（偏“算法/测试夹具选择”）。
+- `modules/memorization_agent/tests/unit/test_step_slice_streaming.py::test_step_slice_applies_dedup_and_cap`：测试期望 dedup+cap，但默认配置倾向不做 dedup（偏“产品默认策略”）。
+- `modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py::test_voice_face_cooccurrence_yields_character_and_said_by`：测试期望在 `step_fusion` 阶段就产出 `character_mappings`，但当前实现更偏向在后续写入阶段生成（偏“管线职责边界”）。
+
+我已经把这 4 个失败用“选择题”形式整理在 `modules/memorization_agent/tests/FAILURE_DECISIONNAIRE.md`：每个失败给出 A/B/C 选项（改代码 / 改测试 / 改默认配置）和影响面，等你拍板后我们再进入 B 类修复周期。
+
+**7 个 skip 的原因**
+
+同样已整理在 `modules/memorization_agent/tests/FAILURE_DECISIONNAIRE.md` 的末尾（典型原因：缺少 `hypothesis`、缺少 demo 视频 `demo/data/Jian.mp4`、未开启 `RUN_REAL_BACKENDS_E2E=1`、torchaudio ABI 不匹配等）。另外，你本机图/向量库在后台“挂着”并不必然会让这些用例自动跑——有些 skip 是被显式的环境变量/依赖检查短路的。

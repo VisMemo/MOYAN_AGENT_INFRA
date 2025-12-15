@@ -45,5 +45,6 @@ async def _run_step_audio_with_stub(monkeypatch):
     assert ctx.get("asr_memories") and ctx["asr_memories"][0]["text"] == "hello"
 
 
-def test_step_audio_backfills_voice_metadata(monkeypatch):
-    asyncio.get_event_loop().run_until_complete(_run_step_audio_with_stub(monkeypatch))
+async def test_step_audio_backfills_voice_metadata(monkeypatch):
+    await _run_step_audio_with_stub(monkeypatch)
+

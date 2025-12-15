@@ -189,6 +189,10 @@ def create_app(
 
     app = FastAPI(title="Memorization Agent SaaS API", version="v0")
 
+    def _tenant_id(request: Request) -> str:
+        # Wrap callable auth objects to avoid FastAPI dependency edge-cases with callable instances.
+        return auth(request)  # type: ignore[misc]
+
     @app.get("/health")
     async def health() -> Dict[str, Any]:
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
@@ -226,7 +230,7 @@ def create_app(
         return {"ok": True}
 
     @app.post("/v1/uploads/video")
-    async def upload_video(file: UploadFile = File(...), tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+    async def upload_video(file: UploadFile = File(...), tenant_id: str = Depends(_tenant_id)) -> Dict[str, Any]:
         max_bytes = int(os.getenv("MEMA_MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))
         allowed = {
             "video/mp4",
@@ -273,7 +277,7 @@ def create_app(
         return blob_store.cleanup_older_than(seconds=seconds, dry_run=dry_run)  # type: ignore[attr-defined]
 
     @app.put("/v1/persons/{person_id}")
-    async def set_person_name(person_id: str, body: Dict[str, Any], tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+    async def set_person_name(person_id: str, body: Dict[str, Any], tenant_id: str = Depends(_tenant_id)) -> Dict[str, Any]:
         if person_registry is None:
             raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
         manual_name = str(body.get("manual_name") or "").strip()
@@ -283,7 +287,7 @@ def create_app(
         return {"person_id": rec.person_id, "manual_name": rec.manual_name, "updated_at": rec.updated_at}
 
     @app.get("/v1/persons/{person_id}")
-    async def get_person_name(person_id: str, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+    async def get_person_name(person_id: str, tenant_id: str = Depends(_tenant_id)) -> Dict[str, Any]:
         if person_registry is None:
             raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
         rec = await person_registry.get_name(tenant_id=tenant_id, person_id=person_id)
@@ -292,7 +296,7 @@ def create_app(
         return {"person_id": rec.person_id, "manual_name": rec.manual_name, "updated_at": rec.updated_at}
 
     @app.post("/v1/admin/identity/merge")
-    async def admin_merge_persons(body: Dict[str, Any], request: Request, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+    async def admin_merge_persons(body: Dict[str, Any], request: Request, tenant_id: str = Depends(_tenant_id)) -> Dict[str, Any]:
         _admin_guard(request)
         if identity_registry is None:
             raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
@@ -315,7 +319,7 @@ def create_app(
         }
 
     @app.post("/v1/admin/identity/rollback")
-    async def admin_rollback_person(body: Dict[str, Any], request: Request, tenant_id: str = Depends(auth)) -> Dict[str, Any]:
+    async def admin_rollback_person(body: Dict[str, Any], request: Request, tenant_id: str = Depends(_tenant_id)) -> Dict[str, Any]:
         _admin_guard(request)
         if identity_registry is None:
             raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
@@ -327,31 +331,31 @@ def create_app(
         return {"ok": True}
 
     @app.get("/v1/admin/identity/merges")
-    async def admin_list_merges(request: Request, tenant_id: str = Depends(auth)) -> Any:
+    async def admin_list_merges(request: Request, tenant_id: str = Depends(_tenant_id)) -> Any:
         _admin_guard(request)
         if identity_registry is None:
             raise HTTPException(status_code=400, detail="MEMA_SAAS_DB_required")
         return await identity_registry.list_merges(tenant_id=tenant_id)
 
     @app.get("/v1/identity/pending")
-    async def list_pending_equivs(request: Request, tenant_id: str = Depends(auth)) -> Any:
+    async def list_pending_equivs(request: Request, tenant_id: str = Depends(_tenant_id)) -> Any:
         _admin_guard(request)
         return await _memory_client(tenant_id).equiv_pending_list(tenant_id=tenant_id)
 
     @app.post("/v1/identity/pending/{pending_id}/approve")
-    async def approve_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
+    async def approve_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(_tenant_id)) -> Any:
         _admin_guard(request)
         return await _memory_client(tenant_id).equiv_approve(tenant_id=tenant_id, pending_id=pending_id)
 
     @app.post("/v1/identity/pending/{pending_id}/reject")
-    async def reject_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(auth)) -> Any:
+    async def reject_pending_equiv(pending_id: str, request: Request, tenant_id: str = Depends(_tenant_id)) -> Any:
         _admin_guard(request)
         return await _memory_client(tenant_id).equiv_reject(tenant_id=tenant_id, pending_id=pending_id)
 
     # ---- Read-only graph query proxy (simple SaaS mode) ----
     @app.get("/v1/graph/segments")
     async def graph_segments(
-        tenant_id: str = Depends(auth),
+        tenant_id: str = Depends(_tenant_id),
         source_id: str | None = None,
         start: float | None = None,
         end: float | None = None,
@@ -369,13 +373,13 @@ def create_app(
         )
 
     @app.get("/v1/graph/entities/{entity_id}/timeline")
-    async def graph_entity_timeline(entity_id: str, tenant_id: str = Depends(auth), limit: int = 200) -> Any:
+    async def graph_entity_timeline(entity_id: str, tenant_id: str = Depends(_tenant_id), limit: int = 200) -> Any:
         limit = max(1, min(int(limit), 500))
         return await _memory_client(tenant_id).entity_timeline(tenant_id=tenant_id, entity_id=entity_id, limit=limit)
 
     @app.get("/v1/graph/events")
     async def graph_events(
-        tenant_id: str = Depends(auth),
+        tenant_id: str = Depends(_tenant_id),
         segment_id: str | None = None,
         entity_id: str | None = None,
         place_id: str | None = None,
@@ -399,12 +403,12 @@ def create_app(
         )
 
     @app.get("/v1/graph/events/{event_id}")
-    async def graph_event_detail(event_id: str, tenant_id: str = Depends(auth)) -> Any:
+    async def graph_event_detail(event_id: str, tenant_id: str = Depends(_tenant_id)) -> Any:
         return await _memory_client(tenant_id).event_detail(tenant_id=tenant_id, event_id=event_id)
 
     @app.get("/v1/graph/places")
     async def graph_places(
-        tenant_id: str = Depends(auth),
+        tenant_id: str = Depends(_tenant_id),
         name: str | None = None,
         segment_id: str | None = None,
         covers_timeslice: str | None = None,
@@ -420,12 +424,12 @@ def create_app(
         )
 
     @app.get("/v1/graph/places/{place_id}")
-    async def graph_place_detail(place_id: str, tenant_id: str = Depends(auth)) -> Any:
+    async def graph_place_detail(place_id: str, tenant_id: str = Depends(_tenant_id)) -> Any:
         return await _memory_client(tenant_id).place_detail(tenant_id=tenant_id, place_id=place_id)
 
     @app.get("/v1/graph/timeslices")
     async def graph_timeslices(
-        tenant_id: str = Depends(auth),
+        tenant_id: str = Depends(_tenant_id),
         kind: str | None = None,
         covers_segment: str | None = None,
         covers_event: str | None = None,
@@ -441,7 +445,7 @@ def create_app(
         )
 
     @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
-    async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(auth)):
+    async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(_tenant_id)):
         video_path = req.video_path
         if req.upload_id:
             video_path = blob_store.resolve_path(tenant_id=tenant_id, blob_id=req.upload_id, kind="video")
@@ -490,7 +494,7 @@ def create_app(
         return IngestJobResponse(job_id=rec.job_id, status="running")
 
     @app.get("/v1/jobs/{job_id}", response_model=JobStatusResponse)
-    async def get_job(job_id: str, tenant_id: str = Depends(auth)):
+    async def get_job(job_id: str, tenant_id: str = Depends(_tenant_id)):
         rec = await job_store.get(job_id)
         if rec is None or rec.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="job_not_found")

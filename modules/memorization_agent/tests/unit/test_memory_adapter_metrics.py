@@ -39,17 +39,22 @@ class _FakeClient:
         return self._resp
 
 
-def test_memory_adapter_http_metrics(monkeypatch):
+async def test_memory_adapter_http_metrics(monkeypatch):
     importlib.reload(metrics)
     importlib.reload(memory_adapter)
     fake_httpx = types.SimpleNamespace()
     resp = _Resp(200, {"ok": True})
-    fake_httpx.AsyncClient = lambda timeout, headers=None: _FakeClient(resp)  # type: ignore[attr-defined]
+    fake_httpx.AsyncClient = lambda timeout, headers=None, **kwargs: _FakeClient(resp)  # type: ignore[attr-defined]
     monkeypatch.setitem(__import__("sys").modules, "httpx", fake_httpx)
 
     adapter = memory_adapter.MemoryAdapter(mode="http", base_url="http://unit.test")
-    entry = MemoryEntry(kind="semantic", modality="text", contents=["x"], metadata={"run_id": "r1"})
-    asyncio.run(adapter.write([entry], []))
+    entry = MemoryEntry(
+        kind="semantic",
+        modality="text",
+        contents=["x"],
+        metadata={"run_id": "r1", "memory_domain": "demo", "user_id": ["u1"]},
+    )
+    await adapter.write([entry], [])
 
     text = metrics.metrics_text()
     assert "memorization_graph_builder_http_requests_total" in text

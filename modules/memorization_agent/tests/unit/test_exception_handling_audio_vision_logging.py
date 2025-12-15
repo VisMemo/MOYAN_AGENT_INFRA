@@ -29,7 +29,7 @@ def test_vision_faces_logs_and_degrades(monkeypatch, caplog):
     def _boom(*a, **k):
         raise RuntimeError("faces failed")
     m.process_faces = _boom
-    sys.modules['modules.memorization_agent.ops.face_processing'] = m
+    monkeypatch.setitem(sys.modules, "modules.memorization_agent.ops.face_processing", m)
 
     from modules.memorization_agent.application import pipeline_steps as ps
 
@@ -44,4 +44,3 @@ def test_vision_faces_logs_and_degrades(monkeypatch, caplog):
     assert isinstance(out, dict)
     assert "id2faces" in out
     assert any(rec.msg == "mema.vision.faces.error" for rec in caplog.records)
-

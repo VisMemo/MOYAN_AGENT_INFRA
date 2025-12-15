@@ -26,7 +26,7 @@ class _Resp:
 
 
 class _FakeClient:
-    def __init__(self, timeout: int, headers: Dict[str, str]):
+    def __init__(self, timeout: int, headers: Dict[str, str], **kwargs: Any):
         # store headers for inspection
         self.headers = headers
         self._queue: List[_Resp] = []
@@ -47,12 +47,12 @@ class _FakeClient:
         return self._queue.pop(0)
 
 
-def test_http_write_retries_and_idempotency(monkeypatch):
+async def test_http_write_retries_and_idempotency(monkeypatch):
     # Build a fake httpx module with AsyncClient
     fake_httpx = types.SimpleNamespace()
     holder = {"client": None}
 
-    def _client_factory(timeout: int, headers: Dict[str, str]):
+    def _client_factory(timeout: int, headers: Dict[str, str], **kwargs: Any):
         c = _FakeClient(timeout, headers)
         holder["client"] = c
         return c
@@ -63,30 +63,35 @@ def test_http_write_retries_and_idempotency(monkeypatch):
 
     # Prepare adapter in http mode
     ad = MemoryAdapter(mode="http", base_url="http://unit.test")
-    e = MemoryEntry(kind="semantic", modality="text", contents=["x"], metadata={"run_id": "r1"})
+    e = MemoryEntry(
+        kind="semantic",
+        modality="text",
+        contents=["x"],
+        metadata={"run_id": "r1", "memory_domain": "demo", "user_id": ["u1"]},
+    )
     # queue: two transient 500, then 200
     client = _FakeClient(timeout=30, headers={})
     client.set_queue([_Resp(500), _Resp(502), _Resp(200, {"version": "v", "count": 1})])
     holder["client"] = client
 
     # monkeypatch the factory to return our preconfigured client with queue behavior
-    def _client_factory_with_queue(timeout: int, headers: Dict[str, str]):
+    def _client_factory_with_queue(timeout: int, headers: Dict[str, str], **kwargs: Any):
         client.headers = headers
         return client
 
     fake_httpx.AsyncClient = _client_factory_with_queue  # type: ignore[attr-defined]
 
-    res = asyncio.run(ad.write([e], []))
+    res = await ad.write([e], [])
     assert res.get("version") == "v"
     # idempotency key present in headers
     assert "Idempotency-Key" in client.headers
 
 
-def test_http_write_attaches_routing_headers(monkeypatch):
+async def test_http_write_attaches_routing_headers(monkeypatch):
     fake_httpx = types.SimpleNamespace()
     captured_headers = {}
 
-    def _client_factory(timeout: int, headers: Dict[str, str]):
+    def _client_factory(timeout: int, headers: Dict[str, str], **kwargs: Any):
         captured_headers.update(headers)
         return _FakeClient(timeout, headers)
 
@@ -102,10 +107,10 @@ def test_http_write_attaches_routing_headers(monkeypatch):
         kind="semantic",
         modality="text",
         contents=["hello"],
-        metadata={"run_id": "r-1"},
+        metadata={"run_id": "r-1", "memory_domain": "demo", "user_id": ["u-1", "u-2"]},
     )
 
-    asyncio.run(adapter.write([entry], []))
+    await adapter.write([entry], [])
 
     assert captured_headers["X-Tenant-ID"] == "t-1"
     assert captured_headers["X-Run-ID"] == "r-1"

@@ -6,7 +6,7 @@ import time
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_orchestrator_cancel_run():
+async def test_orchestrator_cancel_run():
     cfg = OrchestratorConfig(concurrency=1, max_retries=1, backoff_base_ms=1, backoff_max_ms=2, step_timeout_ms=50)
     orch = Orchestrator(cfg)
 
@@ -26,5 +26,5 @@ def test_orchestrator_cancel_run():
         orch.request_cancel()
         return await task
 
-    res = asyncio.run(run_and_cancel())
+    res = await run_and_cancel()
     assert res["ok"] is False

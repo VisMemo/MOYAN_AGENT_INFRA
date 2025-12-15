@@ -198,6 +198,37 @@
 - 目标
   - 先走最简单路线：SaaS 不重写查询逻辑，只做租户鉴权与参数收敛，直接代理 Memory Graph 的只读查询接口。
   - 保证 tenant 隔离：所有查询都带 `X-Tenant-ID`，并限制 `limit` 上限，避免被滥用打穿后端。
+
+## 2025-12-15 P0 测试替身收敛后的契约修复（A 类）
+
+- 背景
+  - Production Code 的接口/数据结构已演进（LLM provider 消息结构、向量字段命名、标签归一化等），但部分测试仍按旧契约断言，导致“假失败”堆积。
+  - 本轮目标是清掉 A 类（契约/测试漂移），把剩余失败收敛为 B 类（真实逻辑差异）。
+- 实现
+  - LLM provider 测试适配：
+    - 新增 `tests/llm_testkit.py`：统一从 `content parts` 抽取文本与图片数量，避免测试继续依赖旧的 `user["media"]`/`content: str` 结构。
+    - 批量更新 `test_llm_provider_*`：在 `attach_frames=0` 场景验证 `tag_stats/samples/tag_summaries`；在需要附图的场景用合法 `data:image/jpeg;base64,...` 构造帧，断言 `image_url` parts 数量。
+  - 语义时间线（batched）契约修复：
+    - `step_semantic_enhance()` 不再覆盖 provider 写入的 `semantic_llm_debug`（保留 `raw_batches`/attach indices），确保 `semantic_objects` 能从 batched timeline 恢复时间锚点。
+  - 结构化语义过滤：
+    - `_validate_structured()` 丢弃纯数字事实（如 `"123"`），避免把无意义 token 写入记忆并污染下游。
+  - 导入期副作用收敛：
+    - `modules/memorization_agent/__init__.py` 改为惰性导出（`__getattr__`），避免 import `modules.memorization_agent.tests.*` 时连带导入 `pipeline_steps` 触发外部依赖初始化（Neo4j schema ensure 噪声）。
+  - 向量/标签断言收敛：
+    - `VideoGraphMapper` image 向量使用 `vectors["face"]`/`vectors["clip_image"]`；对象标签默认归一化（如 `sofa -> couch`），对应单测调整为新契约。
+- 测试验证
+  - 由开发机执行全量 `pytest`（本环境不作为权威跑测来源）。
+- 评估
+  - 该轮变更集中在“测试契约对齐 + 小幅输入过滤”，不改变核心业务流程；清掉 A 类后，剩余失败可按 B 类逐条对齐真实设计目标与实现差异。
+
+## 2025-12-15 P0 A 类收尾：向量字段键对齐
+
+- 目标
+  - 清理最后一个“测试仍按旧契约断言”的残余：image 向量键名。
+- 实现
+  - `tests/unit/test_videograph_image_audio_embedding.py`：image 向量从断言 `vectors["image"]` 改为 `vectors["clip_image"]`（与 `VideoGraphMapper` 当前实现一致）。
+- 测试验证
+  - 由开发机执行全量 `pytest`（本环境不作为权威跑测来源）。
 - 实现
   - `api/graph_client.py`：补齐只读查询方法：
     - `segments()`、`entity_timeline()`、`events()`、`event_detail()`、`places()`、`place_detail()`、`timeslices()`
@@ -1263,3 +1294,57 @@ if detection_events:
 - `test_zero_importance_preserved` - 0.0 重要度保留
 - `test_mixed_detection_and_semantic_events` - 混合场景（同一片段）
 - `test_mixed_video_preserves_semantic_only_clips` - 混合视频（部分片段无检测）
+
+## 2025-12-15 P0 测试契约收敛（阶段 1：先清噪音再谈逻辑）
+
+- 目标
+  - 先消灭“契约漂移/测试基建过期”导致的失败：让测试按当前 Production 契约说话。
+  - 明确分层：把接口/基建问题清掉之后，剩下的 AssertionError 才是需要逐条评审的真实行为差异（设计目标 vs 现状）。
+- 实现
+  - 统一测试替身（Centralize & Standardize）：
+    - `tests/mocks.py`：新增 `MockMemoryAdapter`（单元级，记录调用并对齐现有 adapter 接口面）与 `InProcessMemoryAdapter`（集成级，走真实 `MemoryService` 逻辑但用 stub infra，避免外部 Qdrant/Neo4j 依赖）。
+    - `tests/conftest.py`：新增 fixtures：`mock_memory_adapter`、`inprocess_memory_adapter`。
+    - 批量替换部分测试文件中散落的私房 memory adapter（`Fake/Dummy/_Stub`），统一使用 fixture 注入。
+  - 修复与 Production 契约对齐的测试数据：
+    - Memory 写入 guard（三键）变严后，相关测试补齐 `MemoryEntry.metadata` 的 `user_id/memory_domain/run_id`（保持 guard 不退化）。
+  - 修复测试基建/隔离性问题：
+    - `httpx.AsyncClient(app=...)` 变更：`test_api_ingest.py` 改为 `ASGITransport(app=...)`。
+    - 防止 `sys.modules[...] = ...` 污染后续测试：相关用例改为 `monkeypatch.setitem(sys.modules, ...)`。
+  - 修复缺失的公开接口：
+    - `ops/voice_processing.py`：补齐模块级 `asr_transcribe_with_adapt()`（原实现被嵌套在 `process_voices()` 内，导致外部不可见）。
+  - 进一步清理“测试基建与依赖注入”的边缘兼容问题：
+    - `tests/unit/test_memory_adapter_http_*`：fake httpx client 兼容 `trust_env` 参数（生产代码会传 `trust_env=False`）。
+    - `tests/unit/test_identity_registry.py`、`tests/unit/test_orchestrator_logging.py`：移除 `asyncio.run/get_event_loop` 的旧写法，改为原生 `await`（pytest-asyncio Mode.AUTO）。
+    - `tests/unit/test_orchestrator_stub_pipeline.py`：修正 `str(video_path, routing_ctx=...)` 的明显参数误用。
+    - `api/saas_server.py`：用函数包装 `_tenant_id(Request)->str` 作为 Depends，避免 callable instance 作为 dependency 在部分环境下触发 422。
+    - `tests/integration/test_e2e_multimodal_pipeline.py`：简化 DAG，仅覆盖 semantic_enhance→write_memory 路径，避免无关 step 的耦合导致假失败。
+- 测试验证
+  - 受限 sandbox 下无法稳定运行 `uv run pytest`（uv cache/用户目录权限问题），需要在本机跑回归：
+    - `uv run pytest modules/memorization_agent/tests -q`
+    - 若只验证契约类修复：`uv run pytest modules/memorization_agent/tests/unit/test_api_ingest.py modules/memorization_agent/tests/unit/test_memory_adapter_http_reliability.py modules/memorization_agent/tests/unit/test_memory_adapter_metrics.py modules/memorization_agent/tests/unit/test_asr_adaptive.py modules/memorization_agent/tests/unit/test_config_profiles_and_validation.py -q`
+- 评估
+  - 这一步只做“清噪音”的契约收敛：不改业务语义、不为了绿测试去放宽 guard。
+  - 下一阶段会集中处理剩余 AssertionError：逐条判定是测试期望过时，还是代码行为偏离目标（并据此修正其一，保持向后兼容优先）。
+
+## 2025-12-15 P1/B 边界对齐（按“别赌默认值/职责前移”修复剩余失败）
+
+- 背景
+  - 在完成 A 类（契约/测试基建）清噪后，剩余失败集中在 “产品默认策略 vs 测试假设” 与 “管线职责边界”。
+  - 决策原则：
+    - 测试不应赌默认配置值（默认值属于产品策略，容易演进）。
+    - 领域推导应前移到融合/领域层，写入层只做 IO（可预测、可测试）。
+- 实现
+  - Cooccurs hot reload：`test_cooccurs_hot_reload.py`
+    - 不再假设默认 `time_window_s=3`；改为在测试内显式 `set_cooccurs_override(time_window_s=3.0)` 作为基线，再验证热更新到 `1.0/0.5` 的行为。
+  - Image hash 单测夹具：`test_image_hash_utils.py`
+    - 不修改生产 `aHash` 算法；改用“半边灰底 + 半边色块”的测试图，避免纯色图导致 aHash 不可区分（红/蓝同 hash）。
+  - Slice streaming：`test_step_slice_streaming.py`
+    - 不修改产品默认 streaming 配置；测试内 monkeypatch `load_memorization_config()` 显式开启 `enable_frame_dedup` 与设置 `max_frames_in_memory`，验证开关生效。
+  - Voice↔Face mapping 职责前移：`pipeline_steps.step_fusion()`
+    - 在 `step_fusion` 生成 `voice_face_counts` 的同时，推导并填充 `vg.character_mappings`（`auto_char_face_<id> -> [face_<id>, voice_<id>]`），让 mapper 在 `map()` 时即可注入 `character_id`；`step_write_memory` 仍保留防御性补齐逻辑以兼容旧调用路径。
+    - `test_voice_face_said_by_mapping.py` 改为直接走 `VideoGraphMapper().map(vg, defaults=...)` 作为真实契约边界，不再依赖 `step_build_graph()` 返回 entries/edges。
+- 测试验证
+  - 需要你在本机复跑（sandbox 环境与本机差异较大）：
+    - `pytest modules/memorization_agent/tests -v --tb=short`
+    - 或仅跑本轮相关用例：
+      - `pytest modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py modules/memorization_agent/tests/unit/test_image_hash_utils.py modules/memorization_agent/tests/unit/test_step_slice_streaming.py modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py -v --tb=short`

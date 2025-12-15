@@ -7,29 +7,12 @@ import pytest
 from modules.memorization_agent.application import pipeline_steps as steps
 
 
-class DummyMemoryAdapter:
-    def __init__(self) -> None:
-        self.entries: List[Any] = []
-        self.edges: List[Any] = []
-
-    async def write(self, entries, edges):
-        self.entries = list(entries)
-        self.edges = list(edges)
-        return {"version": "v-test", "count": len(entries)}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):
-        return {"ok": True, "version": "v-upd"}
-
-
 @pytest.mark.asyncio
-async def test_step_write_memory_prefers_llm_semantics_over_fallback():
+async def test_step_write_memory_prefers_llm_semantics_over_fallback(mock_memory_adapter):
     from modules.memorization_agent.ops import videograph as vg_mod
 
     vg = vg_mod.VideoGraph()
-    adapter = DummyMemoryAdapter()
+    adapter = mock_memory_adapter
     ctx: Dict[str, Any] = {
         "video_path": "/tmp/demo.mp4",
         "vg": vg,

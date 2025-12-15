@@ -2,12 +2,22 @@ import asyncio
 import os
 import uuid
 
-from httpx import AsyncClient
+import httpx
 
 from modules.memorization_agent.api import server
 
 
-def test_ingest_runs_pipeline(monkeypatch, tmp_path):
+def _asgi_transport(app):
+    # httpx API compatibility across versions
+    try:
+        return httpx.ASGITransport(app=app)
+    except Exception:  # pragma: no cover
+        from httpx import ASGITransport  # type: ignore
+
+        return ASGITransport(app=app)
+
+
+async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
     async def _run():
         # prepare dummy video file
         video_path = tmp_path / "demo.mp4"
@@ -29,7 +39,7 @@ def test_ingest_runs_pipeline(monkeypatch, tmp_path):
 
         monkeypatch.setattr(server, "_run_pipeline", fake_run)
 
-        async with AsyncClient(app=server.app, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=_asgi_transport(server.app), base_url="http://test") as client:
             resp = await client.post(
                 "/ingest",
                 json={
@@ -52,14 +62,14 @@ def test_ingest_runs_pipeline(monkeypatch, tmp_path):
             assert status["path"] == str(video_path)
             assert status["result"]["ok"] is True
 
-    asyncio.run(_run())
+    await _run()
 
 
-def test_ingest_missing_path(tmp_path):
+async def test_ingest_missing_path(tmp_path):
     async def _run():
-        async with AsyncClient(app=server.app, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=_asgi_transport(server.app), base_url="http://test") as client:
             resp = await client.post("/ingest", json={"path": os.path.join(tmp_path, "nope.mp4")})
             assert resp.status_code == 400
             assert resp.json()["detail"] == "path_not_found"
 
-    asyncio.run(_run())
+    await _run()

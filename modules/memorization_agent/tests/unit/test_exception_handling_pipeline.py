@@ -18,7 +18,7 @@ def test_step_slice_raises_slicing_error_on_double_failure(monkeypatch):
     m.process_video_to_fs = _fail_fs
     m.process_video_clip = _fail_clip
 
-    sys.modules['modules.memorization_agent.ops.video_processing'] = m
+    monkeypatch.setitem(sys.modules, "modules.memorization_agent.ops.video_processing", m)
 
     from modules.memorization_agent.application.pipeline_steps import step_slice
     from modules.memorization_agent.application.errors import SlicingError
@@ -31,4 +31,3 @@ def test_step_slice_raises_slicing_error_on_double_failure(monkeypatch):
 
     with pytest.raises(SlicingError):
         step_slice(ctx)
-

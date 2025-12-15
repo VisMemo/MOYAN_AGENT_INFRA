@@ -58,7 +58,9 @@ def validate_config_dict(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
         "concurrency", "parallel_videos", "max_retries", "backoff_base_ms", "backoff_max_ms",
         "queue_maxsize", "rate_limit_per_sec", "step_timeout_ms", "cache_dir", "artifacts_dir",
         "co_occurs", "enable_ocr", "enable_object", "enable_scene", "enable_diarization",
-        "llm_semantic", "merge_policy", "sampling_log", "fps", "summary_sample"
+        "llm_semantic", "merge_policy", "sampling_log", "fps", "summary_sample",
+        # legacy/compat: profile.prod.yaml
+        "semantic",
     }
     errs += _collect_unknown("pipeline", p, p_allowed)
     # numeric types
@@ -99,7 +101,20 @@ def validate_config_dict(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if l and not isinstance(l, dict):
         errs.append("type_mismatch: pipeline.llm_semantic must be object")
     else:
-        l_allowed = {"enable", "provider", "max_samples_per_type", "max_text_len", "attach_frames", "include_tag_summaries", "include_samples", "include_allowed_tags", "prompt_profile", "equivalence_min_conf"}
+        l_allowed = {
+            "enable",
+            "provider",
+            "max_samples_per_type",
+            "max_text_len",
+            "attach_frames",
+            "include_tag_summaries",
+            "include_samples",
+            "include_allowed_tags",
+            "prompt_profile",
+            "equivalence_min_conf",
+            # legacy/compat: profile.prod.yaml
+            "fallback_from_tags",
+        }
         errs += _collect_unknown("pipeline.llm_semantic", l, l_allowed)
         if "enable" in l and not isinstance(l.get("enable"), bool):
             errs.append("type_mismatch: pipeline.llm_semantic.enable must be bool")
@@ -117,6 +132,17 @@ def validate_config_dict(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
             errs.append("type_mismatch: pipeline.llm_semantic.prompt_profile must be string")
         if "equivalence_min_conf" in l and not isinstance(l.get("equivalence_min_conf"), (int, float)):
             errs.append("type_mismatch: pipeline.llm_semantic.equivalence_min_conf must be number")
+
+    # semantic (legacy/compat)
+    sem = p.get("semantic", {}) or {}
+    if sem and not isinstance(sem, dict):
+        errs.append("type_mismatch: pipeline.semantic must be object")
+    else:
+        sem_allowed = {"bilingual_duplicate", "fallback_from_tags"}
+        errs += _collect_unknown("pipeline.semantic", sem, sem_allowed)
+        for key in ("bilingual_duplicate", "fallback_from_tags"):
+            if key in sem and not isinstance(sem.get(key), bool):
+                errs.append(f"type_mismatch: pipeline.semantic.{key} must be bool")
 
     # merge_policy
     mp = p.get("merge_policy", {}) or {}

@@ -10,7 +10,7 @@ from modules.memory.infra.inmem_graph_store import InMemGraphStore
 from modules.memory.infra.audit_store import AuditStore
 
 
-def test_scene_object_nodes_map_to_located_and_describes():
+async def test_scene_object_nodes_map_to_located_and_describes():
     vg = VideoGraph()
     epi = vg.add_episodic_node({"contents": ["事件"], "timestamp": 0.0, "clip_id": 0})
     # scene structured node
@@ -28,4 +28,5 @@ def test_scene_object_nodes_map_to_located_and_describes():
     assert "describes" in rels
 
     svc = MemoryService(InMemVectorStore({}), InMemGraphStore({}), AuditStore())
-    asyncio.run(svc.write(entries, edges))
+    await svc.write(entries, edges)
+

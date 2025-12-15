@@ -6,7 +6,7 @@ from typing import Any, Dict, Tuple
 
 from PIL import Image  # type: ignore
 
-from modules.memorization_agent.application.pipeline_steps import step_slice
+from modules.memorization_agent.application import pipeline_steps
 
 
 def _mk_b64_img(color: Tuple[int, int, int]) -> str:
@@ -34,16 +34,30 @@ def test_step_slice_applies_dedup_and_cap(monkeypatch):
 
     from modules.memorization_agent.ops import video_processing as vpmod
     monkeypatch.setattr(vpmod, "process_video_clip", fake_process_video_clip)
+    # 本测试验证“开启开关后 dedup/cap 生效”，不绑定产品默认配置。
+    monkeypatch.setattr(
+        pipeline_steps,
+        "load_memorization_config",
+        lambda: {
+            "pipeline": {
+                "streaming": {
+                    "enable_frame_dedup": True,
+                    "max_frames_in_memory": 50,
+                    "similarity_threshold": 5,
+                    "drop_video_b64": True,
+                }
+            }
+        },
+    )
 
     ctx: Dict[str, Any] = {
         "video_path": "dummy.mp4",
         "routing_ctx": {"fps": 1.0},
         "meta": {"duration": 150.0},
     }
-    out = step_slice(ctx)
+    out = pipeline_steps.step_slice(ctx)
     assert out["frames"]
     # dedup: expect << 150 frames (three colors collapse)
     assert len(out["frames"]) < 150
     # drop video_b64 by default
     assert out["video_b64"] in (b"", "")
-

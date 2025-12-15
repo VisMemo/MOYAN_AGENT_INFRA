@@ -410,12 +410,18 @@ class M3StyleLLMProvider:
             return _norm(data)
         return []
 
-    def _validate_structured(self, data: Dict[str, Any], allowed_tags: Optional[List[str]] = None, *, min_conf: float = 0.0) -> Dict[str, Any]:
+    def _validate_structured(
+        self,
+        data: Dict[str, Any],
+        allowed_tags: Optional[List[str]] = None,
+        *,
+        min_conf: float = 0.0,
+    ) -> Dict[str, Any]:
         """严格校验与规范化 LLM 返回的结构化结果。
 
         要求：
         - episodic/semantic: list[str]，长度限制，去空白。
-        - equivalence: list[[tag, character]]，其中 tag ∈ {face_\d+, voice_\d+}（大小写均可），character 为非空字符串。
+        - equivalence: list[[tag, character]]，其中 tag ∈ {face_\\d+, voice_\\d+}（大小写均可），character 为非空字符串。
         - 截断长度，防止过长输出导致写入膨胀。
         """
         episodic = data.get("episodic") or []
@@ -428,7 +434,8 @@ class M3StyleLLMProvider:
                 for x in xs:
                     if isinstance(x, str):
                         s = x.strip()
-                        if s:
+                        # Drop obviously-useless facts (e.g. numeric-only "123")
+                        if s and not s.isdigit():
                             out.append(s)
                         if len(out) >= max_len:
                             break
@@ -1345,7 +1352,9 @@ class M3StyleLLMProvider:
             pass
         # 单批：优先使用已标注帧，避免再解码
         frames_override = overlay_frames if overlay_frames else None
-        user = _build_user_with_prompt(prompt, attach_frames_override=images_per_batch, frames_override=frames_override)
+        # Single path should respect `llm_semantic.attach_frames` (or env default) rather than
+        # reusing `images_per_batch` (which is batch-mode specific).
+        user = _build_user_with_prompt(prompt, frames_override=frames_override)
 
         def _coerce_structured(data: Dict[str, Any]) -> Dict[str, Any]:
             """容错：将多种返回结构归一到 {episodic, semantic, equivalence}。

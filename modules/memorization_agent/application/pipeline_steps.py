@@ -1316,6 +1316,32 @@ def step_fusion(ctx: Dict[str, Any]) -> Dict[str, Any]:
     ctx["fusion"] = fus
     if vf_counts:
         ctx["voice_face_counts"] = vf_counts
+        # 关键：把“共现统计 → character_mappings”的推导放在融合阶段（纯领域推导），
+        # 让后续 mapper 可以在 map() 时注入 character_id；写入层只负责 IO。
+        try:
+            char_map = getattr(vg, "character_mappings", None)
+            if not isinstance(char_map, dict):
+                char_map = {}
+                setattr(vg, "character_mappings", char_map)
+            for vid, row in vf_counts.items():
+                best_face = None
+                best_cnt = -1
+                for fid, cnt in (row or {}).items():
+                    if int(cnt) > best_cnt:
+                        best_cnt = int(cnt)
+                        best_face = int(fid)
+                if best_face is None or best_cnt <= 0:
+                    continue
+                face_tag = f"face_{best_face}"
+                voice_tag = f"voice_{int(vid)}"
+                auto_char = f"auto_char_face_{best_face}"
+                tags = char_map.setdefault(auto_char, [])
+                if face_tag not in tags:
+                    tags.append(face_tag)
+                if voice_tag not in tags:
+                    tags.append(voice_tag)
+        except Exception:
+            pass
     return fus
 
 
@@ -1515,18 +1541,30 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     print(f"[LLM semantic] dropped {dropped_eq} invalid equivalence items from provider output")
                 except Exception:
                     pass
-            ctx["semantic_llm_debug"] = {
-                "mode": "structured",
-                "raw": out.get("_raw", out),  # 使用 _raw 保留完整结构（包含 semantic_timeline）
-                "facts": list(semantic),
-                "semantic_timeline_count": len(semantic_timeline),
-            }
+            # Preserve provider-populated debug fields (e.g. batched raw_batches / attach indices).
+            dbg_prev = ctx.get("semantic_llm_debug") or {}
+            dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+            dbg_new.update(
+                {
+                    "mode": "structured",
+                    "raw": out.get("_raw", out),  # 使用 _raw 保留完整结构（包含 semantic_timeline）
+                    "facts": list(semantic),
+                    "semantic_timeline_count": len(semantic_timeline),
+                }
+            )
+            ctx["semantic_llm_debug"] = dbg_new
         except Exception as exc:
             semantic = provider.generate_semantic_memories(ctx)
-            ctx["semantic_llm_debug"] = {"mode": "structured_error", "error": str(exc), "facts": list(semantic)}
+            dbg_prev = ctx.get("semantic_llm_debug") or {}
+            dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+            dbg_new.update({"mode": "structured_error", "error": str(exc), "facts": list(semantic)})
+            ctx["semantic_llm_debug"] = dbg_new
     else:
         semantic = provider.generate_semantic_memories(ctx)
-        ctx["semantic_llm_debug"] = {"mode": "simple", "facts": list(semantic)}
+        dbg_prev = ctx.get("semantic_llm_debug") or {}
+        dbg_new: Dict[str, Any] = dbg_prev if isinstance(dbg_prev, dict) else {}
+        dbg_new.update({"mode": "simple", "facts": list(semantic)})
+        ctx["semantic_llm_debug"] = dbg_new
     ctx["episodic_memories"] = episodic
     # Fallback: if semantic is empty and enabled, synthesize sentence-like facts from tags
     semantic_fallback = bool((ctx.get("routing_ctx", {}).get("llm_semantic", {}) or {}).get("fallback_from_tags", False))

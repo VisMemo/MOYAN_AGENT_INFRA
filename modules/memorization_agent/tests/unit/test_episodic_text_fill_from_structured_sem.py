@@ -23,30 +23,12 @@ class _VG:
         self.nodes[1] = e1
         self.edges: Dict[tuple[int, int], float] = {}
 
-
-class CaptureAdapter:
-    def __init__(self):
-        self.entries: List[Any] = []
-        self.edges: List[Any] = []
-
-    async def write(self, entries: List[Any], edges: List[Any]) -> Dict[str, Any]:
-        self.entries = list(entries)
-        self.edges = list(edges)
-        return {"version": "v", "count": len(entries)}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):
-        return {"version": "v2"}
-
-
 @pytest.mark.asyncio
-async def test_episodic_contents_filled_from_structured_semantic() -> None:
+async def test_episodic_contents_filled_from_structured_semantic(mock_memory_adapter) -> None:
     ctx: Dict[str, Any] = {
         "vg": _VG(),
         "routing_ctx": {"user_id": ["u"], "memory_domain": "d", "run_id": "r", "enable_llm_semantic": True},
-        "memory_adapter": CaptureAdapter(),
+        "memory_adapter": mock_memory_adapter,
         # structured semantic with matching clip and overlapping time
         "semantic_objects": [
             {"text": "一个人坐在沙发上看电视。", "timestamp": 11.0, "clip_id": 0, "time_source": "llm_inferred"}
@@ -55,10 +37,9 @@ async def test_episodic_contents_filled_from_structured_semantic() -> None:
 
     ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
-    ad: CaptureAdapter = ctx["memory_adapter"]  # type: ignore
+    ad = ctx["memory_adapter"]
 
     # find episodic entries and assert contents not empty
     episodics = [e for e in ad.entries if getattr(e, "kind", "") == "episodic"]
     assert episodics, "expected episodic entries present"
     assert any((e.contents and isinstance(e.contents, list) and e.contents[0]) for e in episodics), "episodic contents should be filled from structured semantics"
-

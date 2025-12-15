@@ -9,20 +9,6 @@ from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memorization_agent.ops import videograph as vg_mod
 
 
-class _MemoryAdapterStub:
-    async def write(self, entries, edges):  # type: ignore[no-untyped-def]
-        return {"version": "v0"}
-
-    async def link(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        return {"version": "v1"}
-
-    def set_routing_headers(self, headers):  # type: ignore[no-untyped-def]
-        pass
-
-
 class _GraphCapture:
     def __init__(self) -> None:
         self.calls: List[Tuple[Any, Any]] = []
@@ -31,7 +17,7 @@ class _GraphCapture:
         self.calls.append((req, tenant_id))
 
 
-def test_semantic_only_creates_events_without_detections() -> None:
+async def test_semantic_only_creates_events_without_detections(mock_memory_adapter) -> None:
     """When there are no detections but semantic_objects exist, events should still be created."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -77,11 +63,11 @@ def test_semantic_only_creates_events_without_detections() -> None:
                 "clip_id": 1,
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     # Check diagnostics
@@ -114,7 +100,7 @@ def test_semantic_only_creates_events_without_detections() -> None:
     assert len(summarizes) >= 2, f"Expected at least 2 SUMMARIZES edges, got {len(summarizes)}"
 
 
-def test_zero_second_start_time_preserved() -> None:
+async def test_zero_second_start_time_preserved(mock_memory_adapter) -> None:
     """Events starting at exactly 0.0 seconds should preserve their timing metadata."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -144,11 +130,11 @@ def test_zero_second_start_time_preserved() -> None:
                 "clip_id": 0,
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -170,7 +156,7 @@ def test_zero_second_start_time_preserved() -> None:
     )
 
 
-def test_zero_importance_preserved() -> None:
+async def test_zero_importance_preserved(mock_memory_adapter) -> None:
     """Events with importance=0.0 should preserve that value, not replace with 0.5."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -201,11 +187,11 @@ def test_zero_importance_preserved() -> None:
                 "importance": 0.0,  # This should NOT be replaced with 0.5
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -226,7 +212,7 @@ def test_zero_importance_preserved() -> None:
     )
 
 
-def test_mixed_detection_and_semantic_events() -> None:
+async def test_mixed_detection_and_semantic_events(mock_memory_adapter) -> None:
     """When both detections and semantic_objects exist, detection events should be enhanced."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -268,11 +254,11 @@ def test_mixed_detection_and_semantic_events() -> None:
                 "clip_id": 0,
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -287,7 +273,7 @@ def test_mixed_detection_and_semantic_events() -> None:
     assert "Alice smiles at the camera" in summaries
 
 
-def test_mixed_video_preserves_semantic_only_clips() -> None:
+async def test_mixed_video_preserves_semantic_only_clips(mock_memory_adapter) -> None:
     """Mixed videos: clips with detections AND clips with only semantic should both produce events.
     
     This is a critical regression test: previously semantic objects for clips without
@@ -359,11 +345,11 @@ def test_mixed_video_preserves_semantic_only_clips() -> None:
                 "clip_id": 2,  # NO DETECTIONS for this clip
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -390,7 +376,7 @@ def test_mixed_video_preserves_semantic_only_clips() -> None:
     )
 
 
-def test_mixed_video_next_event_order_and_edge_weights() -> None:
+async def test_mixed_video_next_event_order_and_edge_weights(mock_memory_adapter) -> None:
     """Semantic-only clip before a detection clip should preserve chronological NEXT_EVENT order, and edge weights should persist."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -444,11 +430,11 @@ def test_mixed_video_next_event_order_and_edge_weights() -> None:
                 "clip_id": 1,  # will merge with detection clip
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -475,7 +461,7 @@ def test_mixed_video_next_event_order_and_edge_weights() -> None:
     )
 
 
-def test_semantic_only_without_timestamps_keeps_clip_order() -> None:
+async def test_semantic_only_without_timestamps_keeps_clip_order(mock_memory_adapter) -> None:
     """Semantic-only events without start/end timestamps should still follow clip order in NEXT_EVENT."""
     ctx: Dict[str, Any] = {
         "vg": vg_mod.VideoGraph(),
@@ -516,11 +502,11 @@ def test_semantic_only_without_timestamps_keeps_clip_order() -> None:
                 # no start/end
             },
         ],
-        "memory_adapter": _MemoryAdapterStub(),
+        "memory_adapter": mock_memory_adapter,
         "memory_client": _GraphCapture(),
     }
 
-    ok, _ = asyncio.run(steps.step_write_memory(ctx))
+    ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
     graph_capture: _GraphCapture = ctx["memory_client"]  # type: ignore[assignment]
@@ -539,4 +525,3 @@ def test_semantic_only_without_timestamps_keeps_clip_order() -> None:
     assert next_edges[0].src_id == ev0 and next_edges[0].dst_id == ev1, (
         "NEXT_EVENT should follow clip order even when timestamps are missing"
     )
-

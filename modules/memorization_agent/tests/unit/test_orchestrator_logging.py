@@ -3,8 +3,11 @@ from __future__ import annotations
 import logging
 import asyncio
 
+import pytest
 
-def test_orchestrator_step_error_logging(caplog):
+
+@pytest.mark.asyncio
+async def test_orchestrator_step_error_logging(caplog):
     from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
     def _boom_probe(vp: str):
@@ -23,9 +26,7 @@ def test_orchestrator_step_error_logging(caplog):
         report=lambda s: s,
     )
     caplog.set_level(logging.ERROR)
-    loop = asyncio.get_event_loop()
-    res = loop.run_until_complete(o.process_video("v.mp4"))
+    res = await o.process_video("v.mp4")
     assert not res.get("ok")
     msgs = [r.msg for r in caplog.records]
     assert "mema.step.error" in msgs or any("mema.step.error" in m for m in msgs)
-

@@ -10,19 +10,12 @@ Vertical slicing inside the module:
 Only import from this entry outside this module.
 """
 
-from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
-from modules.memorization_agent.application import pipeline_steps as _steps
+from __future__ import annotations
 
-# Expose default pipeline steps (DAG mode)
-step_probe = _steps.step_probe
-step_slice = _steps.step_slice
-step_vision = _steps.step_vision
-step_audio = _steps.step_audio
-step_fusion = _steps.step_fusion
-step_build_graph = _steps.step_build_graph
-step_semantic_enhance = _steps.step_semantic_enhance
-step_write_memory = _steps.step_write_memory
-step_report = _steps.step_report
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 __all__ = [
     "Orchestrator",
@@ -37,3 +30,20 @@ __all__ = [
     "step_write_memory",
     "step_report",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # Keep import-time side effects out of package import.
+    if name in ("Orchestrator", "OrchestratorConfig"):
+        from modules.memorization_agent.application import orchestrator as _orch
+
+        return getattr(_orch, name)
+    if name.startswith("step_"):
+        from modules.memorization_agent.application import pipeline_steps as _steps
+
+        return getattr(_steps, name)
+    raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

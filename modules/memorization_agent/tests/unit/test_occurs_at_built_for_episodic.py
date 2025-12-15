@@ -23,36 +23,18 @@ class _VG:
         self.nodes[2] = e2
         self.edges: Dict[tuple[int, int], float] = {}
 
-
-class CaptureAdapter:
-    def __init__(self):
-        self.entries: List[MemoryEntry] = []
-        self.edges: List[Edge] = []
-
-    async def write(self, entries: List[MemoryEntry], edges: List[Edge]) -> Dict[str, Any]:
-        self.entries = list(entries)
-        self.edges = list(edges or [])
-        return {"version": "v", "count": len(entries)}
-
-    async def link(self, *args, **kwargs):
-        return {"ok": True}
-
-    async def update(self, *args, **kwargs):
-        return {"version": "v2"}
-
-
 @pytest.mark.asyncio
-async def test_occurs_at_built_for_episodic() -> None:
+async def test_occurs_at_built_for_episodic(mock_memory_adapter) -> None:
     ctx: Dict[str, Any] = {
         "vg": _VG(),
         "routing_ctx": {"user_id": ["u1"], "memory_domain": "d1", "run_id": "r1"},
-        "memory_adapter": CaptureAdapter(),
+        "memory_adapter": mock_memory_adapter,
     }
 
     ok, _ = await steps.step_write_memory(ctx)
     assert ok is True
 
-    ad: CaptureAdapter = ctx["memory_adapter"]  # type: ignore
+    ad = ctx["memory_adapter"]
     id2 = {e.id: e for e in ad.entries if getattr(e, "id", None)}
 
     # find time entries
@@ -62,4 +44,3 @@ async def test_occurs_at_built_for_episodic() -> None:
     # find occurs_at edges
     occurs = [ed for ed in ad.edges if getattr(ed, "rel_type", "").lower() == "occurs_at"]
     assert occurs, "expected OCCURS_AT edges from episodic to time entries"
-

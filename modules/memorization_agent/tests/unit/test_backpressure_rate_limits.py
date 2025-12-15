@@ -6,7 +6,7 @@ import time
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
 
-def test_offer_queue_full_with_rate_limit():
+async def test_offer_queue_full_with_rate_limit():
     """When rate limiter blocks before queue.get(), queue should back up and offer() returns False when full."""
     cfg = OrchestratorConfig(
         concurrency=1,
@@ -33,12 +33,12 @@ def test_offer_queue_full_with_rate_limit():
         # second offer should fail since queue_maxsize=1 and consumer hasn't consumed yet (rate limiter blocks)
         return ok1, ok2
 
-    ok1, ok2 = asyncio.run(run_case())
+    ok1, ok2 = await run_case()
     assert ok1 is True
     assert ok2 is False
 
 
-def test_rate_limit_spacing():
+async def test_rate_limit_spacing():
     """Videos should be scheduled no faster than rate_limit_per_sec."""
     rate = 5.0  # 5 per second -> ~0.2s spacing
     cfg = OrchestratorConfig(
@@ -69,7 +69,7 @@ def test_rate_limit_spacing():
             assert orch.offer(p) is True
         await orch.drain()
 
-    asyncio.run(run_case())
+    await run_case()
     # ensure we recorded all three
     assert len(starts) == 3
     # extract times in submission order

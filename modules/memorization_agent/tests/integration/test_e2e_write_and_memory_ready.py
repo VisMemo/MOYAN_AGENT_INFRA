@@ -38,7 +38,17 @@ def test_e2e_write_publishes_memory_ready(monkeypatch):
         from modules.memory.contracts.memory_models import MemoryEntry
 
         entries.append(
-            MemoryEntry(kind="semantic", modality="text", contents=["我 喜欢 科幻 电影"], metadata={"source": "test"})
+            MemoryEntry(
+                kind="semantic",
+                modality="text",
+                contents=["我 喜欢 科幻 电影"],
+                metadata={
+                    "source": "test",
+                    "user_id": ["u-test"],
+                    "memory_domain": "demo",
+                    "run_id": "r-test",
+                },
+            )
         )
         res = await adapter.write(entries, edges=[])
         assert isinstance(res, dict) and "version" in res
