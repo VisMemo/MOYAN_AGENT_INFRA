@@ -152,9 +152,7 @@ class VisionExtractor:
                             out_path.write_bytes(base64.b64decode(raw))
                             extras["image_ref"] = str(out_path)
                             extras["image_mime"] = "image/jpeg"
-                        except Exception:
-                            pass
-                        try:
+                            # Only drop the original base64 after a successful write.
                             extras.pop("face_base64", None)
                         except Exception:
                             pass
