@@ -31,8 +31,12 @@ from modules.memory.contracts.graph_models import (
 from modules.memory.application.service import MemoryService
 from modules.memory.application.graph_service import GraphService
 
-# Service factory (configured with YAML/env)
-from modules.memory.api.server import create_service
+
+def create_service(*args, **kwargs):
+    """Lazy import to avoid importing FastAPI/Neo4j wiring at module import time."""
+    from modules.memory.api.server import create_service as _create_service
+
+    return _create_service(*args, **kwargs)
 
 __all__ = [
     "MemoryEntry",

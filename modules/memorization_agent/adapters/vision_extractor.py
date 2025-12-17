@@ -6,6 +6,10 @@ from pathlib import Path
 import os
 
 from modules.memorization_agent.domain.models import GraphEvidence
+from modules.memorization_agent.domain.stable_ids import (
+    stable_face_evidence_id,
+    stable_object_evidence_id,
+)
 
 
 def _clip_for_frame(segments: Sequence[Mapping[str, Any]], frame_id: int) -> tuple[Optional[int], Optional[str]]:
@@ -69,6 +73,13 @@ class VisionExtractor:
         stride: int,
         max_frames_per_segment: int,
     ) -> VisionExtractionResult:
+        source_id = "unknown"
+        try:
+            if segments:
+                source_id = str(segments[0].get("source_id") or source_id)
+        except Exception:
+            source_id = "unknown"
+
         id2faces = self._face_detector(
             vg,
             frames,
@@ -85,12 +96,6 @@ class VisionExtractor:
         for faces in (id2faces or {}).values():
             for idx, face in enumerate(faces):
                 try:
-                    # DEBUG: Check extra_data keys
-                    if idx == 0:
-                        print(f"[DEBUG] Face extra_data keys: {list(face.get('extra_data', {}).keys())}")
-                        if 'face_base64' in face.get('extra_data', {}):
-                            print(f"[DEBUG] face_base64 length: {len(face.get('extra_data', {})['face_base64'])}")
-                    
                     raw_cid = face.get("cluster_id")
                     try:
                         cid_int = int(raw_cid) if raw_cid is not None else None
@@ -104,7 +109,12 @@ class VisionExtractor:
                     clip_id, seg_id = _clip_for_frame(segments, fid) if fid >= 0 else (None, None)
                     matched = face.get("matched_node")
                     ent_key = f"face_{matched}" if matched is not None else f"cluster_{cid_int}"
-                    det_id = f"face_{ent_key}_{idx}"
+                    det_id = stable_face_evidence_id(
+                        source_id=source_id,
+                        segment_id=str(seg_id) if seg_id is not None else None,
+                        frame_id=fid,
+                        bbox=bbox if isinstance(bbox, (list, tuple)) else None,
+                    )
                     timestamp = (fid / sample_fps) if (fid >= 0 and sample_fps > 0) else None
                     face_det = {
                         "id": det_id,
@@ -140,32 +150,32 @@ class VisionExtractor:
                     face_dets.append(face_det)
                     clusters.setdefault(ent_key, {"id": ent_key, "type": "PERSON", "evidence_ids": []})
                     clusters[ent_key]["evidence_ids"].append(det_id)
+                    emb = face.get("face_emb")
+                    try:
+                        if isinstance(emb, (list, tuple)) and emb:
+                            emb_val = tuple(float(x) for x in emb)
+                        else:
+                            emb_val = None
+                    except Exception:
+                        emb_val = None
                     evidences.append(
                         GraphEvidence(
                             id=det_id,
                             segment_id=seg_id,
-                            source_id=str(seg_id or "unknown"),
+                            source_id=source_id,
                             algorithm="face_cluster",
                             algorithm_version="v1",
                             confidence=float(face_det["score"] or 0.0),
                             modality="video",
+                            embedding=emb_val,
                             bbox=str(bbox) if bbox is not None else None,
                             offset_in_segment=timestamp,
                             text=None,
                             subtype="face",
-                            extras={
-                                "cluster_id": ent_key,
-                                "matched_node": matched,
-                                "frame_id": fid,
-                                "face_base64": face.get("extra_data", {}).get("face_base64"),
-                            },
+                            extras=extras,
                         )
                     )
                 except Exception as e:
-                    try:
-                        print(f"[DEBUG] face evidence build error: {type(e).__name__}: {e}")
-                    except Exception:
-                        pass
                     continue
 
         result = VisionExtractionResult(
@@ -200,8 +210,17 @@ class VisionExtractor:
             except Exception:
                 frame_id = -1
             clip_id, seg_id = _clip_for_frame(segments, frame_id) if frame_id >= 0 else (None, None)
+            bbox = det.get("bbox")
             timestamp = (frame_id / sample_fps) if (frame_id >= 0 and sample_fps > 0) else None
+            det_id = stable_object_evidence_id(
+                source_id=str(source_id),
+                segment_id=str(seg_id) if seg_id is not None else None,
+                frame_id=frame_id,
+                label=str(label),
+                bbox=bbox if isinstance(bbox, (list, tuple)) else None,
+            )
             detection = {
+                "id": det_id,
                 "label": label,
                 "score": float(det.get("score", 0.0)),
                 "frame_id": frame_id,
@@ -211,20 +230,26 @@ class VisionExtractor:
                 "model": "yolo",
                 "version": "v8",
             }
+            if bbox is not None:
+                detection["bbox"] = bbox
             detections.append(detection)
             evidences.append(
                 GraphEvidence(
-                    id=f"object_{len(evidences)}",
+                    id=det_id,
                     segment_id=seg_id,
                     source_id=str(source_id),
                     algorithm="yolo",
                     algorithm_version=str(det.get("version") or "v8"),
                     confidence=float(detection["score"] or 0.0),
                     modality="video",
-                    bbox=None,
+                    bbox=str(bbox) if bbox is not None else None,
                     offset_in_segment=timestamp,
                     text=str(label),
                     subtype="object",
+                    extras={
+                        "label": str(label),
+                        "frame_id": frame_id,
+                    },
                 )
             )
 

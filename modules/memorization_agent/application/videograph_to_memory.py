@@ -53,6 +53,8 @@ class VideoGraphMapper:
     def _apply_three_keys(self, md: Dict[str, Any], defaults: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         md2 = dict(md)
         if defaults:
+            if defaults.get("tenant_id") is not None:
+                md2["tenant_id"] = str(defaults.get("tenant_id"))
             if defaults.get("user_id") is not None:
                 uid = defaults.get("user_id")
                 md2["user_id"] = list(uid) if isinstance(uid, list) else [str(uid)]

@@ -79,6 +79,12 @@ pipeline:
     iou: 0.45
     max_frames: 400
     labels: ["person", "man", "woman", "couch", "sofa", "tv", "remote", "bottle", "cup"]
+    entity_whitelist: []
+  identity:
+    enable: true
+    db_path: ".cache/memorization/identity_registry.sqlite3"
+    face_cosine_threshold: 0.75
+    voice_cosine_threshold: 0.85
   scene:
     clip_model: ViT-B/32
     pretrained: laion2b_s34b_b79k

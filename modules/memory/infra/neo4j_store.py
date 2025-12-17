@@ -19,6 +19,9 @@ from modules.memory.contracts.graph_models import (
 import logging
 
 
+MEMORY_NODE_LABEL = "MemoryNode"
+
+
 class Neo4jStore:
     """Neo4j 图存储门面（接口雏形，待实现）。
 
@@ -57,7 +60,20 @@ class Neo4jStore:
                 def _make(uri_str: str):
                     try:
                         encrypted = bool(self.settings.get("encrypted", False))
-                        return GraphDatabase.driver(uri_str, auth=(user, password), encrypted=encrypted)
+                        timeout_raw = self.settings.get("connection_timeout_s") or os.getenv("NEO4J_CONNECTION_TIMEOUT_S") or 5.0
+                        try:
+                            timeout_s = float(timeout_raw)
+                        except Exception:
+                            timeout_s = 5.0
+                        kwargs: Dict[str, Any] = {"auth": (user, password), "encrypted": encrypted}
+                        if timeout_s and timeout_s > 0:
+                            kwargs["connection_timeout"] = timeout_s
+                        try:
+                            return GraphDatabase.driver(uri_str, **kwargs)
+                        except TypeError:
+                            # Older driver: connection_timeout not supported
+                            kwargs.pop("connection_timeout", None)
+                            return GraphDatabase.driver(uri_str, **kwargs)
                     except Exception:
                         return None
                 drv = _make(uri)
@@ -89,6 +105,19 @@ class Neo4jStore:
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
                 statements = [
+                    # P0: Separate MemoryEntry projection graph from typed TKG graph labels.
+                    # Legacy memory nodes were stored as :Entity without tenant_id, which conflicts with
+                    # Graph v0.x node-key constraints on :Entity(tenant_id,id). Migrate them first.
+                    (
+                        "MATCH (n:Entity) "
+                        "WHERE n.tenant_id IS NULL AND ("
+                        "n.kind IS NOT NULL OR n.modality IS NOT NULL OR n.memory_domain IS NOT NULL OR "
+                        "n.run_id IS NOT NULL OR n.user_id IS NOT NULL OR n.memory_scope IS NOT NULL OR "
+                        "n.timestamp IS NOT NULL OR n.clip_id IS NOT NULL OR n.text IS NOT NULL"
+                        ") "
+                        f"SET n:{MEMORY_NODE_LABEL} "
+                        "REMOVE n:Entity"
+                    ),
                     "CREATE CONSTRAINT media_segment_id IF NOT EXISTS FOR (n:MediaSegment) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT evidence_id IF NOT EXISTS FOR (n:Evidence) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
@@ -101,6 +130,11 @@ class Neo4jStore:
                     "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT pending_equiv_id IF NOT EXISTS FOR (n:PendingEquiv) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
+                    f"CREATE CONSTRAINT memory_node_id IF NOT EXISTS FOR (n:{MEMORY_NODE_LABEL}) REQUIRE n.id IS UNIQUE",
+                    # P0: Graph-first retrieval wants fast text lookup. Best-effort fulltext indexes (Neo4j 5 syntax).
+                    "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
+                    "CREATE FULLTEXT INDEX tkg_utterance_text_v1 IF NOT EXISTS FOR (n:UtteranceEvidence) ON EACH [n.raw_text]",
+                    "CREATE FULLTEXT INDEX tkg_evidence_text_v1 IF NOT EXISTS FOR (n:Evidence) ON EACH [n.text]",
                 ]
                 for stmt in statements:
                     try:
@@ -115,6 +149,20 @@ class Neo4jStore:
                                 "reason": str(exc),
                             },
                         )
+                        # If Neo4j is down / auth is wrong, do not spin on every statement.
+                        try:
+                            from neo4j.exceptions import AuthError, ServiceUnavailable, SessionExpired  # type: ignore
+
+                            if isinstance(exc, (AuthError, ServiceUnavailable, SessionExpired)):
+                                break
+                        except Exception:
+                            pass
+                        name = exc.__class__.__name__
+                        msg = str(exc).lower()
+                        if name in {"AuthError", "ServiceUnavailable", "SessionExpired"}:
+                            break
+                        if "failed to establish connection" in msg or "service unavailable" in msg or "handshake" in msg:
+                            break
                         continue
         except Exception as exc:
             self._logger.warning(
@@ -529,6 +577,231 @@ LIMIT $limit
         except Exception as e:
             self._logger.error(f"query_events failed: {e}", exc_info=True)
             return []
+
+    async def search_event_candidates(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        limit: int = 10,
+        source_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return ranked Event candidates for a free-text query.
+
+        Strategy (best-effort):
+        - Prefer Neo4j fulltext indexes over Event.summary / UtteranceEvidence.raw_text / Evidence.text.
+        - Fallback to `toLower(..) CONTAINS toLower($q)` when fulltext is unavailable.
+        """
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = (query or "").strip()
+        if not q:
+            return []
+        bounded_limit = max(1, min(int(limit), 200))
+
+        def _rows_to_hits(rows: Iterable[Any], *, matched: str) -> List[Dict[str, Any]]:
+            hits: List[Dict[str, Any]] = []
+            for row in rows:
+                ev = row.get("event")
+                if not ev:
+                    continue
+                props = dict(ev)
+                hits.append(
+                    {
+                        "event_id": props.get("id"),
+                        "summary": props.get("summary"),
+                        "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                        "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                        "source_id": row.get("source_id"),
+                        "score": float(row.get("score") or 0.0),
+                        "matched": matched,
+                    }
+                )
+            return hits
+
+        def _merge(best: Dict[str, Dict[str, Any]], incoming: List[Dict[str, Any]]) -> None:
+            for hit in incoming:
+                event_id = hit.get("event_id")
+                if not event_id:
+                    continue
+                prev = best.get(str(event_id))
+                if prev is None:
+                    best[str(event_id)] = hit
+                    continue
+                if float(hit.get("score") or 0.0) > float(prev.get("score") or 0.0):
+                    best[str(event_id)] = hit
+                    continue
+                if not prev.get("source_id") and hit.get("source_id"):
+                    prev["source_id"] = hit.get("source_id")
+
+        hits_by_id: Dict[str, Dict[str, Any]] = {}
+
+        event_fulltext = """
+CALL db.index.fulltext.queryNodes('tkg_event_summary_v1', $q) YIELD node, score
+WITH node AS ev, score
+WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, score, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, score AS score, seg.source_id AS source_id
+ORDER BY score DESC
+LIMIT $limit
+"""
+        event_contains = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND toLower(ev.summary) CONTAINS toLower($q)
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, 1.0 AS score, seg.source_id AS source_id
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+
+        utt_fulltext = """
+CALL db.index.fulltext.queryNodes('tkg_utterance_text_v1', $q) YIELD node, score
+WITH node AS utt, score
+WHERE utt.tenant_id = $tenant AND (utt.expires_at IS NULL OR utt.expires_at > datetime())
+MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, max(score) AS score, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, score AS score, seg.source_id AS source_id
+ORDER BY score DESC
+LIMIT $limit
+"""
+        utt_contains = """
+MATCH (utt:UtteranceEvidence {tenant_id: $tenant})
+WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+  AND toLower(utt.raw_text) CONTAINS toLower($q)
+MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, 0.8 AS score, seg.source_id AS source_id
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+
+        evd_fulltext = """
+CALL db.index.fulltext.queryNodes('tkg_evidence_text_v1', $q) YIELD node, score
+WITH node AS evd, score
+WHERE evd.tenant_id = $tenant AND (evd.expires_at IS NULL OR evd.expires_at > datetime())
+MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, max(score) AS score, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, score AS score, seg.source_id AS source_id
+ORDER BY score DESC
+LIMIT $limit
+"""
+        evd_contains = """
+MATCH (evd:Evidence {tenant_id: $tenant})
+WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+  AND evd.text IS NOT NULL
+  AND toLower(evd.text) CONTAINS toLower($q)
+MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+WITH ev, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, 0.6 AS score, seg.source_id AS source_id
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                try:
+                    rows = sess.run(
+                        event_fulltext,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
+                except Exception:
+                    rows = sess.run(
+                        event_contains,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
+
+                try:
+                    rows = sess.run(
+                        utt_fulltext,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="utterance"))
+                except Exception:
+                    rows = sess.run(
+                        utt_contains,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="utterance"))
+
+                try:
+                    rows = sess.run(
+                        evd_fulltext,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="evidence"))
+                except Exception:
+                    rows = sess.run(
+                        evd_contains,
+                        tenant=tenant_id,
+                        q=q,
+                        source_id=source_id,
+                        limit=bounded_limit,
+                    )
+                    _merge(hits_by_id, _rows_to_hits(rows, matched="evidence"))
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.search_event_candidates.failed",
+                extra={
+                    "event": "neo4j.search_event_candidates",
+                    "tenant_id": tenant_id,
+                    "status": "error",
+                    "reason": str(exc),
+                },
+                exc_info=True,
+            )
+            return []
+
+        items = list(hits_by_id.values())
+        items.sort(
+            key=lambda it: (float(it.get("score") or 0.0), it.get("t_abs_start") or ""),
+            reverse=True,
+        )
+        return items[:bounded_limit]
 
     async def query_first_meeting(
         self,
@@ -1497,9 +1770,9 @@ RETURN count(*) AS updated
                     label = _label_for(e)
                     text = e.contents[0] if e.contents else None
                     md = dict(e.metadata)
-                    # Merge node with Entity label and properties, then apply type label backfill
+                    # Merge MemoryEntry projection node (separate from typed TKG graph :Entity label).
                     sess.run(
-                        f"MERGE (n:Entity {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
+                        f"MERGE (n:{MEMORY_NODE_LABEL} {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
                         "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids, n.memory_scope=$scope "
                         # label backfill for node
                         "FOREACH (_ IN CASE WHEN $kind = 'episodic' THEN [1] ELSE [] END | SET n:Episodic) "
@@ -1526,7 +1799,7 @@ RETURN count(*) AS updated
                         w = ed.weight if ed.weight is not None else 1.0
                         rel = ed.rel_type.upper()
                         sess.run(
-                            f"MERGE (s:Entity {{id:$src}}) MERGE (d:Entity {{id:$dst}}) "
+                            f"MERGE (s:{MEMORY_NODE_LABEL} {{id:$src}}) MERGE (d:{MEMORY_NODE_LABEL} {{id:$dst}}) "
                             f"MERGE (s)-[r:{rel}]->(d) "
                             "SET r.weight = coalesce(r.weight, 0.0) + $w",
                             src=ed.src_id,
@@ -1592,8 +1865,8 @@ RETURN count(*) AS updated
             with self._driver.session() as sess:
                 # Merge relation and ensure source/target nodes carry proper type labels if kind/modality present
                 q = (
-                    f"MERGE (s:Entity {{id:$src}}) "
-                    f"MERGE (d:Entity {{id:$dst}}) "
+                    f"MERGE (s:{MEMORY_NODE_LABEL} {{id:$src}}) "
+                    f"MERGE (d:{MEMORY_NODE_LABEL} {{id:$dst}}) "
                     f"MERGE (s)-[r:{rel}]->(d) "
                     "SET r.weight = coalesce(r.weight, 0.0) + $w "
                     # label backfill for s
@@ -1677,7 +1950,7 @@ RETURN count(*) AS updated
         return "Node"
 
     async def repair_node_labels(self) -> Dict[str, int]:
-        """修复节点标签缺失问题：确保所有Entity节点都有正确的类型标签
+        """修复节点标签缺失问题：确保所有 MemoryNode 节点都有正确的类型标签
 
         Returns:
             修复统计：每个标签类型的修复数量
@@ -1687,9 +1960,9 @@ RETURN count(*) AS updated
         stats = {"Episodic": 0, "Image": 0, "Voice": 0, "Semantic": 0, "Structured": 0, "Node": 0}
         try:
             with self._driver.session() as sess:
-                # 查询所有只有Entity标签但缺少类型标签的节点
+                # 查询所有 MemoryNode 但缺少类型标签的节点
                 nodes = sess.run("""
-                    MATCH (n:Entity)
+                    MATCH (n:MemoryNode)
                     WHERE NOT n:Episodic
                       AND NOT n:Image
                       AND NOT n:Voice
@@ -1705,7 +1978,7 @@ RETURN count(*) AS updated
                     label = self._label_from_props(kind, modality)
                     # 添加对应的类型标签
                     sess.run(
-                        f"MATCH (n:Entity {{id: $id}}) SET n:{label}",
+                        f"MATCH (n:{MEMORY_NODE_LABEL} {{id: $id}}) SET n:{label}",
                         id=nid
                     )
                     if label in stats:
@@ -1727,7 +2000,7 @@ RETURN count(*) AS updated
         try:
             with self._driver.session() as sess:
                 sess.run(
-                    "MERGE (s:Entity {id:$src}) MERGE (d:Entity {id:$dst}) "
+                    f"MERGE (s:{MEMORY_NODE_LABEL} {{id:$src}}) MERGE (d:{MEMORY_NODE_LABEL} {{id:$dst}}) "
                     "MERGE (s)-[r:EQUIVALENCE]->(d) SET r.pending=true, r.score = $score, r.reason = $reason, r.updated_at = timestamp()",
                     src=src_id,
                     dst=dst_id,
@@ -1743,7 +2016,7 @@ RETURN count(*) AS updated
         try:
             with self._driver.session() as sess:
                 q = (
-                    "MATCH (s:Entity)-[r:EQUIVALENCE]->(d:Entity) "
+                    f"MATCH (s:{MEMORY_NODE_LABEL})-[r:EQUIVALENCE]->(d:{MEMORY_NODE_LABEL}) "
                     "WHERE coalesce(r.pending,false) = true "
                     "RETURN s.id AS src, d.id AS dst, coalesce(r.score,0.0) AS score, r.reason AS reason "
                     "LIMIT $lim"
@@ -1768,7 +2041,7 @@ RETURN count(*) AS updated
                     w = float(weight) if weight is not None else None
                     # Ensure relation exists, then clear pending and set timestamps/weights
                     sess.run(
-                        "MERGE (s:Entity {id:$src}) MERGE (d:Entity {id:$dst}) "
+                        f"MERGE (s:{MEMORY_NODE_LABEL} {{id:$src}}) MERGE (d:{MEMORY_NODE_LABEL} {{id:$dst}}) "
                         "MERGE (s)-[r:EQUIVALENCE]->(d) "
                         "SET r.pending = false, r.confirmed_at = timestamp(), r.weight = coalesce(r.weight, 0.0) + coalesce($w, 0.0)",
                         src=src, dst=dst, w=w,
@@ -1787,7 +2060,7 @@ RETURN count(*) AS updated
             with self._driver.session() as sess:
                 for (src, dst) in pairs:
                     sess.run(
-                        "MATCH (s:Entity {id:$src})-[r:EQUIVALENCE]->(d:Entity {id:$dst}) DELETE r",
+                        f"MATCH (s:{MEMORY_NODE_LABEL} {{id:$src}})-[r:EQUIVALENCE]->(d:{MEMORY_NODE_LABEL} {{id:$dst}}) DELETE r",
                         src=src, dst=dst,
                     )
                     deleted += 1
@@ -2030,7 +2303,7 @@ RETURN count(*) AS updated
         def _merge_nodes(tx, chunk: List[Dict[str, Any]]):
             cypher = (
                 "UNWIND $nodes AS n "
-                "MERGE (e:Entity {id:n.id}) "
+                f"MERGE (e:{MEMORY_NODE_LABEL} {{id:n.id}}) "
                 "SET e.kind=n.kind, e.modality=n.modality, e.text=n.text, e.source=n.source, "
                 "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
                 # label backfill for each node
@@ -2080,7 +2353,7 @@ RETURN count(*) AS updated
                     raise ValueError(f"Invalid relation type: {rel}. Must be one of {ALLOWED_RELS}")
 
                 cypher = (
-                    f"MERGE (s:Entity {{id:$src}}) MERGE (d:Entity {{id:$dst}}) "
+                    f"MERGE (s:{MEMORY_NODE_LABEL} {{id:$src}}) MERGE (d:{MEMORY_NODE_LABEL} {{id:$dst}}) "
                     f"MERGE (s)-[e:{rel}]->(d) SET e.weight = coalesce(e.weight,0.0) + $w"
                 )
                 tx.run(cypher, src=r["src"], dst=r["dst"], w=r["weight"])
@@ -2125,13 +2398,13 @@ RETURN count(*) AS updated
                     where_parts.append("($domain IS NULL OR n.memory_domain = $domain)")
                     params["domain"] = memory_domain
                 wc = " AND ".join(where_parts)
-                q1 = f"MATCH (s:Entity {{id:$sid}})-[r]->(n) WHERE {wc} RETURN n.id AS nid, type(r) AS rel, r.weight AS w LIMIT $cap"
+                q1 = f"MATCH (s:{MEMORY_NODE_LABEL} {{id:$sid}})-[r]->(n) WHERE {wc} RETURN n.id AS nid, type(r) AS rel, r.weight AS w LIMIT $cap"
                 params["cap"] = int(cap)
                 for rec in tx.run(q1, **params):
                     items.append({"to": rec["nid"], "rel": rec["rel"], "weight": float(rec["w"] or 0.0), "hop": 1})
                 # hop2 optional
                 if max_hops >= 2:
-                    q2 = f"MATCH (s:Entity {{id:$sid}})-[r1]->(m)-[r2]->(n) WHERE {' AND '.join(where_parts).replace('r','r2')} RETURN n.id AS nid, type(r2) AS rel, r2.weight AS w LIMIT $cap"
+                    q2 = f"MATCH (s:{MEMORY_NODE_LABEL} {{id:$sid}})-[r1]->(m)-[r2]->(n) WHERE {' AND '.join(where_parts).replace('r','r2')} RETURN n.id AS nid, type(r2) AS rel, r2.weight AS w LIMIT $cap"
                     for rec in tx.run(q2, **params):
                         items.append({"to": rec["nid"], "rel": rec["rel"], "weight": float(rec["w"] or 0.0), "hop": 2})
                 out[sid] = items[:cap]

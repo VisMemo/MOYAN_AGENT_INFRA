@@ -20,6 +20,33 @@
 
 ## 1. 已完成里程碑
 
+### P0：两套图标签隔离（2025-12-16）
+- **范围**：`modules/memory/infra/neo4j_store.py`（MemoryEntry 图写入/路径查询）、`modules/memory/tests/unit/test_neo4j_batch_and_paths.py`（回归）。
+- **决策（Why）**：typed TKG Graph（`/graph/v0/*`）与 MemoryEntry 投影图（`/search` 的邻域扩展）在同一个 Neo4j 实例内共存时，若共用 `:Entity` 标签会与 Graph v0 的 node-key 约束 `(tenant_id,id)` 冲突，并造成语义与治理边界混乱；必须先把“真相图”和“索引投影图”分开。
+- **实现（What/How）**：
+  - 引入 `:MemoryNode` 作为 MemoryEntry 投影图的基类标签，`merge_nodes_edges* / merge_rel* / find_paths / repair_node_labels / EQUIVALENCE` 全部改用该标签；
+  - 在 `_ensure_v0_schema()` 开头加入 best-effort 迁移：把历史上误写成 `:Entity` 且缺失 `tenant_id` 的 Memory 节点迁移为 `:MemoryNode`，再创建 Graph v0.x 约束，避免“先写脏数据 → 约束永远建不上”的死局；
+  - 为 `:MemoryNode(id)` 增加唯一约束（best-effort）。
+- **验证（Test）**：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_neo4j_batch_and_paths.py -q`
+- **备注**：沙箱环境禁止绑定本地端口，`tests/unit/test_api_auth_security.py` 中的 JWKS 本地 HTTPServer 用例会触发 `PermissionError`，与本变更无关。
+
+### P0：TKG Graph-first 搜索（/graph/v1/search）（2025-12-16）
+- **范围**：
+  - `modules/memory/infra/neo4j_store.py`：新增 `search_event_candidates` + best-effort fulltext 索引创建；
+  - `modules/memory/application/graph_service.py`：新增 `search_events_v1`（候选事件 → 证据链）；
+  - `modules/memory/api/server.py`：新增 `POST /graph/v1/search`（带熔断+超时）；注册 `graph_search` breaker；
+  - `modules/memory/docs/GRAPH_v1.md`：补充 Graph-first 检索说明；
+  - 单测：`modules/memory/tests/unit/test_graph_search_v1.py`、`modules/memory/tests/unit/test_neo4j_search_event_candidates.py`。
+- **决策（Why）**：
+  - L1–L5 问答需要可追溯证据链（Utterance/Evidence/Segment），因此检索应优先落在 typed TKG Graph（真相源）而不是 MemoryEntry 投影图；
+  - 允许 fulltext 缺失时降级（CONTAINS），保证开发/小环境可用；同时给生产准备好索引以保证性能。
+- **实现（What/How）**：
+  - Neo4j 层：按 `Event.summary` + `UtteranceEvidence.raw_text` + `Evidence.text` 做候选召回，结果去重并按 `score/recency` 排序；
+  - Service 层：对候选 Event 调用 `explain_event_evidence` 拼装结构化证据包（复用 explain LRU 缓存）；
+  - API 层：`POST /graph/v1/search` 返回 `items[]`（每项包含 `event_id/score` + `event/entities/places/timeslices/evidences/utterances`）。
+- **验证（Test）**：
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_search_v1.py modules/memory/tests/unit/test_neo4j_search_event_candidates.py -q`
+
 ### 安全与边界防护（2025-12-05）
 - **范围**：`api/server.py` 增加请求体大小限制与按租户令牌桶限流中间件；`config/memory.config.production.yaml` 提供生产姿态；`config/ingress/nginx.production.conf` 提供带 TLS/CORS/速率限制的边界模板；`tests/unit/test_api_limits.py` 验证防护逻辑；`application/config.py` 支持 `MEMORY_CONFIG_PROFILE` 选择配置文件。
 - **决策（Why）**：落实 Week 1 “默认安全姿态” 交付项，在应用层阻断超大 payload 与滥用突发流量，为多租户部署准备默认启用的鉴权+节流配置。
@@ -482,3 +509,33 @@
   - 补齐“外接 SaaS/IdP 未定”的兼容策略：冻结最小 claims 合同（`tenant_id` + `sub`），推荐在网关层归一化（签发内部 JWT），避免把 Memory 绑死在某一家 SaaS 的 token 形态上。
 - 验证（Test）
   - 本周期为文档合同补全，未引入代码行为变更；代码落地与测试将作为下一周期交付项（见 TODO）。
+
+---
+
+## 7. P0 向量检索“零命中”排查工具（2025-12-16）
+
+- 目标
+  - 将“写入成功但 `/search` 返回 0 命中”的排查从猜测变为可验证事实：Qdrant 里是否真的有 points？payload 的 `metadata.tenant_id/user_id/run_id` 长什么样？
+  - 不扩张 HTTP API 面：提供脚本而非新增服务端 debug 端点。
+- 实现
+  - 新增脚本 `modules/memory/scripts/debug_qdrant_state.py`：列出 config 中的 collection，输出 points 总数/按 tenant+user 过滤后的 count，并 scroll 少量样本打印 `metadata.*`。
+  - 新增单测 `modules/memory/tests/unit/test_debug_qdrant_state_filter.py`：锁定脚本的 filter 组装逻辑（不依赖真实 Qdrant）。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_debug_qdrant_state_filter.py -q`
+- 评估
+  - 能快速定位是“根本没写入点”还是“过滤键不一致/为空”，为后续修复提供确定依据。
+
+---
+
+## 8. P0 ANN 阈值自动降级（2025-12-16）
+
+- 目标
+  - 解决一种常见“假空结果”：Qdrant 中有 points（过滤也能命中），但因为配置默认 `ann.threshold` 过高或 embedding 质量不稳定导致 `score_threshold` 把结果全过滤，最终 `/search` 的 `vec_hits=0`。
+  - 保持向后兼容：调用方显式传 `threshold` 时不改行为；仅对“来自配置的默认阈值”启用降级重试。
+- 实现
+  - `application/service.py`：当 `threshold` 来自配置默认值且本轮 `search_vectors(...)` 返回空时，自动重试一次 `threshold=None`（不传 `score_threshold`），并在 trace attempts 里记录 `relaxed_threshold/vec_hits_relaxed`。
+  - 新增单测 `tests/unit/test_search_threshold_relax_fallback.py`：用 fake vector store 断言会发生第二次无阈值检索并返回 hits。
+- 测试验证
+  - `PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_search_threshold_relax_fallback.py -q`
+- 评估
+  - “默认阈值导致的全空”会自动降级为“至少有召回”，更符合用户预期；同时保留显式阈值的严格性，不会悄悄改变对精度敏感的调用方行为。

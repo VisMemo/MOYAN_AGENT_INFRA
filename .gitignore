@@ -137,3 +137,4 @@ qdrant_storage/
 
 # Local-only scratch/context
 infra_context.md
+.hypothesis/

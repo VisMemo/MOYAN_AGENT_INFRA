@@ -39,6 +39,35 @@ from modules.memorization_agent.application.services.observability import (
     persist_stage_artifact,
     stage_span,
 )
+
+
+def _fail_fast_enabled(ctx: Dict[str, Any]) -> bool:
+    try:
+        return bool((ctx.get("routing_ctx") or {}).get("fail_fast", False))
+    except Exception:
+        return False
+
+
+def _required_components(ctx: Dict[str, Any]) -> Dict[str, bool]:
+    try:
+        req = (ctx.get("routing_ctx") or {}).get("required_components") or {}
+        return dict(req) if isinstance(req, dict) else {}
+    except Exception:
+        return {}
+
+
+def _require(ctx: Dict[str, Any], key: str) -> bool:
+    req = _required_components(ctx)
+    try:
+        return bool(req.get(key, False))
+    except Exception:
+        return False
+
+
+def _fail(ctx: Dict[str, Any], code: str, detail: str) -> None:
+    if not _fail_fast_enabled(ctx):
+        return
+    raise RuntimeError(f"{code}: {detail}")
 from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memorization_agent.application.services.events import (
     synthesize_detection_events,
@@ -58,6 +87,84 @@ from modules.shared.lib.image_hash import average_hash_b64, is_similar
 from .errors import SlicingError
 
 logger = logging.getLogger(__name__)
+
+def _ensure_episodic_text_fallback(vg: Any) -> int:
+    """Ensure episodic nodes have minimal searchable text in metadata.contents.
+
+    Why:
+    - Fusion intentionally avoids writing placeholder contents to prevent polluting memory text.
+    - If ASR/LLM semantic is unavailable, episodic entries may end up with empty contents, and Qdrant
+      will skip them (and text queries will return zero hits).
+
+    Strategy:
+    - Only fill when contents is missing/empty.
+    - Derive a deterministic summary from segment metadata + linked faces/images.
+    """
+    try:
+        nodes = getattr(vg, "nodes", {}) or {}
+        edges = getattr(vg, "edges", {}) or {}
+        if not isinstance(nodes, dict) or not isinstance(edges, dict):
+            return 0
+        # Build adjacency for img links
+        epi_to_imgs: dict[int, set[int]] = {}
+        for (a, b), _w in edges.items():
+            try:
+                ia = int(a)
+                ib = int(b)
+            except Exception:
+                continue
+            epi_to_imgs.setdefault(ia, set()).add(ib)
+            epi_to_imgs.setdefault(ib, set()).add(ia)
+
+        filled = 0
+        for node_id, node in nodes.items():
+            try:
+                if getattr(node, "type", None) != "episodic":
+                    continue
+                md = dict(getattr(node, "metadata", {}) or {})
+                contents = md.get("contents") or []
+                if isinstance(contents, list) and any(str(x).strip() for x in contents):
+                    continue
+                clip_id = md.get("clip_id")
+                label = str(md.get("segment_label") or "").strip()
+                start = md.get("start")
+                end = md.get("end")
+
+                # linked img nodes (faces) for this episodic node
+                linked: list[int] = []
+                for other in sorted(epi_to_imgs.get(int(node_id), set())):
+                    try:
+                        other_node = nodes.get(int(other))
+                        if getattr(other_node, "type", None) == "img":
+                            linked.append(int(other))
+                    except Exception:
+                        continue
+                face_part = ""
+                if linked:
+                    face_ids = ", ".join([f"face_{i}" for i in linked[:5]])
+                    face_part = f" faces={face_ids}"
+
+                time_part = ""
+                try:
+                    if start is not None and end is not None:
+                        time_part = f" [{float(start):.2f}-{float(end):.2f}s]"
+                except Exception:
+                    time_part = ""
+
+                # include a stable keyword "event" so generic queries can still recall something
+                text = f"event clip={clip_id}{time_part}"
+                if label:
+                    text = f"{text} {label}"
+                if face_part:
+                    text = f"{text}{face_part}"
+                md["contents"] = [text]
+                node.metadata = md
+                filled += 1
+            except Exception:
+                continue
+        return filled
+    except Exception:
+        return 0
 
 
 def _ensure_processing_config(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -496,6 +603,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     segments = _segments_from_ctx(ctx)
     sample_fps = float((ctx.get("slice") or {}).get("sample_fps") or 0.0)
     if not frames:
+        _fail(ctx, "mema.vision.required_frames_missing", "no frames provided for vision step")
         ctx["vision"] = {"id2faces": {}, "semantic_nodes": []}
         return ctx["vision"]
 
@@ -531,6 +639,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             )
     except Exception as e:
         print(f"[DEBUG] Face detection error: {type(e).__name__}: {e}")
+        if _require(ctx, "faces"):
+            _fail(ctx, "mema.vision.faces.failed", f"{type(e).__name__}: {e}")
         try:
             logger.error(
                 "mema.vision.faces.error",
@@ -588,6 +698,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     enable_objects = rctx.get("enable_object")
     if enable_objects is None:
         enable_objects = True
+    if (not bool(enable_objects)) and _require(ctx, "objects"):
+        _fail(ctx, "mema.vision.objects.required_disabled", "enable_object is false but objects is required")
     object_detection_output: Dict[str, List[Dict[str, Any]]] = {}
     source_id = (ctx.get("slice") or {}).get("source_id") or (ctx.get("video_path") or "unknown")
     if bool(enable_objects):
@@ -601,6 +713,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 objects_result = obj_op(ctx) or {}
                 extractor_for_objects = VisionExtractor(object_detector=lambda _ctx: objects_result)
             except Exception as e:
+                if _require(ctx, "objects"):
+                    _fail(ctx, "mema.vision.objects.failed", f"{type(e).__name__}: {e}")
                 try:
                     logger.error(
                         "mema.vision.objects.error",
@@ -657,6 +771,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
     enable_scenes = rctx.get("enable_scene")
     if enable_scenes is None:
         enable_scenes = True
+    if (not bool(enable_scenes)) and _require(ctx, "scene"):
+        _fail(ctx, "mema.vision.scene.required_disabled", "enable_scene is false but scene is required")
     if bool(enable_scenes):
         try:
             scene_op = get_operator("scene")
@@ -666,6 +782,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 scenes_result = scene_op(ctx) or {}
             except Exception as e:
+                if _require(ctx, "scene"):
+                    _fail(ctx, "mema.vision.scene.failed", f"{type(e).__name__}: {e}")
                 try:
                     logger.error(
                         "mema.vision.scene.error",
@@ -692,6 +810,8 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
                 scenes_result = clip_scene_operator(ctx) or {}
             except Exception as e:
+                if _require(ctx, "scene"):
+                    _fail(ctx, "mema.vision.scene.failed", f"{type(e).__name__}: {e}")
                 try:
                     logger.error(
                         "mema.vision.scene.error",
@@ -1012,62 +1132,102 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
             out = {}
         ctx["audio"] = out
         return out
-    # optional: only import when enabled
     rctx = ctx.get("routing_ctx", {}) or {}
-    enable = bool(rctx.get("enable_diarization", False))
-    # allow explicit asr.mode off to disable audio processing regardless of enable flag
+    enable_diarization = bool(rctx.get("enable_diarization", False))
+    if (not enable_diarization) and _require(ctx, "diarization"):
+        _fail(ctx, "mema.audio.diarization.required_disabled", "enable_diarization is false but diarization is required")
+    # ASR is controlled by asr.mode; it must not be implicitly disabled by diarization toggle.
     try:
         asr_mode = str(((rctx.get("asr") or {}).get("mode", "local"))).lower()
-        if asr_mode == "off":
-            enable = False
     except Exception:
-        pass
+        asr_mode = "local"
     audio_b64 = ctx.get("slice", {}).get("audio_b64")
-    if not enable or not audio_b64:
+    if not audio_b64:
+        if _require(ctx, "asr"):
+            _fail(ctx, "mema.audio.asr.required_missing_input", "slice.audio_b64 is missing")
         ctx["audio"] = {}
+        ctx.setdefault("_diag", {})
+        ctx["_diag"]["audio_skip_reason"] = "missing_audio_b64"
         return {}
-    # Allow test/dry-run override to avoid heavy deps
-    vp_override = ctx.get("voice_processing_override")
-    extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
+    if asr_mode == "off":
+        if _require(ctx, "asr"):
+            _fail(ctx, "mema.audio.asr.required_disabled", "asr.mode is off but asr is required")
+        ctx["audio"] = {}
+        ctx.setdefault("_diag", {})
+        ctx["_diag"]["audio_skip_reason"] = "asr_mode_off"
+        return {}
 
-    vg = _ensure_videograph(ctx)
-    cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
-    os.makedirs(cache_dir, exist_ok=True)
-    save_path = os.path.join(cache_dir, "audios.json")
-    try:
-        audio_result = extractor.extract(
-            vg=vg,
-            audio_b64=audio_b64,
-            video_b64=ctx.get("slice", {}).get("video_b64"),
-            cache_path=save_path,
-            segments=_segments_from_ctx(ctx),
-            routing_ctx=rctx,
-        )
-        id2audios = audio_result.id2audios
-        if audio_result.evidences:
-            ctx.setdefault("evidences", []).extend(audio_result.evidences)
-    except Exception as e:
+    # If diarization is disabled, run ASR-only path (no speaker embeddings / voice nodes).
+    if not enable_diarization:
         try:
-            logger.error(
-                "mema.audio.process.error",
-                extra={
-                    "event": "mema.audio.process.error",
-                    "entity": "audio",
-                    "verb": "process",
-                    "status": "error",
-                    "reason": str(e),
-                },
-                exc_info=True,
+            from modules.memorization_agent.ops.voice_processing import asr_transcribe_with_adapt
+
+            segments, model_used = asr_transcribe_with_adapt(audio_b64, rctx=rctx)
+            # Store in id2audios so existing downstream ASR derivation logic can reuse it.
+            id2audios = {"asr": list(segments or [])}
+            ctx["audio"] = {"id2audios": id2audios, "asr_only": True, "asr_model_used": str(model_used)}
+            ctx.setdefault("_diag", {})
+            ctx["_diag"]["audio_path"] = "asr_only"
+        except Exception as e:
+            if _require(ctx, "asr"):
+                _fail(ctx, "mema.audio.asr.failed", f"{type(e).__name__}: {e}")
+            ctx["audio"] = {}
+            ctx.setdefault("_diag", {})
+            ctx["_diag"]["audio_skip_reason"] = f"asr_only_failed:{type(e).__name__}"
+        # Continue to ASR derivation block below (it reads ctx["audio"].id2audios)
+        id2audios = (ctx.get("audio") or {}).get("id2audios", {}) or {}
+    else:
+        # Full audio pipeline (diarization + speaker embedding + voice nodes)
+        # Allow test/dry-run override to avoid heavy deps
+        vp_override = ctx.get("voice_processing_override")
+        extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
+
+        vg = _ensure_videograph(ctx)
+        cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        os.makedirs(cache_dir, exist_ok=True)
+        save_path = os.path.join(cache_dir, "audios.json")
+        try:
+            audio_result = extractor.extract(
+                vg=vg,
+                audio_b64=audio_b64,
+                video_b64=ctx.get("slice", {}).get("video_b64"),
+                cache_path=save_path,
+                segments=_segments_from_ctx(ctx),
+                routing_ctx=rctx,
             )
-        except Exception:
-            pass
-        try:
-            import logging as _rootlog
-            _rootlog.error("mema.audio.process.error")
-        except Exception:
-            pass
-        id2audios = {}
-    ctx["audio"] = {"id2audios": id2audios}
+            id2audios = audio_result.id2audios
+            if audio_result.evidences:
+                ctx.setdefault("evidences", []).extend(audio_result.evidences)
+            ctx.setdefault("_diag", {})
+            ctx["_diag"]["audio_path"] = "diarization"
+        except Exception as e:
+            if _require(ctx, "diarization"):
+                _fail(ctx, "mema.audio.diarization.failed", f"{type(e).__name__}: {e}")
+            try:
+                logger.error(
+                    "mema.audio.process.error",
+                    extra={
+                        "event": "mema.audio.process.error",
+                        "entity": "audio",
+                        "verb": "process",
+                        "status": "error",
+                        "reason": str(e),
+                    },
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            try:
+                import logging as _rootlog
+                _rootlog.error("mema.audio.process.error")
+            except Exception:
+                pass
+            id2audios = {}
+            ctx.setdefault("_diag", {})
+            ctx["_diag"]["audio_skip_reason"] = f"diarization_failed:{type(e).__name__}"
+
+        ctx["audio"] = {"id2audios": id2audios}
+
     # Derive ASR semantic texts for unified text retrieval (optional)
     try:
         segments = _segments_from_ctx(ctx)
@@ -1078,7 +1238,7 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 return None
         asr_items: list[dict] = []
-        for arr in (id2audios or {}).values():
+        for vid, arr in (id2audios or {}).items():
             for a in (arr or []):
                 txt = a.get("asr")
                 if not txt:
@@ -1102,13 +1262,27 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
                         if not (et < s or st > e):
                             clip_id = int(seg.get("index", 0))
                             break
-                asr_items.append({
+                item = {
                     "text": str(txt),
                     "clip_id": clip_id,
                     "timestamp": timestamp,
-                })
+                }
+                if st is not None:
+                    item["start"] = float(st)
+                if et is not None:
+                    item["end"] = float(et)
+                # diarization path: keep voice_id so downstream can create SPOKEN_BY edges
+                if str(vid) != "asr":
+                    try:
+                        matched = a.get("matched_node", vid)
+                        item["voice_id"] = str(matched)
+                    except Exception:
+                        item["voice_id"] = str(vid)
+                asr_items.append(item)
         if asr_items:
             ctx["asr_memories"] = asr_items
+        elif _require(ctx, "asr"):
+            _fail(ctx, "mema.audio.asr.empty", "asr produced no segments/asr_memories")
         # Best-effort: backfill timestamp/clip_id into VG voice nodes using earliest segment
         try:
             vg_local = _ensure_videograph(ctx)
@@ -1453,6 +1627,8 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
     # 可通过 routing_ctx.enable_llm_semantic 控制是否启用
     enable = bool(ctx.get("routing_ctx", {}).get("enable_llm_semantic", False))
     if not enable:
+        if _require(ctx, "llm_semantic"):
+            _fail(ctx, "mema.semantic.required_disabled", "enable_llm_semantic is false but llm_semantic is required")
         ctx["semantic_memories"] = []
         return {"semantic_enhance": False}
     
@@ -1487,6 +1663,8 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
         adapter = getattr(provider, "_adapter", None)
         if adapter is not None:
             debug_stub["adapter_kind"] = getattr(adapter, "kind", "unknown")
+        elif _require(ctx, "llm_semantic"):
+            _fail(ctx, "mema.semantic.adapter_missing", f"{debug_stub.get('provider_class')} has no adapter")
     except Exception:
         pass
     ctx["semantic_llm_debug"] = debug_stub
@@ -1811,6 +1989,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         defaults["run_id"] = rctx.get("run_id")
     if rctx.get("memory_scope") is not None:
         defaults["memory_scope"] = rctx.get("memory_scope")
+    if rctx.get("tenant_id") is not None:
+        defaults["tenant_id"] = rctx.get("tenant_id")
     # --- Contract guard: ensure episodic nodes carry human-readable text when structured semantics exist ---
     # 优先使用 semantic_memories（更可靠的语义描述）进行简单映射
     semantic_memories = ctx.get("semantic_memories") or ctx.get("semantic_fallback_memories") or []
@@ -1930,6 +2110,17 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 "episodic_missing_time": missing_ts,
                 "structured_semantic_by_clip": {k: len(v) for k, v in sem_by_clip.items()},
             })
+
+    # Final fallback: if episodic nodes still have no contents (e.g., ASR/LLM unavailable),
+    # synthesize minimal searchable text from segment metadata + linked faces.
+    if vg is not None:
+        try:
+            filled = _ensure_episodic_text_fallback(vg)
+            if filled:
+                ctx.setdefault("_diag", {})
+                ctx["_diag"]["episodic_text_fallback_filled"] = int(filled)
+        except Exception:
+            pass
 
     # Before mapping: derive voice->character suggestions via voice-face cooccurrence
     try:
@@ -2111,6 +2302,38 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         # Also merge evidences from extractors (audio, vision) stored in ctx["evidences"]
         # These are GraphEvidence domain objects created by AudioExtractor and VisionExtractor
         ctx_evidences = ctx.get("evidences") or []
+
+        # P0-1: Tenant-scoped global Person identity (face/voice embedding -> stable person_id).
+        person_tag_to_person_id: Dict[str, str] = {}
+        try:
+            identity_cfg = rctx.get("identity") or {}
+            if not isinstance(identity_cfg, dict):
+                identity_cfg = {}
+            if bool(identity_cfg.get("enable", True)) and ctx_evidences:
+                db_path = str(identity_cfg.get("db_path") or "").strip()
+                if not db_path:
+                    cache_dir = (ctx.get("orchestrator_config", {}) or {}).get("cache_dir", ".cache/memorization")
+                    os.makedirs(str(cache_dir), exist_ok=True)
+                    db_path = os.path.join(str(cache_dir), "identity_registry.sqlite3")
+                from modules.memorization_agent.adapters.sqlite_identity_registry import SqliteIdentityRegistry
+                from modules.memorization_agent.application.services.identity_resolution import resolve_person_id_map
+
+                reg = SqliteIdentityRegistry(db_path)
+                vg_local = ctx.get("vg")
+                char_map = getattr(vg_local, "character_mappings", None) if vg_local is not None else None
+                if not isinstance(char_map, dict):
+                    char_map = None
+                person_tag_to_person_id = await resolve_person_id_map(
+                    tenant_id=str(tenant_id),
+                    evidences=list(ctx_evidences),
+                    character_mappings=char_map,
+                    registry=reg,
+                    face_cosine_threshold=float(identity_cfg.get("face_cosine_threshold", 0.75) or 0.75),
+                    voice_cosine_threshold=float(identity_cfg.get("voice_cosine_threshold", 0.85) or 0.85),
+                )
+        except Exception:
+            person_tag_to_person_id = {}
+
         for ev in ctx_evidences:
             try:
                 # Convert domain GraphEvidence to GEvidence contract model
@@ -2167,34 +2390,96 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
 
         # Entities from clustering
         clusters = ctx.get("clusters") or []
+        if person_tag_to_person_id and isinstance(clusters, list):
+            remapped_clusters: list[dict] = []
+            merged_by_person: dict[str, dict] = {}
+            for c in clusters:
+                if not isinstance(c, dict):
+                    continue
+                old_id = str(c.get("id") or c.get("entity_id") or "").strip()
+                pid = person_tag_to_person_id.get(old_id)
+                if not pid:
+                    remapped_clusters.append(c)
+                    continue
+                existing = merged_by_person.get(pid)
+                if existing is None:
+                    new_c = dict(c)
+                    new_c["id"] = str(pid)
+                    new_c.setdefault("type", "PERSON")
+                    if not new_c.get("label"):
+                        new_c["label"] = old_id
+                    merged_by_person[pid] = new_c
+                    remapped_clusters.append(new_c)
+                else:
+                    evs = list(existing.get("evidence_ids") or [])
+                    seen = set(str(e) for e in evs)
+                    for eid in c.get("evidence_ids") or []:
+                        s = str(eid)
+                        if s and s not in seen:
+                            evs.append(s)
+                            seen.add(s)
+                    existing["evidence_ids"] = evs
+            clusters = remapped_clusters
         entity_clip_map: Dict[str, set[int]] = {}
         clip_to_entities: Dict[int, set[str]] = {}
         
-        # Also create entities from unique object labels (e.g., "laptop", "phone", "car")
-        # This allows objects to be entities, not just faces
+        # Objects: only whitelisted labels get promoted to Entity(OBJECT); the rest stay as Evidence(object).
+        objects_cfg = rctx.get("objects") or {}
+        entity_whitelist_raw = objects_cfg.get("entity_whitelist") if isinstance(objects_cfg, dict) else None
+        entity_whitelist = (
+            {str(x).strip().lower() for x in (entity_whitelist_raw or []) if str(x).strip()}
+            if isinstance(entity_whitelist_raw, list)
+            else set()
+        )
         object_dets = dets.get("object", []) or []
-        object_labels_seen: set[str] = set()
+        object_entity_by_label: dict[str, str] = {}
         for det in object_dets:
             label = det.get("label")
-            if label and label not in object_labels_seen:
-                object_labels_seen.add(label)
-                ent_id = f"object_{label}"
+            if not label:
+                continue
+            label_norm = str(label).strip().lower()
+            if not label_norm or (not entity_whitelist) or (label_norm not in entity_whitelist):
+                continue
+            ent_id = object_entity_by_label.get(label_norm)
+            if ent_id is None:
+                slug = _slugify(label_norm)
+                ent_id = f"object_{slug}"
+                object_entity_by_label[label_norm] = ent_id
                 graph_entities.append(
                     GEntity(
                         id=ent_id,
                         tenant_id=tenant_id,
                         type="OBJECT",
-                        cluster_label=label,
-                        manual_name=label,
+                        cluster_label=str(label),
+                        manual_name=str(label),
                     )
                 )
-                # Track clip presence for object entities
-                clip_idx = det.get("clip_id")
-                if clip_idx is not None:
-                    try:
-                        clip_to_entities.setdefault(int(clip_idx), set()).add(ent_id)
-                    except Exception:
-                        pass
+            # Link Evidence(object) -> Entity(OBJECT) with audit edge.
+            ev_ref = det.get("id")
+            if ev_ref:
+                _add_graph_edge(str(ev_ref), ent_id, "BELONGS_TO_ENTITY")
+                key_supported = (ent_id, str(ev_ref), "SUPPORTED_BY")
+                if key_supported not in edge_keys:
+                    graph_edges.append(
+                        GEdge(
+                            src_id=ent_id,
+                            dst_id=str(ev_ref),
+                            rel_type="SUPPORTED_BY",
+                            tenant_id=tenant_id,
+                            src_type="Entity",
+                            dst_type="Evidence",
+                            layer="fact",
+                            role="primary",
+                        )
+                    )
+                    edge_keys.add(key_supported)
+            # Track clip presence for object entities
+            clip_idx = det.get("clip_id")
+            if clip_idx is not None:
+                try:
+                    clip_to_entities.setdefault(int(clip_idx), set()).add(ent_id)
+                except Exception:
+                    pass
         
         for j, c in enumerate(clusters):
             try:
@@ -2244,6 +2529,70 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
+        # Attach voice evidences to canonical person entities (voice -> PERSON).
+        if person_tag_to_person_id and ctx_evidences:
+            try:
+                existing_ent_ids = {str(getattr(e, "id")) for e in graph_entities if getattr(e, "id", None)}
+                for pid in set(person_tag_to_person_id.values()):
+                    if pid and pid not in existing_ent_ids:
+                        graph_entities.append(
+                            GEntity(
+                                id=str(pid),
+                                tenant_id=tenant_id,
+                                type="PERSON",
+                                cluster_label=None,
+                                manual_name=None,
+                            )
+                        )
+                        existing_ent_ids.add(str(pid))
+
+                def _norm_voice_tag(val: object) -> str | None:
+                    if val is None:
+                        return None
+                    s = str(val).strip()
+                    if not s:
+                        return None
+                    if s.startswith("voice_"):
+                        return s
+                    if s.isdigit():
+                        return f"voice_{s}"
+                    return f"voice_{s}"
+
+                for ev in ctx_evidences:
+                    try:
+                        if str(getattr(ev, "subtype", "") or "").lower() != "voice":
+                            continue
+                        ev_id = str(getattr(ev, "id", "") or "")
+                        if not ev_id:
+                            continue
+                        extras = getattr(ev, "extras", None) or {}
+                        voice_tag = _norm_voice_tag(extras.get("voice_tag") or extras.get("speaker_id"))
+                        if not voice_tag:
+                            continue
+                        pid = person_tag_to_person_id.get(voice_tag)
+                        if not pid:
+                            continue
+                        _add_graph_edge(ev_id, str(pid), "BELONGS_TO_ENTITY")
+                        key_supported = (str(pid), ev_id, "SUPPORTED_BY")
+                        if key_supported not in edge_keys:
+                            graph_edges.append(
+                                GEdge(
+                                    src_id=str(pid),
+                                    dst_id=ev_id,
+                                    rel_type="SUPPORTED_BY",
+                                    tenant_id=tenant_id,
+                                    src_type="Entity",
+                                    dst_type="Evidence",
+                                    layer="fact",
+                                    role="primary",
+                                )
+                            )
+                            edge_keys.add(key_supported)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
         # Places derived from scene classification
         scene_labels = ctx.get("scene_labels") or []
         clip_to_place: Dict[int, str] = {}
@@ -2272,20 +2621,35 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
-        # P0-1: Utterances from ASR memories
+        # P0-1: Utterances from ASR memories (time-aligned, identity-aware).
         asr_memories = ctx.get("asr_memories") or []
         audio_data = ctx.get("audio", {}) or {}
-        id2audios = audio_data.get("id2audios", {}) or {}
+        asr_model_used = str(audio_data.get("asr_model_used") or "whisper-v1")
 
-        from modules.memorization_agent.application.services.speaker_tracks import infer_speaker_track_id
-        
-        for idx, asr_item in enumerate(asr_memories):
+        from modules.memorization_agent.application.services.speaker_tracks import (
+            UNKNOWN_SPEAKER_TRACK_ID,
+            infer_speaker_track_id,
+        )
+        from modules.memorization_agent.domain.stable_ids import stable_utterance_id
+
+        def _norm_voice_tag(val: object) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s:
+                return None
+            if s.startswith("voice_"):
+                return s
+            if s.isdigit():
+                return f"voice_{s}"
+            return f"voice_{s}"
+
+        for asr_item in asr_memories:
             try:
                 text = str(asr_item.get("text") or "").strip()
                 if not text:
                     continue
-                
-                timestamp = asr_item.get("timestamp")
+
                 clip_val = asr_item.get("clip_id")
                 clip_idx = None
                 if clip_val is not None:
@@ -2293,23 +2657,39 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         clip_idx = int(clip_val)
                     except (ValueError, TypeError):
                         pass
-                
-                # Find segment_id from clip_idx
-                seg_id = None
-                if clip_idx is not None:
+
+                seg_id = asr_item.get("segment_id")
+                if seg_id is None and clip_idx is not None:
                     seg_id = clip_to_segment_id.get(clip_idx)
-                
+
                 speaker_track_id = infer_speaker_track_id(asr_item)
-                
-                # Generate stable ID for utterance using deterministic hash
-                import hashlib
-                text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
-                utt_id = f"utt_{slice_source}_{idx}_{text_hash}"
-                
-                # Estimate time range (if we have timestamp, assume ~3 seconds per utterance)
-                t_start = float(timestamp) if timestamp is not None else 0.0
-                t_end = t_start + 3.0  # Default duration
-                
+
+                start_raw = asr_item.get("start")
+                end_raw = asr_item.get("end")
+                if start_raw is None:
+                    start_raw = asr_item.get("t_media_start")
+                if end_raw is None:
+                    end_raw = asr_item.get("t_media_end")
+                if start_raw is None:
+                    start_raw = asr_item.get("timestamp")
+
+                t_start = float(start_raw) if start_raw is not None else 0.0
+                if end_raw is not None:
+                    t_end = float(end_raw)
+                else:
+                    t_end = t_start + 3.0
+                if t_end < t_start:
+                    t_end = t_start
+
+                utt_id = stable_utterance_id(
+                    source_id=str(slice_source),
+                    segment_id=str(seg_id) if seg_id else None,
+                    speaker_track_id=str(speaker_track_id) if speaker_track_id is not None else None,
+                    t_start=t_start,
+                    t_end=t_end,
+                    raw_text=text,
+                )
+
                 graph_utterances.append(
                     GUtterance(
                         id=utt_id,
@@ -2317,84 +2697,104 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         t_media_start=t_start,
                         t_media_end=t_end,
                         speaker_track_id=str(speaker_track_id),
-                        asr_model_version="whisper-v1",
+                        asr_model_version=asr_model_used,
                         lang=asr_item.get("lang"),
                         segment_id=str(seg_id) if seg_id else None,
-                        tenant_id=tenant_id,  # Required for graph uniqueness constraint
+                        tenant_id=tenant_id,
                     )
                 )
-                
-                # Time binding: MediaSegment CONTAINS UtteranceEvidence (v1.0 schema).
-                # Keep legacy CONTAINS_UTTERANCE for backward-compatibility.
+
                 if seg_id:
                     _add_graph_edge(str(seg_id), utt_id, "CONTAINS")
                     _add_graph_edge(str(seg_id), utt_id, "CONTAINS_UTTERANCE")
             except Exception:
                 continue
 
-        # P1: PERSON entity nodes derived from character mappings (voice↔face cooccurrence / governance)
+        # UtteranceEvidence -> Entity(Person): SPOKEN_BY (if resolved; else UnknownSpeaker placeholder).
         try:
-            from modules.memorization_agent.application.services.person_entities import (
-                build_person_entities_and_edges,
-            )
+            existing_ent_ids = {str(getattr(e, "id")) for e in graph_entities if getattr(e, "id", None)}
+            unknown_pid = f"person::{tenant_id}::{UNKNOWN_SPEAKER_TRACK_ID}"
+            for u in graph_utterances:
+                try:
+                    track = getattr(u, "speaker_track_id", None)
+                    if not track or str(track) == UNKNOWN_SPEAKER_TRACK_ID:
+                        if unknown_pid not in existing_ent_ids:
+                            graph_entities.append(
+                                GEntity(
+                                    id=unknown_pid,
+                                    tenant_id=tenant_id,
+                                    type="PERSON",
+                                    cluster_label="UnknownSpeaker",
+                                    manual_name=None,
+                                )
+                            )
+                            existing_ent_ids.add(unknown_pid)
+                        _add_graph_edge(
+                            GEdge(
+                                src_id=str(u.id),
+                                dst_id=unknown_pid,
+                                rel_type="SPOKEN_BY",
+                                tenant_id=tenant_id,
+                                src_type="UtteranceEvidence",
+                                dst_type="Entity",
+                                layer="identity",
+                                role="speaker",
+                                confidence=0.1,
+                            )
+                        )
+                        continue
 
-            char_map = {}
-            try:
-                vg_local = ctx.get("vg")
-                if vg_local is not None:
-                    cm = getattr(vg_local, "character_mappings", None)
-                    if isinstance(cm, dict):
-                        char_map = cm
-            except Exception:
-                char_map = {}
-
-            new_people, person_edges = build_person_entities_and_edges(
-                tenant_id=str(tenant_id) if tenant_id is not None else None,
-                character_mappings=char_map,
-                utterances=graph_utterances,
-                existing_entities=graph_entities,
-            )
-            if new_people:
-                graph_entities.extend(new_people)
-            for e in person_edges:
-                _add_graph_edge(e)
-
-            # Optional: apply person_id canonicalization map from SaaS identity registry.
-            try:
-                from modules.memorization_agent.application.services.identity_merge import remap_person_ids
-
-                rctx_local = ctx.get("routing_ctx") or {}
-                pid_map = rctx_local.get("person_id_map") or {}
-                if isinstance(pid_map, dict) and pid_map:
-                    remap_person_ids(edges=graph_edges, entities=graph_entities, person_id_map=pid_map)
-            except Exception:
-                pass
-
-            # Optional: apply manual person names from SaaS registry (Apple Photos-like UX).
-            try:
-                from modules.memorization_agent.application.services.person_naming import apply_person_name_overrides
-
-                rctx_local = ctx.get("routing_ctx") or {}
-                overrides = rctx_local.get("person_name_overrides") or {}
-                if isinstance(overrides, dict) and overrides:
-                    apply_person_name_overrides(graph_entities, overrides)
-            except Exception:
-                pass
+                    voice_tag = _norm_voice_tag(track)
+                    pid = person_tag_to_person_id.get(str(voice_tag)) if voice_tag else None
+                    if pid:
+                        if pid not in existing_ent_ids:
+                            graph_entities.append(
+                                GEntity(
+                                    id=str(pid),
+                                    tenant_id=tenant_id,
+                                    type="PERSON",
+                                    cluster_label=None,
+                                    manual_name=None,
+                                )
+                            )
+                            existing_ent_ids.add(str(pid))
+                        _add_graph_edge(
+                            GEdge(
+                                src_id=str(u.id),
+                                dst_id=str(pid),
+                                rel_type="SPOKEN_BY",
+                                tenant_id=tenant_id,
+                                src_type="UtteranceEvidence",
+                                dst_type="Entity",
+                                layer="identity",
+                                role="speaker",
+                                confidence=1.0,
+                            )
+                        )
+                except Exception:
+                    continue
         except Exception:
             pass
 
-        # Identity governance: emit pending equivalences for registry (v1.0 EQUIV_PENDING).
+        # Optional: apply person_id redirects from SaaS identity registry merges.
         try:
-            from modules.memorization_agent.application.services.identity_pending import (
-                build_pending_equivs_from_character_mappings,
-            )
-            if char_map:
-                graph_pending.extend(
-                    build_pending_equivs_from_character_mappings(
-                        tenant_id=str(tenant_id),
-                        character_mappings=char_map,
-                    )
-                )
+            from modules.memorization_agent.application.services.identity_merge import remap_person_ids
+
+            rctx_local = ctx.get("routing_ctx") or {}
+            pid_map = rctx_local.get("person_id_map") or {}
+            if isinstance(pid_map, dict) and pid_map:
+                remap_person_ids(edges=graph_edges, entities=graph_entities, person_id_map=pid_map)
+        except Exception:
+            pass
+
+        # Optional: apply manual person names from SaaS registry (Apple Photos-like UX).
+        try:
+            from modules.memorization_agent.application.services.person_naming import apply_person_name_overrides
+
+            rctx_local = ctx.get("routing_ctx") or {}
+            overrides = rctx_local.get("person_name_overrides") or {}
+            if isinstance(overrides, dict) and overrides:
+                apply_person_name_overrides(graph_entities, overrides)
         except Exception:
             pass
 

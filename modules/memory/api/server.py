@@ -591,6 +591,7 @@ HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "graph_expand": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "graph_search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
 }
 
 _LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
@@ -698,7 +699,20 @@ async def lifespan(app: FastAPI):
     """
     try:
         if hasattr(svc, "vectors") and hasattr(svc.vectors, "ensure_collections"):
-            await svc.vectors.ensure_collections()  # type: ignore[attr-defined]
+            # QdrantStore.ensure_collections() uses blocking HTTP calls; never block the event loop on startup.
+            timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "2.0") or 2.0)
+
+            async def _ensure_in_background() -> None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(lambda: asyncio.run(svc.vectors.ensure_collections())),  # type: ignore[attr-defined]
+                        timeout=timeout_s,
+                    )
+                except Exception:
+                    # Best-effort; keep startup responsive.
+                    return
+
+            asyncio.create_task(_ensure_in_background())
     except Exception:
         # Do not block service on init failure
         pass
@@ -1216,6 +1230,52 @@ class GraphUpsertBody(GraphUpsertRequest):
     """Graph upsert body without requiring tenant_id from client."""
 
     model_config = ConfigDict(extra="allow")
+
+
+class GraphSearchV1Body(BaseModel):
+    query: str
+    topk: int = 10
+    source_id: Optional[str] = None
+    include_evidence: bool = True
+
+
+@app.post("/graph/v1/search")
+async def graph_search_v1(body: GraphSearchV1Body, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    gate = _gate_high_cost("graph_search")
+    if gate:
+        return gate
+    started = time.perf_counter()
+    try:
+        res = await asyncio.wait_for(
+            graph_svc.search_events_v1(
+                tenant_id=tenant_id,
+                query=body.query,
+                topk=body.topk,
+                source_id=body.source_id,
+                include_evidence=body.include_evidence,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("graph_search", None)
+        _record_graph_metrics("search.v1", started)
+        return res
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("graph_search", exc)
+        _record_graph_metrics("search.v1", started, "timeout")
+        raise HTTPException(status_code=504, detail="graph_search_timeout") from None
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            _record_breaker_outcome("graph_search", exc)
+        else:
+            _record_breaker_outcome("graph_search", None)
+        _record_graph_metrics("search.v1", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception as exc:
+        _record_breaker_outcome("graph_search", exc)
+        _record_graph_metrics("search.v1", started, "server_error")
+        raise
 
 
 
@@ -1741,3 +1801,9 @@ class DecayBody(BaseModel):
 async def admin_decay_edges(body: DecayBody):
     ok = await svc.decay_graph_edges(factor=body.factor, rel_whitelist=body.rel_whitelist, min_weight=body.min_weight)
     return {"ok": bool(ok)}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8000)

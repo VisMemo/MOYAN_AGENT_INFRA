@@ -11,6 +11,7 @@ class _GraphStub:
         self.last_events_args = None
         self.last_places_args = None
         self.last_timeslices_args = None
+        self.last_search_args = None
         self.last_build_event_rel_args = None
         self.last_build_timeslices_args = None
         self.last_build_cooccurs_args = None
@@ -41,9 +42,14 @@ class _GraphStub:
             "evidences": [],
             "utterances": [],
         }
+        self.search_response: dict = {"query": "", "items": [{"event_id": "event-1"}]}
 
     async def upsert(self, req):
         self.upsert_payload = req
+
+    async def search_events_v1(self, **kwargs):
+        self.last_search_args = kwargs
+        return dict(self.search_response)
 
     async def list_segments(self, **kwargs):
         self.last_segments_args = kwargs
@@ -168,6 +174,24 @@ def test_graph_upsert_uses_token_mapping(monkeypatch):
     assert resp.json()["ok"] is True
     assert isinstance(stub.upsert_payload, GraphUpsertRequest)
     assert all(seg.tenant_id == "tenant-mapped" for seg in stub.upsert_payload.segments)
+
+def test_graph_search_v1_endpoint(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.search_response = {"query": "hello", "items": [{"event_id": "event-1", "score": 1.2}]}
+    resp = client.post(
+        "/graph/v1/search",
+        headers={"X-Tenant-ID": "tenant-s"},
+        json={"query": "hello", "topk": 5, "source_id": "demo.mp4", "include_evidence": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == stub.search_response
+    assert stub.last_search_args == {
+        "tenant_id": "tenant-s",
+        "query": "hello",
+        "topk": 5,
+        "source_id": "demo.mp4",
+        "include_evidence": True,
+    }
 
 
 def test_graph_segments_endpoint(monkeypatch):

@@ -78,9 +78,11 @@ def test_merge_nodes_edges_batch_builds_unwind_and_splits():
     # Expect at least two UNWIND node batches due to chunk_size=2
     node_merges = [c for c in calls if c["cypher"].startswith("UNWIND $nodes AS n")]
     assert len(node_merges) >= 2
+    assert all("MERGE (e:MemoryNode" in c["cypher"] for c in node_merges), "memory nodes must use :MemoryNode label"
     # Relationship MERGE statements present
     rel_merges = [c for c in calls if "MERGE (s)-[e:" in c["cypher"]]
     assert len(rel_merges) >= 1
+    assert all("MERGE (s:MemoryNode" in c["cypher"] for c in rel_merges), "memory rels must use :MemoryNode label"
 
 
 def test_find_paths_returns_neighbors_map():
@@ -92,7 +94,7 @@ def test_find_paths_returns_neighbors_map():
     assert "neighbors" in res
     assert "seed" in res["neighbors"]
     nbrs = res["neighbors"]["seed"]
+    assert any("MATCH (s:MemoryNode {id:$sid})" in c["cypher"] for c in calls), "find_paths must start from :MemoryNode"
     # From our fake run(): hop1 yields n1, hop2 yields n2
     ids = {n["to"] for n in nbrs}
     assert {"n1","n2"}.issubset(ids)
-

@@ -5,6 +5,24 @@
 
 ---
 
+## 0. 先分清楚：这里其实有“两张图”
+
+在同一个 Neo4j 里，我们维护两套用途不同的数据：
+
+1) **Typed TKG Graph（真相源 / ground truth）**  
+   - **合同模型**：`modules/memory/contracts/graph_models.py`（`GraphUpsertRequest`）  
+   - **写入入口**：`POST /graph/v0/upsert`（强制 `tenant_id`）  
+   - **节点/边**：`MediaSegment / Evidence / UtteranceEvidence / Entity / Event / TimeSlice / ...`  
+   - **定位**：用于 L1–L5 的“证据链与结构化查询”，答案需要可回溯到 Evidence/Utterance/Segment。
+
+2) **MemoryEntry Projection Graph（索引投影 / 可丢可重建）**  
+   - **合同模型**：`modules/memory/contracts/memory_models.py`（`MemoryEntry` + `Edge`）  
+   - **写入入口**：`POST /write`  
+   - **Neo4j 标签**：`modules/memory/infra/neo4j_store.py` 中以 `:MemoryNode` 落库（避免与 typed graph 的 `:Entity` 约束冲突）  
+   - **定位**：服务 `/search` 的“邻域展开器”用它做 2–3 hop 补充证据，主要服务召回与可解释性，不应被当作最终真相。
+
+一句话：**typed graph 是事实与证据的权威存储；MemoryEntry 图是为检索加速的投影层。**
+
 ## 1. V1 图模型：以代码为准
 
 图的请求模型在这里：`modules/memory/contracts/graph_models.py`
@@ -40,6 +58,25 @@
 4) 输出 `hits + neighbors + hints + trace`
 
 “图扩展”发生在第 2 步：它以向量命中的 entry 作为 seed，在图里展开邻居，产出 neighbors 结构与额外的 graph signals（用于 rerank）。
+
+> 注意：这里的“展开”指 **MemoryEntry Projection Graph（:MemoryNode）** 的邻域扩展；  
+> typed TKG Graph（`/graph/v0/*`）有独立的查询面与解释型接口（如 `/graph/v0/explain/*`）。
+
+## 2.1 Graph-first 检索（/graph/v1/search）：直接在“真相图”里找答案
+
+当你想让 LLM 做 L1–L5 问答，最靠谱的路径是：**先在 typed TKG Graph 里定位 Event，再把 Evidence/Utterance/Segment 证据链一起返回**。
+
+- **端点**：`POST /graph/v1/search`
+- **入参**：
+  - `query`：自然语言问题或关键词
+  - `topk`：返回多少个候选事件（默认 10）
+  - `source_id`（可选）：只在某个视频/来源内检索
+  - `include_evidence`：是否返回证据链（默认 true）
+- **返回**：`items[]`，每个 item 包含候选 `event_id/score`，以及 `event/entities/places/timeslices/evidences/utterances` 证据包。
+
+实现位置：
+- `modules/memory/infra/neo4j_store.py::search_event_candidates`：优先用 Neo4j fulltext 索引（`tkg_event_summary_v1 / tkg_utterance_text_v1 / tkg_evidence_text_v1`），缺失则降级为 `CONTAINS`；
+- `modules/memory/application/graph_service.py::search_events_v1`：对候选事件调用 `explain_event_evidence` 拼装证据链（带 LRU 缓存）。
 
 ---
 

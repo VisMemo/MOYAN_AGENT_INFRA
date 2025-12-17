@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Sequence
 
 from modules.memorization_agent.domain.models import GraphEvidence
+from modules.memorization_agent.domain.stable_ids import stable_voice_evidence_id
 
 
 def _parse_timecode(tc: str | None) -> float | None:
@@ -57,6 +58,13 @@ class AudioExtractor:
         segments: Sequence[Mapping[str, Any]],
         routing_ctx: Mapping[str, Any] | None = None,
     ) -> AudioExtractionResult:
+        source_id = "unknown"
+        try:
+            if segments:
+                source_id = str(segments[0].get("source_id") or source_id)
+        except Exception:
+            source_id = "unknown"
+
         id2audios = self._voice_processor(
             vg,
             audio_b64,
@@ -70,6 +78,7 @@ class AudioExtractor:
         for voice_id, entries in (id2audios or {}).items():
             for idx, item in enumerate(entries or []):
                 start_sec = _parse_timecode(item.get("start_time"))
+                end_sec = _parse_timecode(item.get("end_time"))
                 seg_id = None
                 for seg in segments:
                     try:
@@ -80,23 +89,48 @@ class AudioExtractor:
                             break
                     except Exception:
                         continue
+                voice_tag = None
+                try:
+                    s = str(voice_id).strip()
+                    if s:
+                        voice_tag = s if s.startswith("voice_") else f"voice_{s}"
+                except Exception:
+                    voice_tag = None
+                emb = item.get("embedding")
+                try:
+                    if isinstance(emb, (list, tuple)) and emb:
+                        emb_val = tuple(float(x) for x in emb)
+                    else:
+                        emb_val = None
+                except Exception:
+                    emb_val = None
+                ev_id = stable_voice_evidence_id(
+                    source_id=source_id,
+                    segment_id=str(seg_id) if seg_id is not None else None,
+                    speaker_id=voice_tag or voice_id,
+                    t_start=start_sec,
+                    t_end=end_sec,
+                    text=item.get("asr"),
+                )
                 evidences.append(
                     GraphEvidence(
-                        id=f"voice_{voice_id}_{idx}",
+                        id=ev_id,
                         segment_id=seg_id,
-                        source_id=str(seg_id or "unknown"),
+                        source_id=source_id,
                         algorithm="voice_processing",
                         algorithm_version="v1",
                         confidence=float(item.get("score") or 0.0),
                         modality="audio",
-                        embedding=None,
+                        embedding=emb_val,
                         bbox=None,
                         offset_in_segment=start_sec,
                         text=item.get("asr"),
                         subtype="voice",
                         extras={
                             "speaker_id": voice_id,
+                            "voice_tag": voice_tag,
                             "start_time": start_sec,
+                            "end_time": end_sec,
                         },
                     )
                 )

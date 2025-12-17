@@ -126,15 +126,20 @@ def yolo_objects_operator(ctx: Dict[str, Any]) -> Dict[str, Any]:
             # res.boxes.cls, res.boxes.conf are tensors
             cls_list = boxes.cls.tolist() if hasattr(boxes, "cls") else []
             conf_list = boxes.conf.tolist() if hasattr(boxes, "conf") else []
-            for cls_id, sc in zip(cls_list, conf_list):
+            xyxy_list = boxes.xyxy.tolist() if hasattr(boxes, "xyxy") else []
+            for cls_id, sc, xyxy in zip(cls_list, conf_list, xyxy_list or ([None] * len(cls_list))):
                 try:
                     name = id_to_name.get(int(cls_id), str(int(cls_id)))
                     if labels_whitelist is not None and name.lower() not in labels_whitelist:
                         continue
+                    bbox = None
+                    if isinstance(xyxy, (list, tuple)) and len(xyxy) == 4:
+                        bbox = [float(x) for x in xyxy]
                     detections.append({
                         "label": name,
                         "score": float(sc),
                         "frame_id": int(orig_idx),
+                        "bbox": bbox,
                     })
                 except Exception:
                     continue
