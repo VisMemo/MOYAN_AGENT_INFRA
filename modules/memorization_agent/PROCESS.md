@@ -57,6 +57,19 @@
   - **达成 P0-1**：Person id 可跨视频稳定，voice/asr 已能落到 person；object 晋升被白名单硬约束，符合 `TKG-Graph-v1.0-Ultimate` 的“默认不做全局 object identity”原则。
   - 当前策略偏保守：face/voice 同时匹配到不同 person 时会新建 person（避免错误合并）；后续可通过 Pending/Review 流程（或 SaaS 侧人工 merge）回收。
 
+## 2025-12-17 修复：SqliteIdentityRegistry async 阻塞事件循环
+
+- 目标
+  - `SqliteIdentityRegistry` 的核心方法被声明为 `async` 并被 pipeline `await`，但内部同步执行 SQLite I/O 会阻塞事件循环，导致并发处理时整体延迟上升。
+- 实现
+  - `adapters/sqlite_identity_registry.py` 增加 `_run_blocking()`：默认将 SQLite 操作放入专用线程池执行（`run_in_executor`），避免阻塞 event loop。
+  - 增加环境开关：
+    - `MEMA_IDENTITY_REGISTRY_ASYNC=0` 可强制同步执行（仅作为调试/降级手段）。
+    - `MEMA_IDENTITY_REGISTRY_WORKERS=<n>` 可调整线程池并发（默认 1，最大 8）。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_registry.py`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_resolution.py`
+
 ## 2025-12-11 P0 Graph Building Demo 验收标准落地
 
 ## 2025-12-12 P0 写入防护可观测性与 Jian.mp4 DAG 冒烟

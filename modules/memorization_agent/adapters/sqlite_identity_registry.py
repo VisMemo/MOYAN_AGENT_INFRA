@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import math
+import os
 import sqlite3
 import struct
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 
 @dataclass(frozen=True)
@@ -30,10 +33,49 @@ class SqliteIdentityRegistry:
 
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
+        self._async_enabled = str(os.getenv("MEMA_IDENTITY_REGISTRY_ASYNC", "1")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path, timeout=30, isolation_level=None, check_same_thread=False)
+
+    _T = TypeVar("_T")
+    _EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+    @classmethod
+    def _get_executor(cls) -> concurrent.futures.ThreadPoolExecutor:
+        """Return a shared executor for SQLite I/O.
+
+        SQLite operations are blocking; callers await these methods as part of an async pipeline.
+        We isolate DB work into a small dedicated thread pool to avoid blocking the event loop.
+
+        Override:
+        - Set `MEMA_IDENTITY_REGISTRY_ASYNC=0` to run DB calls synchronously (debug/fallback).
+        - Set `MEMA_IDENTITY_REGISTRY_WORKERS=<n>` to tune concurrency (default: 1).
+        """
+
+        if cls._EXECUTOR is not None:
+            return cls._EXECUTOR
+        try:
+            workers = int(os.getenv("MEMA_IDENTITY_REGISTRY_WORKERS", "1") or "1")
+        except Exception:
+            workers = 1
+        workers = max(1, min(int(workers), 8))
+        cls._EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="mema-sqlite-identity"
+        )
+        return cls._EXECUTOR
+
+    async def _run_blocking(self, fn: Callable[[], _T]) -> _T:
+        if not self._async_enabled:
+            return fn()
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._get_executor(), fn)
 
     def _ensure_schema(self) -> None:
         con = self._connect()
@@ -280,7 +322,7 @@ class SqliteIdentityRegistry:
             finally:
                 con.close()
 
-        return _run()
+        return await self._run_blocking(_run)
 
     async def resolve_canonical(self, *, tenant_id: str, person_id: str) -> str:
         def _read(pid: str) -> str:
@@ -311,7 +353,7 @@ class SqliteIdentityRegistry:
             if cur_id in seen:
                 return person_id
             seen.add(cur_id)
-            nxt = _read(cur_id)
+            nxt = await self._run_blocking(lambda: _read(cur_id))
             if nxt == cur_id:
                 return cur_id
             cur_id = nxt
@@ -356,7 +398,7 @@ class SqliteIdentityRegistry:
             finally:
                 con.close()
 
-        _write()
+        await self._run_blocking(_write)
         return MergeDecision(
             tenant_id=tenant_id,
             merge_id=merge_id,
@@ -403,7 +445,7 @@ class SqliteIdentityRegistry:
             finally:
                 con.close()
 
-        _write()
+        await self._run_blocking(_write)
 
     async def list_merges(self, *, tenant_id: str, limit: int = 200) -> List[Dict[str, object]]:
         def _read() -> List[Dict[str, object]]:
@@ -436,7 +478,7 @@ class SqliteIdentityRegistry:
                 )
             return out
 
-        return _read()
+        return await self._run_blocking(_read)
 
     async def get_active_redirects(self, *, tenant_id: str) -> Dict[str, str]:
         """Return merged_person_id -> canonical_person_id for active (non-rolled-back) merges."""
@@ -461,7 +503,7 @@ class SqliteIdentityRegistry:
                     out[str(merged)] = str(canonical)
             return out
 
-        return _read()
+        return await self._run_blocking(_read)
 
 
 __all__ = ["MergeDecision", "SqliteIdentityRegistry"]
