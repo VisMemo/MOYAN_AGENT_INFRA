@@ -7,6 +7,11 @@ from typing import Any, Sequence
 def _canon_part(part: Any) -> str:
     if part is None:
         return ""
+    # Distinguish empty string ("") from None/missing.
+    # Historical behavior: None -> "" and gets dropped by stable_hash_id's filter.
+    # If we keep "" as-is, then text=None and text="" collide. Use a sentinel token for empty strings.
+    if isinstance(part, str):
+        return "<empty>" if part == "" else part
     if isinstance(part, bool):
         return "1" if part else "0"
     if isinstance(part, int):
@@ -79,4 +84,3 @@ __all__ = [
     "stable_voice_evidence_id",
     "stable_utterance_id",
 ]
-

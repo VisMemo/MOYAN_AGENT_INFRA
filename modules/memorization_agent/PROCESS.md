@@ -70,6 +70,15 @@
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_registry.py`
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_resolution.py`
 
+## 2025-12-17 修复：stable_hash_id 区分 None 与空字符串
+
+- 目标
+  - `stable_hash_id` 之前会过滤掉空 canonical part（`if p`），导致 `None` 与 `""` 在哈希输入中等价，从而产生相同 id（例如 `text=None` 与 `text=""`）。
+- 实现
+  - `domain/stable_ids.py` 对空字符串使用 sentinel `"<empty>"`，保持 `None` 的历史行为不变，但能避免 `None`/`""` 冲突。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_stable_ids.py`
+
 ## 2025-12-11 P0 Graph Building Demo 验收标准落地
 
 ## 2025-12-12 P0 写入防护可观测性与 Jian.mp4 DAG 冒烟
