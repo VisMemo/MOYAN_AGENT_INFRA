@@ -217,6 +217,7 @@ class Neo4jStore:
         """
 
         import time as _t
+        import json as _json
 
         if self._cb_open_until and _t.time() < self._cb_open_until:
             return None
@@ -235,24 +236,69 @@ class Neo4jStore:
         knowledge = knowledge or []
         pending_equivs = pending_equivs or []
 
+        def _sanitize_props(d: Dict[str, Any]) -> Dict[str, Any]:
+            """Neo4j properties cannot be maps; encode nested dict/list-of-dict as JSON strings.
+
+            GraphUpsertRequest keeps flexible objects (e.g. `provenance`, `extras`, `data`), but Neo4j only
+            accepts primitive or arrays-of-primitive values as properties.
+            """
+
+            out: Dict[str, Any] = {}
+            for k, v in (d or {}).items():
+                if v is None:
+                    out[k] = None
+                    continue
+                if isinstance(v, (str, int, float, bool)):
+                    out[k] = v
+                    continue
+                if isinstance(v, (list, tuple)):
+                    if all(isinstance(x, (str, int, float, bool)) or x is None for x in v):
+                        out[k] = list(v)
+                        continue
+                    try:
+                        out[f"{k}_json"] = _json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+                    except Exception:
+                        out[f"{k}_json"] = str(v)
+                    continue
+                if isinstance(v, dict):
+                    json_key = "extras_json" if k == "extras" else f"{k}_json"
+                    try:
+                        out[json_key] = _json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+                    except Exception:
+                        out[json_key] = str(v)
+                    continue
+                # datetime and neo4j temporal types are OK as-is; for unknown objects, coerce to str.
+                try:
+                    out[k] = v
+                except Exception:
+                    out[k] = str(v)
+            return out
+
+        def _dump_and_sanitize(model: Any) -> Dict[str, Any]:
+            try:
+                raw = model.model_dump(mode="python") if hasattr(model, "model_dump") else dict(model)
+            except Exception:
+                raw = {}
+            return _sanitize_props(raw)
+
         # Convert models to plain dicts for Neo4j driver, preserving native datetime objects where applicable
-        seg_dicts = [s.model_dump(mode="python") for s in segments]
-        evid_dicts = [e.model_dump(mode="python") for e in evidences]
-        utt_dicts = [u.model_dump(mode="python") for u in utterances]
-        ent_dicts = [e.model_dump(mode="python") for e in entities]
-        evt_dicts = [e.model_dump(mode="python") for e in events]
-        plc_dicts = [p.model_dump(mode="python") for p in places]
-        ts_dicts = [t.model_dump(mode="python") for t in (time_slices or [])]
-        region_dicts = [r.model_dump(mode="python") for r in (regions or [])]
-        state_dicts = [s.model_dump(mode="python") for s in (states or [])]
-        knowledge_dicts = [k.model_dump(mode="python") for k in (knowledge or [])]
+        seg_dicts = [_dump_and_sanitize(s) for s in segments]
+        evid_dicts = [_dump_and_sanitize(e) for e in evidences]
+        utt_dicts = [_dump_and_sanitize(u) for u in utterances]
+        ent_dicts = [_dump_and_sanitize(e) for e in entities]
+        evt_dicts = [_dump_and_sanitize(e) for e in events]
+        plc_dicts = [_dump_and_sanitize(p) for p in places]
+        ts_dicts = [_dump_and_sanitize(t) for t in (time_slices or [])]
+        region_dicts = [_dump_and_sanitize(r) for r in (regions or [])]
+        state_dicts = [_dump_and_sanitize(s) for s in (states or [])]
+        knowledge_dicts = [_dump_and_sanitize(k) for k in (knowledge or [])]
         peq_dicts = []
         for peq in pending_equivs:
             if hasattr(peq, "model_dump"):
-                peq_dicts.append(peq.model_dump(mode="python"))  # type: ignore[arg-type]
+                peq_dicts.append(_dump_and_sanitize(peq))  # type: ignore[arg-type]
             elif isinstance(peq, dict):
-                peq_dicts.append(peq)
-        edge_dicts = [e.model_dump(mode="python") for e in edges]
+                peq_dicts.append(_sanitize_props(peq))
+        edge_dicts = [_dump_and_sanitize(e) for e in edges]
 
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
@@ -1088,6 +1134,28 @@ RETURN ev AS event,
                             props = dict(n)
                         except Exception:
                             continue
+                        # Decode JSON-encoded nested properties written as `*_json` for Neo4j compatibility.
+                        try:
+                            for k in list(props.keys()):
+                                if not k.endswith("_json"):
+                                    continue
+                                raw = props.get(k)
+                                if not isinstance(raw, str) or not raw:
+                                    continue
+                                base = k[: -len("_json")]
+                                if base in props:
+                                    continue
+                                try:
+                                    import json as _json
+
+                                    props[base] = _json.loads(raw)
+                                except Exception:
+                                    props[base] = raw
+                            # Hide internal fields from API payloads.
+                            for k in [x for x in list(props.keys()) if x.endswith("_json")]:
+                                props.pop(k, None)
+                        except Exception:
+                            pass
                         # Normalize common datetime fields if present
                         for key in ("t_abs_start", "t_abs_end", "created_at", "expires_at"):
                             if key in props:

@@ -133,16 +133,28 @@ class VisionExtractor:
                         "frame_id": fid,
                         "face_base64": face.get("extra_data", {}).get("face_base64"),
                     }
+                    # Never store base64 blobs in graph properties (Neo4j forbids map props and huge strings are wasteful).
+                    # Persist to local artifacts and keep a lightweight reference.
                     face_b64 = extras.get("face_base64")
-                    keep_b64 = str(os.getenv("MEMA_KEEP_FACE_B64", "1")).lower() in ("1", "true", "yes")
+                    keep_b64 = str(os.getenv("MEMA_KEEP_FACE_B64", "0")).lower() in ("1", "true", "yes")
                     if face_b64 and not keep_b64:
                         try:
                             import base64
-                            thumb_root = Path(".artifacts/memorization/thumbnails")
-                            thumb_root.mkdir(parents=True, exist_ok=True)
-                            out_path = thumb_root / f"{det_id}.jpg"
-                            out_path.write_bytes(base64.b64decode(face_b64))
-                            extras["thumbnail_ref"] = str(out_path)
+
+                            # Store as artifact (local FS). This is a debug/inspection aid; storage backends can be added later.
+                            out_root = Path(".artifacts/memorization/evidence_media/faces")
+                            out_root.mkdir(parents=True, exist_ok=True)
+                            out_path = out_root / f"{det_id}.jpg"
+                            # Allow both raw base64 and data URL
+                            raw = str(face_b64)
+                            if raw.startswith("data:") and "base64," in raw:
+                                raw = raw.split("base64,", 1)[1]
+                            out_path.write_bytes(base64.b64decode(raw))
+                            extras["image_ref"] = str(out_path)
+                            extras["image_mime"] = "image/jpeg"
+                        except Exception:
+                            pass
+                        try:
                             extras.pop("face_base64", None)
                         except Exception:
                             pass
