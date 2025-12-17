@@ -49,8 +49,20 @@ def _get_model(model_name: str | None = None):
 
 
 def _decode_b64_image(b64s: str):
-    import base64, numpy as np, cv2  # type: ignore
-    data = base64.b64decode(b64s)
+    """Decode an image from either a filesystem path or a base64 string."""
+    import base64, os, numpy as np, cv2  # type: ignore
+
+    try:
+        if isinstance(b64s, str) and os.path.exists(b64s):
+            return cv2.imread(b64s, cv2.IMREAD_COLOR)
+    except Exception:
+        pass
+
+    raw = str(b64s)
+    # Accept data URL form: data:image/jpeg;base64,....
+    if raw.startswith("data:") and "base64," in raw:
+        raw = raw.split("base64,", 1)[1]
+    data = base64.b64decode(raw)
     arr = np.frombuffer(data, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     return img
@@ -65,7 +77,9 @@ def _sample_indices(n: int, cap: int) -> List[int]:
 
 
 def yolo_objects_operator(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    frames = (ctx.get("slice", {}) or {}).get("frames") or []
+    # Prefer clip-sized frames when available (faster) while keeping indices aligned with segments.
+    sl = (ctx.get("slice", {}) or {})
+    frames = sl.get("frames_clip") or sl.get("frames") or []
     if not isinstance(frames, list) or not frames:
         return {"detections": []}
 

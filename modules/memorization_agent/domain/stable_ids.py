@@ -6,12 +6,12 @@ from typing import Any, Sequence
 
 def _canon_part(part: Any) -> str:
     if part is None:
-        return ""
-    # Distinguish empty string ("") from None/missing.
-    # Historical behavior: None -> "" and gets dropped by stable_hash_id's filter.
-    # If we keep "" as-is, then text=None and text="" collide. Use a sentinel token for empty strings.
+        # NOTE: Do not collapse None into empty string. Stable IDs must preserve
+        # positional differences like (segment_id=None, speaker_id="x") vs
+        # (segment_id="x", speaker_id=None).
+        return "<none>"
     if isinstance(part, str):
-        return "<empty>" if part == "" else part
+        return part
     if isinstance(part, bool):
         return "1" if part else "0"
     if isinstance(part, int):
@@ -26,7 +26,8 @@ def _canon_part(part: Any) -> str:
 
 def stable_hash_id(prefix: str, *parts: Any, digest_len: int = 16) -> str:
     """Return a deterministic id: <prefix>_<sha256(parts)[:digest_len]>."""
-    raw = "|".join(p for p in (_canon_part(p) for p in parts) if p)
+    # Preserve positional empties; do not filter out canonical parts.
+    raw = "|".join(_canon_part(p) for p in parts)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[: int(digest_len)]
     return f"{prefix}_{digest}"
 

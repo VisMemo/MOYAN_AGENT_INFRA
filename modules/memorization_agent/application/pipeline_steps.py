@@ -609,7 +609,11 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     vg = _ensure_videograph(ctx)
     cfg = _ensure_processing_config(ctx)
-    cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+    cache_base = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+    rctx = ctx.get("routing_ctx", {}) or {}
+    tenant_key = _slugify(str(rctx.get("tenant_id") or "default"))
+    run_key = _slugify(str(rctx.get("run_id") or (ctx.get("video_path") or "run")))
+    cache_dir = os.path.join(str(cache_base), tenant_key, run_key)
     os.makedirs(cache_dir, exist_ok=True)
     cluster_min_size = int(cfg.get("face_cluster_min_size", 0))
     cache_name = f"faces_min{cluster_min_size}.json"
@@ -1183,7 +1187,10 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
 
         vg = _ensure_videograph(ctx)
-        cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        cache_base = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        tenant_key = _slugify(str(rctx.get("tenant_id") or "default"))
+        run_key = _slugify(str(rctx.get("run_id") or (ctx.get("video_path") or "run")))
+        cache_dir = os.path.join(str(cache_base), tenant_key, run_key)
         os.makedirs(cache_dir, exist_ok=True)
         save_path = os.path.join(cache_dir, "audios.json")
         try:

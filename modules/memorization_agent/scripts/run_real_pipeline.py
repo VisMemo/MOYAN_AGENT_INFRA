@@ -9,6 +9,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import asyncio
 import os
 import logging
+from typing import Any, Callable
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 from modules.memorization_agent.application.pipeline_steps import (
     step_probe, step_slice, step_vision, step_audio, step_fusion,
@@ -25,6 +26,38 @@ os.environ.setdefault("INSIGHTFACE_PROVIDERS", "CPUExecutionProvider")
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
+
+# ---- helpers ----
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    s = raw.strip().lower()
+    if s in _TRUE:
+        return True
+    if s in _FALSE:
+        return False
+    return default
+
+
+def _env_str(name: str, default: str) -> str:
+    v = os.getenv(name)
+    return str(v) if v is not None and str(v).strip() else default
+
+
+def _env_csv(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return list(default)
+    parts = [p.strip() for p in str(raw).split(",")]
+    out = [p for p in parts if p]
+    return out if out else list(default)
+
 
 # SGLang Configuration
 SGLANG_BASE_URL = os.getenv("SGLANG_BASE_URL", "http://localhost:30000")
@@ -98,11 +131,13 @@ def check_sglang_server():
     except:
         return False
 
-def wrap_step(name, fn):
-    def wrapper(ctx):
+def wrap_step(name: str, fn: Callable[..., Any]):
+    async def wrapper(ctx):
         print(f"[Pipeline] Running step: {name}")
         try:
             res = fn(ctx)
+            if asyncio.iscoroutine(res):
+                res = await res
             if isinstance(res, dict):
                 print(f"[Pipeline] Step {name} finished. Result keys: {list(res.keys())}")
             elif isinstance(res, tuple):
@@ -126,19 +161,6 @@ async def run_pipeline():
     # 2. Initialize Orchestrator
     orchestrator = Orchestrator(cfg)
     
-    # 3. Define DAG with wrapped steps
-    orchestrator.define_dag([
-        ("probe", wrap_step("probe", step_probe), []),
-        ("slice", wrap_step("slice", step_slice), ["probe"]),
-        ("vision", wrap_step("vision", step_vision), ["slice"]),
-        ("audio", wrap_step("audio", step_audio), ["slice"]),
-        ("fusion", wrap_step("fusion", step_fusion), ["vision", "audio"]),
-        ("videograph", wrap_step("videograph", step_build_graph), ["fusion"]),
-        ("semantic", wrap_step("semantic", step_semantic_enhance), ["videograph"]),
-        ("memory", wrap_step("memory", step_write_memory), ["semantic"]),
-        ("report", wrap_step("report", step_report), ["memory"])
-    ])
-
     # 4. Prepare Input
     # Update path to point to demo data relative to project root
     video_path = PROJECT_ROOT / "demo/data/Jian.mp4"
@@ -147,44 +169,100 @@ async def run_pipeline():
         return
     video_path = str(video_path)
 
+    tenant_id = _env_str("MEMA_TENANT_ID", "test_tenant")
+    memory_mode = _env_str("MEMA_MEMORY_MODE", "http")
+    memory_base_url = _env_str("MEMA_MEMORY_BASE_URL", "http://127.0.0.1:8000")
+    user_ids = _env_csv("MEMA_USER_ID", ["subject_1"])
+    memory_domain = _env_str("MEMA_MEMORY_DOMAIN", "general")
+    run_id = _env_str("MEMA_RUN_ID", os.path.basename(video_path))
+    asr_mode = _env_str("MEMA_PIPELINE_ASR_MODE", "local").lower()
+    asr_device = _env_str("MEMA_PIPELINE_ASR_DEVICE", "auto").lower()
+    asr_model_size = os.getenv("MEMA_PIPELINE_ASR_MODEL_SIZE")
+    if not asr_model_size:
+        local_model = str(PROJECT_ROOT / "modules/memorization_agent/ops/models/faster-whisper-base")
+        asr_model_size = local_model if os.path.isdir(local_model) else "small"
+    try:
+        asr_max_segment_s = float(_env_str("MEMA_PIPELINE_ASR_MAX_SEGMENT_S", "15"))
+    except Exception:
+        asr_max_segment_s = 15.0
+
+    # Respect env toggles (keep defaults backward compatible with existing script behavior)
+    enable_llm_semantic = _env_bool("MEMA_PIPELINE_LLM_SEMANTIC_ENABLE", True)
+
+    # 3. Define DAG with wrapped steps
+    if enable_llm_semantic:
+        orchestrator.define_dag([
+            ("probe", wrap_step("probe", step_probe), []),
+            ("slice", wrap_step("slice", step_slice), ["probe"]),
+            ("vision", wrap_step("vision", step_vision), ["slice"]),
+            ("audio", wrap_step("audio", step_audio), ["slice"]),
+            ("fusion", wrap_step("fusion", step_fusion), ["vision", "audio"]),
+            ("videograph", wrap_step("videograph", step_build_graph), ["fusion"]),
+            ("semantic", wrap_step("semantic", step_semantic_enhance), ["videograph"]),
+            ("memory", wrap_step("memory", step_write_memory), ["semantic"]),
+            ("report", wrap_step("report", step_report), ["memory"]),
+        ])
+    else:
+        orchestrator.define_dag([
+            ("probe", wrap_step("probe", step_probe), []),
+            ("slice", wrap_step("slice", step_slice), ["probe"]),
+            ("vision", wrap_step("vision", step_vision), ["slice"]),
+            ("audio", wrap_step("audio", step_audio), ["slice"]),
+            ("fusion", wrap_step("fusion", step_fusion), ["vision", "audio"]),
+            ("videograph", wrap_step("videograph", step_build_graph), ["fusion"]),
+            ("memory", wrap_step("memory", step_write_memory), ["videograph"]),
+            ("report", wrap_step("report", step_report), ["memory"]),
+        ])
+
     routing_ctx = {
-        "tenant_id": "test_tenant",
-        "enable_llm_semantic": True,
-        "llm_provider_name": "m3_style",
-        "memory_api_base": "http://127.0.0.1:8000",
-        "memory_api_token": "test_token",
+        "tenant_id": tenant_id,
+        "user_id": list(user_ids),
+        "memory_domain": memory_domain,
+        "run_id": run_id,
+        "enable_llm_semantic": enable_llm_semantic,
+        # MemoryAdapter uses these keys
+        "memory_mode": memory_mode,
+        "memory_base_url": memory_base_url,
         # Enable audio processing for voice/speaker evidences
-        "enable_diarization": True,
-        "asr": {"mode": "local"},  # local ASR for transcription
+        "enable_diarization": _env_bool("MEMA_PIPELINE_ENABLE_DIARIZATION", True),
+        "asr": {
+            "mode": asr_mode,
+            "model_size": str(asr_model_size),
+            "device": asr_device,
+            "max_segment_s": asr_max_segment_s,
+        },
         # Enable object detection
-        "enable_object": True,
-        "llm_semantic": {
-            "batch": {
-                "mode": "single"
-            }
-        }
+        "enable_object": _env_bool("MEMA_PIPELINE_ENABLE_OBJECT", True),
     }
+    if enable_llm_semantic:
+        routing_ctx.update(
+            {
+                "llm_provider_name": _env_str("MEMA_LLM_PROVIDER_NAME", "m3_style"),
+                "llm_semantic": {"batch": {"mode": "single"}},
+            }
+        )
     
     # Initialize GraphApiClient
-    graph_client = GraphApiClient(api_base="http://127.0.0.1:8000", tenant_id="test_tenant")
+    graph_client = GraphApiClient(api_base=memory_base_url, tenant_id=tenant_id)
     
-    # Select VLM Provider: Require SGLang with VLM model (InternVL3.5-1B)
-    print("\n🔍 Checking VLM providers...")
-    if check_sglang_server():
-        print(f"✅ SGLang server is running at {SGLANG_BASE_URL}")
-        adapter = SGLangAdapter()
-        # Use single mode to avoid OOM from concurrent batch requests
-        # InternVL3.5-1B should handle single requests well
-        routing_ctx["llm_semantic"]["batch"]["mode"] = "single"
-        routing_ctx["llm_semantic"]["attach_frames"] = 4  # Fewer frames per request
-    else:
-        print(f"❌ SGLang server not available at {SGLANG_BASE_URL}")
-        print("   Please start SGLang with InternVL:")
-        print("   SGLANG_MODEL=OpenGVLab/InternVL3_5-1B ./scripts/start_sglang_5070.sh --use-mirror-non-fp8")
-        adapter = MockAdapter()
-    
-    llm_provider = M3StyleLLMProvider(adapter=adapter)
-    print(f"   Provider: {adapter.__class__.__name__}\n")
+    llm_provider = None
+    if enable_llm_semantic:
+        # Select VLM Provider: Require SGLang with VLM model (InternVL3.5-1B)
+        print("\n🔍 Checking VLM providers...")
+        if check_sglang_server():
+            print(f"✅ SGLang server is running at {SGLANG_BASE_URL}")
+            adapter = SGLangAdapter()
+            # Use single mode to avoid OOM from concurrent batch requests
+            routing_ctx["llm_semantic"]["batch"]["mode"] = "single"
+            routing_ctx["llm_semantic"]["attach_frames"] = 4  # Fewer frames per request
+        else:
+            print(f"❌ SGLang server not available at {SGLANG_BASE_URL}")
+            print("   Please start SGLang with InternVL:")
+            print("   SGLANG_MODEL=OpenGVLab/InternVL3_5-1B ./scripts/start_sglang_5070.sh --use-mirror-non-fp8")
+            adapter = MockAdapter()
+
+        llm_provider = M3StyleLLMProvider(adapter=adapter)
+        print(f"   Provider: {adapter.__class__.__name__}\n")
 
     print(f"Starting pipeline for: {video_path}")
     
@@ -197,8 +275,11 @@ async def run_pipeline():
         use_mock = os.getenv("USE_MOCK_VISION", "0") == "1"
         extra_ctx = {
             "memory_client": graph_client,
-            "llm_provider": llm_provider,
+            # Make pipeline steps honor script's artifact/cache directories.
+            "orchestrator_config": {"cache_dir": cfg.cache_dir, "artifacts_dir": cfg.artifacts_dir},
         }
+        if llm_provider is not None:
+            extra_ctx["llm_provider"] = llm_provider
         if use_mock:
             print("   Using MOCK vision detections/clusters")
             extra_ctx["detections"] = {
@@ -222,8 +303,11 @@ async def run_pipeline():
             routing_ctx=routing_ctx,
             extra_ctx=extra_ctx
         )
-        print("\n✅ Pipeline finished successfully!")
-        print(f"Result keys: {result.keys()}")
+        if result.get("ok"):
+            print("\n✅ Pipeline finished successfully!")
+        else:
+            print("\n❌ Pipeline finished with errors!")
+        print(f"ok={result.get('ok')}, keys={list(result.keys())}")
     except Exception as e:
         print(f"Pipeline failed: {e}")
         import traceback
