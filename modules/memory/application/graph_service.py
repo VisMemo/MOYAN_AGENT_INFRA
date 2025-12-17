@@ -283,6 +283,45 @@ class GraphService:
         )
         return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))
 
+    async def search_events_v1(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        topk: int = 10,
+        source_id: Optional[str] = None,
+        include_evidence: bool = True,
+    ) -> Dict[str, Any]:
+        """Graph-first search: query -> candidate Events -> (optional) evidence chain per Event."""
+
+        q = (query or "").strip()
+        if not q:
+            return {"query": "", "items": []}
+        bounded_topk = max(1, min(int(topk), 50))
+
+        hits = await self.store.search_event_candidates(
+            tenant_id=tenant_id,
+            query=q,
+            limit=bounded_topk,
+            source_id=source_id,
+        )
+        items: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for hit in hits:
+            event_id = str(hit.get("event_id") or "")
+            if not event_id or event_id in seen:
+                continue
+            seen.add(event_id)
+            if include_evidence:
+                bundle = await self.explain_event_evidence(tenant_id=tenant_id, event_id=event_id)
+                items.append({**dict(hit), **bundle})
+            else:
+                items.append(dict(hit))
+            if len(items) >= bounded_topk:
+                break
+
+        return {"query": q, "items": items}
+
     async def list_places(
         self,
         *,

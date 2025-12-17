@@ -131,6 +131,7 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
     objects_cfg = pipeline.get("objects") if isinstance(pipeline.get("objects"), dict) else {}
     scene_cfg = pipeline.get("scene") if isinstance(pipeline.get("scene"), dict) else {}
     semantic_cfg = pipeline.get("semantic") if isinstance(pipeline.get("semantic"), dict) else {}
+    identity_cfg = pipeline.get("identity") if isinstance(pipeline.get("identity"), dict) else {}
     payload["enable_object"] = bool(pipeline.get("enable_object", False))
     payload["enable_scene"] = bool(pipeline.get("enable_scene", False))
     if objects_cfg:
@@ -139,6 +140,8 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
         payload["scene"] = dict(scene_cfg)
     if semantic_cfg:
         payload["semantic"] = dict(semantic_cfg)
+    if identity_cfg:
+        payload["identity"] = dict(identity_cfg)
     return payload
 
 

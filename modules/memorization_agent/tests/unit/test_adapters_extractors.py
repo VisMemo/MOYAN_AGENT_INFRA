@@ -34,6 +34,37 @@ def test_vision_extractor_wraps_face_detector():
     assert isinstance(result.evidences[0], GraphEvidence)
 
 
+def test_vision_extractor_keeps_face_base64_when_artifact_write_fails(monkeypatch):
+    def fake_face_detector(vg, frames, cache_path, preprocessing, segments, stride, max_frames_per_segment):
+        return {
+            "0": [
+                {
+                    "frame_id": 2,
+                    "bounding_box": [0, 0, 1, 1],
+                    "cluster_id": 1,
+                    "extra_data": {"face_detection_score": 0.8, "face_base64": "not-valid-base64"},
+                }
+            ]
+        }
+
+    monkeypatch.setenv("MEMA_KEEP_FACE_B64", "0")
+    extractor = VisionExtractor(face_detector=fake_face_detector, object_detector=lambda ctx: {"detections": []})
+    result = extractor.detect_faces(
+        vg={},
+        frames=["f1"],
+        segments=[{"index": 0, "frame_start": 0, "frame_end": 10, "segment_id": "seg0"}],
+        cache_path="/tmp/cache.json",
+        sample_fps=1.0,
+        stride=1,
+        max_frames_per_segment=0,
+    )
+    det0 = result.detections["face"][0]
+    extras = det0.get("extras") or {}
+    # If writing fails (invalid base64), we must not drop the original payload.
+    assert extras.get("face_base64") == "not-valid-base64"
+    assert extras.get("image_ref") is None
+
+
 def test_audio_extractor_wraps_voice_processing():
     def fake_voice_processor(vg, audio_b64, video_b64, cache_path, preprocessing, rctx):
         return {

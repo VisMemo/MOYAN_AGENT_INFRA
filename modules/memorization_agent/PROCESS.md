@@ -2,6 +2,83 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-16 P0 Graph Pipeline Demo：ingest 与检索边界固化
+
+- 目标
+  - 保持 `modules/memorization_agent/api/server.py` 作为纯 ops server：只负责 ingest/任务与运行态配置，不引入 data/search API，避免和 Memory 服务职责混淆。
+  - 提供一个可复现 demo：先触发 mema ingest，再用 Memory HTTP API 做语义检索与结构化检索，演示 L1–L5 检索入口的组合方式。
+  - 修复本地模式写入时 tenant 过滤缺失：确保写入的 `MemoryEntry.metadata.tenant_id` 与 Memory API 的 `filters.tenant_id` 一致，避免“写入成功但检索 0 命中”。
+- 实现
+  - 新增脚本 `demo/run_pipeline_demo.py`：
+    - `POST mema /ingest` → 轮询 `GET /ingest/{task_id}`；
+    - 成功后携带 `X-Tenant-ID` 头，调用 Memory 的 `POST /search`、`POST /timeline_summary`、`GET /graph/v0/places`；
+    - 统一从 ingest 的 `routing_ctx` 提取并回填 `tenant_id/user_id[]/memory_domain/run_id` 到 Memory `filters`，避免串数据。
+  - `application/pipeline_steps.py::step_write_memory` 将 `routing_ctx.tenant_id` 注入 mapper defaults，使 `VideoGraphMapper` 写入的 `MemoryEntry.metadata.tenant_id` 始终存在。
+  - `application/videograph_to_memory.py::VideoGraphMapper._apply_three_keys` 支持 `tenant_id` 注入，和 user_id/memory_domain/run_id 一致处理。
+  - 新增测试 `tests/unit/test_run_pipeline_demo_script.py`：
+    - 使用 `httpx.MockTransport` 模拟 mema/memory 两个服务，断言 demo 脚本只走“ingest→memory 检索”的契约路径。
+  - 更新单测 `tests/unit/test_scope_in_metadata.py`：断言 mapper 注入 `tenant_id`。
+- 测试验证
+  - `uv run pytest modules/memorization_agent/tests/unit/test_run_pipeline_demo_script.py -q`
+  - `uv run pytest modules/memorization_agent/tests/unit/test_scope_in_metadata.py -q`
+- 评估
+  - demo 展示与系统边界一致：mema 负责“生成记忆”，Memory 负责“存储与检索”；避免把 Memory 的检索逻辑复制/漂移到 mema。
+  - tenant 作为硬边界被写入与检索两侧共同遵守，避免因过滤键缺失导致的“假空结果”。
+
+## 2025-12-16 P0-1 身份注册与稳定 ID：Person 全租户稳定 + Object 晋升白名单
+
+- 目标
+  - **Person ID 全租户稳定（单租户域内）**：跨视频/跨运行保持 `Entity(PERSON).id` 不漂移，避免 `face_12/cluster_0` 这种视频局部编号污染“长期记忆连通性”。
+  - **语音/文本真正挂到人**：`Evidence(voice)` 与 `UtteranceEvidence` 必须能落到 `Entity(PERSON)`（`BELONGS_TO_ENTITY` / `SPOKEN_BY`），让 L1–L5 查询能回溯到证据链。
+  - **Object 白名单晋升**：只有少数关键物体晋升为 `Entity(OBJECT)`；其余停留在 `Evidence(object)`，避免不稳定识别下制造“伪全局身份”。
+- 实现
+  - 稳定 ID
+    - 新增 `domain/stable_ids.py`：为 face/object/voice/utterance 提供确定性 hash ID；适配器统一使用，减少 index-based 漂移。
+    - `ops/object_detection_yolo.py` 输出 `bbox`；`VisionExtractor.detect_objects` 透传 `bbox` 并生成稳定 `id`。
+    - `VisionExtractor.detect_faces`/`AudioExtractor.extract` 透传 embedding（face_emb / voice embedding）到 `GraphEvidence.embedding`，供身份匹配使用。
+  - Identity Registry（MVP）
+    - 扩展 `adapters/sqlite_identity_registry.py`：新增 `person_prototypes` 表与 `match_or_create()`（cosine 阈值 + 冲突不自动合并）；保持 merge/rollback 行为不变。
+    - 新增 `application/services/identity_resolution.py`：基于 `vg.character_mappings`（voice↔face 共现）优先统一，再用 embedding 匹配到 tenant 全局 `person::<tenant>::<uuid>`。
+  - 写入侧接入
+    - `pipeline_steps.py::step_audio` 的 `asr_memories` 补齐 `start/end/voice_id`，让 `infer_speaker_track_id()` 产出 `voice_<id>` 并可用于 `SPOKEN_BY`。
+    - `pipeline_steps.py::step_write_memory`：
+      - 先调用 `resolve_person_id_map()`，将 face cluster 的实体 id 重写为稳定 person_id；
+      - 将 voice evidence 也挂到 person（`BELONGS_TO_ENTITY` + `SUPPORTED_BY`）；
+      - 生成 `UtteranceEvidence -[:SPOKEN_BY]-> Entity(PERSON)`，否则降级到 `UnknownSpeaker`。
+    - `pipeline_steps.py::step_write_memory` 对 object entity 创建应用 `pipeline.objects.entity_whitelist`（空=不晋升）。
+  - 工程化修复
+    - `modules/memory/__init__.py` 的 `create_service` 改为惰性 import，避免 `import modules.memory` 触发 Neo4j schema 初始化（测试与调用方更可控）。
+- 测试验证
+  - `python -m pytest modules/memorization_agent/tests/unit/test_adapters_extractors.py -q`
+  - `python -m pytest modules/memorization_agent/tests/unit/test_identity_registry.py -q`
+  - `python -m pytest modules/memorization_agent/tests/unit/test_identity_resolution.py -q`
+  - `python -m pytest modules/memorization_agent/tests/integration/test_graph_upsert_payload.py -q`
+- 评估
+  - **达成 P0-1**：Person id 可跨视频稳定，voice/asr 已能落到 person；object 晋升被白名单硬约束，符合 `TKG-Graph-v1.0-Ultimate` 的“默认不做全局 object identity”原则。
+  - 当前策略偏保守：face/voice 同时匹配到不同 person 时会新建 person（避免错误合并）；后续可通过 Pending/Review 流程（或 SaaS 侧人工 merge）回收。
+
+## 2025-12-17 修复：SqliteIdentityRegistry async 阻塞事件循环
+
+- 目标
+  - `SqliteIdentityRegistry` 的核心方法被声明为 `async` 并被 pipeline `await`，但内部同步执行 SQLite I/O 会阻塞事件循环，导致并发处理时整体延迟上升。
+- 实现
+  - `adapters/sqlite_identity_registry.py` 增加 `_run_blocking()`：默认将 SQLite 操作放入专用线程池执行（`run_in_executor`），避免阻塞 event loop。
+  - 增加环境开关：
+    - `MEMA_IDENTITY_REGISTRY_ASYNC=0` 可强制同步执行（仅作为调试/降级手段）。
+    - `MEMA_IDENTITY_REGISTRY_WORKERS=<n>` 可调整线程池并发（默认 1，最大 8）。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_registry.py`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_identity_resolution.py`
+
+## 2025-12-17 修复：stable_hash_id 区分 None 与空字符串
+
+- 目标
+  - `stable_hash_id` 之前会过滤掉空 canonical part（`if p`），导致 `None` 与 `""` 在哈希输入中等价，从而产生相同 id（例如 `text=None` 与 `text=""`）。
+- 实现
+  - `domain/stable_ids.py` 对空字符串使用 sentinel `"<empty>"`，保持 `None` 的历史行为不变，但能避免 `None`/`""` 冲突。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_stable_ids.py`
+
 ## 2025-12-11 P0 Graph Building Demo 验收标准落地
 
 ## 2025-12-12 P0 写入防护可观测性与 Jian.mp4 DAG 冒烟
@@ -1347,4 +1424,17 @@ if detection_events:
   - 需要你在本机复跑（sandbox 环境与本机差异较大）：
     - `pytest modules/memorization_agent/tests -v --tb=short`
     - 或仅跑本轮相关用例：
-      - `pytest modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py modules/memorization_agent/tests/unit/test_image_hash_utils.py modules/memorization_agent/tests/unit/test_step_slice_streaming.py modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py -v --tb=short`
+  - `pytest modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py modules/memorization_agent/tests/unit/test_image_hash_utils.py modules/memorization_agent/tests/unit/test_step_slice_streaming.py modules/memorization_agent/tests/unit/test_voice_face_said_by_mapping.py -v --tb=short`
+
+## 2025-12-16 P0 ASR 必跑（解耦 diarization 与 ASR）
+
+- 问题
+  - 线上跑 demo 时 `utterances=0 / voice_links=0 / semantic_links=0`，检索侧 `memory_text` 基本是占位或无效文本；这不是“阈值太严”，是**ASR 根本没跑**。
+  - 根因：`step_audio` 把 `enable_diarization` 当成了整个音频处理的总开关，导致只要关 diarization，ASR 也被一起跳过。
+- 修复
+  - `modules/memorization_agent/application/pipeline_steps.py`：在 `enable_diarization=False` 时走 **ASR-only** 路径（调用 `ops.voice_processing.asr_transcribe_with_adapt`），把结果塞回 `ctx["audio"]["id2audios"]`，复用既有的 `asr_memories` 推导逻辑（并继续生成 utterance）。
+  - 增加 `_diag` 可观测字段：
+    - `audio_path`: `asr_only` / `diarization`
+    - `audio_skip_reason`: `missing_audio_b64` / `asr_mode_off` / `asr_only_failed:*` / `diarization_failed:*`
+- 测试
+  - `modules/memorization_agent/tests/unit/test_step_audio_asr_only.py`：验证 diarization 关闭时仍能产出 `asr_memories`（不依赖重型 ASR 组件，monkeypatch `asr_transcribe_with_adapt`）。

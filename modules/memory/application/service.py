@@ -443,13 +443,18 @@ class MemoryService:
             threshold = filters.threshold
 
         # Default threshold from config if not provided by caller
+        threshold_from_config = False
+        relax_threshold_on_empty = False
         try:
             if threshold is None:
                 cfg = self._get_cached_config()  # 使用缓存的配置
                 ann_cfg = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("ann", {}) or {})
+                # Optional guardrail: only relax threshold if explicitly enabled.
+                relax_threshold_on_empty = bool(ann_cfg.get("relax_threshold_on_empty", False))
                 thr = ann_cfg.get("threshold")
                 if thr is not None and str(thr).strip() != "" and not str(thr).strip().startswith("${"):
                     threshold = float(thr)
+                    threshold_from_config = True
         except Exception:
             # keep threshold as None on any error
             pass
@@ -670,6 +675,21 @@ class MemoryService:
             except Exception:
                 pass
             vec_results = await self.vectors.search_vectors(q, f, topk, threshold)
+            # If config-default threshold filters everything out, retry without score_threshold.
+            if (not vec_results) and threshold is not None and threshold_from_config and relax_threshold_on_empty:
+                try:
+                    vec_results = await self.vectors.search_vectors(q, f, topk, None)
+                    trace_attempts.append(
+                        {
+                            "scope": sc,
+                            "filters": f,
+                            "vec_hits": 0,
+                            "relaxed_threshold": True,
+                            "vec_hits_relaxed": len(vec_results) if isinstance(vec_results, list) else 0,
+                        }
+                    )
+                except Exception:
+                    pass
             # record attempt with hit count
             try:
                 trace_attempts.append({"scope": sc, "filters": f, "vec_hits": len(vec_results) if isinstance(vec_results, list) else 0})
@@ -688,6 +708,20 @@ class MemoryService:
             if req_dom is not None:
                 f_fb["memory_domain"] = req_dom
             vec_results = await self.vectors.search_vectors(q, f_fb, topk, threshold)
+            if (not vec_results) and threshold is not None and threshold_from_config and relax_threshold_on_empty:
+                try:
+                    vec_results = await self.vectors.search_vectors(q, f_fb, topk, None)
+                    trace_attempts.append(
+                        {
+                            "scope": "session_fallback",
+                            "filters": f_fb,
+                            "vec_hits": 0,
+                            "relaxed_threshold": True,
+                            "vec_hits_relaxed": len(vec_results) if isinstance(vec_results, list) else 0,
+                        }
+                    )
+                except Exception:
+                    pass
             trace_attempts.append({"scope": "session_fallback", "filters": f_fb, "vec_hits": len(vec_results) if isinstance(vec_results, list) else 0})
             if vec_results:
                 applied_scope = "domain"
