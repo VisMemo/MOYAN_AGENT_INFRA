@@ -1522,3 +1522,34 @@ if detection_events:
     - `audio_skip_reason`: `missing_audio_b64` / `asr_mode_off` / `asr_only_failed:*` / `diarization_failed:*`
 - 测试
   - `modules/memorization_agent/tests/unit/test_step_audio_asr_only.py`：验证 diarization 关闭时仍能产出 `asr_memories`（不依赖重型 ASR 组件，monkeypatch `asr_transcribe_with_adapt`）。
+
+## 2025-12-18 P0 Ops 可观测性：精简 ingest 状态接口
+
+- 问题
+  - `ops server` 的 `GET /ingest/{task_id}` 会把 `result` 原样返回；当 pipeline 跑完后，里面包含大量中间列表/向量（例如 embeddings），导致：
+    - 轮询状态很慢（响应巨大、解析慢）。
+    - UI/调试体验差（“只想看状态”却被塞了一大坨）。
+- 实现
+  - `modules/memorization_agent/api/server.py`：
+    - 任务状态增加 `queued_at/started_at/finished_at` 时间戳。
+    - 新增 `GET /ingest/{task_id}/status`：只返回状态 + 小摘要（step stats / build_graph 计数 / write_memory 计数），不回传全量 result。
+- 测试
+  - `modules/memorization_agent/tests/unit/test_api_ingest.py`：新增断言覆盖 `/ingest/{task_id}/status`（不包含 `result`，且时间戳存在）。
+- 文档
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/README.md`：补充状态接口与“存到哪里了”的最小验证命令。
+
+## 2025-12-18 P0 VLM 接入（OpenRouter：Qwen2.5-VL）
+
+- 需求
+  - 希望在 pipeline 的 `semantic_enhance` 步骤真正调用 VLM（而不是 adapter=None 直接回退到标签拼句）。
+- 实现
+  - `modules/memory/config/memory.config.yaml`：
+    - multimodal LLM 选择切到 `provider=openrouter` + `model=qwen/qwen-2.5-vl-7b-instruct:free`；
+    - `mapping_strategy=generic_image_url`，保证图片以 OpenAI-style `image_url` content parts 传入；
+    - 移除仓库内硬编码的 OpenRouter key，改为 `${OPENROUTER_API_KEY}` 占位（避免密钥泄露）。
+  - `modules/memorization_agent/api/server.py`：
+    - best-effort 自动加载 `modules/memory/config/.env`（若安装了 `python-dotenv`），让 ops server 直接启动也能拿到 `OPENROUTER_API_KEY`。
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/RUNBOOK.md`：
+    - 增补“启用 VLM”启动方式（`MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=true`）。
+- 测试/验证
+  - 受限环境下不做真实 OpenRouter 调用；以配置/启动路径为主，真实调用由本机联网环境验证。

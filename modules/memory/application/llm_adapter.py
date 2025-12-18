@@ -250,13 +250,23 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
             "model": model,
             "messages": mapped_msgs,
             "stream": False,
+            # Many OpenRouter upstream providers expect these to be present.
+            "max_tokens": 800,
+            "temperature": 0.2,
         }
         if response_format is not None:
             payload["response_format"] = response_format
 
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=60)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                # Include response body for debuggability (OpenRouter often returns JSON error details).
+                body = ""
+                try:
+                    body = resp.text or ""
+                except Exception:
+                    body = ""
+                raise RuntimeError(f"openrouter_http_{resp.status_code}: {body[:800]}")
             data = resp.json()
             # Follow OpenAI-compatible structure
             choice = (data.get("choices") or [{}])[0]
@@ -670,5 +680,5 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
                     msgs = messages
                 return inner.generate(msgs, response_format)
 
-            return LLMAdapter(_fn)
+            return LLMAdapter(_fn, kind=getattr(inner, "kind", "unknown"))
     return adapter

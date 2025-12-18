@@ -16,7 +16,8 @@ memory:
       provider: openrouter        # 通过 OpenRouter 使用 OpenAI 嵌入
       model: openai/text-embedding-3-small   # LoCoMo 基准下区分度最佳
       dim: 1536             # text-embedding-3-small 原生维度
-      api_key: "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"  # 本机测试用 OpenRouter key
+      api_key: ${OPENROUTER_API_KEY}  # 从环境变量/`.env` 读取，避免把密钥写进仓库
+      api_base: ${OPENROUTER_BASE_URL}  # 可选，默认 https://openrouter.ai/api/v1
       normalize: true       # L2 归一化
       batch_size: 32        # 文本嵌入批大小（OpenRouter 下可安全提升并发）
       distance: cosine      # 相似度度量：cosine/dot/euclid
@@ -97,12 +98,12 @@ memory:
     text:
       provider: openrouter
       model: google/gemini-2.5-flash
-    # 多模态 LLM
-    multimodal:
-      provider: openrouter
-      model: google/gemini-2.5-flash
-      required: true
-      mapping_strategy: generic_image_url
+  # 多模态 LLM
+  multimodal:
+    provider: openrouter
+    model: google/gemini-2.5-flash
+    required: true
+    mapping_strategy: generic_image_url
 
   # ---- Governance (importance/ttl/pinned) ----
   # 说明：记忆治理参数。ttl控制过期；importance为重要性；pinned为固定不回收规则。
