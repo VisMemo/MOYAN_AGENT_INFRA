@@ -13,11 +13,14 @@ Memorization Agent ops server（内网用途）：
 
 import asyncio
 import os
+import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
@@ -51,6 +54,8 @@ except Exception:
 _RUNTIME: Dict[str, Any] = {"orch": None, "cfg": None, "sampling_log": {}}
 _TASKS: Dict[str, Dict[str, Any]] = {}
 _TASK_LOCK = asyncio.Lock()
+
+_SAFE_EVIDENCE_ID = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 
 
 def _define_default_dag():
@@ -324,6 +329,31 @@ async def ingest_status_slim(task_id: str):
         finished_at=data.get("finished_at"),
         error=data.get("error"),
         progress=progress,
+    )
+
+
+@app.get("/media/faces/{evidence_id}.jpg")
+async def get_face_image(evidence_id: str):
+    """Serve face evidence images stored under artifacts_dir/evidence_media/faces.
+
+    Demo-only convenience endpoint. Do not expose this publicly without auth + storage isolation.
+    """
+    ev_id = (evidence_id or "").strip()
+    if not _SAFE_EVIDENCE_ID.match(ev_id):
+        raise HTTPException(status_code=400, detail="invalid_evidence_id")
+
+    orch, _, _ = _ensure_runtime()
+    base = (Path(orch.cfg.artifacts_dir).resolve() / "evidence_media" / "faces").resolve()
+    path = (base / f"{ev_id}.jpg").resolve()
+    if not str(path).startswith(str(base)):
+        raise HTTPException(status_code=400, detail="invalid_path")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="not_found")
+    return FileResponse(
+        str(path),
+        media_type="image/jpeg",
+        filename=path.name,
+        headers={"Cache-Control": "public, max-age=3600"},
     )
 
 

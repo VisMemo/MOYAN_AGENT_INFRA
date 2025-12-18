@@ -1574,6 +1574,36 @@ async def graph_entity_timeline(request: Request, entity_id: str, limit: int = 2
         raise
 
 
+@app.get("/graph/v0/entities/{entity_id}/evidences")
+async def graph_entity_evidences(
+    request: Request,
+    entity_id: str,
+    subtype: Optional[str] = None,
+    source_id: Optional[str] = None,
+    limit: int = 50,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 200))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_entity_evidences(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            subtype=subtype,
+            source_id=source_id,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("entity.evidences", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("entity.evidences", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("entity.evidences", started, "server_error")
+        raise
+
+
 @app.get("/graph/v0/events")
 async def graph_list_events(
     request: Request,

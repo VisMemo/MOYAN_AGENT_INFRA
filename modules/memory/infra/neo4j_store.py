@@ -1224,6 +1224,100 @@ RETURN ev AS event,
             )
             return {}
 
+    async def query_entity_evidences(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        subtype: Optional[str] = None,
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List evidences that BELONG to an entity (best-effort, limited).
+
+        Notes:
+        - This is for UI sampling (e.g., face thumbnails). Do not use for bulk export.
+        - `source_id` filters by Evidence.source_id to keep results scoped to one run/video.
+        """
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+        eid = (entity_id or "").strip()
+        if not eid:
+            return []
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (evd:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent)
+WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+  AND ($subtype IS NULL OR evd.subtype = $subtype)
+  AND ($source_id IS NULL OR evd.source_id = $source_id)
+OPTIONAL MATCH (seg:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(evd)
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+RETURN evd AS evidence,
+       seg.id AS segment_id,
+       seg.t_media_start AS segment_t_media_start,
+       seg.t_media_end AS segment_t_media_end
+ORDER BY coalesce(evd.confidence, 0.0) DESC, coalesce(segment_t_media_start, 0.0) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    entity_id=eid,
+                    subtype=subtype,
+                    source_id=source_id,
+                    limit=int(limit),
+                )
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    evd = row.get("evidence")
+                    if not evd:
+                        continue
+                    try:
+                        props = dict(evd)
+                    except Exception:
+                        continue
+                    # Decode JSON-encoded nested properties written as `*_json` for Neo4j compatibility.
+                    try:
+                        for k in list(props.keys()):
+                            if not k.endswith("_json"):
+                                continue
+                            raw = props.get(k)
+                            if not isinstance(raw, str) or not raw:
+                                continue
+                            base = k[: -len("_json")]
+                            if base in props:
+                                continue
+                            try:
+                                import json as _json
+
+                                props[base] = _json.loads(raw)
+                            except Exception:
+                                props[base] = raw
+                        # Hide internal fields from API payloads.
+                        for k in [x for x in list(props.keys()) if x.endswith("_json")]:
+                            props.pop(k, None)
+                    except Exception:
+                        pass
+                    # Normalize datetime fields if present
+                    for key in ("created_at", "updated_at", "expires_at"):
+                        if key in props:
+                            props[key] = self._dt_to_iso(props.get(key))
+
+                    props["segment_id"] = row.get("segment_id")
+                    props["segment_t_media_start"] = row.get("segment_t_media_start")
+                    props["segment_t_media_end"] = row.get("segment_t_media_end")
+                    items.append(props)
+                return items
+        except Exception:
+            return []
+
     async def query_place_detail(
         self,
         *,

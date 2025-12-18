@@ -5,12 +5,14 @@ export function JobStatus({
   job,
   isPolling,
   onRefreshGraph,
-  isFetchingGraph
+  isFetchingGraph,
+  isExpanding
 }: {
   job: JobInfo
   isPolling: boolean
   onRefreshGraph: () => Promise<void>
   isFetchingGraph: boolean
+  isExpanding: boolean
 }) {
   const color = job.status === "succeeded" ? "success" : job.status === "failed" ? "danger" : "warning"
   const label = statusLabel(job.status)
@@ -35,6 +37,7 @@ export function JobStatus({
         </div>
         {job.error ? <p className="text-xs text-red-300">错误: {job.error}</p> : null}
         {isPolling ? <Progress size="sm" isIndeterminate aria-label="polling" /> : null}
+        {isExpanding ? <Progress size="sm" isIndeterminate aria-label="expanding" /> : null}
         <Button
           size="sm"
           color="primary"

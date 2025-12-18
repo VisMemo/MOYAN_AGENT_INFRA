@@ -1,11 +1,12 @@
 import { Card, CardBody, CardHeader, Chip, Divider, Spacer } from "@nextui-org/react"
 import { ChatPanel } from "./components/chat-panel"
+import { EntityFaceSamples } from "./components/entity-face-samples"
 import { GraphCanvas } from "./components/graph/graph-canvas"
 import { TimelineLegend } from "./components/graph/timeline-legend"
 import { JobStatus } from "./components/job-status"
 import { UploadPanel } from "./components/upload-panel"
 import { useDemoController } from "./hooks/use-demo-controller"
-import { GraphNode, GraphPayload } from "./lib/types"
+import { FaceSample, GraphNode, GraphPayload } from "./lib/types"
 
 function App() {
   const {
@@ -19,6 +20,9 @@ function App() {
     isUploading,
     isPolling,
     isFetchingGraph,
+    isExpanding,
+    isLoadingFaceSamples,
+    faceSamples,
     handleUpload,
     startJob,
     refreshGraph,
@@ -42,8 +46,20 @@ function App() {
               isUploading={isUploading}
               isJobRunning={job.status === "running"}
             />
-            <JobStatus job={job} isPolling={isPolling} onRefreshGraph={refreshGraph} isFetchingGraph={isFetchingGraph} />
-            <InfoPanel graph={graph} selected={nodeDetail} jobId={job.jobId} />
+            <JobStatus
+              job={job}
+              isPolling={isPolling}
+              onRefreshGraph={refreshGraph}
+              isFetchingGraph={isFetchingGraph}
+              isExpanding={isExpanding}
+            />
+            <InfoPanel
+              graph={graph}
+              selected={nodeDetail}
+              jobId={job.jobId}
+              faceSamples={faceSamples}
+              isLoadingFaceSamples={isLoadingFaceSamples}
+            />
           </div>
           <Card className="h-[720px] bg-zinc-900/50 backdrop-blur-md border border-white/10 shadow-lg">
             <CardHeader className="flex items-center justify-between text-sm text-white/80">
@@ -93,12 +109,19 @@ function HeaderBar({ graphSummary }: { graphSummary: string }) {
   )
 }
 
-function InfoPanel({ graph, selected, jobId }: { graph: GraphPayload | null; selected: GraphNode | null; jobId?: string }) {
-  // Find matching face thumb index if available
-  const faceThumbIndex = selected && graph && (graph as any).visualization?.face_thumbs 
-    ? ((graph as any).visualization.face_thumbs as string[]).findIndex(path => path.includes(`face_${selected.id}.`))
-    : -1
-
+function InfoPanel({
+  graph,
+  selected,
+  jobId,
+  faceSamples,
+  isLoadingFaceSamples
+}: {
+  graph: GraphPayload | null
+  selected: GraphNode | null
+  jobId?: string
+  faceSamples: FaceSample[]
+  isLoadingFaceSamples: boolean
+}) {
   return (
     <Card className="bg-zinc-900/50 backdrop-blur-md border border-white/10 shadow-lg">
       <CardHeader className="text-sm font-semibold text-zinc-200">图谱摘要</CardHeader>
@@ -127,18 +150,11 @@ function InfoPanel({ graph, selected, jobId }: { graph: GraphPayload | null; sel
             <div className="pt-1">
                <span className="text-[10px] text-zinc-500 font-mono">TIME: {selected.time ?? "N/A"}</span>
             </div>
-            {faceThumbIndex >= 0 && jobId && (
-              <div className="mt-2 pt-2 border-t border-white/10">
-                <p className="text-xs text-zinc-500 mb-2">EVIDENCE SAMPLE</p>
-                <div className="relative overflow-hidden rounded-md border border-white/10 bg-black/20 aspect-video flex items-center justify-center">
-                  <img 
-                    src={`/api/video_jobs/${jobId}/face_thumb/${faceThumbIndex}`} 
-                    alt="Face Evidence" 
-                    className="max-h-full max-w-full object-contain"
-                  />
-                </div>
+            {selected.kind === "entity" && isPersonEntity({ node: selected }) ? (
+              <div className="mt-2 pt-2 border-t border-white/10 space-y-2">
+                <EntityFaceSamples samples={faceSamples} isLoading={isLoadingFaceSamples} />
               </div>
-            )}
+            ) : null}
           </div>
         ) : (
           <div className="flex h-20 items-center justify-center rounded-lg border border-dashed border-white/10 bg-white/5">
@@ -151,3 +167,12 @@ function InfoPanel({ graph, selected, jobId }: { graph: GraphPayload | null; sel
 }
 
 export default App
+
+function isPersonEntity({ node }: { node: GraphNode }) {
+  if (!node) return false
+  if (node.id.startsWith("person::")) return true
+  const meta = node.metadata || {}
+  const typeVal = String((meta as any).type || "")
+  if (typeVal.toUpperCase() === "PERSON") return true
+  return false
+}

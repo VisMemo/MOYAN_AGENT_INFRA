@@ -10,7 +10,7 @@ export function UploadPanel({
   isUploading,
   isJobRunning
 }: {
-  onUpload: ({ path }: { path: string }) => Promise<void>
+  onUpload: ({ path, runId }: { path: string; runId?: string }) => Promise<void>
   onStartJob: () => Promise<void>
   upload: UploadResult | null
   isUploading: boolean
