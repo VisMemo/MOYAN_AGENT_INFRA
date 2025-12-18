@@ -53,7 +53,7 @@ export function useDemoController() {
       setFaceSamples([])
       return
     }
-    const sourceId = upload?.filename || cfg.defaultRunId
+    const sourceId = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
     if (!sourceId) return
     void loadFaceSamples({ entityId: node.id, sourceId })
   }, [graph, selectedNodeId, upload?.filename])
@@ -116,7 +116,8 @@ export function useDemoController() {
     setError("")
     setIsFetchingGraph(true)
     try {
-      const g = await fetchGraphSnapshot(sourceId || upload?.filename || cfg.defaultRunId)
+      const inferred = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
+      const g = await fetchGraphSnapshot(sourceId || inferred)
       setGraph(g)
     } catch (e) {
       setError(parseError(e))
@@ -216,6 +217,13 @@ function isPersonEntity({ node }: { node: GraphNode }) {
   const typeVal = String((meta as any).type || "")
   if (typeVal.toUpperCase() === "PERSON") return true
   return false
+}
+
+function inferSourceId({ videoPath }: { videoPath: string }) {
+  const p = (videoPath || "").trim()
+  if (!p) return ""
+  const parts = p.split("/").filter(Boolean)
+  return parts[parts.length - 1] || ""
 }
 
 function mergeGraph({ base, patch }: { base: GraphPayload | null; patch: GraphPayload }) {
