@@ -150,7 +150,7 @@ function InfoPanel({
             <div className="pt-1">
                <span className="text-[10px] text-zinc-500 font-mono">TIME: {selected.time ?? "N/A"}</span>
             </div>
-            {selected.kind === "entity" && isPersonEntity({ node: selected }) ? (
+            {selected.kind === "entity" ? (
               <div className="mt-2 pt-2 border-t border-white/10 space-y-2">
                 <EntityFaceSamples samples={faceSamples} isLoading={isLoadingFaceSamples} />
               </div>
@@ -167,12 +167,3 @@ function InfoPanel({
 }
 
 export default App
-
-function isPersonEntity({ node }: { node: GraphNode }) {
-  if (!node) return false
-  if (node.id.startsWith("person::")) return true
-  const meta = node.metadata || {}
-  const typeVal = String((meta as any).type || "")
-  if (typeVal.toUpperCase() === "PERSON") return true
-  return false
-}

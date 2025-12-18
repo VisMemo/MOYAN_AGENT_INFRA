@@ -49,14 +49,10 @@ export function useDemoController() {
       setFaceSamples([])
       return
     }
-    if (!isPersonEntity({ node })) {
-      setFaceSamples([])
-      return
-    }
     const sourceId = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
     if (!sourceId) return
     void loadFaceSamples({ entityId: node.id, sourceId })
-  }, [graph, selectedNodeId, upload?.filename])
+  }, [graph, selectedNodeId, upload?.uploadId])
 
   async function handleUpload({ path, runId }: { path: string; runId?: string }) {
     setError("")
@@ -151,6 +147,7 @@ export function useDemoController() {
       return
     }
     setIsLoadingFaceSamples(true)
+    setFaceSamples([])
     try {
       const samples = await fetchEntityFaceSamples({ entityId, sourceId, limit: 18 })
       faceSampleCache.current.set(key, samples)
@@ -208,15 +205,6 @@ function parseError(err: unknown): string {
   if (!err) return "unknown_error"
   if (err instanceof Error) return err.message
   return String(err)
-}
-
-function isPersonEntity({ node }: { node: GraphNode }) {
-  if (!node) return false
-  if (node.id.startsWith("person::")) return true
-  const meta = node.metadata || {}
-  const typeVal = String((meta as any).type || "")
-  if (typeVal.toUpperCase() === "PERSON") return true
-  return false
 }
 
 function inferSourceId({ videoPath }: { videoPath: string }) {

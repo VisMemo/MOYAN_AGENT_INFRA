@@ -11,14 +11,15 @@ export function EntityFaceSamples({
 }) {
   const { isOpen, onOpen, onClose } = useDisclosure()
   const [active, setActive] = useState<FaceSample | null>(null)
+  const [brokenIds, setBrokenIds] = useState<Set<string>>(new Set())
   const safeSamples = useMemo(() => (Array.isArray(samples) ? samples.filter(s => !!s.evidenceId) : []), [samples])
   const preview = safeSamples.slice(0, 6)
 
   if (!isLoading && safeSamples.length === 0) {
     return (
       <div className="rounded-lg border border-dashed border-white/10 bg-white/5 px-3 py-3">
-        <p className="text-xs text-zinc-500">暂无人脸样本（可能该人物未关联到 face evidence）。</p>
-        <p className="text-[11px] text-zinc-600 mt-1">提示：先点一个 Event 让系统拉取证据链，或确认 face extractor 已运行。</p>
+        <p className="text-xs text-zinc-500">暂无人脸样本：该实体可能不是人物，或未生成/写入 face evidence。</p>
+        <p className="text-[11px] text-zinc-600 mt-1">提示：确认本次 ingest 开启了人脸检测，并且 `.artifacts/.../evidence_media/faces` 有输出。</p>
       </div>
     )
   }
@@ -26,7 +27,7 @@ export function EntityFaceSamples({
   return (
     <>
       <div className="flex items-center justify-between">
-        <p className="text-xs uppercase tracking-[0.2em] text-white/60">Face Samples</p>
+        <p className="text-xs uppercase tracking-[0.2em] text-white/60">人脸样本</p>
         <Chip size="sm" variant="flat" color="secondary">
           {safeSamples.length}
         </Chip>
@@ -49,13 +50,22 @@ export function EntityFaceSamples({
                   onOpen()
                 }}
               >
+                <div className="absolute inset-0 flex items-center justify-center text-[10px] text-zinc-500">
+                  {brokenIds.has(sample.evidenceId) ? "image missing" : null}
+                </div>
                 <img
                   src={sample.imageUrl}
                   alt={sample.label}
                   className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                   loading="lazy"
+                  onError={() => setBrokenIds(prev => new Set(prev).add(sample.evidenceId))}
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/0 to-black/0 opacity-0 group-hover:opacity-100 transition-opacity" />
+                {typeof sample.time === "number" ? (
+                  <div className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-mono text-white/80">
+                    t≈{sample.time.toFixed(1)}s
+                  </div>
+                ) : null}
               </button>
             ))
           : null}
