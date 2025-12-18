@@ -100,7 +100,7 @@ export function useDemoController() {
         pollTimer.current = window.setTimeout(() => schedulePoll(jobId), cfg.pollIntervalMs)
       } else {
         if (nextJob.status === "succeeded") {
-          await refreshGraph(upload?.filename)
+          await refreshGraph()
         }
         setIsPolling(false)
       }
