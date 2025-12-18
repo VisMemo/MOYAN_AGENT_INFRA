@@ -860,9 +860,7 @@ class M3StyleLLMProvider:
                 # 若提供 frames_override，则直接使用该帧列表，避免读取/修改共享 ctx
                 if isinstance(frames_override, list) and len(frames_override) > 0:
                     for img_val in frames_override[:attach_n]:
-                        url = img_val if isinstance(img_val, str) else None
-                        if not url:
-                            url = self._to_data_url(img_val) or None
+                        url = self._to_data_url(img_val) or None
                         if not url:
                             continue
                         if url.startswith("gemini-file://"):
@@ -873,12 +871,18 @@ class M3StyleLLMProvider:
                             added += 1
                         elif url.startswith("bytes://"):
                             b64_data = url.replace("bytes://", "")
-                            try:
-                                raw_bytes = base64.b64decode(b64_data)
-                                from google.genai import types
-                                parts.append(types.Part.from_bytes(data=raw_bytes, mime_type='image/jpeg'))
-                                added += 1
-                            except Exception:
+                            if str(adapter_kind).lower() == "google_genai":
+                                try:
+                                    raw_bytes = base64.b64decode(b64_data)
+                                    from google.genai import types
+
+                                    parts.append(types.Part.from_bytes(data=raw_bytes, mime_type="image/jpeg"))
+                                    added += 1
+                                except Exception:
+                                    parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                    added += 1
+                            else:
+                                # OpenAI-compatible endpoints (OpenRouter/SGLang/...) expect image_url parts.
                                 parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
                                 added += 1
                         else:
@@ -891,9 +895,7 @@ class M3StyleLLMProvider:
                     attach_indices = [min(n - 1, int(i * step + step / 2.0)) for i in range(attach_n)]
                     for idx in attach_indices:
                         img_val = frames[idx]
-                        url = img_val if isinstance(img_val, str) else None
-                        if not url:
-                            url = self._to_data_url(img_val) or None
+                        url = self._to_data_url(img_val) or None
                         if url:
                             # 支持多种图片格式
                             if url.startswith("gemini-file://"):
@@ -913,21 +915,23 @@ class M3StyleLLMProvider:
                             elif url.startswith("bytes://"):
                                 # 原始字节（避免Base64膨胀）
                                 b64_data = url.replace("bytes://", "")
-                                try:
-                                    raw_bytes = base64.b64decode(b64_data)
-                                    # 使用types.Part.from_bytes（需要google.genai）
-                                    from google.genai import types
-                                    parts.append(types.Part.from_bytes(
-                                        data=raw_bytes,
-                                        mime_type='image/jpeg'
-                                    ))
-                                    added += 1
-                                except Exception as e:
-                                    # Fallback: 使用传统data URL
+                                if str(adapter_kind).lower() == "google_genai":
                                     try:
-                                        print(f"[Perf] from_bytes failed: {e}, using data URL")
-                                    except Exception:
-                                        pass
+                                        raw_bytes = base64.b64decode(b64_data)
+                                        # 使用types.Part.from_bytes（需要google.genai）
+                                        from google.genai import types
+
+                                        parts.append(types.Part.from_bytes(data=raw_bytes, mime_type="image/jpeg"))
+                                        added += 1
+                                    except Exception as e:
+                                        # Fallback: 使用传统data URL
+                                        try:
+                                            print(f"[Perf] from_bytes failed: {e}, using data URL")
+                                        except Exception:
+                                            pass
+                                        parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                        added += 1
+                                else:
                                     parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
                                     added += 1
                             else:

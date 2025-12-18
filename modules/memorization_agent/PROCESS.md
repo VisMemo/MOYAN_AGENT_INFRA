@@ -1574,3 +1574,18 @@ if detection_events:
   - `modules/memorization_agent/tests/unit/test_vision_extractor_artifacts_dir.py`：
     - stub face_detector，断言图片写入到指定 `artifacts_dir/evidence_media/faces`，且成功写入后会移除 `face_base64`（避免重复与膨胀）。
   - 备注：当前环境未安装 `pytest`，该用例为 CI/开发机回归准备；本地验证以 `py_compile` + demo 手动验证为主。
+
+## 2025-12-18 P0 OpenRouter 多模态失败（本地帧路径被当作 image_url 发送）
+
+- 问题
+  - `step_slice` 已切换为 FFmpeg 落盘帧路径（`frames_face` / `frames_clip` 为本地文件路径）。
+  - `llm_provider.M3StyleLLMProvider.generate_structured` 在构造 OpenAI-style `image_url` content parts 时，**直接把本地路径当 URL 发给 OpenRouter**，导致 VLM 400（上游报 `Invalid JSON` 或媒体参数非法），最终退化到 `fallback_from_tags`，看起来就像“没有 VLM”。
+
+- 修复
+  - `modules/memorization_agent/application/llm_provider.py`：
+    - 组装图片 part 时统一走 `_to_data_url()`，把本地路径转换为 `bytes://...`；
+    - 对 `adapter_kind != google_genai`（含 OpenRouter/SGLang/LiteLLM）强制转为 `data:image/jpeg;base64,...` 的 `image_url` part，避免把 `google.genai.types.Part` 放进 JSON 造成不可序列化或不兼容。
+
+- 测试（不依赖 pytest）
+  - `modules/memorization_agent/tests/unit/test_llm_provider_file_path_images_unittest.py`：
+    - 使用 dummy adapter(kind=openrouter_http) 捕获 messages，断言 `image_url.url` 以 `data:image/` 开头，而不是本地文件路径。
