@@ -9,8 +9,15 @@ from modules.memory.infra.inmem_vector_store import InMemVectorStore
 from modules.memory.session_write import session_write
 
 
-def test_session_write_requires_llm_fact_extractor_by_default() -> None:
+def test_session_write_requires_llm_fact_extractor_by_default(monkeypatch) -> None:
     async def _run() -> None:
+        # Ensure environment behaves as "no LLM configured" for this test,
+        # regardless of real API keys on the developer machine.
+        monkeypatch.setattr(
+            "modules.memory.application.knowledge_extractor_dialog_tkg_v1.build_dialog_tkg_knowledge_extractor_v1_from_env",
+            lambda session_id, reference_time_iso=None: None,
+        )
+
         vec = InMemVectorStore()
         graph = InMemGraphStore()
         audit = AuditStore()
