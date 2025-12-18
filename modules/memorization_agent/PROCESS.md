@@ -1553,3 +1553,24 @@ if detection_events:
     - 增补“启用 VLM”启动方式（`MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=true`）。
 - 测试/验证
   - 受限环境下不做真实 OpenRouter 调用；以配置/启动路径为主，真实调用由本机联网环境验证。
+
+## 2025-12-18 P0 人脸样本 404：证据图片落盘目录与 artifacts_dir 不一致
+
+- 问题
+  - Web Demo 拉取人脸缩略图时出现 `HTTP 404 /media/faces/{evidence_id}.jpg`。
+  - 根因不是“没做人脸检测”，而是**图片写入目录**与 ops server **读取目录**不一致：
+    - `VisionExtractor.detect_faces` 固定写到 `.artifacts/memorization/evidence_media/faces`
+    - ops server 从 orchestrator 的 `artifacts_dir` 读取（例如 `.artifacts/memorization_real/...`）
+  - 结果：Neo4j 里有 face evidence，但图片文件不在读取路径 → 必然 404。
+
+- 修复（What/How）
+  - `modules/memorization_agent/adapters/vision_extractor.py`：
+    - `detect_faces(..., artifacts_dir: str | None = None)` 新增参数；
+    - 写入路径改为 `${artifacts_dir}/evidence_media/faces/{evidence_id}.jpg`（未传则回退 `.artifacts/memorization`）。
+  - `modules/memorization_agent/application/pipeline_steps.py`：
+    - `step_vision` 调用 `detect_faces` 时传入 `ctx["orchestrator_config"]["artifacts_dir"]`，保证与运行时一致。
+
+- 测试
+  - `modules/memorization_agent/tests/unit/test_vision_extractor_artifacts_dir.py`：
+    - stub face_detector，断言图片写入到指定 `artifacts_dir/evidence_media/faces`，且成功写入后会移除 `face_base64`（避免重复与膨胀）。
+  - 备注：当前环境未安装 `pytest`，该用例为 CI/开发机回归准备；本地验证以 `py_compile` + demo 手动验证为主。

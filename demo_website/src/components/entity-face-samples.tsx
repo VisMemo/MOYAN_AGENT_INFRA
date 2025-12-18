@@ -4,16 +4,31 @@ import { FaceSample } from "../lib/types"
 
 export function EntityFaceSamples({
   samples,
-  isLoading
+  isLoading,
+  error
 }: {
   samples: FaceSample[]
   isLoading: boolean
+  error?: string
 }) {
   const { isOpen, onOpen, onClose } = useDisclosure()
   const [active, setActive] = useState<FaceSample | null>(null)
   const [brokenIds, setBrokenIds] = useState<Set<string>>(new Set())
   const safeSamples = useMemo(() => (Array.isArray(samples) ? samples.filter(s => !!s.evidenceId) : []), [samples])
   const preview = safeSamples.slice(0, 6)
+
+  if (!isLoading && error) {
+    return (
+      <div className="rounded-lg border border-dashed border-red-500/20 bg-red-500/5 px-3 py-3">
+        <p className="text-xs text-red-200">人脸样本加载失败：{error}</p>
+        {String(error).includes("404") ? (
+          <p className="text-[11px] text-zinc-500 mt-1">
+            常见原因：后端没重启/版本不一致（memory: `GET /graph/v0/entities/:id/evidences`，ops: `GET /media/faces/:evidence.jpg`）。
+          </p>
+        ) : null}
+      </div>
+    )
+  }
 
   if (!isLoading && safeSamples.length === 0) {
     return (

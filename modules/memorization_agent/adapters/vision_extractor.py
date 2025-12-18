@@ -72,6 +72,7 @@ class VisionExtractor:
         sample_fps: float,
         stride: int,
         max_frames_per_segment: int,
+        artifacts_dir: str | None = None,
     ) -> VisionExtractionResult:
         source_id = "unknown"
         try:
@@ -142,7 +143,8 @@ class VisionExtractor:
                             import base64
 
                             # Store as artifact (local FS). This is a debug/inspection aid; storage backends can be added later.
-                            out_root = Path(".artifacts/memorization/evidence_media/faces")
+                            root = (artifacts_dir or ".artifacts/memorization").strip() or ".artifacts/memorization"
+                            out_root = Path(root) / "evidence_media" / "faces"
                             out_root.mkdir(parents=True, exist_ok=True)
                             out_path = out_root / f"{det_id}.jpg"
                             # Allow both raw base64 and data URL

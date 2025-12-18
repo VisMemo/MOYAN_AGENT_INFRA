@@ -16,6 +16,7 @@ export function useDemoController() {
   const [isExpanding, setIsExpanding] = useState(false)
   const [isLoadingFaceSamples, setIsLoadingFaceSamples] = useState(false)
   const [faceSamples, setFaceSamples] = useState<FaceSample[]>([])
+  const [faceSamplesError, setFaceSamplesError] = useState<string>("")
   const pollTimer = useRef<number | null>(null)
   const expandedEventIds = useRef<Set<string>>(new Set())
   const faceSampleCache = useRef<Map<string, FaceSample[]>>(new Map())
@@ -47,6 +48,7 @@ export function useDemoController() {
     if (!node) return
     if (node.kind !== "entity") {
       setFaceSamples([])
+      setFaceSamplesError("")
       return
     }
     const sourceId = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
@@ -144,16 +146,20 @@ export function useDemoController() {
     const cached = faceSampleCache.current.get(key)
     if (cached) {
       setFaceSamples(cached)
+      setFaceSamplesError("")
       return
     }
     setIsLoadingFaceSamples(true)
     setFaceSamples([])
+    setFaceSamplesError("")
     try {
       const samples = await fetchEntityFaceSamples({ entityId, sourceId, limit: 18 })
       faceSampleCache.current.set(key, samples)
       setFaceSamples(samples)
     } catch (e) {
-      setError(parseError(e))
+      const msg = parseError(e)
+      setFaceSamplesError(msg)
+      setError(msg)
       setFaceSamples([])
     } finally {
       setIsLoadingFaceSamples(false)
@@ -192,6 +198,7 @@ export function useDemoController() {
     isFetchingGraph,
     isExpanding,
     isLoadingFaceSamples,
+    faceSamplesError,
     faceSamples,
     handleUpload,
     startJob,

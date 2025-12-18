@@ -640,6 +640,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 sample_fps=sample_fps,
                 stride=face_stride,
                 max_frames_per_segment=face_max_per_seg,
+                artifacts_dir=str((ctx.get("orchestrator_config") or {}).get("artifacts_dir") or ".artifacts/memorization"),
             )
     except Exception as e:
         print(f"[DEBUG] Face detection error: {type(e).__name__}: {e}")

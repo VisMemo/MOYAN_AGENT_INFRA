@@ -28,3 +28,17 @@
 ### 备注 / 后续
 - 目前仅展示 `subtype=face` 的 evidence；后续可扩展为对象样本（object crop）与声纹样本（voice）并做 Tab/筛选。
 
+---
+
+## 2025-12-18：样本加载失败时的错误提示（避免误导）
+
+### Why
+- 当后端接口未重启/版本不一致时，前端请求会直接 `HTTP 404`。
+- 旧 UI 会把“请求失败”表现成“暂无样本”，这会误导用户去怀疑模型/管线，而不是**接口/服务状态**。
+
+### What/How
+- `demo_website/src/hooks/use-demo-controller.ts`：为人脸样本单独记录 `faceSamplesError`。
+- `demo_website/src/components/entity-face-samples.tsx`：当 `error` 存在时优先展示“加载失败 + 可能原因”（含 404 常见排查）。
+
+### Test
+- `npm --prefix demo_website run build`

@@ -22,6 +22,7 @@ function App() {
     isFetchingGraph,
     isExpanding,
     isLoadingFaceSamples,
+    faceSamplesError,
     faceSamples,
     handleUpload,
     startJob,
@@ -59,6 +60,7 @@ function App() {
               jobId={job.jobId}
               faceSamples={faceSamples}
               isLoadingFaceSamples={isLoadingFaceSamples}
+              faceSamplesError={faceSamplesError}
             />
           </div>
           <Card className="h-[720px] bg-zinc-900/50 backdrop-blur-md border border-white/10 shadow-lg">
@@ -114,13 +116,15 @@ function InfoPanel({
   selected,
   jobId,
   faceSamples,
-  isLoadingFaceSamples
+  isLoadingFaceSamples,
+  faceSamplesError
 }: {
   graph: GraphPayload | null
   selected: GraphNode | null
   jobId?: string
   faceSamples: FaceSample[]
   isLoadingFaceSamples: boolean
+  faceSamplesError: string
 }) {
   return (
     <Card className="bg-zinc-900/50 backdrop-blur-md border border-white/10 shadow-lg">
@@ -152,7 +156,7 @@ function InfoPanel({
             </div>
             {selected.kind === "entity" ? (
               <div className="mt-2 pt-2 border-t border-white/10 space-y-2">
-                <EntityFaceSamples samples={faceSamples} isLoading={isLoadingFaceSamples} />
+                <EntityFaceSamples samples={faceSamples} isLoading={isLoadingFaceSamples} error={faceSamplesError} />
               </div>
             ) : null}
           </div>
