@@ -1,0 +1,551 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from modules.memory.contracts.graph_models import (
+    Entity,
+    Event,
+    GraphEdge,
+    GraphUpsertRequest,
+    Knowledge,
+    MediaSegment,
+    TimeSlice,
+    UtteranceEvidence,
+)
+from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+
+
+@dataclass(frozen=True)
+class DialogGraphBuildResult:
+    request: GraphUpsertRequest
+    graph_ids: Dict[str, Any]
+
+
+def _try_parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _stable_speaker_entity_id(*, tenant_id: str, memory_domain: str, user_tokens: Sequence[str], speaker: str) -> str:
+    key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|speaker={speaker}"
+    return generate_uuid("tkg.dialog.entity", key)
+
+
+def build_dialog_graph_upsert_v1(
+    *,
+    tenant_id: str,
+    session_id: str,
+    user_tokens: Sequence[str],
+    turns: Sequence[Dict[str, Any]],
+    memory_domain: str = "dialog",
+    facts_raw: Optional[Sequence[Dict[str, Any]]] = None,
+    reference_time_iso: Optional[str] = None,
+    turn_interval_seconds: int = 60,
+    source_id: Optional[str] = None,
+) -> DialogGraphBuildResult:
+    """Build a TKG GraphUpsertRequest for a dialogue session (pure, no I/O).
+
+    This intentionally does NOT attempt global identity resolution. Speaker entities are
+    scoped to (tenant, memory_domain, user_tokens, speaker_label) to avoid cross-user merges.
+    """
+    if not str(tenant_id or "").strip():
+        raise ValueError("tenant_id is required")
+    if not str(session_id or "").strip():
+        raise ValueError("session_id is required")
+    if not user_tokens:
+        raise ValueError("user_tokens is required")
+
+    interval = max(1, int(turn_interval_seconds))
+    time_origin = "logical"
+    source = "dialog_session_write_v1"
+
+    # Base time: use explicit reference if present; else fall back to first turn timestamp; else None.
+    ref_dt = _try_parse_iso_dt(reference_time_iso)
+    if ref_dt is None:
+        for t in turns:
+            ref_dt = _try_parse_iso_dt(t.get("timestamp_iso"))
+            if ref_dt is not None:
+                break
+
+    seg_id = generate_uuid("tkg.dialog.segment", f"{tenant_id}|{session_id}")
+    seg_source_id = str(source_id or f"dialog::{session_id}")
+    seg_has_physical_time = ref_dt is not None
+
+    # We always create a pseudo "text segment" timeline to anchor utterances by media-time offsets.
+    duration_s = max(1, len(list(turns))) * interval
+    segment = MediaSegment(
+        id=seg_id,
+        tenant_id=str(tenant_id),
+        source_id=seg_source_id,
+        t_media_start=0.0,
+        t_media_end=float(duration_s),
+        has_physical_time=bool(seg_has_physical_time),
+        recorded_at=(ref_dt if seg_has_physical_time else None),
+        modality="text",
+        time_origin=time_origin,
+        provenance={"source": source},
+    )
+
+    ts_id = generate_uuid("tkg.dialog.timeslice", f"{tenant_id}|{session_id}")
+
+    # Build events/utterances/entities + edges.
+    entities_by_speaker: Dict[str, str] = {}
+    entities: List[Entity] = []
+    utterances: List[UtteranceEvidence] = []
+    events: List[Event] = []
+    knowledge: List[Knowledge] = []
+    edges: List[GraphEdge] = []
+
+    first_abs: Optional[datetime] = None
+    last_abs: Optional[datetime] = None
+
+    def _speaker_entity(speaker: str) -> Tuple[str, Entity]:
+        sid = entities_by_speaker.get(speaker)
+        if sid:
+            # Already created in this request.
+            return sid, next(e for e in entities if e.id == sid)
+        ent_id = _stable_speaker_entity_id(
+            tenant_id=str(tenant_id),
+            memory_domain=str(memory_domain),
+            user_tokens=list(user_tokens),
+            speaker=str(speaker),
+        )
+        ent = Entity(
+            id=ent_id,
+            tenant_id=str(tenant_id),
+            type="PERSON",
+            cluster_label=str(speaker),
+            manual_name=str(speaker),
+            time_origin=time_origin,
+            provenance={"source": source},
+        )
+        entities_by_speaker[str(speaker)] = ent_id
+        entities.append(ent)
+        return ent_id, ent
+
+    prev_event_id: Optional[str] = None
+    event_ids: List[str] = []
+    utterance_ids: List[str] = []
+    for idx, t in enumerate(turns, start=1):
+        raw_text = str(t.get("text") or t.get("content") or "").strip()
+        if not raw_text:
+            continue
+        speaker = str(t.get("speaker") or t.get("role") or "Unknown").strip() or "Unknown"
+
+        start_s = float((idx - 1) * interval)
+        end_s = float(idx * interval)
+        utt_id = generate_uuid("tkg.dialog.utterance", f"{tenant_id}|{session_id}|{idx}")
+        utterance_ids.append(utt_id)
+
+        utterances.append(
+            UtteranceEvidence(
+                id=utt_id,
+                tenant_id=str(tenant_id),
+                raw_text=raw_text,
+                t_media_start=start_s,
+                t_media_end=end_s,
+                segment_id=seg_id,
+                lang=None,
+                speaker_track_id=None,
+                asr_model_version=None,
+                time_origin=time_origin,
+                provenance={"source": source},
+            )
+        )
+
+        ev_id = generate_uuid("tkg.dialog.event", f"{tenant_id}|{session_id}|{idx}")
+        event_ids.append(ev_id)
+
+        t_abs = _try_parse_iso_dt(t.get("timestamp_iso"))
+        if t_abs is None and ref_dt is not None:
+            t_abs = ref_dt + timedelta(seconds=(idx - 1) * interval)
+        if t_abs is not None:
+            first_abs = first_abs or t_abs
+            last_abs = t_abs
+
+        # Keep summary short and stable.
+        summary = raw_text if len(raw_text) <= 200 else raw_text[:197] + "..."
+        events.append(
+            Event(
+                id=ev_id,
+                tenant_id=str(tenant_id),
+                summary=summary,
+                t_abs_start=t_abs,
+                t_abs_end=t_abs,
+                source=source,
+                time_origin=time_origin,
+                provenance={"source": source},
+            )
+        )
+
+        # TimeSlice covers all events in this session.
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ts_id,
+                dst_id=ev_id,
+                rel_type="COVERS_EVENT",
+                src_type="TimeSlice",
+                dst_type="Event",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        # Segment anchor (optional but helpful for source_id queries).
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ev_id,
+                dst_id=seg_id,
+                rel_type="SUMMARIZES",
+                src_type="Event",
+                dst_type="MediaSegment",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        # Evidence chain: Event -> UtteranceEvidence
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ev_id,
+                dst_id=utt_id,
+                rel_type="SUPPORTED_BY",
+                src_type="Event",
+                dst_type="UtteranceEvidence",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        # Segment contains utterance
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=seg_id,
+                dst_id=utt_id,
+                rel_type="CONTAINS_EVIDENCE",
+                src_type="MediaSegment",
+                dst_type="UtteranceEvidence",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        ent_id, _ = _speaker_entity(speaker)
+
+        # Utterance -> Speaker entity
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=utt_id,
+                dst_id=ent_id,
+                rel_type="SPOKEN_BY",
+                src_type="UtteranceEvidence",
+                dst_type="Entity",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        # Event -> Speaker entity
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ev_id,
+                dst_id=ent_id,
+                rel_type="INVOLVES",
+                src_type="Event",
+                dst_type="Entity",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        if prev_event_id is not None:
+            edges.append(
+                GraphEdge(
+                    tenant_id=str(tenant_id),
+                    src_id=prev_event_id,
+                    dst_id=ev_id,
+                    rel_type="NEXT_EVENT",
+                    src_type="Event",
+                    dst_type="Event",
+                    confidence=1.0,
+                    weight=1.0,
+                    layer="fact",
+                    kind="observed",
+                    source=source,
+                    time_origin=time_origin,
+                )
+            )
+        prev_event_id = ev_id
+
+    # Cognition layer: facts -> Knowledge nodes with evidence links.
+    # This is the "认知层入口": extracted facts must be traceable back to specific turns/events.
+    if facts_raw:
+        def _turn_index_from_source_turn_id(v: object) -> Optional[int]:
+            if v is None:
+                return None
+            if isinstance(v, int):
+                return int(v) if v > 0 else None
+            s = str(v).strip()
+            if not s:
+                return None
+            # D1:3 -> 3
+            if ":" in s:
+                try:
+                    tail = s.split(":")[-1]
+                    n = int(tail)
+                    return n if n > 0 else None
+                except Exception:
+                    return None
+            # D1_3 -> 3
+            if "_" in s:
+                try:
+                    tail = s.split("_")[-1]
+                    n = int(tail)
+                    return n if n > 0 else None
+                except Exception:
+                    return None
+            # "3"
+            try:
+                n = int(s)
+                return n if n > 0 else None
+            except Exception:
+                return None
+
+        for fact_idx, fact in enumerate(list(facts_raw)):
+            op = str((fact or {}).get("op", "ADD")).upper()
+            if op in ("KEEP", "DELETE"):
+                continue
+            statement = str((fact or {}).get("statement") or "").strip()
+            if not statement:
+                continue
+
+            sample_id = str((fact or {}).get("source_sample_id") or (fact or {}).get("sample_id") or "").strip() or str(session_id)
+            logical_id = f"fact:{sample_id}:{int(fact_idx)}"
+            fact_id = generate_uuid("locomo.facts", logical_id)
+
+            knowledge.append(
+                Knowledge(
+                    id=fact_id,
+                    tenant_id=str(tenant_id),
+                    schema_version="dialog_fact_v1",
+                    summary=(statement if len(statement) <= 240 else statement[:237] + "..."),
+                    buckets_meta={"fact_type": str((fact or {}).get("type") or (fact or {}).get("fact_type") or "fact")},
+                    data={
+                        "statement": statement,
+                        "fact_type": (fact or {}).get("type") or (fact or {}).get("fact_type") or "fact",
+                        "scope": (fact or {}).get("scope") or "permanent",
+                        "status": (fact or {}).get("status") or "n/a",
+                        "importance": (fact or {}).get("importance"),
+                        "source_session_id": str(session_id),
+                        "source_sample_id": sample_id,
+                        "source_turn_ids": list((fact or {}).get("source_turn_ids") or []),
+                        "rationale": (fact or {}).get("rationale"),
+                    },
+                    time_origin=time_origin,
+                    provenance={"source": "dialog_fact_extractor_v1"},
+                )
+            )
+
+            # Session contains this fact/knowledge.
+            edges.append(
+                GraphEdge(
+                    tenant_id=str(tenant_id),
+                    src_id=ts_id,
+                    dst_id=fact_id,
+                    rel_type="CONTAINS",
+                    src_type="TimeSlice",
+                    dst_type="Knowledge",
+                    confidence=1.0,
+                    weight=1.0,
+                    layer="semantic",
+                    kind="derived",
+                    source="dialog_fact_extractor_v1",
+                    time_origin=time_origin,
+                )
+            )
+
+            # Link fact to its supporting events/utterances/speakers.
+            source_turn_ids = list((fact or {}).get("source_turn_ids") or [])
+            for stid in source_turn_ids:
+                turn_i = _turn_index_from_source_turn_id(stid)
+                if turn_i is None:
+                    continue
+                if turn_i < 1 or turn_i > len(utterance_ids) or turn_i > len(event_ids):
+                    continue
+                ev_id = event_ids[turn_i - 1]
+                utt_id = utterance_ids[turn_i - 1]
+                # Fact derived from event
+                edges.append(
+                    GraphEdge(
+                        tenant_id=str(tenant_id),
+                        src_id=fact_id,
+                        dst_id=ev_id,
+                        rel_type="DERIVED_FROM",
+                        src_type="Knowledge",
+                        dst_type="Event",
+                        confidence=1.0,
+                        weight=1.0,
+                        layer="semantic",
+                        kind="derived",
+                        source="dialog_fact_extractor_v1",
+                        time_origin=time_origin,
+                    )
+                )
+                # Fact supported by utterance
+                edges.append(
+                    GraphEdge(
+                        tenant_id=str(tenant_id),
+                        src_id=fact_id,
+                        dst_id=utt_id,
+                        rel_type="SUPPORTED_BY",
+                        src_type="Knowledge",
+                        dst_type="UtteranceEvidence",
+                        confidence=1.0,
+                        weight=1.0,
+                        layer="semantic",
+                        kind="derived",
+                        source="dialog_fact_extractor_v1",
+                        time_origin=time_origin,
+                    )
+                )
+                # Fact stated by speaker (best-effort: use the speaker label in the turn)
+                try:
+                    speaker_raw = turns[turn_i - 1].get("speaker") or turns[turn_i - 1].get("role") or "Unknown"
+                except Exception:
+                    speaker_raw = "Unknown"
+                speaker = str(speaker_raw or "Unknown").strip() or "Unknown"
+                ent_id = entities_by_speaker.get(speaker) or _stable_speaker_entity_id(
+                    tenant_id=str(tenant_id),
+                    memory_domain=str(memory_domain),
+                    user_tokens=list(user_tokens),
+                    speaker=speaker,
+                )
+                if speaker not in entities_by_speaker:
+                    entities_by_speaker[speaker] = ent_id
+                    entities.append(
+                        Entity(
+                            id=ent_id,
+                            tenant_id=str(tenant_id),
+                            type="PERSON",
+                            cluster_label=speaker,
+                            manual_name=speaker,
+                            time_origin=time_origin,
+                            provenance={"source": source},
+                        )
+                    )
+                edges.append(
+                    GraphEdge(
+                        tenant_id=str(tenant_id),
+                        src_id=fact_id,
+                        dst_id=ent_id,
+                        rel_type="STATED_BY",
+                        src_type="Knowledge",
+                        dst_type="Entity",
+                        confidence=1.0,
+                        weight=1.0,
+                        layer="semantic",
+                        kind="derived",
+                        source="dialog_fact_extractor_v1",
+                        time_origin=time_origin,
+                    )
+                )
+
+    # TimeSlice for the session timeline.
+    if first_abs is None and ref_dt is not None:
+        first_abs = ref_dt
+        last_abs = ref_dt + timedelta(seconds=duration_s)
+
+    ts = TimeSlice(
+        id=ts_id,
+        tenant_id=str(tenant_id),
+        kind="dialog_session",
+        t_abs_start=first_abs,
+        t_abs_end=last_abs,
+        t_media_start=0.0,
+        t_media_end=float(duration_s),
+        granularity_level=0,
+        parent_id=None,
+        time_origin=time_origin,
+        provenance={"source": source},
+    )
+
+    # Link TimeSlice -> Segment to allow day/session aggregations to reuse the same pattern as other modalities.
+    edges.append(
+        GraphEdge(
+            tenant_id=str(tenant_id),
+            src_id=ts_id,
+            dst_id=seg_id,
+            rel_type="COVERS_SEGMENT",
+            src_type="TimeSlice",
+            dst_type="MediaSegment",
+            confidence=1.0,
+            weight=1.0,
+            layer="fact",
+            kind="observed",
+            source=source,
+            time_origin=time_origin,
+        )
+    )
+
+    req = GraphUpsertRequest(
+        segments=[segment],
+        utterances=utterances,
+        entities=entities,
+        events=events,
+        time_slices=[ts],
+        knowledge=knowledge,
+        edges=edges,
+    )
+    return DialogGraphBuildResult(
+        request=req,
+        graph_ids={
+            "segment_id": seg_id,
+            "timeslice_id": ts_id,
+            "event_ids": list(event_ids),
+            "utterance_ids": list(utterance_ids),
+            "entity_ids": list(entities_by_speaker.values()),
+        },
+    )
+
+
+__all__ = ["DialogGraphBuildResult", "build_dialog_graph_upsert_v1"]

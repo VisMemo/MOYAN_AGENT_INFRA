@@ -54,7 +54,7 @@ class MemoryPort(Protocol):
         """Create/update/delete relations in Neo4j (MERGE/DELETE)."""
 
     async def graph_upsert_v0(self, body: GraphUpsertRequest) -> None:
-        """Write MediaSegment/Evidence/Entity/Event/Place batches into Graph v0.1."""
+        """Write into TKG via Graph API v0 (schema aligned to TKG v1.0)."""
 
     async def graph_list_events(
         self,
@@ -83,3 +83,6 @@ class MemoryPort(Protocol):
 
     async def graph_place_detail(self, *, tenant_id: str, place_id: str) -> dict:
         """Fetch a place with linked events/segments."""
+
+    async def graph_explain_event_evidence(self, *, tenant_id: str, event_id: str) -> dict:
+        """Fetch an explain-style evidence chain for an event (TKG-first)."""

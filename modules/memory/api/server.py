@@ -738,7 +738,9 @@ class SearchBody(BaseModel):
     query: str
     topk: int = 10
     expand_graph: bool = True
+    graph_backend: str = "memory"  # memory|tkg (optional; default keeps userspace stable)
     threshold: Optional[float] = None
+    graph_params: Optional[Dict[str, Any]] = None
     filters: Optional[Dict[str, Any]] = None
 
 
@@ -838,6 +840,14 @@ async def search(body: SearchBody, request: Request):
     if gate:
         return gate
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    # If tenant_id is not provided in filters, allow X-Tenant-ID header to fill it (useful for TKG graph backend).
+    try:
+        if filters is not None and filters.tenant_id is None:
+            tenant_hdr = request.headers.get("X-Tenant-ID")
+            if tenant_hdr:
+                filters.tenant_id = str(tenant_hdr)
+    except Exception:
+        pass
     try:
         res = await asyncio.wait_for(
             svc.search(
@@ -845,7 +855,9 @@ async def search(body: SearchBody, request: Request):
                 topk=body.topk,
                 filters=filters,
                 expand_graph=body.expand_graph,
+                graph_backend=body.graph_backend,
                 threshold=body.threshold,
+                graph_params=body.graph_params,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )

@@ -63,6 +63,9 @@ export HTTPS_PROXY=""
 # OpenRouter API Key (硬编码)
 export OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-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}"
 
+# DashScope API Key (硬编码)
+export DASHSCOPE_API_KEY="${DASHSCOPE_API_KEY:-sk-9cf87146700641cb80564612af7b1733}"
+
 # ============================================================================
 # 激活虚拟环境
 # ============================================================================

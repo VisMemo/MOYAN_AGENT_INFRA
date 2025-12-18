@@ -3,6 +3,10 @@
 Import only from this entry in other modules to keep internals swappable.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 # Public contracts
 from modules.memory.contracts.memory_models import (
     MemoryEntry,
@@ -29,14 +33,17 @@ from modules.memory.contracts.graph_models import (
 
 # Primary service
 from modules.memory.application.service import MemoryService
-from modules.memory.application.graph_service import GraphService
 
+# High-level client pipeline API (dialog ingestion)
+from modules.memory.session_write import session_write
+from modules.memory.retrieval import retrieval
+from modules.memory.adapters.http_memory_port import HttpMemoryPort
 
-def create_service(*args, **kwargs):
-    """Lazy import to avoid importing FastAPI/Neo4j wiring at module import time."""
-    from modules.memory.api.server import create_service as _create_service
-
-    return _create_service(*args, **kwargs)
+# NOTE: GraphService and create_service have heavy optional deps (neo4j / fastapi).
+# Keep `modules.memory` importable in minimal environments by lazy-loading them.
+if TYPE_CHECKING:
+    from modules.memory.application.graph_service import GraphService as GraphService
+    from modules.memory.api.server import create_service as create_service
 
 __all__ = [
     "MemoryEntry",
@@ -58,6 +65,34 @@ __all__ = [
     "GraphPlace",
     "GraphTimeSlice",
     "MemoryService",
+    "session_write",
+    "retrieval",
+    "HttpMemoryPort",
     "GraphService",
     "create_service",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "GraphService":
+        try:
+            from modules.memory.application.graph_service import GraphService as _GraphService
+            return _GraphService
+        except ModuleNotFoundError as exc:  # pragma: no cover
+            # Keep `modules.memory` importable in minimal envs.
+            if getattr(exc, "name", None) in ("neo4j", "fastapi"):
+                def _missing(*_args: Any, **_kwargs: Any) -> Any:
+                    raise RuntimeError("GraphService requires optional dependencies (neo4j backend).") from exc
+                return _missing
+            raise
+    if name == "create_service":
+        try:
+            from modules.memory.api.server import create_service as _create_service
+            return _create_service
+        except ModuleNotFoundError as exc:  # pragma: no cover
+            if getattr(exc, "name", None) == "fastapi":
+                def _missing(*_args: Any, **_kwargs: Any) -> Any:
+                    raise RuntimeError("create_service requires optional dependency 'fastapi'.") from exc
+                return _missing
+            raise
+    raise AttributeError(name)

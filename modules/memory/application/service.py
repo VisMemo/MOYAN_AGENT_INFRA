@@ -222,6 +222,105 @@ class MemoryService:
             "co_occurs",
         }
 
+    async def graph_upsert_v0(self, body: "GraphUpsertRequest") -> None:
+        """Best-effort local Graph upsert entry (same surface as HTTP /graph/v0/upsert).
+
+        This keeps the in-process client pipeline aligned with the server surface:
+        - If underlying graph store supports `upsert_graph_v0`, delegate via GraphService (enforces invariants).
+        - Otherwise, raise NotImplementedError so caller can degrade cleanly.
+        """
+        graph_upsert_fn = getattr(self.graph, "upsert_graph_v0", None)
+        if not callable(graph_upsert_fn):
+            raise NotImplementedError("graph_store.upsert_graph_v0 is not available")
+        # Avoid import cycles at module import time.
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        await GraphService(self.graph, gating=gating).upsert(body)
+
+    async def graph_list_events(
+        self,
+        *,
+        tenant_id: str,
+        segment_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        place_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[dict]:
+        if not callable(getattr(self.graph, "query_events", None)):
+            raise NotImplementedError("graph_list_events requires a graph store with query_events()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).list_events(
+            tenant_id=str(tenant_id),
+            segment_id=segment_id,
+            entity_id=entity_id,
+            place_id=place_id,
+            source_id=source_id,
+            limit=int(limit),
+        )
+
+    async def graph_list_places(
+        self,
+        *,
+        tenant_id: str,
+        name: Optional[str] = None,
+        segment_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[dict]:
+        if not callable(getattr(self.graph, "query_places", None)):
+            raise NotImplementedError("graph_list_places requires a graph store with query_places()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).list_places(
+            tenant_id=str(tenant_id),
+            name=name,
+            segment_id=segment_id,
+            limit=int(limit),
+        )
+
+    async def graph_event_detail(self, *, tenant_id: str, event_id: str) -> dict:
+        if not callable(getattr(self.graph, "query_event_detail", None)):
+            raise NotImplementedError("graph_event_detail requires a graph store with query_event_detail()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).event_detail(
+            tenant_id=str(tenant_id),
+            event_id=str(event_id),
+        )
+
+    async def graph_place_detail(self, *, tenant_id: str, place_id: str) -> dict:
+        if not callable(getattr(self.graph, "query_place_detail", None)):
+            raise NotImplementedError("graph_place_detail requires a graph store with query_place_detail()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).place_detail(
+            tenant_id=str(tenant_id),
+            place_id=str(place_id),
+        )
+
+    async def graph_explain_event_evidence(self, *, tenant_id: str, event_id: str) -> dict:
+        if not callable(getattr(self.graph, "query_event_evidence", None)):
+            raise NotImplementedError("graph_explain_event_evidence requires a graph store with query_event_evidence()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).explain_event_evidence(
+            tenant_id=str(tenant_id),
+            event_id=str(event_id),
+        )
+
     # ---- Lifecycle management ----
     def close(self) -> None:
         """Close underlying stores if they expose close(); idempotent."""
@@ -300,6 +399,7 @@ class MemoryService:
         topk: int,
         filters: Optional[SearchFilters | Dict[str, Any]],
         expand_graph: bool,
+        graph_backend: Optional[str],
         threshold: Optional[float],
         scope: Optional[str] = None,
         graph_sig: Optional[Dict[str, Any]] = None,
@@ -320,7 +420,8 @@ class MemoryService:
                 gs_txt = json.dumps(graph_sig, ensure_ascii=False, sort_keys=True)
             except Exception:
                 gs_txt = str(graph_sig)
-        return f"q={query}|k={topk}|exp={int(bool(expand_graph))}|th={threshold}|scope={scope}|g={gs_txt}|w={weight_sig}|f={ftxt}"
+        gb = str(graph_backend or "memory").strip().lower()
+        return f"q={query}|k={topk}|exp={int(bool(expand_graph))}|gb={gb}|th={threshold}|scope={scope}|g={gs_txt}|w={weight_sig}|f={ftxt}"
 
     def _search_cache_get(self, key: str) -> SearchResult | None:
         import time as _t
@@ -374,6 +475,150 @@ class MemoryService:
         text = "\n".join([str(c) for c in contents])
         return hashlib.md5(text.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _tkg_event_id_from_entry_meta(meta: Dict[str, Any]) -> Optional[str]:
+        """Best-effort mapping from MemoryEntry metadata -> TKG Event ID.
+
+        Prefer explicit `tkg_event_id` (e.g. utterance index); otherwise derive from dialog pipeline fields.
+        """
+        ev = str(meta.get("tkg_event_id") or "").strip()
+        if ev:
+            return ev
+
+        tenant_id = str(meta.get("tenant_id") or "").strip()
+        if not tenant_id:
+            return None
+
+        sample_id = str(meta.get("source_sample_id") or meta.get("sample_id") or meta.get("run_id") or "").strip()
+        if not sample_id:
+            return None
+
+        candidates: list[object] = []
+        if meta.get("turn_index") is not None:
+            candidates.append(meta.get("turn_index"))
+        if meta.get("turn") is not None:
+            candidates.append(meta.get("turn"))
+        stids = meta.get("source_turn_ids")
+        if isinstance(stids, list):
+            candidates.extend(list(stids))
+
+        def _parse_turn(v: object) -> Optional[int]:
+            if v is None:
+                return None
+            if isinstance(v, int):
+                return int(v) if v > 0 else None
+            s = str(v).strip()
+            if not s:
+                return None
+            for sep in (":", "_"):
+                if sep in s:
+                    try:
+                        n = int(s.split(sep)[-1])
+                        return n if n > 0 else None
+                    except Exception:
+                        return None
+            try:
+                n = int(s)
+                return n if n > 0 else None
+            except Exception:
+                return None
+
+        for c in candidates:
+            n = _parse_turn(c)
+            if n is None:
+                continue
+            try:
+                from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+            except Exception:
+                return None
+            return generate_uuid("tkg.dialog.event", f"{tenant_id}|{sample_id}|{n}")
+        return None
+
+    async def _expand_neighbors_tkg_via_explain(
+        self,
+        *,
+        seed_ids: List[str],
+        id_to_entry: Dict[str, MemoryEntry],
+        tenant_id: str,
+        neighbor_cap_per_seed: int,
+        topn_seeds: int,
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        """Build a neighbors structure from TKG explain payload (best-effort).
+
+        Output shape matches graph_store.expand_neighbors:
+          {"neighbors": {seed_id: [{"to": id, "rel": str, "weight": float, "hop": int}, ...]}, "edges": []}
+        """
+        started = time.perf_counter()
+        out: Dict[str, Any] = {"neighbors": {}, "edges": []}
+        trace: Dict[str, Any] = {"tkg_explain_calls": 0, "tkg_explain_mapped_seeds": 0}
+
+        seeds = [sid for sid in seed_ids if sid in id_to_entry]
+        seeds = seeds[: max(0, int(topn_seeds))]
+        for sid in seeds:
+            entry = id_to_entry.get(sid)
+            if entry is None:
+                continue
+            meta = dict(entry.metadata or {})
+            event_id = self._tkg_event_id_from_entry_meta(meta)
+            if not event_id:
+                continue
+            trace["tkg_explain_mapped_seeds"] = int(trace.get("tkg_explain_mapped_seeds", 0)) + 1
+            try:
+                ex = await self.graph_explain_event_evidence(tenant_id=str(tenant_id), event_id=str(event_id))
+                trace["tkg_explain_calls"] = int(trace.get("tkg_explain_calls", 0)) + 1
+            except Exception:
+                continue
+
+            nbrs_raw: List[Dict[str, Any]] = []
+            for it in list(ex.get("utterances") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "SUPPORTED_BY", "weight": 1.0, "hop": 1})
+            for it in list(ex.get("evidences") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "SUPPORTED_BY", "weight": 1.0, "hop": 1})
+            for it in list(ex.get("entities") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "INVOLVES", "weight": 1.0, "hop": 1})
+            for it in list(ex.get("places") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "OCCURS_AT", "weight": 1.0, "hop": 1})
+            for it in list(ex.get("timeslices") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "COVERS_EVENT", "weight": 1.0, "hop": 1})
+            for it in list(ex.get("knowledge") or []):
+                tid = str((it or {}).get("id") or "").strip()
+                if tid:
+                    nbrs_raw.append({"to": tid, "rel": "DERIVED_FROM", "weight": 1.0, "hop": 1})
+
+            merged: Dict[str, Dict[str, Any]] = {}
+            for n in nbrs_raw:
+                to_id = str(n.get("to") or "").strip()
+                if not to_id:
+                    continue
+                w = float(n.get("weight") or 0.0)
+                hop = int(n.get("hop") or 1)
+                prev = merged.get(to_id)
+                if prev is None or w > float(prev.get("weight") or 0.0):
+                    merged[to_id] = dict(n)
+                else:
+                    try:
+                        prev_hop = int(prev.get("hop") or hop)
+                        prev["hop"] = min(prev_hop, hop)
+                    except Exception:
+                        prev["hop"] = hop
+
+            nbrs = list(merged.values())
+            nbrs.sort(key=lambda x: float(x.get("weight") or 0.0), reverse=True)
+            out["neighbors"][sid] = nbrs[: max(0, int(neighbor_cap_per_seed))]
+
+        trace["tkg_explain_latency_ms"] = (time.perf_counter() - started) * 1000
+        return out, trace
+
     async def search(
         self,
         query: str,
@@ -381,6 +626,7 @@ class MemoryService:
         topk: int = 10,
         filters: Optional[SearchFilters] = None,
         expand_graph: bool = True,
+        graph_backend: str = "memory",
         threshold: Optional[float] = None,
         scope: Optional[str] = None,
         graph_params: Optional[Dict[str, Any]] = None,
@@ -653,7 +899,7 @@ class MemoryService:
         # try cache per attempt, then query backend
         for sc, f in attempts:
             if self._search_cache_enabled:
-                key_try = self._search_cache_key(q, topk, f, expand_graph, threshold, scope=sc, graph_sig=gsig, weight_sig=weight_sig)
+                key_try = self._search_cache_key(q, topk, f, expand_graph, graph_backend, threshold, scope=sc, graph_sig=gsig, weight_sig=weight_sig)
                 res_cached = self._search_cache_get(key_try)
                 if res_cached is not None:
                     try:
@@ -804,7 +1050,12 @@ class MemoryService:
             bm25_scores = [0.0 for _ in corpus]
 
         # Graph expansion (neighbors summary)
-        neighbors = {}
+        neighbors: Dict[str, Any] = {}
+        gb_requested = str(graph_backend or "memory").strip().lower()
+        if gb_requested not in ("memory", "tkg"):
+            gb_requested = "memory"
+        gb_used = gb_requested
+        tkg_expand_trace: Dict[str, Any] = {}
         if id_to_entry:
             # resolve graph expansion settings: config -> runtime overrides -> request flag
             cfg = self._get_cached_config()  # 使用缓存的配置
@@ -873,47 +1124,82 @@ class MemoryService:
             do_expand = bool(expand_graph and gcfg.get("expand", True))
             if do_expand:
                 seed_ids = list(id_to_entry.keys())
-                try:
-                    # request-level filters.rel_types 优先级最高
-                    rel_whitelist = fdict.get("rel_types") or gcfg.get("rel_whitelist")
-                    # graph scope restrictions
-                    user_ids_ctx = None
-                    if gcfg.get("restrict_to_user", True):
-                        if fdict.get("user_id"):
-                            # 使用请求中指定的user_id
-                            try:
-                                user_ids_ctx = list(fdict.get("user_id") or [])
-                            except Exception:
-                                user_ids_ctx = None
-                        else:
-                            # 未指定user_id时，使用种子节点中提取的所有user_id
-                            try:
-                                user_ids_ctx = []
-                                for entry in id_to_entry.values():
-                                    if entry.metadata.get("user_id"):
-                                        user_ids_ctx.extend(entry.metadata.get("user_id"))
-                                user_ids_ctx = list(set(user_ids_ctx)) if user_ids_ctx else None
-                            except Exception:
-                                user_ids_ctx = None
+                # TKG backend: build neighbors from explain payload (best-effort, requires tenant_id).
+                if gb_used == "tkg":
+                    tenant_for_tkg = str(fdict.get("tenant_id") or "").strip()
+                    if not tenant_for_tkg:
+                        gb_used = "memory"
+                        tkg_expand_trace = {"tkg_expand_skipped_reason": "missing_tenant_id"}
+                    else:
+                        try:
+                            cap = int(gcfg.get("neighbor_cap_per_seed", 5))
+                        except Exception:
+                            cap = 5
+                        topn = 5
+                        try:
+                            if graph_params and isinstance(graph_params, dict) and graph_params.get("tkg_explain_topn") is not None:
+                                topn = int(graph_params.get("tkg_explain_topn") or 5)
+                        except Exception:
+                            topn = 5
+                        topn = max(0, min(int(topn), len(seed_ids)))
+                        try:
+                            neighbors, tkg_expand_trace = await self._expand_neighbors_tkg_via_explain(
+                                seed_ids=seed_ids,
+                                id_to_entry=id_to_entry,
+                                tenant_id=tenant_for_tkg,
+                                neighbor_cap_per_seed=cap,
+                                topn_seeds=topn,
+                            )
+                        except NotImplementedError:
+                            gb_used = "memory"
+                            tkg_expand_trace = {"tkg_expand_skipped_reason": "unsupported_graph_store"}
+                        except Exception:
+                            neighbors = {"neighbors": {}}
+                            tkg_expand_trace = {"tkg_expand_error": "unknown"}
 
-                    domain_ctx = None
-                    if gcfg.get("restrict_to_domain", True) and fdict.get("memory_domain") is not None:
-                        domain_ctx = fdict.get("memory_domain")
+                # Memory backend (default): use MemoryEntry graph expansion
+                if gb_used == "memory":
+                    try:
+                        # request-level filters.rel_types 优先级最高
+                        rel_whitelist = fdict.get("rel_types") or gcfg.get("rel_whitelist")
+                        # graph scope restrictions
+                        user_ids_ctx = None
+                        if gcfg.get("restrict_to_user", True):
+                            if fdict.get("user_id"):
+                                # 使用请求中指定的user_id
+                                try:
+                                    user_ids_ctx = list(fdict.get("user_id") or [])
+                                except Exception:
+                                    user_ids_ctx = None
+                            else:
+                                # 未指定user_id时，使用种子节点中提取的所有user_id
+                                try:
+                                    user_ids_ctx = []
+                                    for entry in id_to_entry.values():
+                                        if entry.metadata.get("user_id"):
+                                            user_ids_ctx.extend(entry.metadata.get("user_id"))
+                                    user_ids_ctx = list(set(user_ids_ctx)) if user_ids_ctx else None
+                                except Exception:
+                                    user_ids_ctx = None
 
-                    neighbors = await self.graph.expand_neighbors(
-                        seed_ids,
-                        rel_whitelist=rel_whitelist,
-                        max_hops=int(gcfg.get("max_hops", 1)),
-                        neighbor_cap_per_seed=int(gcfg.get("neighbor_cap_per_seed", 5)),
-                        user_ids=user_ids_ctx,
-                        memory_domain=domain_ctx,
-                        memory_scope=(fdict.get("memory_scope") if fdict.get("memory_scope") is not None else None),
-                        restrict_to_user=bool(gcfg.get("restrict_to_user", True) and not gcfg.get("allow_cross_user", False)),
-                        restrict_to_domain=bool(gcfg.get("restrict_to_domain", True) and not gcfg.get("allow_cross_domain", False)),
-                        restrict_to_scope=bool(gcfg.get("restrict_to_scope", True) and not gcfg.get("allow_cross_scope", False)),
-                    )
-                except Exception:
-                    neighbors = {"neighbors": {}}
+                        domain_ctx = None
+                        if gcfg.get("restrict_to_domain", True) and fdict.get("memory_domain") is not None:
+                            domain_ctx = fdict.get("memory_domain")
+
+                        neighbors = await self.graph.expand_neighbors(
+                            seed_ids,
+                            rel_whitelist=rel_whitelist,
+                            max_hops=int(gcfg.get("max_hops", 1)),
+                            neighbor_cap_per_seed=int(gcfg.get("neighbor_cap_per_seed", 5)),
+                            user_ids=user_ids_ctx,
+                            memory_domain=domain_ctx,
+                            memory_scope=(fdict.get("memory_scope") if fdict.get("memory_scope") is not None else None),
+                            restrict_to_user=bool(gcfg.get("restrict_to_user", True) and not gcfg.get("allow_cross_user", False)),
+                            restrict_to_domain=bool(gcfg.get("restrict_to_domain", True) and not gcfg.get("allow_cross_domain", False)),
+                            restrict_to_scope=bool(gcfg.get("restrict_to_scope", True) and not gcfg.get("allow_cross_scope", False)),
+                        )
+                    except Exception:
+                        neighbors = {"neighbors": {}}
 
         # Combine scores
         hits_combined = []
@@ -1029,6 +1315,9 @@ class MemoryService:
             "latency_ms": latency_ms,
             "modalities": list(fdict.get("modality") or []),
             "graph_sig": gsig,
+            "graph_backend_requested": gb_requested,
+            "graph_backend_used": gb_used,
+            **({"tkg_expand": tkg_expand_trace} if tkg_expand_trace else {}),
             "weights_used": {
                 "alpha_vector": self._w_alpha,
                 "beta_bm25": self._w_beta,
@@ -1082,7 +1371,7 @@ class MemoryService:
             pass
         if self._search_cache_enabled:
             try:
-                cache_key_final = self._search_cache_key(q, topk, fdict, expand_graph, threshold, scope=applied_scope, graph_sig=gsig, weight_sig=weight_sig)
+                cache_key_final = self._search_cache_key(q, topk, fdict, expand_graph, graph_backend, threshold, scope=applied_scope, graph_sig=gsig, weight_sig=weight_sig)
                 self._search_cache_put(cache_key_final, result)
             except Exception:
                 pass
@@ -1508,10 +1797,48 @@ class MemoryService:
         else:
             to_write = []
             for e in normalized:
+                # Per-entry escape hatch: some pipelines (e.g., raw dialogue turns) must never be merged.
+                # If set, skip neighbor search and write as-is (upsert by id if provided).
+                try:
+                    md0 = dict(e.metadata or {})
+                    if md0.get("dedup_skip") is True:
+                        md0.pop("dedup_skip", None)
+                        e.metadata = md0
+                        to_write.append(e)
+                        continue
+                except Exception:
+                    pass
                 # find neighbors for decision
                 query = e.contents[0] if e.contents else ""
                 try:
-                    neighbors = await self.vectors.search_vectors(query, {"modality": [e.modality]}, topk=5, threshold=None)
+                    # IMPORTANT: dedup candidates must be isolated by tenant/user/domain to avoid cross-subject merges.
+                    # Only add isolation keys when present to preserve legacy behavior for older payloads.
+                    dedup_filters: Dict[str, Any] = {
+                        "modality": [e.modality],
+                        "memory_type": [e.kind],
+                    }
+                    md = dict(e.metadata or {})
+                    tenant_id = md.get("tenant_id")
+                    if tenant_id is not None and str(tenant_id).strip() != "":
+                        dedup_filters["tenant_id"] = str(tenant_id)
+                    user_ids = md.get("user_id")
+                    if user_ids:
+                        if not isinstance(user_ids, list):
+                            user_ids = [user_ids]
+                        dedup_filters["user_id"] = [str(x) for x in user_ids if x is not None and str(x).strip() != ""]
+                        dedup_filters["user_match"] = "all"
+                    dom = md.get("memory_domain")
+                    if dom is not None and str(dom).strip() != "":
+                        dedup_filters["memory_domain"] = str(dom)
+                    scope = md.get("memory_scope")
+                    if scope is not None and str(scope).strip() != "":
+                        dedup_filters["memory_scope"] = str(scope)
+                    # Prefer session-local dedup for episodic entries to protect timeline integrity.
+                    if e.kind == "episodic":
+                        rid = md.get("run_id")
+                        if rid is not None and str(rid).strip() != "":
+                            dedup_filters["run_id"] = str(rid)
+                    neighbors = await self.vectors.search_vectors(query, dedup_filters, topk=5, threshold=None)
                 except Exception:
                     neighbors = []
                 existing_list: list[MemoryEntry] = []
@@ -1735,6 +2062,25 @@ class MemoryService:
         # include previous snapshot for potential rollback
         v = await self.audit.add_one("UPDATE", memory_id, {"patch": patch, "prev": prev_snapshot}, reason=reason)
         return Version(value=v)
+
+    async def get(self, memory_id: str) -> MemoryEntry | None:
+        """Fetch a MemoryEntry by id (vector side), best-effort.
+
+        This is primarily used for strict idempotency checks (e.g., session markers) where
+        ANN search + scoping fallback would be incorrect.
+        """
+        try:
+            if hasattr(self.vectors, "get"):
+                entry = await self.vectors.get(memory_id)
+                if entry is not None:
+                    return entry
+        except Exception:
+            pass
+        try:
+            cached = self._cache.get(str(memory_id))
+            return cached.model_copy(deep=True) if cached is not None else None
+        except Exception:
+            return None
 
     async def delete(self, memory_id: str, *, soft: bool = True, reason: Optional[str] = None, confirm: Optional[bool] = None) -> Version:
         prev_snapshot = None

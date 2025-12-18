@@ -1,6 +1,8 @@
 # Graph v0.x — Usage Quickstart
 
-适用范围：Memory 服务 Graph v0.1/0.2/0.3（含 TimeSlice、共现/因果、ASR/空间/状态/知识、身份治理待审）写入与查询。
+说明：这里的 `v0.x` 指 **HTTP API 版本**（例如 `/graph/v0/*`），不是 TKG schema 版本。
+
+适用范围：Memory 服务 Graph API v0 的写入与查询（含 TimeSlice、共现/因果、ASR/空间/状态/知识、身份治理待审），其节点/边语义以 `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/TKG-Graph-v1.0-Ultimate.md` 为准。
 
 ## 端点与头
 - 所有 Graph 接口需 `X-Tenant-ID` 头，禁止跨租户写/查。

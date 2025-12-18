@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+fastapi = pytest.importorskip("fastapi")  # noqa: F401
 from fastapi.testclient import TestClient
 
 
@@ -429,6 +432,7 @@ def test_graph_explain_event_evidence_endpoint(monkeypatch):
         "timeslices": [{"id": "ts-1"}],
         "evidences": [{"id": "e1"}],
         "utterances": [{"id": "utt-1"}],
+        "knowledge": [{"id": "k1"}],
     }
     resp = client.get(
         "/graph/v0/explain/event/ev-1",
@@ -437,6 +441,7 @@ def test_graph_explain_event_evidence_endpoint(monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert body["item"]["event"]["id"] == "ev-1"
+    assert body["item"]["knowledge"][0]["id"] == "k1"
     assert stub.last_event_explain_args == {"tenant_id": "tenant-y", "event_id": "ev-1"}
 
 
@@ -449,6 +454,7 @@ def test_graph_explain_event_evidence_404_when_missing(monkeypatch):
         "timeslices": [],
         "evidences": [],
         "utterances": [],
+        "knowledge": [],
     }
     resp = client.get(
         "/graph/v0/explain/event/ev-missing",

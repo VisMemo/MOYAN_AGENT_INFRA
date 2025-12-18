@@ -539,3 +539,599 @@
   - `PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_search_threshold_relax_fallback.py -q`
 - 评估
   - “默认阈值导致的全空”会自动降级为“至少有召回”，更符合用户预期；同时保留显式阈值的严格性，不会悄悄改变对精度敏感的调用方行为。
+
+---
+
+##（对话管线）阶段性记录
+
+## 7. Phase 0：写入去重隔离收紧（跨主体合并风险修复）（2025-12-16）
+
+- 范围（Files）
+  - 更新：`modules/memory/application/service.py`
+  - 更新：`modules/memory/infra/inmem_vector_store.py`
+  - 新增：`modules/memory/tests/unit/test_write_dedup_isolation.py`
+- 动机（Why）
+  - `MemoryService.write(...)` 的去重/合并候选邻居检索之前只按 `modality` 过滤，会把不同 tenant/user/domain 的内容当成同一“对象”合并/删除；这会直接污染记忆、破坏图结构一致性，属于必须先修的基础安全问题。
+- 实现（What）
+  - 在 dedup 邻居搜索中补齐隔离过滤（有则用，无则不加，避免破坏旧调用）：
+    - `tenant_id`（若存在，硬边界）
+    - `user_id`（使用 `user_match="all"`，避免跨 principal 合并）
+    - `memory_domain`
+    - `memory_scope`
+    - `memory_type=[entry.kind]`（避免跨 kind 合并）
+    - `run_id`（仅对 `kind="episodic"` 生效：优先会话内去重，避免跨 session 串联导致时间线被“修补式合并”）
+  - 为测试用 InMemVectorStore 补齐 `tenant_id` / `memory_scope` 的过滤支持，确保单测能真实覆盖隔离逻辑。
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py`
+  - 结果：`5 passed`
+- 结论（Done）
+  - 去重/合并的候选集被强制限定在同一 tenant/user/domain（以及 episodic 的 session/run）内；跨主体的 UPDATE/DELETE 不再可能发生，记忆底座的“隔离不靠约定”得到落实。
+
+---
+
+## 8. Phase 1：LoCoMo 映射规范在 Memory 内落地（对齐 benchmark Step3）（2025-12-16）
+
+- 范围（Files）
+  - 新增：`modules/memory/domain/dialog_text_pipeline_v1.py`
+  - 新增：`modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - benchmark 已经跑通 “Event/TimeSlice/Fact → MemoryEntry + Edge（OCCURS_AT/REFERENCES/PART_OF）” 的规范；线上/客户端如果再发明一套，很快就会 drift，最后变成“对齐靠人肉祈祷”。
+  - 另外，`modules/memory/__init__.py` 之前强制导入 `fastapi/neo4j`（通过 `create_service/GraphService`），导致仅想使用 `domain` 纯逻辑也会 import 失败，不利于测试与复用。
+- 实现（What）
+  - 在 `modules/memory/domain/dialog_text_pipeline_v1.py` 内提供纯函数：
+    - `generate_uuid(...)`：严格复刻 benchmark 的 uuid5 方案；
+    - `event_record_to_entry(...)` / `timeslice_record_to_entry(...)` / `fact_item_to_entry(...)`：字段名/语义与 `benchmark/scripts/step3_build_graph.py` 一致；
+    - `build_entries_and_links(...)`：生成 entries + links，并输出 `OCCURS_AT/REFERENCES/PART_OF` 三类边。
+  - 在 `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 中直接 import benchmark 的 Step3 转换函数做对照，锁死一致性。
+  - 在 `modules/memory/__init__.py` 引入 `__getattr__` 延迟加载（lazy import），避免无 `fastapi/neo4j` 环境下无法 import `modules.memory`。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - 结果：`10 passed`
+- 结论（Done）
+  - LoCoMo 映射规范已作为 Memory 模块内部“可复用、可测试、可对齐”的纯函数落地；benchmark 与线上不再靠口头约定对齐。
+
+---
+
+## 9. Phase 2：`session_write`（对话写入客户端 API）最小闭环（2025-12-16）
+
+- 范围（Files）
+  - 新增：`modules/memory/session_write.py`
+  - 更新：`modules/memory/application/service.py`
+  - 新增：`modules/memory/tests/unit/test_session_write_api.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - 我们要的不是“又一个 /write 调用示例”，而是一条可产品化的“对话 →（可选抽取）→ 入库”的稳定管线：幂等、可重试、不破坏对话 turn 的粒度，并且与 benchmark 的 Entry/Edge 映射保持一致。
+  - 原有 `MemoryService.write` 的去重会在“重复提交/重试/相同文本 turn”场景下做合并，这对 raw dialogue turn 是灾难（证据丢失/图关系断裂）。
+- 实现（What）
+  - 新增 `modules/memory/session_write.py::session_write(...)`：
+    - `session_id` 作为 `run_id` 的幂等键；
+    - 引入 `session_marker`（`node_type=session_marker`, `source=dialog_session_marker`）标记 `in_progress/completed/failed`；
+    - `overwrite_existing=true` 时：仅在写入成功后删除旧 marker 中记录的“过期 fact ids”（硬删除，避免 Qdrant 软删可见性问题）；同时更新 marker 的 `fact_ids/event_ids/timeslice_ids`；
+    - 事实抽取采用注入式 `fact_extractor`（输出需兼容 benchmark FactItem 字段）；`llm_policy=require/best_effort` 的缺省行为已固化。
+    - 事件/事实/边的结构复用 Phase 1 的 `dialog_text_pipeline_v1.build_entries_and_links(...)`，确保 `OCCURS_AT/REFERENCES/PART_OF` 关系与 benchmark 一致。
+  - `MemoryService.write` 增加 per-entry 开关 `metadata.dedup_skip=true`：
+    - raw turn / pipeline-managed entries 直接写入（upsert by id），跳过 neighbor-based merge；
+    - 写入前会移除该内部字段，避免污染持久化 metadata。
+  - `modules/memory/__init__.py` 导出 `session_write` 作为公共 API。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py`
+  - 结果：通过（本机跑到 `17 passed`）
+- 结论（Done）
+  - `session_write` 已具备：幂等（marker）、覆盖（overwrite 语义）、重试友好（不回滚事件默认）、以及“对话 turn 不被 dedup 合并”的硬约束；为后续 Phase 3 的 `retrieval(strategy=\"dialog_v1\")` 提供了可用的数据入口。
+
+---
+
+## 10. Phase 3：`retrieval(strategy="dialog_v1")`（对齐 benchmark 3-way search + 融合）（2025-12-16）
+
+- 范围（Files）
+  - 新增：`modules/memory/retrieval.py`
+  - 新增：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - 线上要能“像 benchmark 一样”检索对话证据，否则你跑出来的指标只是离线自嗨；更糟的是：线上体验漂移，debug 口径不一致，最后没人知道问题在哪。
+- 实现（What）
+  - 新增 `modules/memory/retrieval.py::retrieval(...)`，实现固定 `dialog_v1` 策略：
+    - `fact_search`：一次 `store.search(expand_graph=False)`，过滤 `memory_type=["semantic"]` + `source=["locomo_text_pipeline"]`（对齐 benchmark）；
+    - `trace_references`：不额外调用 search，直接从 fact 的 `source_turn_ids/source_sample_id` 推导 `event_id`；
+    - `event_search`：一次 `store.search(expand_graph=True)`，过滤 `memory_type=["episodic"]`；
+    - 融合：按 benchmark 权重 `fact=2.0 / ref=1.8 / event=1.0` 计算 `_final_score`，排序并按 `event_id/fact_id` 去重。
+  - `modules/memory/__init__.py` 导出 `retrieval`，与 `session_write` 形成最小“写入+检索”闭环。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+  - 结果：通过（并与 Phase 0-2 的关键单测一起跑到 `18 passed`）
+- 结论（Done）
+  - `dialog_v1` 的 3 路检索+融合已固化为可调用的客户端 API，debug 结构与权重口径对齐 benchmark；后续只剩 BYOK rerank（可选）与 Phase 4 的图增强与整体验收。
+
+---
+
+## 11. Phase 4（前置）：HTTP 客户端适配层（让 pipeline 真正“可在客户端调用服务”）（2025-12-16）
+
+- 范围（Files）
+  - 新增：`modules/memory/adapters/http_memory_port.py`
+  - 新增：`modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - `session_write/retrieval` 如果只能接 in-process 的 `MemoryService`，那就不是“客户端 API 封装”，只是内部函数。需要一个明确的 IO 适配层，把它们接到现有 HTTP `/search`/`/write`/`/delete` 上。
+- 实现（What）
+  - 新增 `HttpMemoryPort`（异步接口，内部用 `asyncio.to_thread + requests`）：
+    - `search` → `POST /search`，解析为 `SearchResult(Hit/MemoryEntry)`；
+    - `write` → `POST /write`，解析为 `Version`（可选 `id_map`）；
+    - `delete` → `POST /delete`，解析为 `Version`。
+  - 认证/签名策略保持“调用方负责”：`HttpMemoryPort` 仅透传 headers，不在客户端库里偷偷拼安全策略（避免 drift 与误用）。
+  - `modules/memory/__init__.py` 导出 `HttpMemoryPort`，便于外部直接使用：`from modules.memory import HttpMemoryPort, session_write, retrieval`。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 结果：通过（requests 调用用 monkeypatch stub 验证 payload/解析）
+- 结论（Done）
+  - `session_write/retrieval` 现在既能接 `MemoryService`（测试/本地），也能接 `HttpMemoryPort`（真实客户端调用服务），满足“模块自身提供客户端功能和 API 封装”的基本要求。
+
+---
+
+## 12. Phase 4（补齐）：LoCoMo Fact 抽取器（Prompt/Schema 与 benchmark Step2 锁死一致）（2025-12-16）
+
+- 范围（Files）
+  - 新增：`modules/memory/application/fact_extractor_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
+  - 新增：`modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 更新：`modules/memory/session_write.py`
+- 动机（Why）
+  - 你要求的不是“差不多就行”的抽取器，而是 **prompt/schema 必须与 benchmark 完全一致**，否则你永远无法解释线上与 benchmark 的差异来自哪里。
+  - 同时要避免把生产实现绑定到 `benchmark/` 目录（部署时很可能不带 benchmark），所以 prompt 需要在 Memory 模块内自持，并用测试锁死一致性。
+- 实现（What）
+  - `fact_extractor_dialog_v1`：
+    - Prompt 以纯文本文件形式存放（`dialog_fact_extractor_system_prompt_v1.txt`），并在 import 时加载为 `SYSTEM_PROMPT`；
+    - `parse_facts_json(...)` 负责剥离 code fence 并解析 `{"facts":[...]}`；
+    - `build_dialog_fact_extractor_v1_from_env(...)` 使用现有 `llm_adapter.build_llm_from_env()` 构建 LLMAdapter（无配置则返回 None）。
+  - `session_write`：
+    - 当未显式传入 `fact_extractor` 且 `extract/write_facts=true` 时，会尝试调用 `build_dialog_fact_extractor_v1_from_env(...)` 自动构建抽取器；
+    - 若仍不可用，则按 `llm_policy=require/best_effort` 执行（报错/降级不抽取）。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 覆盖：prompt 与 benchmark Step2 的 `SYSTEM_PROMPT`（按文件解析提取）一致；JSON 解析可处理 code fence。
+- 结论（Done）
+  - 抽取侧的 prompt/schema 不再是“约定”，而是由单测强制锁死；线上与 benchmark 的对齐链路完整闭环。
+
+---
+
+## 13. Patch：命名规范化（去掉误导性的 locomo 文件命名）（2025-12-17）
+
+- 范围（Files）
+  - 重命名：`modules/memory/domain/locomo_text_pipeline.py` → `modules/memory/domain/dialog_text_pipeline_v1.py`
+  - 重命名：`modules/memory/application/fact_extractor_locomo.py` → `modules/memory/application/fact_extractor_dialog_v1.py`
+  - 重命名：`modules/memory/application/prompts/locomo_step2_system_prompt.txt` → `modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
+  - 重命名：`modules/memory/tests/unit/test_locomo_text_pipeline_alignment.py` → `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - 重命名：`modules/memory/tests/unit/test_locomo_fact_extractor_prompt_alignment.py` → `modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 更新引用：`modules/memory/session_write.py`、`modules/memory/PROCESS.md`、`docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`
+- 动机（Why）
+  - 这些实现是“对话管线 dialog_v1”的客户端能力与基线实现；把 locomo 写进文件名会误导读者以为是“仅用于某个数据集的特化代码”。
+  - 同时为了与 benchmark 产物严格一致，**metadata.source 仍保持 `"locomo_text_pipeline"`**（这是兼容性合同，不应为了命名洁癖去改数据口径）。
+- 实现（What）
+  - 仅做“文件/符号命名”的去 locomo 化与引用更新；行为保持不变。
+  - 补齐 prompt 末尾缺失的提醒行，确保与 `benchmark/scripts/step2_extract_facts.py::SYSTEM_PROMPT` 完全一致。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 结果：`17 passed`
+- 结论（Done）
+  - 命名更贴近“对话管线 v1”的真实定位；对齐 benchmark 的关键合同（prompt/schema/source/UUID/edges）仍由单测锁死。
+
+---
+
+## 14. Phase 3（补齐）：QA 生成（证据 → 答案）（2025-12-17）
+
+- 范围（Files）
+  - 新增：`modules/memory/application/qa_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_qa_system_prompt_general_v1.txt`
+  - 新增：`modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
+  - 更新：`modules/memory/retrieval.py`
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+- 动机（Why）
+  - 仅返回 evidence id/片段还不够：benchmark 的评估口径里还有“基于证据生成最终答案”的 QA 步骤；线上如果不补齐，就会出现“检索对齐了但回答口径不对”的漂移。
+  - 更关键的是：QA prompt 与 user prompt 的格式一旦 drift，你根本无法解释线上与 benchmark 的差异来自哪里。
+- 实现（What）
+  - 新增 `qa_dialog_v1`：
+    - `QA_SYSTEM_PROMPT_GENERAL` 以纯文本文件形式存放，并在模块内加载；
+    - `build_qa_user_prompt(...)` 严格复刻 benchmark 的证据拼装格式（Top-15、`Fact/Reference/Event` 分类、`ts=None` 行为）。
+  - 扩展 `retrieval(strategy="dialog_v1")`：
+    - 新增可选参数：`with_answer: bool=False`、`task: str="GENERAL"`、`llm_policy: str="best_effort"`、`qa_generate: (system,user)->str | None`；
+    - `with_answer=true` 时：用 `QA_SYSTEM_PROMPT_GENERAL` + `build_qa_user_prompt(...)` 生成 prompt，调用 `qa_generate`（或从 env 构造 LLMAdapter）生成 `answer`；
+    - 未配置 LLM 时：`llm_policy=require` 直接报错；否则返回可预测的降级文本（无证据→`insufficient information`，有证据→`Unable to answer in dummy mode.`）。
+    - debug 对齐 benchmark：补齐 `plan.qa_latency_ms/total_latency_ms` 字段。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
+  - 结果：通过（本机跑到 `21 passed`）
+- 结论（Done）
+  - `dialog_v1` 从“证据检索”补齐到“证据 → 答案”的完整链路；并且 QA prompt 与格式由单测锁死，避免未来 drift。
+
+---
+
+## 15. Phase 3（补齐）：Rerank（可选，证据重排对齐 benchmark）（2025-12-17）
+
+- 范围（Files）
+  - 新增：`modules/memory/application/rerank_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_rerank_prompt_v1.txt`
+  - 更新：`modules/memory/retrieval.py`（在 fusion/dedup 后、QA 前可选 rerank）
+  - 新增：`modules/memory/tests/unit/test_dialog_rerank_prompt_alignment.py`
+  - 新增：`modules/memory/tests/unit/test_dialog_rerank_service_alignment.py`
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+- 动机（Why）
+  - 线上如果不补齐 rerank，检索“证据集合对齐”也可能因为排序口径漂移导致评测与体验不一致；更糟的是 drift 后无法定位差异来自融合还是 rerank。
+  - 关键约束：prompt/打分融合必须与 benchmark 完全一致，用测试锁死一致性。
+- 实现（What）
+  - 新增 dialog rerank 服务（noop/llm 两种模式）与 prompt 文件；
+  - `retrieval(dialog_v1)` 增加 `rerank={enabled,model,...}` 与 `rerank_generate` 注入点，默认关闭，开启后记录 `executed_calls` 与 `rerank_latency_ms`。
+- 测试（Test）
+  - 该阶段的对齐测试在回归套件中执行（见本次 Phase 4 回归命令）。
+- 结论（Done）
+  - rerank 作为可选层引入，不影响默认行为；一致性由 prompt/service 对齐测试约束。
+
+---
+
+## 16. Phase 4：对话写入同步 upsert 到 TKG 主图（2025-12-17）
+
+- 范围（Files）
+  - 新增：`modules/memory/domain/dialog_tkg_graph_v1.py`（纯函数：turns → `GraphUpsertRequest`）
+  - 更新：`modules/memory/session_write.py`（新增 `graph_upsert/graph_policy`，可选调用 `graph_upsert_v0`）
+  - 更新：`modules/memory/adapters/http_memory_port.py`（实现 `graph_upsert_v0` → `POST /graph/v0/upsert`）
+  - 新增：`modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
+  - 新增：`modules/memory/tests/unit/test_session_write_graph_upsert.py`
+  - 更新：`modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 更新：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`（澄清 Memory 图 vs TKG 图收敛路线）
+  - 更新：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md`（补齐 graph_upsert 合同）
+- 动机（Why）
+  - 当前对话 pipeline 只写 `/write`（MemoryEntry+Edge），无法进入 TKG v1.0 的主图视图（Event/TimeSlice/UtteranceEvidence/Entity），导致 explain/timeline/L4/L5 harness 无法覆盖对话场景。
+  - 收敛路线明确：未来检索应逐步以 TKG 图为主，MemoryEntry 图退化为兼容层；对话必须先进入 TKG 才谈得上“统一检索”。
+- 实现（What）
+  - 新增 `build_dialog_graph_upsert_v1(...)`：为每个 turn 物化 `Event + UtteranceEvidence + Entity(Person)`，并建立：
+    - `COVERS_EVENT`（TimeSlice→Event）、`NEXT_EVENT`（Event→Event）
+    - `SUPPORTED_BY`（Event→UtteranceEvidence）、`SPOKEN_BY`（Utterance→Entity）、`INVOLVES`（Event→Entity）
+    - 以及 `MediaSegment(modality="text")` 的锚点与 `COVERS_SEGMENT`、`SUMMARIZES`、`CONTAINS_EVIDENCE`（带 type override）等边，便于 source_id 级查询与复用既有图模式。
+  - `session_write`：
+    - 初始版本默认 `graph_upsert=false`（不改变旧行为；后续见 Patch 17 调整为默认开启）；
+    - `graph_upsert=true` 时按 `graph_policy=require|best_effort` 控制失败语义（require 会返回 failed，best_effort 会在 trace 标记失败但不影响主写入）。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 结果：通过（本机 `5 passed`）。
+- 结论（Done）
+  - 对话写入具备“可选同步进入 TKG 主图”的能力，为后续 `/search` 逐步重建在 TKG 之上提供最小支点（不破坏现有 userspace）。
+
+---
+
+## 17. Patch：Phase 4 默认启用 TKG 写入（不破坏 userspace）（2025-12-17）
+
+- 动机（Why）
+  - 产品目标明确：对话接入应“默认写 TKG、默认走向 TKG 检索”，否则线上会长期处于“两套图各写各的”的漂移风险。
+  - 但铁律也明确：不能因为额外写图把原本可用的对话写入搞挂（Never break userspace）。
+- 实现（What）
+  - 默认行为调整：
+    - `modules/memory/session_write.py::session_write(...)`：默认 `graph_upsert=True`；
+    - 默认失败语义不变：`graph_policy="best_effort"`，图写入失败只在 `trace.graph_upsert_status/error` 里可观测，不影响主写入成功。
+  - 兼容与降级：
+    - 保留显式开关：调用方可 `graph_upsert=False` 完全关闭 TKG 写入；
+    - 当 store 未实现/不支持 `graph_upsert_v0` 时，`trace.graph_upsert_status="unsupported"`（best-effort 下不失败；require 下失败）。
+  - 补齐 in-process 入口：
+    - `modules/memory/application/service.py::MemoryService.graph_upsert_v0(...)`：若底层 graph store 支持 `upsert_graph_v0`，则通过 `GraphService.upsert(...)` 写入；否则抛 `NotImplementedError` 触发可预测降级。
+  - 文档同步：
+    - `docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`：更新 Phase 4 默认值与失败语义；
+    - `docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md`：更新 `graph_upsert` 默认值，并修正 true/false 的行为描述。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+  - 结论（Done）
+  - 对话写入默认会尝试同步进入 TKG；同时保留显式关闭与 best-effort 降级，保证现有调用稳定性。
+
+---
+
+## 18. Phase 5（Step 1-B）：写入 TKG UtteranceEvidence 的向量索引条目（默认不污染 /search）（2025-12-17）
+
+- 动机（Why）
+  - 你选择了 Phase 5 的 **B 路线**：为 TKG 的 `UtteranceEvidence`（以及后续可扩展的 Event/TimeSlice）写入专用向量索引条目，解决“向量召回 → TKG 节点”桥接问题。
+  - 关键约束：这类“内部索引条目”**不能污染现有 `/search`**，否则会把两套证据混在一起，线上行为不稳定且无法解释。
+- 实现（What）
+  - 新增纯函数构建器：
+    - `modules/memory/domain/dialog_tkg_vector_index_v1.py::build_dialog_tkg_utterance_index_entries_v1(...)`
+    - 每条 turn 生成一个 `MemoryEntry(kind="semantic", modality="text")`：
+      - `metadata.source="tkg_dialog_utterance_index_v1"`（与 benchmark/旧对话管线 source 明确区分）
+      - `metadata.tkg_*_id` 显式携带 `tkg_utterance_id / tkg_event_id / tkg_timeslice_id / tkg_segment_id`
+      - `metadata.dedup_skip=true`，避免写入侧 dedup/merge 破坏证据原子性
+  - 默认从向量搜索中排除内部索引源（必须）：
+    - `modules/memory/infra/qdrant_store.py`：
+      - `_build_filter(...)` 支持 `must_not`，并接受内部键 `__exclude_sources`
+      - `search_vectors(...)` 与 `fetch_text_corpus(...)` 默认注入 `__exclude_sources=["tkg_dialog_utterance_index_v1"]`
+      - 只有当调用方显式传入 `filters.source` 包含该 source 时，才允许命中这些条目
+  - `session_write` 串起来：
+    - `modules/memory/session_write.py` 在 graph_upsert 开启时（默认开启）：
+      - 预构建 `GraphUpsertRequest`（纯函数）拿到稳定的 `tkg_*` ids
+      - 同步把 utterance index entries 加入 `/write` 的 entries 列表
+      - 图写入仍按 `graph_policy` 控制失败语义（默认 best_effort）
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_qdrant_filter_exclude_sources.py`
+  - 回归：继续跑对话写入/检索/对齐相关用例，确保 dialog_v1 不受污染
+- 结论（Done）
+  - B 路线的“向量种子 ↔ TKG 节点”桥接索引已可写入，且默认对旧 `/search` 透明。
+
+---
+
+## 19. Phase 5（Step 0）：对话写入默认要求 LLM facts（认知层刚需）（2025-12-17）
+
+- 动机（Why）
+  - 共识明确：如果对话只写 turns/events，不做 fact 抽取，那你得到的只是“记录层”，不是“认知层记忆”。这会直接导致后续推理与检索（尤其是偏好/任务/规则/状态）失真。
+  - 因此默认语义必须收敛为：`session_write` 需要可用的 LLM 抽取器（或显式注入的 `fact_extractor`），否则失败并可重试。
+- 实现（What）
+  - `modules/memory/session_write.py::session_write(...)`：
+    - 将默认 `llm_policy` 从 `best_effort` 改为 `require`；
+    - 当 `extract=True && write_facts=True` 且无法构建抽取器时，抛出明确错误并走失败 marker；
+    - 仍保留显式降级路径（用于 dev/特殊场景）：
+      - `extract=False` 或 `write_facts=False`；
+      - 或显式传 `llm_policy="best_effort"`（不推荐用于生产）。
+  - 文档同步：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md` 更新默认 `llm_policy`。
+- 测试（Test）
+  - 新增：`modules/memory/tests/unit/test_session_write_llm_required.py`
+    - 不提供抽取器、无 env LLM 配置时，默认应 `status="failed"` 且 marker 为 failed；
+  - 回归：继续运行对话写入/检索对齐套件，确保不影响显式注入抽取器的用法。
+- 结论（Done）
+  - 对话写入默认成为“认知层入口”：没有可用抽取器就失败，避免默默落入“只有记录没有认知”的假成功。
+
+---
+
+## 20. Phase 5（Step 1.5）：facts 同步进入 TKG 主图（Knowledge + 证据链闭合）（2025-12-17）
+
+- 动机（Why）
+  - 共识明确：TKG 是主真相源；facts 只写 `MemoryEntry(fact)` 等于把“认知层”留在兼容层，后续检索迁移到 TKG 时必然断链。
+  - 所以必须把 facts 映射为 TKG 的 `Knowledge`（或未来的 Fact 专用节点），并显式连回 `UtteranceEvidence/Event/Entity/TimeSlice`，形成可解释证据链。
+- 实现（What）
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`：
+    - 新增可选入参 `facts_raw`；
+    - 将每条 fact 映射为一个 `Knowledge` 节点（id 复用对话 pipeline 的 fact uuid：`generate_uuid("locomo.facts", "fact:{sample_id}:{idx}")`，保证幂等）；
+    - 生成边（全部带 src_type/dst_type，避免 Neo4j 侧歧义）：
+      - `TimeSlice -[:CONTAINS]-> Knowledge`（会话包含事实）
+      - `Knowledge -[:DERIVED_FROM]-> Event`（事实来源于哪些 turn/event）
+      - `Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`（事实回溯到原话）
+      - `Knowledge -[:STATED_BY]-> Entity(Person)`（陈述者）
+  - `modules/memory/session_write.py`：
+    - 在构造 `GraphUpsertRequest` 时把 `facts_raw` 传入，确保对话写入默认写入“事件+证据+认知”到 TKG。
+- 测试（Test）
+  - 新增：`modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_includes_knowledge_from_facts`
+  - 回归：确保不传 `facts_raw` 时仍保持最小图结构用例通过。
+- 结论（Done）
+  - 对话 facts 已进入 TKG 主图，并且证据链可从 Knowledge 回溯到 utterance/event/speaker，为后续 `dialog_v1` 迁移 TKG-first 奠定必要前提。
+
+---
+
+## 21. Phase 5（Step 2-Prelude）：补齐 MemoryPort 的 TKG 查询能力（HTTP + in-process）（2025-12-17）
+
+- 动机（Why）
+  - 共识要求 “`dialog_v1` 迁移为 TKG-first”，这意味着检索层必须能稳定读取 TKG 的 Event/Place/TimeSlice/Explain 等视图。
+  - 现实约束：上层 pipeline 既可能走 in-process（直接调用 `MemoryService`），也可能走 HTTP（`HttpMemoryPort`）。两条路径必须提供一致的 TKG 读能力，否则迁移会碎裂。
+- 实现（What）
+  - `modules/memory/adapters/http_memory_port.py`：
+    - `_request_json(...)` 支持 GET query params（并避免 GET 发送 body）；
+    - 新增 `graph_list_events / graph_list_places / graph_event_detail / graph_place_detail`，对齐服务端：
+      - `GET /graph/v0/events`
+      - `GET /graph/v0/places`
+      - `GET /graph/v0/events/{event_id}`
+      - `GET /graph/v0/places/{place_id}`
+  - `modules/memory/application/service.py`：
+    - 为 `MemoryService` 补齐同名方法，内部委托 `GraphService`（若底层 graph store 不支持 query_*，则抛 `NotImplementedError` 以便调用方显式降级）。
+- 测试（Test）
+  - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 新增 graph query 相关用例，验证：
+    - GET method + params 传递；
+    - `items/item` 解析正确。
+- 结论（Done）
+  - TKG 读路径在客户端侧（HTTP/in-process）具备一致入口，为下一步把 `dialog_v1` 检索迁移到 TKG-first 做好接口准备。
+
+---
+
+## 22. Phase 5（Step 2）：`dialog_v1` 引入 TKG backend（迁移期开关，不形成长期分叉）（2025-12-17）
+
+- 动机（Why）
+  - 共识要求：最终 `dialog_v1` 本身迁移为 TKG-first；但迁移期需要一个可控开关来做 A/B 对照与回归验证，避免“一刀切”导致无法定位差异。
+  - 同时不能引入长期并存的第二策略（不搞 `dialog_tkg_v1` 常驻分支），否则系统会永久分叉。
+- 实现（What）
+  - `modules/memory/retrieval.py::retrieval(...)`：
+    - 新增参数 `backend: "memory"|"tkg" = "memory"`；
+    - `backend="memory"` 时保持原 `dialog_v1` 行为（benchmark 对齐口径不变）；
+    - `backend="tkg"` 时：
+      - `event_search` 改为检索 utterance index：`source=["tkg_dialog_utterance_index_v1"]` + `memory_type=["semantic"]`；
+      - `fact_search` 仍复用现有 MemoryEntry facts（LoCoMo 对齐），但会把 fact 的 `event_ids` 从 `s1_D1_1` 形式**重映射**为 TKG 的 event uuid（按 turn index），保证与 TKG 主图对齐；
+      - `debug.executed_calls` 中将第二路标记为 `utterance_search_tkg`，便于诊断。
+- 测试（Test）
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`：
+    - 新增 `backend="tkg"` 用例，验证：
+      - 使用 utterance index 的 source；
+      - fact event ids 被 remap 成 TKG event ids；
+      - 两次 search 调用的 filters/expand_graph 语义可预测。
+- 结论（Done）
+  - `dialog_v1` 已具备 TKG backend 的迁移开关；后续只需逐步把更多证据扩展/解释逻辑迁入 TKG，并最终翻转默认到 `backend="tkg"`。
+
+---
+
+## 23. Phase 5（Step 3）：检索结果补齐 TKG Explain 证据链（可解释性增强，不影响 benchmark prompt）（2025-12-17）
+
+- 动机（Why）
+  - “TKG-first”不只是把向量种子映射到 TKG 的 event_id；更关键的是把 **可解释证据链**（utterances/entities/timeslices/knowledge）带回来，支撑上层推理、可观测与调试。
+  - 同时要严格避免破坏 benchmark 的 QA prompt 格式（例如 `ts=None`），否则你无法判别是检索变了还是 prompt drift。
+- 实现（What）
+  - `modules/memory/ports/memory_port.py`：新增 `graph_explain_event_evidence(...)` 作为 TKG explain 的统一读接口。
+  - `modules/memory/application/service.py`：实现 `MemoryService.graph_explain_event_evidence(...)`，委托 `GraphService.explain_event_evidence(...)`。
+  - `modules/memory/adapters/http_memory_port.py`：实现 HTTP 版本，调用 `GET /graph/v0/explain/event/{event_id}`。
+  - `modules/memory/retrieval.py`：
+    - `dialog_v1` 增加 `tkg_explain/tkg_explain_topn`；
+    - 在 `backend="tkg"` 且存在 event_id 时，对 top-N 事件调用 explain，并把结果挂在 `evidence_details[*].tkg_explain`（单独字段，不影响 QA prompt）。
+- 测试（Test）
+  - `modules/memory/tests/unit/test_http_memory_port_adapter.py`：新增 explain endpoint 解析断言。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`：验证 `tkg_explain` 字段存在且不影响主证据列表。
+- 结论（Done）
+  - `dialog_v1(tkg)` 的检索结果开始具备“可解释证据链”，且不触碰 benchmark prompt 合同，为下一步彻底把检索/解释统一到 TKG 做准备。
+
+---
+
+## 24. Phase 5（Step 3.5）：Neo4j 证据链查询纳入 Knowledge（facts→TKG 的可回溯闭环）（2025-12-17）
+
+- 动机（Why）
+  - 我们已把 facts 写入 TKG 的 `Knowledge`，但如果 explain 只看 `Event -> SUPPORTED_BY -> UtteranceEvidence`，那 “认知层”在 explain 里依然断链。
+  - 必须让 explain/event_evidence 查询把 `Knowledge -[:DERIVED_FROM]-> Event` 的事实也带出来，才能实现完整闭环。
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py::query_event_evidence(...)`：
+    - 增加 `Knowledge -[:DERIVED_FROM]-> Event` 的匹配；
+    - 同时汇总 `Knowledge -[:STATED_BY]-> Entity` 与 `Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`，并与原有列表去重合并；
+    - 返回结构新增 `knowledge` 字段。
+  - `modules/memory/application/graph_service.py::explain_event_evidence(...)`：透传并保证无结果时 `knowledge=[]`。
+- 测试（Test）
+  - 更新：`modules/memory/tests/unit/test_graph_explain_service.py`（stub 增加 knowledge，断言输出形态）。
+  - 更新：`modules/memory/tests/unit/test_graph_api_endpoints.py`（无 fastapi 时跳过；有时断言 knowledge 字段透传）。
+- 结论（Done）
+  - explain 证据链现在能覆盖 “Event ↔ Utterance ↔ Knowledge(facts)” 的认知层闭环，为 `dialog_v1` 完全迁移到 TKG 提供关键可解释支撑。
+
+---
+
+## 25. Patch：Graph API v0 命名澄清（避免把 API 版本当成 TKG schema 版本）（2025-12-17）
+
+- 动机（Why）
+  - 你指出的困惑是对的：`upsert_graph_v0` / `/graph/v0/upsert` 的 `v0` **只是 API 版本**，不代表我们还停留在 “TKG v0.x” 的 schema。
+  - 如果文档/注释继续把 `v0` 当 schema 版本写，会让后续迁移（尤其是“全部检索收敛到 TKG”）看起来像在走回头路。
+- 实现（What）
+  - 仅做“注释/文档”修正，不改行为：
+    - `modules/memory/application/graph_service.py`、`modules/memory/ports/memory_port.py`、`modules/memory/infra/neo4j_store.py`：docstring 明确 “Graph API v0 (schema aligned to TKG v1.0)”。
+    - `modules/memory/docs/graph_v0_usage.md`：补充说明 `v0.x` 是 HTTP API 版本，schema 以 `TKG-Graph-v1.0-Ultimate.md` 为准。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` → **passed**（回归验证无行为变化）。
+- 结论（Done）
+  - 版本命名语义明确：**API 版本稳定向后兼容**，**schema 按 TKG v1.0 演进**；避免文档层面“自我打脸”。
+
+---
+
+## 26. Phase 5（Step 3 第一版）：服务端 `/search` 增加 `graph_backend="tkg"` 开关（2025-12-17）
+
+- 动机（Why）
+  - 我们的长期目标是“默认写 TKG、默认搜 TKG”，但 **不能一刀切** 把现有 `/search` 的图扩展逻辑替换掉，否则就是主动破坏 userspace。
+  - 迁移期需要一个最小、可观测的开关：同一套向量召回结果下，允许把“图扩展/解释”切到 TKG，以便做对齐实验、定位差异与稳定性问题。
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `POST /search` 新增 body 字段 `graph_backend: "memory"|"tkg" = "memory"`；
+    - 若 `filters.tenant_id` 缺失，则尝试从 `X-Tenant-ID` 头回填（仅用于 TKG 后端的 explain/扩展）。
+  - `modules/memory/application/service.py`
+    - `MemoryService.search(...)` 新增参数 `graph_backend`（默认 `"memory"`）；
+    - 缓存 key 纳入 `graph_backend`，避免 cache 污染（tkg 请求误用 memory cache）；
+    - 当 `graph_backend="tkg"` 且 `expand_graph=true`：
+      - 对 top-N seeds（默认 5，可用 `graph_params.tkg_explain_topn` 覆盖）调用 `graph_explain_event_evidence`；
+      - 用 explain 输出构造 `neighbors`（结构对齐 `expand_neighbors` 的 `{"neighbors": {seed: [...]}}` 形态）；
+      - 缺失 `tenant_id` / store 不支持 explain 时自动降级回 `memory`（并在 trace 标明原因）。
+    - trace 增加字段：`graph_backend_requested/graph_backend_used` + `tkg_expand` 统计，便于排障与对齐。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_search_graph_backend_tkg.py modules/memory/tests/unit/test_memory_service_search.py` → **passed**
+- 结论（Done）
+  - `/search` 已具备“图扩展可切换到 TKG”的最小开关与可观测性；默认仍走 memory，不会破坏现有线上调用。
+  - 后续 Step 4 才是“把默认从 memory 迁到 tkg + 更通用的 TKG 邻域扩展/路径推理”，需要更严的线上对标与性能评估。
+
+---
+
+## 27. Patch：公共 API 在无 FastAPI 环境下可导入（2025-12-17）
+
+- 动机（Why）
+  - 当前开发/测试环境并不保证安装 FastAPI，但 `modules.memory` 的公共入口需要在“最小依赖环境”下仍可被导入与使用（例如只跑 `session_write/retrieval` 的单测）。
+  - 这不是“为了优雅”，而是为了避免测试与工具链在无关依赖上硬崩溃：可用性优先。
+- 实现（What）
+  - `modules/memory/__init__.py`：
+    - `create_service` 的 lazy import 增加 `ModuleNotFoundError("fastapi")` 兜底：返回一个占位函数，调用时给出清晰错误；
+    - 同步对 `GraphService` 做同类保护（极简 env 下缺 neo4j 驱动时也不应该影响 `modules.memory` 的其余能力）。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_public_api_imports.py` → **passed**
+- 结论（Done）
+  - `modules.memory` 的公共 API 可以在“无 FastAPI/无 Neo4j 驱动”的环境里正常 import；需要相关能力时再显式报错，不再在 import 阶段炸掉用户空间。
+
+---
+
+## 28. Phase 6：`session_write` 写入侧切换为 TKG-first（2025-12-18）
+
+- 动机（Why）
+  - 共识已明确：TKG 是主真相源；检索侧 `retrieval(strategy="dialog_v1", backend="tkg")` 已对齐目标并可用。
+  - 但写入侧 `session_write(...)` 仍以 “LoCoMo Step3 的 MemoryEntry+links” 为主路径：
+    - 会触发旧范式的图写入（`merge_nodes_edges`），与 TKG v1.0 schema 并存时存在不兼容风险；
+    - 认知层事实被存放在兼容层，而不是以 TKG Knowledge 为中心。
+  - 因此需要把 `session_write` 的默认写入语义收敛为：**LLM 抽取（Knowledge）→ TKG 主图 → 向量索引**，旧 Memory 图构造不再作为主路径。
+
+- 实现（What）
+  - 新增：`modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
+    - prompt：`modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 通过 `build_llm_from_env()` 调用真实 LLM，输出 `{"knowledge":[...]}`（硬要求每条都有 `source_turn_ids`）。
+    - 测试锁定：与 `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt` 保持一致，防止 drift。
+  - 更新：`modules/memory/session_write.py`
+    - 默认抽取器从 `fact_extractor_dialog_v1` 切换为 TKG knowledge extractor：
+      - `llm_policy=require` 且无 LLM 配置时失败并写 failed marker（保持“认知层入口”的铁律）。
+    - 移除旧主路径：
+      - 不再构造 Step1 records；
+      - 不再调用 `dialog_text_pipeline_v1.build_entries_and_links(...)` 生成 legacy events/timeslice/fact 的 entries+links；
+      - 不再向 `store.write(...)` 传 links（避免触发旧范式 graph merge）。
+    - 新主路径（TKG-first）：
+      - `build_dialog_graph_upsert_v1(...)` 生成 `GraphUpsertRequest`（Event/UtteranceEvidence/Knowledge/...）；
+      - `build_dialog_tkg_utterance_index_entries_v1(...)` 生成 utterance 向量索引（`source="tkg_dialog_utterance_index_v1"`）；
+      - 通过 `store.graph_upsert_v0(...)` 写入 TKG 主图（默认开启；`graph_policy=best_effort/require` 可控）；
+      - 通过 `store.write(...)` 仅写入向量相关条目（facts index + utterance index + marker），不写 legacy graph links。
+    - 向后兼容：
+      - 仍写入 “fact/knowledge index entries” 为 `MemoryEntry(kind="semantic")`，`source="locomo_text_pipeline"`，
+        以保持 `dialog_v1` 的 `fact_search` 口径与指标计算不漂移；
+      - marker 仍保留 `fact_ids` 用于 `overwrite_existing` 的 stale 删除。
+    - 关键可靠性修复（坑必须填）
+      - **Marker 幂等性必须严格**：优先使用 `store.get(marker_id)`（新增 `MemoryService.get(...)`）做“按 ID 精确读取”，避免 ANN search 的 scope fallback 把别的 session marker 误命中，导致 `skipped_existing` 假阳性。
+      - **Fact/Knowledge UUID 必须稳定**：写入 fact 向量条目时，强制将抽取结果的 `sample_id/source_sample_id` 归一为 `session_id`，避免 LLM 输出缺字段导致 fact UUID 漂移/冲突，进而污染 overwrite 删除与跨 session 去重。
+      - **graph_policy=require 的半成功状态收口**：调整顺序为“先 `graph_upsert_v0`，后写向量”，确保 require 模式下图写入失败时不会留下 vector-only 的脏状态。
+      - **overwrite_existing 的删除延后**：仅在新写入路径完成后再删除 stale fact ids，避免失败路径先删后写造成数据丢失。
+
+- 测试（Test）
+  - prompt 对齐：
+    - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`
+  - session_write 回归：
+    - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py`
+    - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py`
+    - `python -m pytest -q modules/memory/tests/unit/test_session_write_llm_required.py`
+    - 新增覆盖：
+      - `modules/memory/tests/unit/test_session_write_api.py::test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id`
+
+- 结论（Done）
+  - `session_write` 写入侧已切换为 TKG-first：默认 LLM 抽取认知层 → 写 TKG 主图 + 向量索引；
+  - 旧 Memory 图构造不再作为主路径，减少与 TKG schema 并存时的不确定性；
+  - 仍保留必要的向后兼容（`fact_search` source 口径 + overwrite marker 语义），不破坏既有检索与评测。
+
+---
+
+## 29. Patch：conv-26 实测检验脚本 + 多 session 上下文对齐（2025-12-18）
+
+- 动机（Why）
+  - 下一步验收是“用 `memory.session_write(...)` + `memory.retrieval(...)` 把 LoCoMo `conv-26` 全量跑一遍”，这是对齐最关键的实测闭环。
+  - 但 `conv-26` 是多 session（数十个 session）数据：LLM 抽取 prompt 的上下文格式、每个 session 的 reference time、以及多次调用的分块策略都必须与 benchmark 口径一致，否则结果不可对比、也很难定位偏差来源。
+
+- 实现（What）
+  - `modules/memory/session_write.py`
+    - `turns` 归一化增强：支持 `session_idx/session_date_time/blip_caption` 透传；
+    - 若存在 `blip_caption` 且正文未包含 `[Image:`，则按 benchmark 约定拼接：`... [Image: <caption>]`。
+  - `modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
+    - `build_dialogue_context(...)` 升级为 **多 session** 格式，并按 benchmark 规则将 `session_date_time` 归一为 `YYYY-MM-DD HH:MM`；
+    - 默认启用 **按 session 分块抽取**（避免超长上下文）：通过环境变量 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 控制（默认 4），多次 LLM 调用后做稳定去重合并（key=statement+source_turn_ids）。
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 端到端脚本：写入侧调用 `session_write`（真实 LLM 抽取 + TKG upsert + 向量索引），检索侧调用 `retrieval(strategy="dialog_v1", backend="tkg")`；
+    - 输出对齐 benchmark 的 `results_*.jsonl`，并额外生成：
+      - `aggregate_*.json`：按任务（L1/L2/L3/…）聚合 accuracy（Judge 二元口径）；
+      - `report_*.md`：便于人工快速定位问题；
+      - latency 统计：write/retrieval/qa/total + per-api（fact_search/trace/utterance_search/tkg_explain/rerank）。
+    - 默认行为与 benchmark 脚本一致：启动时清理 `HTTP(S)_PROXY/ALL_PROXY` 等代理环境变量，避免 Judge（openai+httpx）在 SOCKS 代理下因缺少 `socksio` 直接崩溃；如确需代理可传 `--keep-proxies`。
+  - `modules/memory/application/graph_service.py`
+    - 当 `ttl_default_days<=0`（未启用 TTL 默认值）时，仍为所有写入节点补齐一个稳定的 `expires_at=9999-01-01`（仅在缺失时），避免 Neo4j 在查询阶段对 `expires_at` 软过滤时刷屏 `UnknownPropertyKeyWarning`。
+
+- 测试（Test）
+  - 上下文格式锁定：
+    - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_context_alignment.py` → **passed**
+      - 以 `conv-26` 的前两段 session 为样本，断言 `build_dialogue_context` 与 benchmark v2 的 `_build_context` 字符级一致（用本地镜像实现避免 benchmark script 的相对导入问题）。
+  - 回归：
+    - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` → **passed**
+    - TTL/soft-filter 噪声控制：
+      - `python -m pytest -q modules/memory/tests/unit/test_graph_ttl_defaults.py modules/memory/tests/unit/test_graph_soft_ttl_filters.py` → **passed**
+
+- 结论（Done）
+  - `conv-26` 的“写入→检索→Judge→统计”实测入口已具备：不改 API，只通过外部脚本完成 benchmark 风格输出与分布统计；
+  - 多 session 上下文格式与 reference time 规则已锁死，避免 drift；后续只需要在真实环境运行脚本即可获得可对比的结果与定位线索。

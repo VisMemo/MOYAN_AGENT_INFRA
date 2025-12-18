@@ -28,6 +28,10 @@ class InMemVectorStore:
     def _passes_filters(self, e: MemoryEntry, filters: Dict[str, Any]) -> bool:
         if not filters:
             return True
+        # tenant_id exact match (hard boundary when provided)
+        tenant = filters.get("tenant_id")
+        if tenant is not None and str(e.metadata.get("tenant_id")) != str(tenant):
+            return False
         if (mods := filters.get("modality")) and e.modality not in set(mods):
             return False
         if (mtypes := filters.get("memory_type")) and e.kind not in set(mtypes):
@@ -60,6 +64,10 @@ class InMemVectorStore:
         # run_id exact match
         rid = filters.get("run_id")
         if rid is not None and str(e.metadata.get("run_id")) != str(rid):
+            return False
+        # memory_scope exact match
+        mscope = filters.get("memory_scope")
+        if mscope is not None and str(e.metadata.get("memory_scope")) != str(mscope):
             return False
         # entities intersection (expects list in metadata.entities)
         ents = filters.get("entities")

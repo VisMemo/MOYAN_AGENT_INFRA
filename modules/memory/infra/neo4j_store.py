@@ -95,7 +95,7 @@ class Neo4jStore:
             self._driver = None
 
     def _ensure_v0_schema(self) -> None:
-        """Create minimal constraints/indexes for Graph v0.1 nodes.
+        """Create minimal constraints/indexes for Graph API v0 (TKG schema baseline).
 
         Best-effort: failures are swallowed to avoid blocking startup.
         """
@@ -193,6 +193,20 @@ class Neo4jStore:
         self.close()
         return False
 
+    def _sanitize_neo4j_props(self, props: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert nested dict/list to JSON strings for Neo4j property constraints."""
+        import json
+
+        sanitized = {}
+        for k, v in props.items():
+            if v is None:
+                continue
+            if isinstance(v, (dict, list)):
+                sanitized[k] = json.dumps(v, ensure_ascii=False)
+            else:
+                sanitized[k] = v
+        return sanitized
+
     # ---- Graph v0.1 primitives ----
     async def upsert_graph_v0(
         self,
@@ -210,7 +224,7 @@ class Neo4jStore:
         pending_equivs: List[Dict[str, Any]] | List[Any] | None = None,
         edges: List[GraphEdge],
     ) -> None:
-        """Batch MERGE v0.1 nodes/edges with tenant/time invariants.
+        """Batch MERGE nodes/edges via Graph API v0 (TKG schema aligned to v1.0).
 
         - Uses typed labels per schema.
         - Edges are grouped by rel_type to enforce source/target labels.
@@ -1106,12 +1120,19 @@ OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(utt:UtteranceEvidence {tenant_id: $tenant}
   WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+OPTIONAL MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev)
+  WHERE (k.expires_at IS NULL OR k.expires_at > datetime())
+OPTIONAL MATCH (k)-[:STATED_BY]->(kent:Entity {tenant_id: $tenant})
+OPTIONAL MATCH (k)-[:SUPPORTED_BY]->(kutt:UtteranceEvidence {tenant_id: $tenant})
 RETURN ev AS event,
        collect(DISTINCT ent) AS entities,
        collect(DISTINCT pl) AS places,
        collect(DISTINCT evd) AS evidences,
        collect(DISTINCT utt) AS utterances,
-       collect(DISTINCT ts) AS timeslices
+       collect(DISTINCT ts) AS timeslices,
+       collect(DISTINCT k) AS knowledge,
+       collect(DISTINCT kent) AS knowledge_entities,
+       collect(DISTINCT kutt) AS knowledge_utterances
 """
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
@@ -1168,6 +1189,24 @@ RETURN ev AS event,
                 evidences = _serialize_nodes(row.get("evidences") or [])
                 utterances = _serialize_nodes(row.get("utterances") or [])
                 timeslices = _serialize_nodes(row.get("timeslices") or [])
+                knowledge = _serialize_nodes(row.get("knowledge") or [])
+                # merge stated-by entities and knowledge utterances into the same lists (dedup by id)
+                k_entities = _serialize_nodes(row.get("knowledge_entities") or [])
+                k_utts = _serialize_nodes(row.get("knowledge_utterances") or [])
+
+                def _dedup_by_id(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                    seen: set[str] = set()
+                    out: List[Dict[str, Any]] = []
+                    for it in items:
+                        iid = str(it.get("id") or "")
+                        if not iid or iid in seen:
+                            continue
+                        seen.add(iid)
+                        out.append(it)
+                    return out
+
+                utterances = _dedup_by_id(list(utterances) + list(k_utts))
+                entities = _dedup_by_id(list(entities) + list(k_entities))
 
                 return {
                     "event": event_props,
@@ -1176,6 +1215,7 @@ RETURN ev AS event,
                     "evidences": evidences,
                     "utterances": utterances,
                     "timeslices": timeslices,
+                    "knowledge": knowledge,
                 }
         except Exception as exc:
             self._logger.error(
