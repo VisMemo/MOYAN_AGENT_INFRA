@@ -57,6 +57,35 @@
   - 这是典型的“坏代码制造特殊情况”：把 `None` 过滤掉等于在数据层做信息丢失，最终在图/存储层变成随机坏行为（去重错、约束冲突、缓存假空）。
   - 修复后，Jian.mp4 的跑通不再依赖“你刚好没跑过失败版本”这种运气，管线变得可重复、可解释。
 
+## 2025-12-18 P0 声纹链路跑实：speakerlab 权重对齐 + CPU 强制 + 本地 end-to-end 写入
+
+- 目标
+  - 把“voice embedding 真正产出”跑通：不仅仅 ASR 有文本，还要有 speaker embedding（192d）参与 PERSON 稳定聚合。
+  - 在“CUDA 可见但缺 cudnn”的环境里不崩溃：ASR 与 voice embedding 默认不要自动跑 GPU。
+  - 跑通一次真实写入：`demo/data/Jian.mp4` → memory service（Neo4j/Qdrant）写入成功，且 `utterances > 0`。
+- 实现
+  - 依赖补齐（uv）
+    - `torch/torchaudio/speakerlab`（extra）+ `torchcodec`（torchaudio 2.9 的 load backend 依赖）。
+  - `ops/voice_processing.py`
+    - 修正 speakerlab ERes2NetV2 初始化参数以匹配权重命名 `ERes2NetV2w24s4ep4`（`baseWidth=24, scale=4, expansion=4`），否则 load_state_dict 会全量 mismatch。
+    - 新增 `MEMA_VOICE_DEVICE` 覆盖（常用：`cpu`），避免误选 cuda 导致缺 cudnn 时崩溃。
+  - `application/pipeline_steps.py`
+    - 新增 `MEMA_PIPELINE_ENABLE_CLIP_IMAGE`：可禁用 segment-level `clip_image` 聚合与 thumbnail 生成（避免 OpenCLIP 冷启动/下载干扰 P0 跑通）。
+  - `application/videograph_to_memory.py`
+    - 新增 `MEMA_FORCE_HASH_EMBEDDINGS=1`：强制 VG→MemoryEntry 的 text/image/audio 额外向量走 hash fallback（避免远程 embedding provider/模型下载）。
+  - `adapters/memory_adapter.py`
+    - HTTP `POST /link` 若返回 409（重复边）视为幂等成功，不再触发 circuit breaker（减少噪音，避免后续链路被误熔断）。
+- 测试验证
+  - 本地手工验证（真实后端）：
+    - 运行 `run_real_pipeline.py`，设置：
+      - `MEMA_PIPELINE_ASR_DEVICE=cpu`、`MEMA_VOICE_DEVICE=cpu`
+      - `MEMA_PIPELINE_ENABLE_CLIP_IMAGE=false`
+      - `MEMA_FORCE_HASH_EMBEDDINGS=1`
+    - 结果：`/graph/v0/upsert` 与 `/write` 返回 200，且 pipeline 打印 `utterances=159`（>0）。
+- 评估
+  - 这是实打实的 P0：没有 speaker embedding，就谈不上 PERSON 稳定聚合；在半残 GPU 环境崩溃，更是用户直接不可用。
+  - 通过可控的 CPU 强制与权重参数对齐，链路变得“能跑、可复现、可解释”。
+
 ## 2025-12-16 P0 Graph Pipeline Demo：ingest 与检索边界固化
 
 - 目标

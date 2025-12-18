@@ -861,6 +861,20 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     # Segment-level clip_image aggregation + representative thumbnails (K<=3)
     try:
+        # This block uses OpenCLIP by default (via memory embedding settings) and may attempt to
+        # download weights on first run. Allow disabling for offline / minimal pipeline runs.
+        rctx2 = ctx.get("routing_ctx", {}) or {}
+        enable_clip_image = rctx2.get("enable_clip_image")
+        if enable_clip_image is None:
+            enable_clip_image = str(os.getenv("MEMA_PIPELINE_ENABLE_CLIP_IMAGE", "1")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        if not bool(enable_clip_image):
+            raise RuntimeError("clip_image_disabled")
+
         segs = _segments_from_ctx(ctx)
         frames_all = (ctx.get("slice") or {}).get("frames_clip") or (ctx.get("slice") or {}).get("frames") or []
         if segs and frames_all:
