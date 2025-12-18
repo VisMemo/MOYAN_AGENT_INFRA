@@ -482,8 +482,13 @@ async def retrieval(
             raise RuntimeError("QA LLM is not configured (llm_policy=require).")
 
         evidence_for_qa = evidence_items[: int(topk)]
-        if qa_generate is None:
-            answer_text = "insufficient information" if not evidence_for_qa else "Unable to answer in dummy mode."
+        # Contract: when there is no evidence, we should return a stable
+        # "insufficient information" answer even if a QA LLM is configured.
+        # This keeps behavior predictable across environments (with/without LLM).
+        if not evidence_for_qa:
+            answer_text = "insufficient information"
+        elif qa_generate is None:
+            answer_text = "Unable to answer in dummy mode."
         else:
             user_prompt = build_qa_user_prompt(query=q, task=str(task or "GENERAL"), evidence=list(evidence_for_qa))
             qa_start = time.perf_counter()
