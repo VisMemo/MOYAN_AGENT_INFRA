@@ -38,7 +38,7 @@ class _AuditNoop:
         return "v1"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_timeline_summary_basic():
     svc = MemoryService(_VecStub(), _GraphStub(), _AuditNoop())
     res = await svc.timeline_summary(query="what happened?", filters=SearchFilters(memory_scope="vh::abcd1234"))

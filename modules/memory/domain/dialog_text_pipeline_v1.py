@@ -143,6 +143,7 @@ def event_record_to_entry(
         contents=[str(event.get("text") or "")],
         id=event_uuid,
         metadata={
+            "tenant_id": str(tenant_id),
             "memory_domain": "dialog",
             "source": source,
             "event_id": logical_id,
@@ -172,6 +173,7 @@ def timeslice_record_to_entry(
         contents=[str(label)],
         id=ts_uuid,
         metadata={
+            "tenant_id": str(tenant_id),
             "memory_domain": "dialog",
             "source": source,
             "node_type": "timeslice",
@@ -211,6 +213,7 @@ def fact_item_to_entry(
         contents=[statement],
         id=fact_uuid,
         metadata={
+            "tenant_id": str(tenant_id),
             "memory_domain": "dialog",
             "source": source,
             "fact_type": fact.get("type") or fact.get("fact_type") or "fact",

@@ -10,7 +10,7 @@ from modules.memory.contracts.memory_models import MemoryEntry
 from modules.memory.application.metrics import as_prometheus_text
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_metrics_histogram_after_search():
     svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
     e = MemoryEntry(kind="semantic", modality="text", contents=["test content"], metadata={"source": "mem0"})

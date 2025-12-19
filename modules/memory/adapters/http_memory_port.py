@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any, Dict, List, Optional
 
-import requests
+import httpx
 
 from modules.memory.contracts.graph_models import GraphUpsertRequest
 from modules.memory.contracts.memory_models import Edge, MemoryEntry, SearchFilters, SearchResult, Hit, Version
@@ -28,7 +27,7 @@ class HttpMemoryPort:
         tenant_id: str,
         headers: Optional[Dict[str, str]] = None,
         timeout_s: float = 30.0,
-        session: Optional[requests.Session] = None,
+        session: Optional[httpx.AsyncClient] = None,
     ) -> None:
         if not str(base_url or "").strip():
             raise ValueError("base_url is required")
@@ -38,7 +37,7 @@ class HttpMemoryPort:
         self.tenant_id = str(tenant_id)
         self._headers = dict(headers or {})
         self._timeout_s = float(timeout_s)
-        self._session = session or requests.Session()
+        self._session = session or httpx.AsyncClient()
 
     def _merged_headers(self) -> Dict[str, str]:
         h = {"Content-Type": "application/json", **self._headers}
@@ -57,18 +56,17 @@ class HttpMemoryPort:
         url = f"{self.base_url}{path}"
         headers = self._merged_headers()
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        kwargs: Dict[str, Any] = {"headers": headers, "timeout": self._timeout_s}
+        if params:
+            kwargs["params"] = params
+        if body is not None and method.upper() != "GET":
+            kwargs["content"] = body
+        resp = await self._session.request(method.upper(), url, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
 
-        def _do() -> Dict[str, Any]:
-            kwargs: Dict[str, Any] = {"headers": headers, "timeout": self._timeout_s}
-            if params:
-                kwargs["params"] = params
-            if body is not None and method.upper() != "GET":
-                kwargs["data"] = body
-            resp = self._session.request(method.upper(), url, **kwargs)
-            resp.raise_for_status()
-            return resp.json()
-
-        return await asyncio.to_thread(_do)
+    async def close(self) -> None:
+        await self._session.aclose()
 
     async def search(
         self,

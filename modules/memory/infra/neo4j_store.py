@@ -84,17 +84,11 @@ class Neo4jStore:
                     elif uri.startswith("neo4j://"):
                         drv = _make("bolt://" + uri[len("neo4j://"):])
                 self._driver = drv
-                # Try to ensure base schema; ignore any error here to avoid dropping driver
-                if self._driver is not None:
-                    try:
-                        self._ensure_v0_schema()
-                    except Exception:
-                        pass
         except Exception:
             # keep unconfigured state
             self._driver = None
 
-    def _ensure_v0_schema(self) -> None:
+    def ensure_schema_v0(self) -> None:
         """Create minimal constraints/indexes for Graph API v0 (TKG schema baseline).
 
         Best-effort: failures are swallowed to avoid blocking startup.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import List, Any, Dict
+import asyncio
 import requests
 import hashlib
 import logging
@@ -816,9 +817,8 @@ class QdrantStore:
         except Exception:
             return {"status": "unknown", "endpoint": self.base}
 
-    async def ensure_collections(self) -> None:
+    def _ensure_collections_sync(self) -> None:
         """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
-        # build spec per modality
         def _create(coll: str, size: int, distance: str) -> None:
             url = f"{self.base}/collections/{coll}"
             # create if missing
@@ -850,6 +850,10 @@ class QdrantStore:
         face_dim = int(((emb.get("face") or {}).get("dim") or 512))
         if self.collections.get("face"):
             _create(self.collections["face"], face_dim, dist)
+
+    async def ensure_collections(self) -> None:
+        """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
+        await asyncio.to_thread(self._ensure_collections_sync)
 
     # ---- Config validation ----
     def _validate_embedding_config(self, emb: Dict[str, Any]) -> None:

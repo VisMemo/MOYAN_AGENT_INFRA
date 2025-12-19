@@ -22,7 +22,7 @@ from modules.memory.infra.inmem_graph_store import InMemGraphStore
 from modules.memory.infra.audit_store import InMemAuditStore
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_semantic_to_image_retrieval():
     """测试1: 语义查询能否直接定位到图像节点
     
@@ -87,7 +87,7 @@ async def test_semantic_to_image_retrieval():
     print(f"  - 元数据: scene={md.get('scene')}, objects={md.get('objects')}")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_default_graph_expansion():
     """测试2: 验证检索是否默认进行图扩展
     
@@ -232,7 +232,7 @@ async def test_default_graph_expansion():
     print(f"  - 关系类型: {rel_types}")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_multimodal_completeness_after_expansion():
     """测试3: 验证扩展后节点的多模态数据完整性
     
@@ -472,7 +472,7 @@ async def test_multimodal_completeness_after_expansion():
     print(f"  ✓ 关系类型多样性验证通过")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_fetch_expanded_node_full_metadata():
     """测试4: 验证如何获取扩展节点的完整元数据
     

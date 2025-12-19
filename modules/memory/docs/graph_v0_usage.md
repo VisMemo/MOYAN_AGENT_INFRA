@@ -20,7 +20,7 @@
 ## 依赖与前置
 - Memory API（FastAPI + Uvicorn）需与 Neo4j、Qdrant 后端正常连通。
 - Python 侧脚本与 fallback HTTP 写入依赖 `requests>=2.31`；若只通过 `GraphApiClient` 访问，确保该依赖已安装。
-- 运行脚本前请准备 Neo4j 约束（`Neo4jStore._ensure_v0_schema` 会在启动时自动建索引，如失败可查看日志）以及必要的模型权重。
+- 运行脚本前请准备 Neo4j 约束（`Neo4jStore.ensure_schema_v0` 会在服务初始化/启动时 best-effort 建索引，如失败可查看日志）以及必要的模型权重。
 
 ## 最小写入示例
 ```bash

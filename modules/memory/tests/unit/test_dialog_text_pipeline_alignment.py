@@ -37,6 +37,7 @@ def test_dialog_v1_event_conversion_matches_benchmark_step3() -> None:
     entry, event_uuid = event_record_to_entry(event, tenant_id="locomo_bench")
     expected, expected_uuid = bench_step3._convert_event_to_entry(event, "locomo_bench")
     expected.pop("tenant_id", None)
+    expected["metadata"]["tenant_id"] = "locomo_bench"
 
     assert event_uuid == expected_uuid == entry.id
     assert entry.model_dump(exclude_none=True) == expected
@@ -58,6 +59,7 @@ def test_dialog_v1_timeslice_conversion_matches_benchmark_step3() -> None:
     entry, ts_uuid = timeslice_record_to_entry(ts, tenant_id="locomo_bench")
     expected, expected_uuid = bench_step3._convert_timeslice_to_entry(ts, "locomo_bench")
     expected.pop("tenant_id", None)
+    expected["metadata"]["tenant_id"] = "locomo_bench"
 
     assert ts_uuid == expected_uuid == entry.id
     assert entry.model_dump(exclude_none=True) == expected
@@ -83,6 +85,7 @@ def test_dialog_v1_fact_conversion_matches_benchmark_step3() -> None:
 
     expected, expected_uuid = bench_step3._convert_fact_to_entry(fact, 0, "locomo_bench", "locomo_user_")
     expected.pop("tenant_id", None)
+    expected["metadata"]["tenant_id"] = "locomo_bench"
 
     assert fact_uuid == expected_uuid == entry.id
     assert entry.model_dump(exclude_none=True) == expected

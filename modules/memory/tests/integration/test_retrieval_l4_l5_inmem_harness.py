@@ -23,7 +23,7 @@ def _mk_service() -> MemoryService:
     return MemoryService(InMemVectorStore({}), InMemGraphStore({}), InMemAuditStore())
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_l4_l5_party_talk_to_inmem() -> None:
     """InMem 版：聚会中是否与某人有对话（存在/否定）。"""
     svc = _mk_service()

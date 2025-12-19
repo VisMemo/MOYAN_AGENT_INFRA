@@ -25,7 +25,7 @@
 - **决策（Why）**：typed TKG Graph（`/graph/v0/*`）与 MemoryEntry 投影图（`/search` 的邻域扩展）在同一个 Neo4j 实例内共存时，若共用 `:Entity` 标签会与 Graph v0 的 node-key 约束 `(tenant_id,id)` 冲突，并造成语义与治理边界混乱；必须先把“真相图”和“索引投影图”分开。
 - **实现（What/How）**：
   - 引入 `:MemoryNode` 作为 MemoryEntry 投影图的基类标签，`merge_nodes_edges* / merge_rel* / find_paths / repair_node_labels / EQUIVALENCE` 全部改用该标签；
-  - 在 `_ensure_v0_schema()` 开头加入 best-effort 迁移：把历史上误写成 `:Entity` 且缺失 `tenant_id` 的 Memory 节点迁移为 `:MemoryNode`，再创建 Graph v0.x 约束，避免“先写脏数据 → 约束永远建不上”的死局；
+  - 在 `ensure_schema_v0()` 开头加入 best-effort 迁移：把历史上误写成 `:Entity` 且缺失 `tenant_id` 的 Memory 节点迁移为 `:MemoryNode`，再创建 Graph v0.x 约束，避免“先写脏数据 → 约束永远建不上”的死局；
   - 为 `:MemoryNode(id)` 增加唯一约束（best-effort）。
 - **验证（Test）**：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_neo4j_batch_and_paths.py -q`
 - **备注**：沙箱环境禁止绑定本地端口，`tests/unit/test_api_auth_security.py` 中的 JWKS 本地 HTTPServer 用例会触发 `PermissionError`，与本变更无关。
@@ -89,7 +89,7 @@
 - **核心契约**：
   - `contracts/graph_models.py`: 定义 `MediaSegment`, `Evidence`, `Entity`, `Event`, `Place` 及 `GraphEdge`, `GraphUpsertRequest`。
 - **存储层 (Neo4jStore)**：
-  - `_ensure_v0_schema`: 建立基础唯一约束 `(tenant_id, id)`。
+  - `ensure_schema_v0`: 建立基础唯一约束 `(tenant_id, id)`。
   - `upsert_graph_v0`: 批量 MERGE 节点与边，强制注入 `tenant_id`。
   - 查询方法: `query_segments_by_time`, `query_entity_timeline`。
 - **API 层**：
@@ -1135,3 +1135,43 @@
 - 结论（Done）
   - `conv-26` 的“写入→检索→Judge→统计”实测入口已具备：不改 API，只通过外部脚本完成 benchmark 风格输出与分布统计；
   - 多 session 上下文格式与 reference time 规则已锁死，避免 drift；后续只需要在真实环境运行脚本即可获得可对比的结果与定位线索。
+
+---
+
+## 30. Patch：去除导入时副作用 + HTTP 端口异步化（2025-12-19）
+
+- 动机（Why）
+  - 服务模块导入即初始化 DB/网络连接，破坏可测性与部署可控性；
+  - `asyncio.to_thread(asyncio.run(...))` 是嵌套事件循环的坏味道，会引发退出/线程清理问题；
+  - `HttpMemoryPort` 用同步 `requests` 包裹异步接口，带来线程阻塞与测试不稳定；
+  - 对话文本流水线未写入 `tenant_id`，离线/脚本路径容易丢租户边界。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 引入 LazyProxy 与延迟初始化：首次请求才创建 `MemoryService/GraphService/EquivStore`；
+    - `runtime_config` 改为按需加载，避免 import 时污染；
+    - 启动阶段改为后台 best-effort `ensure_schema_v0`，移除 import-time 连接副作用。
+  - `modules/memory/infra/neo4j_store.py`
+    - 去除构造函数内的 schema 初始化；公开 `ensure_schema_v0()` 显式调用入口。
+  - `modules/memory/infra/qdrant_store.py`
+    - `ensure_collections` 拆为 sync 实现 + `asyncio.to_thread` 包装，避免嵌套 loop。
+  - `modules/memory/adapters/http_memory_port.py`
+    - 切换到 `httpx.AsyncClient`，移除线程包装；新增 `close()` 便于主动释放连接。
+  - `modules/memory/domain/dialog_text_pipeline_v1.py`
+    - 对 event/timeslice/fact 的 metadata 补齐 `tenant_id`，避免离线写入丢租户边界。
+  - 测试更新
+    - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 使用 `httpx.MockTransport`；
+    - `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 补齐 `metadata.tenant_id` 对齐断言。
+    - 异步测试统一改为 `pytest.mark.anyio`，移除 `pytest.ini` 的 `asyncio_mode` 配置；
+    - `modules/memory/tests/conftest.py` 固定 `anyio_backend="asyncio"`，避免 trio 依赖。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_edge_expansion_config.py modules/memory/tests/unit/test_edit_safety.py modules/memory/tests/unit/test_event_publish_on_write.py modules/memory/tests/unit/test_graph_scope_filter.py modules/memory/tests/unit/test_link_whitelist.py modules/memory/tests/unit/test_metrics_histogram.py modules/memory/tests/unit/test_object_search.py modules/memory/tests/unit/test_runtime_config_hot_update.py modules/memory/tests/unit/test_speech_and_anchor.py modules/memory/tests/unit/test_timeline_summary.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py -q`
+
+- 结论（Done）
+  - 服务导入不再触发 DB/HTTP 连接与索引创建；启动与运维行为可控；
+  - HTTP 端口 API 真正异步化，测试稳定性提升；
+  - anyio 后端固定为 asyncio，避免 trio 缺失导致的单测失败；
+  - 对话文本流水线补齐租户元数据，减少跨租户污染风险。

@@ -10,7 +10,7 @@ from modules.memory.infra.inmem_graph_store import InMemGraphStore
 from modules.memory.infra.audit_store import AuditStore
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_delete_soft_allowed_but_hard_requires_confirmation():
     svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
     e = MemoryEntry(kind="semantic", modality="text", contents=["安全 删除"], metadata={"source": "mem0"})
@@ -32,7 +32,7 @@ async def test_delete_soft_allowed_but_hard_requires_confirmation():
     assert v2.value.startswith("v-DELETE-")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_link_equivalence_requires_confirmation():
     svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
     a = MemoryEntry(kind="semantic", modality="text", contents=["A"], metadata={"source": "mem0"})
@@ -49,7 +49,7 @@ async def test_link_equivalence_requires_confirmation():
     assert ok is True
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_update_non_sensitive_allowed():
     svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
     e = MemoryEntry(kind="semantic", modality="text", contents=["旧"], metadata={"source": "mem0"})

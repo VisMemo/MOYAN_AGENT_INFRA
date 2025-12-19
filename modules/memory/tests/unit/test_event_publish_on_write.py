@@ -10,7 +10,7 @@ from modules.memory.infra.audit_store import AuditStore
 from modules.event_bus import bus as event_bus
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_memory_ready_event_published_on_write():
     event_bus.clear()
     captured = []
