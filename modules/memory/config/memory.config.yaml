@@ -98,12 +98,12 @@ memory:
     text:
       provider: openrouter
       model: google/gemini-2.5-flash
-  # 多模态 LLM
-  multimodal:
-    provider: openrouter
-    model: google/gemini-2.5-flash
-    required: true
-    mapping_strategy: generic_image_url
+    # 多模态 LLM
+    multimodal:
+      provider: openrouter
+      model: google/gemini-2.5-flash
+      required: true
+      mapping_strategy: generic_image_url
 
   # ---- Governance (importance/ttl/pinned) ----
   # 说明：记忆治理参数。ttl控制过期；importance为重要性；pinned为固定不回收规则。
