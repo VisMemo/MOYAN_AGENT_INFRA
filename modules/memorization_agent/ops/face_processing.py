@@ -301,11 +301,35 @@ def process_faces(
             )
         return id2faces
     
-    # Check if intermediate results exist
+    # Check if intermediate results exist (cache).
+    # IMPORTANT: Do not cache "empty results" when the face model is unavailable, otherwise a transient
+    # dependency failure (e.g., missing onnxruntime) permanently masks faces until cache is manually deleted.
+    faces_json: list[dict] | None = None
+    legacy_empty = False
     try:
         with open(save_path, "r") as f:
-            faces_json = json.load(f)
-    except Exception as e:
+            payload = json.load(f)
+        if isinstance(payload, dict):
+            # v1 cache format
+            if str(payload.get("schema") or "") == "faces_cache_v1":
+                faces_json = list(payload.get("faces") or [])
+            else:
+                faces_json = list(payload.get("faces") or [])
+        elif isinstance(payload, list):
+            faces_json = list(payload)
+            legacy_empty = len(faces_json) == 0
+        else:
+            faces_json = []
+            legacy_empty = True
+    except Exception:
+        faces_json = None
+
+    if faces_json is None or legacy_empty:
+        # Ensure the heavy model is actually usable before we spend time and write caches.
+        app = _ensure_face_app()
+        if app is None:
+            return {}
+
         # Optional stride/segment-limited path to reduce compute while keeping frame_id aligned
         faces = []
         if segments or (stride and stride > 1) or (max_frames_per_segment and max_frames_per_segment > 0):
@@ -328,10 +352,11 @@ def process_faces(
             for face in faces
         ]
 
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    
+        dir_path = os.path.dirname(save_path)
+        if dir_path:
+            os.makedirs(dir_path, exist_ok=True)
         with open(save_path, "w") as f:
-            json.dump(faces_json, f)
+            json.dump({"schema": "faces_cache_v1", "faces": faces_json}, f)
             
     if "face" in preprocessing:
         return

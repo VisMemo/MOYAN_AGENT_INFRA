@@ -41,7 +41,7 @@ dependencies = [
   "pyjwt>=2.10.1",
   "qdrant-client>=1.16.1",
   "python-multipart>=0.0.20",
-  "socksio>=1.0.0",
+  "faster-whisper>=1.2.1",
 ]
 
 [project.optional-dependencies]
@@ -63,6 +63,7 @@ torch = [
   "torchaudio>=2.2.0",
   "torchvision>=0.17.0",
   "open_clip_torch>=2.24.0",
+  "torchcodec>=0.9.1",
 ]
 
 # 说话人识别 - 需要模型权重文件

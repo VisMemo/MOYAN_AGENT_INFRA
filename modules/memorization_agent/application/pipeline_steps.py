@@ -439,7 +439,10 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         slice_duration = duration if duration > 0 else 30.0
 
     # stable source id for downstream graph mapping
-    source_id = os.path.basename(vp)
+    routing_ctx = ctx.get("routing_ctx") or {}
+    source_id = str(routing_ctx.get("run_id") or os.path.basename(vp) or "").strip()
+    if not source_id:
+        source_id = "unknown"
     segments: list[dict[str, Any]] = []
     if frames and effective_fps:
         frames_per_segment = max(int(effective_fps * slice_duration), 1)
@@ -609,7 +612,11 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     vg = _ensure_videograph(ctx)
     cfg = _ensure_processing_config(ctx)
-    cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+    cache_base = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+    rctx = ctx.get("routing_ctx", {}) or {}
+    tenant_key = _slugify(str(rctx.get("tenant_id") or "default"))
+    run_key = _slugify(str(rctx.get("run_id") or (ctx.get("video_path") or "run")))
+    cache_dir = os.path.join(str(cache_base), tenant_key, run_key)
     os.makedirs(cache_dir, exist_ok=True)
     cluster_min_size = int(cfg.get("face_cluster_min_size", 0))
     cache_name = f"faces_min{cluster_min_size}.json"
@@ -636,6 +643,7 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 sample_fps=sample_fps,
                 stride=face_stride,
                 max_frames_per_segment=face_max_per_seg,
+                artifacts_dir=str((ctx.get("orchestrator_config") or {}).get("artifacts_dir") or ".artifacts/memorization"),
             )
     except Exception as e:
         print(f"[DEBUG] Face detection error: {type(e).__name__}: {e}")
@@ -857,6 +865,20 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     # Segment-level clip_image aggregation + representative thumbnails (K<=3)
     try:
+        # This block uses OpenCLIP by default (via memory embedding settings) and may attempt to
+        # download weights on first run. Allow disabling for offline / minimal pipeline runs.
+        rctx2 = ctx.get("routing_ctx", {}) or {}
+        enable_clip_image = rctx2.get("enable_clip_image")
+        if enable_clip_image is None:
+            enable_clip_image = str(os.getenv("MEMA_PIPELINE_ENABLE_CLIP_IMAGE", "1")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        if not bool(enable_clip_image):
+            raise RuntimeError("clip_image_disabled")
+
         segs = _segments_from_ctx(ctx)
         frames_all = (ctx.get("slice") or {}).get("frames_clip") or (ctx.get("slice") or {}).get("frames") or []
         if segs and frames_all:
@@ -1183,7 +1205,10 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
 
         vg = _ensure_videograph(ctx)
-        cache_dir = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        cache_base = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        tenant_key = _slugify(str(rctx.get("tenant_id") or "default"))
+        run_key = _slugify(str(rctx.get("run_id") or (ctx.get("video_path") or "run")))
+        cache_dir = os.path.join(str(cache_base), tenant_key, run_key)
         os.makedirs(cache_dir, exist_ok=True)
         save_path = os.path.join(cache_dir, "audios.json")
         try:

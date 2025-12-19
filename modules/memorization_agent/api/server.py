@@ -13,10 +13,14 @@ Memorization Agent ops server（内网用途）：
 
 import asyncio
 import os
+import re
+import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
@@ -34,11 +38,24 @@ from modules.memorization_agent.application.services.routing import build_routin
 
 app = FastAPI(title="Memorization Agent Ops")
 
+# Best-effort load `.env` used by memory module so LLM/embedding keys are available
+# even when starting ops server directly.
+try:  # pragma: no cover - optional dependency
+    from dotenv import load_dotenv  # type: ignore
+
+    _MEM_ENV = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "memory", "config", ".env"))
+    if os.path.exists(_MEM_ENV):
+        load_dotenv(_MEM_ENV, override=True)
+except Exception:
+    pass
+
 
 # --- runtime orchestrator/cache ---
 _RUNTIME: Dict[str, Any] = {"orch": None, "cfg": None, "sampling_log": {}}
 _TASKS: Dict[str, Dict[str, Any]] = {}
 _TASK_LOCK = asyncio.Lock()
+
+_SAFE_EVIDENCE_ID = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 
 
 def _define_default_dag():
@@ -122,6 +139,84 @@ class IngestResponse(BaseModel):
     status: str
 
 
+class IngestStatusResponse(BaseModel):
+    task_id: str
+    status: str
+    path: str
+    queued_at: Optional[float] = None
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    error: Optional[str] = None
+    progress: Dict[str, Any] = {}
+
+
+def _minimal_routing_ctx(routing_ctx: Any) -> Dict[str, Any]:
+    if not isinstance(routing_ctx, dict):
+        return {}
+    return {
+        "tenant_id": routing_ctx.get("tenant_id"),
+        "run_id": routing_ctx.get("run_id"),
+        "user_id": routing_ctx.get("user_id"),
+        "memory_domain": routing_ctx.get("memory_domain"),
+        "trace_id": routing_ctx.get("trace_id"),
+    }
+
+
+def _extract_progress_from_result(res: Any) -> Dict[str, Any]:
+    if not isinstance(res, dict):
+        return {}
+    out: Dict[str, Any] = {}
+
+    summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+    if summary:
+        steps = []
+        for k, v in summary.items():
+            if not (isinstance(k, str) and k.startswith("step_") and isinstance(v, dict)):
+                continue
+            steps.append(
+                {
+                    "name": k.removeprefix("step_"),
+                    "status": v.get("status"),
+                    "attempt": v.get("attempt"),
+                    "attempts": v.get("attempts"),
+                    "latency_ms": v.get("latency_ms"),
+                }
+            )
+        steps.sort(key=lambda x: str(x.get("name") or ""))
+        out["steps"] = steps
+        out["run_latency_ms"] = summary.get("run_latency_ms")
+        out["trace_id"] = summary.get("trace_id")
+
+    results = res.get("results") if isinstance(res.get("results"), dict) else {}
+    if results:
+        build_graph = results.get("build_graph") if isinstance(results.get("build_graph"), dict) else {}
+        fusion = results.get("fusion") if isinstance(results.get("fusion"), dict) else {}
+        write_memory = results.get("write_memory")
+
+        if build_graph:
+            out["build_graph"] = {
+                "vg_nodes": build_graph.get("vg_nodes"),
+                "vg_edges": build_graph.get("vg_edges"),
+                "node_types": build_graph.get("node_types"),
+                "edge_types": build_graph.get("edge_types"),
+            }
+        if fusion:
+            out["fusion"] = {
+                "face_links": fusion.get("face_links"),
+                "voice_links": fusion.get("voice_links"),
+                "semantic_links": fusion.get("semantic_links"),
+                "episodes": len(fusion.get("episodic_nodes") or []) if isinstance(fusion.get("episodic_nodes"), list) else None,
+            }
+        if isinstance(write_memory, (list, tuple)) and len(write_memory) == 2 and isinstance(write_memory[1], dict):
+            out["write_memory"] = {
+                "written": write_memory[1].get("written"),
+                "mapped_entries": write_memory[1].get("mapped_entries"),
+                "mapped_edges": write_memory[1].get("mapped_edges"),
+            }
+
+    return out
+
+
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     return {"status": "ok", "agent": "memorization", "version": "v0"}
@@ -172,21 +267,29 @@ async def ingest(req: IngestRequest):
     )
 
     async with _TASK_LOCK:
-        _TASKS[task_id] = {"status": "queued", "path": req.path, "routing_ctx": routing_ctx}
+        _TASKS[task_id] = {
+            "status": "queued",
+            "path": req.path,
+            "routing_ctx": routing_ctx,
+            "queued_at": time.time(),
+            "started_at": None,
+            "finished_at": None,
+        }
 
     async def _worker():
         async with _TASK_LOCK:
             if task_id in _TASKS:
                 _TASKS[task_id]["status"] = "running"
+                _TASKS[task_id]["started_at"] = time.time()
         try:
             res = await _run_pipeline(req.path, routing_ctx)
             async with _TASK_LOCK:
                 if task_id in _TASKS:
-                    _TASKS[task_id].update({"status": "succeeded", "result": res})
+                    _TASKS[task_id].update({"status": "succeeded", "result": res, "finished_at": time.time()})
         except Exception as exc:  # pragma: no cover - runtime safety net
             async with _TASK_LOCK:
                 if task_id in _TASKS:
-                    _TASKS[task_id].update({"status": "failed", "error": str(exc)})
+                    _TASKS[task_id].update({"status": "failed", "error": str(exc), "finished_at": time.time()})
 
     asyncio.create_task(_worker())
     return IngestResponse(task_id=task_id, status="queued")
@@ -199,6 +302,59 @@ async def ingest_status(task_id: str):
     if not data:
         raise HTTPException(status_code=404, detail="task_not_found")
     return data
+
+
+@app.get("/ingest/{task_id}/status", response_model=IngestStatusResponse)
+async def ingest_status_slim(task_id: str):
+    async with _TASK_LOCK:
+        data = _TASKS.get(task_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="task_not_found")
+
+    routing_ctx = _minimal_routing_ctx(data.get("routing_ctx"))
+    progress = {
+        "routing_ctx": routing_ctx,
+        "steps_total": len(_define_default_dag()),
+    }
+
+    if data.get("status") in ("succeeded", "failed"):
+        progress.update(_extract_progress_from_result(data.get("result")))
+
+    return IngestStatusResponse(
+        task_id=task_id,
+        status=str(data.get("status") or ""),
+        path=str(data.get("path") or ""),
+        queued_at=data.get("queued_at"),
+        started_at=data.get("started_at"),
+        finished_at=data.get("finished_at"),
+        error=data.get("error"),
+        progress=progress,
+    )
+
+
+@app.get("/media/faces/{evidence_id}.jpg")
+async def get_face_image(evidence_id: str):
+    """Serve face evidence images stored under artifacts_dir/evidence_media/faces.
+
+    Demo-only convenience endpoint. Do not expose this publicly without auth + storage isolation.
+    """
+    ev_id = (evidence_id or "").strip()
+    if not _SAFE_EVIDENCE_ID.match(ev_id):
+        raise HTTPException(status_code=400, detail="invalid_evidence_id")
+
+    orch, _, _ = _ensure_runtime()
+    base = (Path(orch.cfg.artifacts_dir).resolve() / "evidence_media" / "faces").resolve()
+    path = (base / f"{ev_id}.jpg").resolve()
+    if not str(path).startswith(str(base)):
+        raise HTTPException(status_code=400, detail="invalid_path")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="not_found")
+    return FileResponse(
+        str(path),
+        media_type="image/jpeg",
+        filename=path.name,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 def main():

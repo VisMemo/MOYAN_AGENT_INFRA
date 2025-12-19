@@ -8,6 +8,49 @@ from typing import Any, Dict, List, Mapping
 
 _logger = logging.getLogger(__name__)
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def _parse_bool(raw: Any, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        try:
+            return float(raw) != 0.0
+        except Exception:
+            return default
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in _TRUE_VALUES:
+            return True
+        if s in _FALSE_VALUES:
+            return False
+        _logger.warning(
+            "memorization.routing.parse_bool.unknown",
+            extra={"raw_value": raw, "fallback": default},
+        )
+        return default
+    return bool(raw)
+
+
+def _env_bool(name: str) -> bool | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if s in _TRUE_VALUES:
+        return True
+    if s in _FALSE_VALUES:
+        return False
+    _logger.warning(
+        "memorization.routing.env_bool.unknown",
+        extra={"env": name, "raw_value": raw},
+    )
+    return None
+
 
 def _normalize_user_ids(values: List[str] | None) -> List[str]:
     seen = set()
@@ -75,13 +118,23 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
     asr_device = str(asr_cfg.get("device", "auto")).lower()
     asr_seg_s = float(asr_cfg.get("max_segment_s", 15))
 
+    env_diarization = _env_bool("MEMA_PIPELINE_ENABLE_DIARIZATION")
+    enable_diarization = (
+        bool(env_diarization)
+        if env_diarization is not None
+        else _parse_bool(pipeline.get("enable_diarization", False), default=False)
+    )
+
+    mem_mode = os.getenv("MEMA_MEMORY_MODE") or memory.get("mode", "local")
+    mem_base_url = os.getenv("MEMA_MEMORY_BASE_URL") or memory.get("base_url")
+
     payload: Dict[str, Any] = {
         "user_id": _normalize_user_ids(user_ids),
         "memory_domain": memory_domain,
         "run_id": os.path.basename(video_path),
-        "enable_diarization": bool(pipeline.get("enable_diarization", False)),
-        "memory_mode": str(memory.get("mode", "local")),
-        "memory_base_url": memory.get("base_url"),
+        "enable_diarization": enable_diarization,
+        "memory_mode": str(mem_mode),
+        "memory_base_url": mem_base_url,
         "fps": _parse_fps(pipeline.get("fps", 5)),
         "asr": {
             "mode": asr_mode,
@@ -93,7 +146,7 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
 
     if memory.get("dedup_enabled") is not None:
         try:
-            payload["memory_dedup_enabled"] = bool(memory.get("dedup_enabled"))
+            payload["memory_dedup_enabled"] = _parse_bool(memory.get("dedup_enabled"), default=True)
         except (ValueError, TypeError) as e:
             _logger.warning(
                 "memorization.routing._derive_base_payload.dedup_enabled_conversion_failed",
@@ -102,7 +155,10 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
             payload["memory_dedup_enabled"] = True
 
     if isinstance(llm_sem, dict):
-        payload["enable_llm_semantic"] = bool(llm_sem.get("enable", False))
+        env_llm_sem = _env_bool("MEMA_PIPELINE_LLM_SEMANTIC_ENABLE")
+        payload["enable_llm_semantic"] = (
+            bool(env_llm_sem) if env_llm_sem is not None else _parse_bool(llm_sem.get("enable", False), default=False)
+        )
         provider_name = llm_sem.get("provider", "default")
         payload["llm_provider_name"] = (
             str(provider_name) if provider_name is not None else "default"
@@ -132,8 +188,18 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
     scene_cfg = pipeline.get("scene") if isinstance(pipeline.get("scene"), dict) else {}
     semantic_cfg = pipeline.get("semantic") if isinstance(pipeline.get("semantic"), dict) else {}
     identity_cfg = pipeline.get("identity") if isinstance(pipeline.get("identity"), dict) else {}
-    payload["enable_object"] = bool(pipeline.get("enable_object", False))
-    payload["enable_scene"] = bool(pipeline.get("enable_scene", False))
+    env_enable_object = _env_bool("MEMA_PIPELINE_ENABLE_OBJECT")
+    env_enable_scene = _env_bool("MEMA_PIPELINE_ENABLE_SCENE")
+    payload["enable_object"] = (
+        bool(env_enable_object)
+        if env_enable_object is not None
+        else _parse_bool(pipeline.get("enable_object", False), default=False)
+    )
+    payload["enable_scene"] = (
+        bool(env_enable_scene)
+        if env_enable_scene is not None
+        else _parse_bool(pipeline.get("enable_scene", False), default=False)
+    )
     if objects_cfg:
         payload["objects"] = dict(objects_cfg)
     if scene_cfg:

@@ -10,6 +10,7 @@ Responsibilities:
 """
 
 from typing import Dict, Any, List, Tuple, Optional, Callable
+import os
 import struct
 
 
@@ -121,16 +122,22 @@ class VideoGraphMapper:
 
         # prepare embedders lazily using memory.config.yaml
         if any(x is None for x in (self._text_embed, self._img_embed, self._audio_embed)):
+            force_hash = str(os.getenv("MEMA_FORCE_HASH_EMBEDDINGS", "")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
             try:
-                cfg = load_memory_config()
+                cfg = load_memory_config() if not force_hash else {}
             except Exception:
                 cfg = {}
             emb_root = (
-                cfg.get("memory", {})
-                .get("vector_store", {})
-                .get("embedding", {})
-                or {}
+                cfg.get("memory", {}).get("vector_store", {}).get("embedding", {}) or {}
             )
+            # For offline/local pipeline tests, allow forcing all embedders to the deterministic hash fallback.
+            if force_hash:
+                emb_root = {}
             if self._text_embed is None:
                 try:
                     self._text_embed = build_embedding_from_settings(emb_root)

@@ -24,4 +24,5 @@ class GraphSnapshot(BaseModel):
     nodes: List[GraphNode]
     edges: List[GraphEdge]
     summary: Dict[str, Any] = {}
+    visualization: Dict[str, Any] = {}
 

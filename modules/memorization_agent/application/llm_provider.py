@@ -217,6 +217,37 @@ class M3StyleLLMProvider:
         """
         if not isinstance(val, str) or not val:
             return None
+
+        def _shrink_jpeg_bytes(raw: bytes) -> Optional[str]:
+            """Best-effort: decode -> resize -> jpeg encode -> base64, to keep VLM requests small."""
+            try:
+                import base64 as _b64
+                import cv2  # type: ignore
+                import numpy as _np  # type: ignore
+
+                max_edge = int(os.getenv("MEMA_LLM_MAX_IMAGE_EDGE", "512"))
+                quality = int(os.getenv("MEMA_LLM_JPEG_QUALITY", "65"))
+                max_edge = max(64, min(2048, max_edge))
+                quality = max(30, min(95, quality))
+
+                arr = _np.frombuffer(raw, dtype=_np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    return None
+                h, w = img.shape[:2]
+                edge = max(h, w)
+                if edge > max_edge:
+                    scale = max_edge / float(edge)
+                    nh = max(1, int(round(h * scale)))
+                    nw = max(1, int(round(w * scale)))
+                    img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+                if not ok:
+                    return None
+                b64 = _b64.b64encode(buf.tobytes()).decode("utf-8")
+                return f"data:image/jpeg;base64,{b64}"
+            except Exception:
+                return None
         
         # 策略1: 已经是HTTP URL，直接使用
         if val.startswith("http://") or val.startswith("https://"):
@@ -265,10 +296,14 @@ class M3StyleLLMProvider:
             except Exception:
                 pass
         
-        # 策略5: 最后fallback - 传统Base64 data URL
+        # 策略5: Base64 data URL（先尝试压缩，避免请求体过大导致 OpenRouter 400/截断）
         try:
             base64.b64decode(val, validate=True)
             if len(val) > 32:
+                raw = base64.b64decode(val)
+                shrunk = _shrink_jpeg_bytes(raw)
+                if shrunk:
+                    return shrunk
                 return f"data:image/jpeg;base64,{val}"
         except Exception:
             pass
@@ -623,7 +658,23 @@ class M3StyleLLMProvider:
             try:
                 import base64 as _b64
                 import cv2  # type: ignore
-                ok, buf = cv2.imencode(".jpg", img)
+                max_edge = int(os.getenv("MEMA_LLM_MAX_IMAGE_EDGE", "512"))
+                quality = int(os.getenv("MEMA_LLM_JPEG_QUALITY", "65"))
+                max_edge = max(64, min(2048, max_edge))
+                quality = max(30, min(95, quality))
+
+                try:
+                    h, w = img.shape[:2]
+                    edge = max(h, w)
+                    if edge > max_edge:
+                        scale = max_edge / float(edge)
+                        nh = max(1, int(round(h * scale)))
+                        nw = max(1, int(round(w * scale)))
+                        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+                except Exception:
+                    pass
+
+                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
                 if not ok:
                     return None
                 return _b64.b64encode(buf.tobytes()).decode("utf-8")
@@ -709,6 +760,33 @@ class M3StyleLLMProvider:
         images_per_batch = int(batch_cfg.get("images_per_batch", 12))
         batches = int(batch_cfg.get("batches", 10))
         overlap_ratio = float(batch_cfg.get("overlap_ratio", 0.0))
+        # Hard safety cap for multimodal request size (especially for OpenRouter VLMs).
+        adapter_kind = getattr(self._adapter, "kind", None)
+        default_cap = 12
+        if str(adapter_kind).lower() in ("openrouter_http", "openrouter"):
+            # Free-tier VLMs are strict: keep requests tiny by default.
+            default_cap = 1
+            # And avoid multi-batch fan-out unless explicitly requested.
+            if os.getenv("MEMA_LLM_BATCH_MODE") is None:
+                batch_mode = "single"
+        try:
+            max_images = int(os.getenv("MEMA_LLM_MAX_IMAGES_PER_REQUEST", str(default_cap)))
+        except Exception:
+            max_images = default_cap
+        max_images = max(0, max_images)
+        if images_per_batch > max_images:
+            try:
+                print(f"[LLM semantic] clamping images_per_batch {images_per_batch} -> {max_images} (adapter_kind={adapter_kind})")
+            except Exception:
+                pass
+            images_per_batch = max_images
+        # Allow explicit override of batch mode for debugging.
+        try:
+            env_mode = os.getenv("MEMA_LLM_BATCH_MODE")
+            if env_mode:
+                batch_mode = str(env_mode).lower()
+        except Exception:
+            pass
         min_equiv_conf = 0.0
         try:
             if isinstance(llm_opts.get("equivalence_min_conf"), (int, float)):
@@ -755,6 +833,9 @@ class M3StyleLLMProvider:
                 _attach = 2
 
             attach_n = max(0, int(_attach or 0))
+            # Keep request size bounded. When frames_override is provided (batch mode), attach_n equals len(frames_override).
+            if max_images >= 0 and attach_n > max_images:
+                attach_n = max_images
 
             if attach_n <= 0:
                 # 无图时提供最小但必要的上下文
@@ -778,10 +859,8 @@ class M3StyleLLMProvider:
                 attach_indices: List[int] = []
                 # 若提供 frames_override，则直接使用该帧列表，避免读取/修改共享 ctx
                 if isinstance(frames_override, list) and len(frames_override) > 0:
-                    for img_val in frames_override:
-                        url = img_val if isinstance(img_val, str) else None
-                        if not url:
-                            url = self._to_data_url(img_val) or None
+                    for img_val in frames_override[:attach_n]:
+                        url = self._to_data_url(img_val) or None
                         if not url:
                             continue
                         if url.startswith("gemini-file://"):
@@ -792,12 +871,18 @@ class M3StyleLLMProvider:
                             added += 1
                         elif url.startswith("bytes://"):
                             b64_data = url.replace("bytes://", "")
-                            try:
-                                raw_bytes = base64.b64decode(b64_data)
-                                from google.genai import types
-                                parts.append(types.Part.from_bytes(data=raw_bytes, mime_type='image/jpeg'))
-                                added += 1
-                            except Exception:
+                            if str(adapter_kind).lower() == "google_genai":
+                                try:
+                                    raw_bytes = base64.b64decode(b64_data)
+                                    from google.genai import types
+
+                                    parts.append(types.Part.from_bytes(data=raw_bytes, mime_type="image/jpeg"))
+                                    added += 1
+                                except Exception:
+                                    parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                    added += 1
+                            else:
+                                # OpenAI-compatible endpoints (OpenRouter/SGLang/...) expect image_url parts.
                                 parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
                                 added += 1
                         else:
@@ -810,9 +895,7 @@ class M3StyleLLMProvider:
                     attach_indices = [min(n - 1, int(i * step + step / 2.0)) for i in range(attach_n)]
                     for idx in attach_indices:
                         img_val = frames[idx]
-                        url = img_val if isinstance(img_val, str) else None
-                        if not url:
-                            url = self._to_data_url(img_val) or None
+                        url = self._to_data_url(img_val) or None
                         if url:
                             # 支持多种图片格式
                             if url.startswith("gemini-file://"):
@@ -832,21 +915,23 @@ class M3StyleLLMProvider:
                             elif url.startswith("bytes://"):
                                 # 原始字节（避免Base64膨胀）
                                 b64_data = url.replace("bytes://", "")
-                                try:
-                                    raw_bytes = base64.b64decode(b64_data)
-                                    # 使用types.Part.from_bytes（需要google.genai）
-                                    from google.genai import types
-                                    parts.append(types.Part.from_bytes(
-                                        data=raw_bytes,
-                                        mime_type='image/jpeg'
-                                    ))
-                                    added += 1
-                                except Exception as e:
-                                    # Fallback: 使用传统data URL
+                                if str(adapter_kind).lower() == "google_genai":
                                     try:
-                                        print(f"[Perf] from_bytes failed: {e}, using data URL")
-                                    except Exception:
-                                        pass
+                                        raw_bytes = base64.b64decode(b64_data)
+                                        # 使用types.Part.from_bytes（需要google.genai）
+                                        from google.genai import types
+
+                                        parts.append(types.Part.from_bytes(data=raw_bytes, mime_type="image/jpeg"))
+                                        added += 1
+                                    except Exception as e:
+                                        # Fallback: 使用传统data URL
+                                        try:
+                                            print(f"[Perf] from_bytes failed: {e}, using data URL")
+                                        except Exception:
+                                            pass
+                                        parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
+                                        added += 1
+                                else:
                                     parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"}})
                                     added += 1
                             else:

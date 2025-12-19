@@ -70,19 +70,33 @@ def _ensure_audio_model():
             'args': {
                 'feat_dim': 80,
                 'embedding_size': 192,
+                # Match checkpoint naming: ERes2NetV2w24s4ep4
+                # - w24: baseWidth=24
+                # - s4: scale=4
+                # - ep4: expansion=4
+                'baseWidth': 24,
+                'scale': 4,
+                'expansion': 4,
             },
         }
         embedding_model = dynamic_import(model['obj'])(**model['args'])
         embedding_model.load_state_dict(pretrained_state)
-        # Select device: prefer MPS on Apple Silicon, then CUDA, else CPU
-        device = torch.device('cpu')
+        # Select device: allow explicit override; default prefers MPS, then CUDA, else CPU.
+        device = torch.device("cpu")
+        override = str(os.getenv("MEMA_VOICE_DEVICE", "")).strip().lower()
         try:
-            if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-                device = torch.device('mps')
-            elif torch.cuda.is_available():
-                device = torch.device('cuda')
+            if override in {"cpu", "mps", "cuda"}:
+                if override == "cuda" and not torch.cuda.is_available():
+                    device = torch.device("cpu")
+                else:
+                    device = torch.device(override)
+            else:
+                if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    device = torch.device("mps")
+                elif torch.cuda.is_available():
+                    device = torch.device("cuda")
         except Exception:
-            device = torch.device('cpu')
+            device = torch.device("cpu")
         embedding_model.to(device)
         embedding_model.eval()
         feature_extractor = FBank(80, sample_rate=16000, mean_nor=True)

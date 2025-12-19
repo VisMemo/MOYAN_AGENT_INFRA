@@ -2,6 +2,90 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-17 P0 无 LLM 可控运行：env 覆盖生效 + real pipeline 脚本修正
+
+- 目标
+  - 让“只跑 Jian.mp4、不依赖 LLM/VLM”的路径**真的可控**：用户设置 `MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=false` 必须生效，不能再因为 `bool("false")==True` 或脚本硬编码导致语义步骤照跑。
+  - 让 `run_real_pipeline.py` **真正走 Memory HTTP 模式**：避免一边把 Graph 写到远端 Memory 服务，一边把 MemoryEntry 写到本地 local service（导致检索时“图有了但向量/条目不在同一个后端”）。
+- 实现
+  - `application/services/routing.py`
+    - 新增 `_parse_bool/_env_bool`，修复字符串布尔值解析（避免 `"false"` 被当成 True）。
+    - 支持 env 覆盖（高优先级）：
+      - `MEMA_PIPELINE_LLM_SEMANTIC_ENABLE`
+      - `MEMA_PIPELINE_ENABLE_DIARIZATION/OBJECT/SCENE`
+      - `MEMA_MEMORY_MODE` / `MEMA_MEMORY_BASE_URL`
+  - `scripts/run_real_pipeline.py`
+    - 读取 `MEMA_PIPELINE_LLM_SEMANTIC_ENABLE`：关闭时直接从 DAG 移除 semantic 步骤，也不再探测/依赖 SGLang。
+    - 显式注入 `routing_ctx.memory_mode/memory_base_url`（默认 http + `http://127.0.0.1:8000`），保证 `step_write_memory` 写入走同一个 Memory 服务。
+    - 补齐三键（`user_id[]/memory_domain/run_id`），避免出现“Graph 写入成功但 MemoryEntry 写入被 guard 拒绝”的半成功状态。
+    - 通过 `extra_ctx.orchestrator_config` 把脚本的 `cache_dir/artifacts_dir` 传进 pipeline steps，避免复用旧缓存（例如历史上 `audios.json=[]` 导致 utterances 永远为 0）。
+    - ASR 默认优先使用本地模型目录 `modules/memorization_agent/ops/models/faster-whisper-base`（可用 env 覆盖），减少外网依赖与冷启动时间。
+    - 改造 `wrap_step` 为 async wrapper：对 async step（如 `step_write_memory`）能正确 await 与打印失败原因，避免“失败了却只看到 coroutine”的假象。
+  - 文档
+    - 更新 `docs/.../memorization_agent_pipeline/README.md`：补齐无 LLM 的 env 开关与时间轴说明（physical time 可选）。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_config_routing_ctx_mapping.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_step_audio_asr_only.py modules/memorization_agent/tests/unit/test_step_audio_backfill_voice.py -q`
+- 评估
+  - 这次改动解决的是“真问题”：用户以为关了 LLM，但代码实际上还在跑（而且还可能偷偷走 local memory 写入）。
+  - 兼容性：默认行为仍保持 `run_real_pipeline.py` 启用 LLM（除非用户显式关掉），但 MemoryEntry 写入现在与 Graph 写入对齐到同一个后端，更符合脚本名义与用户预期。
+
+## 2025-12-17 P0 Jian.mp4 管线“可重复”修复：stable_id 位置碰撞 + 运行级缓存隔离 + YOLO 路径输入
+
+- 目标
+  - 修复 stable id 的真实碰撞：`stable_hash_id` 以前会把 `None` 归一化成 `""` 并过滤掉，导致不同字段位置的 `None` 被“挤掉”，出现 hash 相同（典型：`segment_id=None,speaker_id="abc"` 和 `segment_id="abc",speaker_id=None`）。
+  - 修复“缓存把失败态写死”的问题：缺 `onnxruntime` 时 InsightFace 初始化失败 → `faces_min*.json=[]` → 后续永远 0 face（除非手动删缓存）。
+  - 修复 object detection 的输入契约：slice 的 FFmpeg 路径会输出帧文件路径，但 YOLO 之前只会按 base64 解码，导致 0 objects。
+- 实现
+  - `domain/stable_ids.py`
+    - `None` 现在编码为 `"<none>"`，并且 `stable_hash_id` 不再过滤空 canonical parts，避免位置坍缩碰撞。
+  - `application/pipeline_steps.py`
+    - vision/audio 的缓存文件改为 run-scoped：
+      - `.../<cache_dir>/<tenant>/<run_id>/faces_min{N}.json`
+      - `.../<cache_dir>/<tenant>/<run_id>/audios.json`
+  - `ops/face_processing.py`
+    - Face cache 升级为 v1 payload：`{"schema":"faces_cache_v1","faces":[...]}`。
+    - 当 InsightFace/onnxruntime 不可用时**不写 cache**，避免把失败态空结果固化。
+    - 兼容旧缓存：如果读到 legacy `[]` 空列表，会在模型可用时自动重算一次（把“历史坏缓存”修复掉）。
+  - `ops/object_detection_yolo.py`
+    - `_decode_b64_image` 兼容文件路径与 data URL/base64。
+    - 默认优先用 `slice.frames_clip`（路径）做检测，提升速度并与 segments 保持索引一致。
+- 测试验证
+  - `tests/unit/test_stable_ids.py`：新增回归用例，确保 `None` 在不同位置不会再 hash 碰撞。
+  - 新增 `tests/unit/test_object_detection_yolo_paths.py`：monkeypatch dummy YOLO model，验证 operator 能读取帧文件路径并输出 detections（不加载真实权重）。
+- 评估
+  - 这是典型的“坏代码制造特殊情况”：把 `None` 过滤掉等于在数据层做信息丢失，最终在图/存储层变成随机坏行为（去重错、约束冲突、缓存假空）。
+  - 修复后，Jian.mp4 的跑通不再依赖“你刚好没跑过失败版本”这种运气，管线变得可重复、可解释。
+
+## 2025-12-18 P0 声纹链路跑实：speakerlab 权重对齐 + CPU 强制 + 本地 end-to-end 写入
+
+- 目标
+  - 把“voice embedding 真正产出”跑通：不仅仅 ASR 有文本，还要有 speaker embedding（192d）参与 PERSON 稳定聚合。
+  - 在“CUDA 可见但缺 cudnn”的环境里不崩溃：ASR 与 voice embedding 默认不要自动跑 GPU。
+  - 跑通一次真实写入：`demo/data/Jian.mp4` → memory service（Neo4j/Qdrant）写入成功，且 `utterances > 0`。
+- 实现
+  - 依赖补齐（uv）
+    - `torch/torchaudio/speakerlab`（extra）+ `torchcodec`（torchaudio 2.9 的 load backend 依赖）。
+  - `ops/voice_processing.py`
+    - 修正 speakerlab ERes2NetV2 初始化参数以匹配权重命名 `ERes2NetV2w24s4ep4`（`baseWidth=24, scale=4, expansion=4`），否则 load_state_dict 会全量 mismatch。
+    - 新增 `MEMA_VOICE_DEVICE` 覆盖（常用：`cpu`），避免误选 cuda 导致缺 cudnn 时崩溃。
+  - `application/pipeline_steps.py`
+    - 新增 `MEMA_PIPELINE_ENABLE_CLIP_IMAGE`：可禁用 segment-level `clip_image` 聚合与 thumbnail 生成（避免 OpenCLIP 冷启动/下载干扰 P0 跑通）。
+  - `application/videograph_to_memory.py`
+    - 新增 `MEMA_FORCE_HASH_EMBEDDINGS=1`：强制 VG→MemoryEntry 的 text/image/audio 额外向量走 hash fallback（避免远程 embedding provider/模型下载）。
+  - `adapters/memory_adapter.py`
+    - HTTP `POST /link` 若返回 409（重复边）视为幂等成功，不再触发 circuit breaker（减少噪音，避免后续链路被误熔断）。
+- 测试验证
+  - 本地手工验证（真实后端）：
+    - 运行 `run_real_pipeline.py`，设置：
+      - `MEMA_PIPELINE_ASR_DEVICE=cpu`、`MEMA_VOICE_DEVICE=cpu`
+      - `MEMA_PIPELINE_ENABLE_CLIP_IMAGE=false`
+      - `MEMA_FORCE_HASH_EMBEDDINGS=1`
+    - 结果：`/graph/v0/upsert` 与 `/write` 返回 200，且 pipeline 打印 `utterances=159`（>0）。
+- 评估
+  - 这是实打实的 P0：没有 speaker embedding，就谈不上 PERSON 稳定聚合；在半残 GPU 环境崩溃，更是用户直接不可用。
+  - 通过可控的 CPU 强制与权重参数对齐，链路变得“能跑、可复现、可解释”。
+
 ## 2025-12-16 P0 Graph Pipeline Demo：ingest 与检索边界固化
 
 - 目标
@@ -1438,3 +1522,85 @@ if detection_events:
     - `audio_skip_reason`: `missing_audio_b64` / `asr_mode_off` / `asr_only_failed:*` / `diarization_failed:*`
 - 测试
   - `modules/memorization_agent/tests/unit/test_step_audio_asr_only.py`：验证 diarization 关闭时仍能产出 `asr_memories`（不依赖重型 ASR 组件，monkeypatch `asr_transcribe_with_adapt`）。
+
+## 2025-12-18 P0 Ops 可观测性：精简 ingest 状态接口
+
+- 问题
+  - `ops server` 的 `GET /ingest/{task_id}` 会把 `result` 原样返回；当 pipeline 跑完后，里面包含大量中间列表/向量（例如 embeddings），导致：
+    - 轮询状态很慢（响应巨大、解析慢）。
+    - UI/调试体验差（“只想看状态”却被塞了一大坨）。
+- 实现
+  - `modules/memorization_agent/api/server.py`：
+    - 任务状态增加 `queued_at/started_at/finished_at` 时间戳。
+    - 新增 `GET /ingest/{task_id}/status`：只返回状态 + 小摘要（step stats / build_graph 计数 / write_memory 计数），不回传全量 result。
+- 测试
+  - `modules/memorization_agent/tests/unit/test_api_ingest.py`：新增断言覆盖 `/ingest/{task_id}/status`（不包含 `result`，且时间戳存在）。
+- 文档
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/README.md`：补充状态接口与“存到哪里了”的最小验证命令。
+
+## 2025-12-18 P0 VLM 接入（OpenRouter：Qwen2.5-VL）
+
+- 需求
+  - 希望在 pipeline 的 `semantic_enhance` 步骤真正调用 VLM（而不是 adapter=None 直接回退到标签拼句）。
+- 实现
+  - `modules/memory/config/memory.config.yaml`：
+    - multimodal LLM 选择切到 `provider=openrouter` + `model=qwen/qwen-2.5-vl-7b-instruct:free`；
+    - `mapping_strategy=generic_image_url`，保证图片以 OpenAI-style `image_url` content parts 传入；
+    - 移除仓库内硬编码的 OpenRouter key，改为 `${OPENROUTER_API_KEY}` 占位（避免密钥泄露）。
+  - `modules/memorization_agent/api/server.py`：
+    - best-effort 自动加载 `modules/memory/config/.env`（若安装了 `python-dotenv`），让 ops server 直接启动也能拿到 `OPENROUTER_API_KEY`。
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/RUNBOOK.md`：
+    - 增补“启用 VLM”启动方式（`MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=true`）。
+- 测试/验证
+  - 受限环境下不做真实 OpenRouter 调用；以配置/启动路径为主，真实调用由本机联网环境验证。
+
+## 2025-12-18 P0 人脸样本 404：证据图片落盘目录与 artifacts_dir 不一致
+
+- 问题
+  - Web Demo 拉取人脸缩略图时出现 `HTTP 404 /media/faces/{evidence_id}.jpg`。
+  - 根因不是“没做人脸检测”，而是**图片写入目录**与 ops server **读取目录**不一致：
+    - `VisionExtractor.detect_faces` 固定写到 `.artifacts/memorization/evidence_media/faces`
+    - ops server 从 orchestrator 的 `artifacts_dir` 读取（例如 `.artifacts/memorization_real/...`）
+  - 结果：Neo4j 里有 face evidence，但图片文件不在读取路径 → 必然 404。
+
+- 修复（What/How）
+  - `modules/memorization_agent/adapters/vision_extractor.py`：
+    - `detect_faces(..., artifacts_dir: str | None = None)` 新增参数；
+    - 写入路径改为 `${artifacts_dir}/evidence_media/faces/{evidence_id}.jpg`（未传则回退 `.artifacts/memorization`）。
+  - `modules/memorization_agent/application/pipeline_steps.py`：
+    - `step_vision` 调用 `detect_faces` 时传入 `ctx["orchestrator_config"]["artifacts_dir"]`，保证与运行时一致。
+
+- 测试
+  - `modules/memorization_agent/tests/unit/test_vision_extractor_artifacts_dir.py`：
+    - stub face_detector，断言图片写入到指定 `artifacts_dir/evidence_media/faces`，且成功写入后会移除 `face_base64`（避免重复与膨胀）。
+  - 备注：当前环境未安装 `pytest`，该用例为 CI/开发机回归准备；本地验证以 `py_compile` + demo 手动验证为主。
+
+## 2025-12-18 P0 OpenRouter 多模态失败（本地帧路径被当作 image_url 发送）
+
+- 问题
+  - `step_slice` 已切换为 FFmpeg 落盘帧路径（`frames_face` / `frames_clip` 为本地文件路径）。
+  - `llm_provider.M3StyleLLMProvider.generate_structured` 在构造 OpenAI-style `image_url` content parts 时，**直接把本地路径当 URL 发给 OpenRouter**，导致 VLM 400（上游报 `Invalid JSON` 或媒体参数非法），最终退化到 `fallback_from_tags`，看起来就像“没有 VLM”。
+
+- 修复
+  - `modules/memorization_agent/application/llm_provider.py`：
+    - 组装图片 part 时统一走 `_to_data_url()`，把本地路径转换为 `bytes://...`；
+    - 对 `adapter_kind != google_genai`（含 OpenRouter/SGLang/LiteLLM）强制转为 `data:image/jpeg;base64,...` 的 `image_url` part，避免把 `google.genai.types.Part` 放进 JSON 造成不可序列化或不兼容。
+
+- 测试（不依赖 pytest）
+  - `modules/memorization_agent/tests/unit/test_llm_provider_file_path_images_unittest.py`：
+    - 使用 dummy adapter(kind=openrouter_http) 捕获 messages，断言 `image_url.url` 以 `data:image/` 开头，而不是本地文件路径。
+
+## 2025-12-18 P0 run_id/source_id 对齐：自定义 Run ID 不再“写一套、查一套”
+
+- 问题
+  - `ingest` 支持用户传 `run_id` 作为任务 ID，但 `step_slice` 一直用 `os.path.basename(video_path)` 作为图谱分区的 `source_id`。
+  - 结果：用户用自定义 Run ID 时，任务跑成功但图/人脸样本查询为空（查询用的是错误 source_id）。
+
+- 修复（What/How）
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - `source_id` 改为优先使用 `routing_ctx.run_id`（为空才回退 basename），做到“一次 run 一张图”。
+
+- 测试
+  - `modules/memorization_agent/tests/unit/test_step_slice_source_id_unittest.py`
+    - 覆盖：run_id 优先 / 无 run_id 回退 basename。
+  - 本地运行：`.venv/bin/python -m unittest modules.memorization_agent.tests.unit.test_step_slice_source_id_unittest -v`

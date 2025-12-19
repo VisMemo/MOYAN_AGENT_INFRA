@@ -62,6 +62,19 @@ async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
             assert status["path"] == str(video_path)
             assert status["result"]["ok"] is True
 
+            slim = await client.get(f"/ingest/{task_id}/status")
+            assert slim.status_code == 200
+            payload = slim.json()
+            assert payload["task_id"] == task_id
+            assert payload["status"] == "succeeded"
+            assert payload["path"] == str(video_path)
+            assert payload["queued_at"] is not None
+            assert payload["started_at"] is not None
+            assert payload["finished_at"] is not None
+            # slim endpoint must not echo full result payload
+            assert "result" not in payload
+            assert payload["progress"]["routing_ctx"]["tenant_id"] == "t-test"
+
     await _run()
 
 

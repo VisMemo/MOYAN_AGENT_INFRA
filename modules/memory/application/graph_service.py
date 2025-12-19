@@ -284,6 +284,23 @@ class GraphService:
             limit=limit,
         )
 
+    async def list_entity_evidences(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        subtype: Optional[str] = None,
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        return await self.store.query_entity_evidences(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            subtype=subtype,
+            source_id=source_id,
+            limit=limit,
+        )
+
     async def list_events(
         self,
         *,

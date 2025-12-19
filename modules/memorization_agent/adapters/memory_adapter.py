@@ -130,6 +130,14 @@ class MemoryAdapter:
                 # that httpx does not support, and CI should be proxy-free.
                 async with httpx.AsyncClient(timeout=30, headers=hdrs, trust_env=False) as client:
                     r = await client.post(url, json=json_payload)
+                    # link is idempotent; duplicates may return 409 Conflict depending on backend policy.
+                    if endpoint == "link" and r.status_code == 409:
+                        self._cb_on_success(endpoint)
+                        inc(
+                            "memorization_graph_builder_http_requests_total",
+                            labels={"endpoint": endpoint, "status": "conflict"},
+                        )
+                        return {"ok": True, "conflict": True}
                     if r.status_code >= 500:
                         raise httpx.HTTPError(f"server_error:{r.status_code}")
                     r.raise_for_status()
