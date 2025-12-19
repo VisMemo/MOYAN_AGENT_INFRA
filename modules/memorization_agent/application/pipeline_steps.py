@@ -439,7 +439,10 @@ def step_slice(ctx: Dict[str, Any]) -> Dict[str, Any]:
         slice_duration = duration if duration > 0 else 30.0
 
     # stable source id for downstream graph mapping
-    source_id = os.path.basename(vp)
+    routing_ctx = ctx.get("routing_ctx") or {}
+    source_id = str(routing_ctx.get("run_id") or os.path.basename(vp) or "").strip()
+    if not source_id:
+        source_id = "unknown"
     segments: list[dict[str, Any]] = []
     if frames and effective_fps:
         frames_per_segment = max(int(effective_fps * slice_duration), 1)

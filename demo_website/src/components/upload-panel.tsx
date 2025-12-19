@@ -19,7 +19,7 @@ export function UploadPanel({
   const cfg = getDemoConfig()
   const [path, setPath] = useState(cfg.defaultVideoPath)
   const [runId, setRunId] = useState(cfg.defaultRunId)
-  const sourceId = inferSourceId({ videoPath: path })
+  const sourceId = runId.trim() || inferSourceId({ videoPath: path })
 
   return (
     <Card className="bg-zinc-900/50 backdrop-blur-md border border-white/10 shadow-lg">
@@ -38,14 +38,14 @@ export function UploadPanel({
         />
         <Input
           type="text"
-          label="Run ID（任务ID）"
+          label="Run ID（任务ID / source_id）"
           value={runId}
           onChange={e => setRunId(e.target.value)}
           disabled={isUploading || isJobRunning}
           classNames={{ inputWrapper: "bg-white/5 border border-white/10" }}
         />
         <div className="text-[11px] text-zinc-500">
-          <span className="font-mono">source_id</span>（图查询过滤）将自动使用路径末尾文件名：{" "}
+          <span className="font-mono">source_id</span>（图查询过滤）优先使用 Run ID；为空时回退到路径末尾文件名：{" "}
           <span className="font-mono text-zinc-300">{sourceId || "N/A"}</span>
         </div>
         <div className="flex items-center gap-2">

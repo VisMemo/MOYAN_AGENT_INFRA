@@ -42,3 +42,19 @@
 
 ### Test
 - `npm --prefix demo_website run build`
+
+---
+
+## 2025-12-18：Run ID 与 source_id 对齐（自定义 Run ID 也能查到图/样本）
+
+### Why
+- 后端现在以 `run_id` 作为图谱分区的 `source_id`；当用户填写自定义 Run ID 时，如果前端仍按路径 basename 查询，会导致“任务成功但图/样本为空”的错觉。
+
+### What/How
+- `demo_website/src/hooks/use-demo-controller.ts`
+  - 图谱刷新与人脸样本加载：`source_id` 优先用 `upload.filename`（Run ID），为空才回退路径推断。
+- `demo_website/src/components/upload-panel.tsx`
+  - 文案与 UI 提示同步调整，明确 `source_id` 优先 Run ID。
+
+### Test
+- `npm --prefix demo_website run build`

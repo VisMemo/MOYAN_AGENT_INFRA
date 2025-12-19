@@ -51,10 +51,10 @@ export function useDemoController() {
       setFaceSamplesError("")
       return
     }
-    const sourceId = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
+    const sourceId = (upload?.filename || cfg.defaultRunId || "").trim() || inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath })
     if (!sourceId) return
     void loadFaceSamples({ entityId: node.id, sourceId })
-  }, [graph, selectedNodeId, upload?.uploadId])
+  }, [graph, selectedNodeId, upload?.filename, upload?.uploadId])
 
   async function handleUpload({ path, runId }: { path: string; runId?: string }) {
     setError("")
@@ -114,7 +114,7 @@ export function useDemoController() {
     setError("")
     setIsFetchingGraph(true)
     try {
-      const inferred = inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath }) || cfg.defaultRunId
+      const inferred = (upload?.filename || cfg.defaultRunId || "").trim() || inferSourceId({ videoPath: upload?.uploadId || cfg.defaultVideoPath })
       const g = await fetchGraphSnapshot(sourceId || inferred)
       setGraph(g)
     } catch (e) {

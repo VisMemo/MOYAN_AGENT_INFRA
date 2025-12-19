@@ -1589,3 +1589,18 @@ if detection_events:
 - 测试（不依赖 pytest）
   - `modules/memorization_agent/tests/unit/test_llm_provider_file_path_images_unittest.py`：
     - 使用 dummy adapter(kind=openrouter_http) 捕获 messages，断言 `image_url.url` 以 `data:image/` 开头，而不是本地文件路径。
+
+## 2025-12-18 P0 run_id/source_id 对齐：自定义 Run ID 不再“写一套、查一套”
+
+- 问题
+  - `ingest` 支持用户传 `run_id` 作为任务 ID，但 `step_slice` 一直用 `os.path.basename(video_path)` 作为图谱分区的 `source_id`。
+  - 结果：用户用自定义 Run ID 时，任务跑成功但图/人脸样本查询为空（查询用的是错误 source_id）。
+
+- 修复（What/How）
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - `source_id` 改为优先使用 `routing_ctx.run_id`（为空才回退 basename），做到“一次 run 一张图”。
+
+- 测试
+  - `modules/memorization_agent/tests/unit/test_step_slice_source_id_unittest.py`
+    - 覆盖：run_id 优先 / 无 run_id 回退 basename。
+  - 本地运行：`.venv/bin/python -m unittest modules.memorization_agent.tests.unit.test_step_slice_source_id_unittest -v`
