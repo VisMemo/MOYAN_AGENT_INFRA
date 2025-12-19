@@ -43,7 +43,7 @@ class _AuditNoop:
         return "v1"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_object_search_basic():
     svc = MemoryService(_VecStub(), _GraphStub(), _AuditNoop())
     res = await svc.object_search(objects=["电视","沙发"], scene="客厅", filters=SearchFilters(memory_scope="vh::abcd"))

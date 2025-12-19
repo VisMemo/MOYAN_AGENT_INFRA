@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
+import threading
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 import logging
 import time
 import hashlib
@@ -40,7 +41,6 @@ from modules.memory.application import runtime_config as rtconf
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.infra.qdrant_store import QdrantStore
-from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
@@ -64,6 +64,84 @@ class AuthContext(TypedDict, total=False):
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("memory.audit")
+
+_svc: Optional[MemoryService] = None
+_graph_svc: Optional[Any] = None
+_equiv_store: Optional[Any] = None
+_rtconf_loaded = False
+_init_lock = threading.RLock()
+
+
+class _LazyProxy:
+    def __init__(self, getter: Callable[[], Any], label: str, ready_check: Callable[[], bool]) -> None:
+        object.__setattr__(self, "_getter", getter)
+        object.__setattr__(self, "_label", label)
+        object.__setattr__(self, "_ready_check", ready_check)
+
+    def _target(self) -> Any:
+        return object.__getattribute__(self, "_getter")()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        if object.__getattribute__(self, "_ready_check")():
+            setattr(self._target(), name, value)
+            return
+        object.__setattr__(self, name, value)
+
+    def __repr__(self) -> str:  # pragma: no cover - debug only
+        return f"<LazyProxy {object.__getattribute__(self, '_label')}>"
+
+
+def _resolve_override(name: str) -> Optional[Any]:
+    val = globals().get(name)
+    if isinstance(val, _LazyProxy):
+        return None
+    return val
+
+
+def _get_svc() -> MemoryService:
+    global _svc, _rtconf_loaded
+    override = _resolve_override("svc")
+    if _svc is None and isinstance(override, MemoryService):
+        _svc = override
+    with _init_lock:
+        if _svc is None:
+            _svc = create_service()
+        if not _rtconf_loaded:
+            rtconf.load_overrides()
+            _rtconf_loaded = True
+    return _svc
+
+
+def _get_graph_svc() -> GraphService:
+    global _graph_svc
+    override = _resolve_override("graph_svc")
+    if _graph_svc is None and override is not None:
+        _graph_svc = override
+        return _graph_svc  # type: ignore[return-value]
+    with _init_lock:
+        if _graph_svc is None:
+            svc_local = _get_svc()
+            _graph_svc = GraphService(svc_local.graph)
+    return _graph_svc  # type: ignore[return-value]
+
+
+def _get_equiv_store() -> EquivStore:
+    global _equiv_store
+    override = _resolve_override("equiv_store")
+    if _equiv_store is None and override is not None:
+        _equiv_store = override
+        return _equiv_store  # type: ignore[return-value]
+    with _init_lock:
+        if _equiv_store is None:
+            graph_local = _get_graph_svc()
+            _equiv_store = EquivStore(graph_local.store)
+    return _equiv_store  # type: ignore[return-value]
 
 def _as_int(val: Any, default: int) -> int:
     try:
@@ -216,6 +294,10 @@ def create_service() -> MemoryService:
         "reliability": rcfg,
         "uri_debug": uri_meta,
     })
+    try:
+        neo.ensure_schema_v0()
+    except Exception:
+        pass
     audit = AuditStore()
     return MemoryService(qdr, neo, audit)
 
@@ -682,11 +764,10 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
     breaker.record_failure()
 
 
-# Initialize service and runtime config
-svc = create_service()
-graph_svc = GraphService(svc.graph)
-equiv_store = EquivStore(graph_svc.store)
-rtconf.load_overrides()
+# Lazy services (avoid import-time side effects)
+svc = _LazyProxy(_get_svc, "svc", lambda: _svc is not None)
+graph_svc = _LazyProxy(_get_graph_svc, "graph_svc", lambda: _graph_svc is not None)
+equiv_store = _LazyProxy(_get_equiv_store, "equiv_store", lambda: _equiv_store is not None)
 
 
 @asynccontextmanager
@@ -698,16 +779,17 @@ async def lifespan(app: FastAPI):
     - Never fail startup if this step errors; keep service responsive.
     """
     try:
-        if hasattr(svc, "vectors") and hasattr(svc.vectors, "ensure_collections"):
+        svc_local: Optional[MemoryService] = _svc
+        override = _resolve_override("svc")
+        if svc_local is None and isinstance(override, MemoryService):
+            svc_local = override
+        if svc_local is not None and hasattr(svc_local, "vectors") and hasattr(svc_local.vectors, "ensure_collections"):
             # QdrantStore.ensure_collections() uses blocking HTTP calls; never block the event loop on startup.
             timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "2.0") or 2.0)
 
             async def _ensure_in_background() -> None:
                 try:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(lambda: asyncio.run(svc.vectors.ensure_collections())),  # type: ignore[attr-defined]
-                        timeout=timeout_s,
-                    )
+                    await asyncio.wait_for(svc_local.vectors.ensure_collections(), timeout=timeout_s)  # type: ignore[attr-defined]
                 except Exception:
                     # Best-effort; keep startup responsive.
                     return
@@ -715,6 +797,25 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_ensure_in_background())
     except Exception:
         # Do not block service on init failure
+        pass
+    try:
+        ensure_graph = str(os.getenv("MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA", "true")).strip().lower()
+        if ensure_graph not in ("0", "false", "no"):
+            graph_local = _graph_svc
+            override_graph = _resolve_override("graph_svc")
+            if graph_local is None and override_graph is not None:
+                graph_local = override_graph
+            if graph_local is not None and hasattr(graph_local, "store") and hasattr(graph_local.store, "ensure_schema_v0"):
+                timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA_TIMEOUT_S", "2.0") or 2.0)
+
+                async def _ensure_graph_schema() -> None:
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(graph_local.store.ensure_schema_v0), timeout=timeout_s)
+                    except Exception:
+                        return
+
+                asyncio.create_task(_ensure_graph_schema())
+    except Exception:
         pass
     yield
     # Shutdown: cleanup if needed (currently none)
@@ -738,7 +839,9 @@ class SearchBody(BaseModel):
     query: str
     topk: int = 10
     expand_graph: bool = True
+    graph_backend: str = "memory"  # memory|tkg (optional; default keeps userspace stable)
     threshold: Optional[float] = None
+    graph_params: Optional[Dict[str, Any]] = None
     filters: Optional[Dict[str, Any]] = None
 
 
@@ -838,6 +941,14 @@ async def search(body: SearchBody, request: Request):
     if gate:
         return gate
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
+    # If tenant_id is not provided in filters, allow X-Tenant-ID header to fill it (useful for TKG graph backend).
+    try:
+        if filters is not None and filters.tenant_id is None:
+            tenant_hdr = request.headers.get("X-Tenant-ID")
+            if tenant_hdr:
+                filters.tenant_id = str(tenant_hdr)
+    except Exception:
+        pass
     try:
         res = await asyncio.wait_for(
             svc.search(
@@ -845,7 +956,9 @@ async def search(body: SearchBody, request: Request):
                 topk=body.topk,
                 filters=filters,
                 expand_graph=body.expand_graph,
+                graph_backend=body.graph_backend,
                 threshold=body.threshold,
+                graph_params=body.graph_params,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )

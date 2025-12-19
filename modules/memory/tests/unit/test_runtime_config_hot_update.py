@@ -11,7 +11,7 @@ from modules.memory.infra.inmem_graph_store import InMemGraphStore
 from modules.memory.infra.audit_store import AuditStore
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_rerank_and_graph_whitelist_hot_update():
     vec = InMemVectorStore()
     graph = InMemGraphStore()

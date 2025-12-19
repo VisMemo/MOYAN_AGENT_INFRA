@@ -9,7 +9,7 @@ from modules.memory.infra.audit_store import AuditStore
 from modules.memory.contracts.memory_models import MemoryEntry
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_link_disallowed_relation_raises():
     svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
     # write two nodes

@@ -35,6 +35,7 @@ class _StoreStub:
             "timeslices": [{"id": "ts-1"}],
             "evidences": [{"id": "e1"}],
             "utterances": [{"id": "utt-1"}],
+            "knowledge": [{"id": "k1"}],
         }
 
 
@@ -101,6 +102,7 @@ def test_explain_event_evidence_shapes_result():
     assert res["timeslices"][0]["id"] == "ts-1"
     assert res["evidences"][0]["id"] == "e1"
     assert res["utterances"][0]["id"] == "utt-1"
+    assert res["knowledge"][0]["id"] == "k1"
     assert stub.event_evidence_args == {
         "tenant_id": "tenant-c",
         "event_id": "ev-1",
@@ -126,6 +128,7 @@ def test_explain_event_evidence_no_result():
     assert res["event"] is None
     assert res["entities"] == []
     assert res["evidences"] == []
+    assert res["knowledge"] == []
 
 
 def test_explain_first_meeting_uses_cache():

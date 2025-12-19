@@ -35,7 +35,7 @@ class GatingConfig:
 
 
 class GraphService:
-    """Thin orchestration layer for TKG Graph v0.1.
+    """Thin orchestration layer for TKG Graph API v0 (schema aligned to TKG v1.0).
 
     - Enforces tenant/time invariants before delegating to Neo4jStore.
     - Provides minimal query helpers for segments and entity timelines.
@@ -129,8 +129,35 @@ class GraphService:
 
     def _apply_ttl_defaults(self, req: GraphUpsertRequest) -> GraphUpsertRequest:
         """Backfill ttl/expires_at/created_at defaults for nodes if ttl_default_days is set."""
+        # Even when TTL defaults are disabled, many Cypher queries apply soft TTL filters on `expires_at`.
+        # If the property key never appears in the DB, Neo4j will emit noisy UnknownPropertyKeyWarning.
+        # We avoid that by backfilling a stable far-future expires_at (only when missing),
+        # without touching created_at/ttl (so repeated upserts remain stable).
         if self.ttl_default_days <= 0:
-            return req
+            far_future = datetime(9999, 1, 1, tzinfo=timezone.utc)
+
+            def _touch(node: Any) -> Any:
+                if getattr(node, "expires_at", None) is None:
+                    try:
+                        node.expires_at = far_future
+                    except Exception:
+                        pass
+                return node
+
+            return GraphUpsertRequest(
+                segments=[_touch(s) for s in req.segments],
+                evidences=[_touch(e) for e in req.evidences],
+                utterances=[_touch(u) for u in getattr(req, "utterances", [])],
+                entities=[_touch(e) for e in req.entities],
+                events=[_touch(e) for e in req.events],
+                places=[_touch(p) for p in req.places],
+                time_slices=[_touch(t) for t in req.time_slices],
+                regions=[_touch(r) for r in getattr(req, "regions", [])],
+                states=[_touch(s) for s in getattr(req, "states", [])],
+                knowledge=[_touch(k) for k in getattr(req, "knowledge", [])],
+                pending_equivs=getattr(req, "pending_equivs", []),
+                edges=req.edges,
+            )
 
         def _touch(node: Any) -> Any:
             if getattr(node, "ttl", None) is None:
@@ -536,6 +563,7 @@ class GraphService:
                 "timeslices": [],
                 "evidences": [],
                 "utterances": [],
+                "knowledge": [],
             }
         else:
             result = {
@@ -545,6 +573,7 @@ class GraphService:
                 "timeslices": list(res.get("timeslices") or []),
                 "evidences": list(res.get("evidences") or []),
                 "utterances": list(res.get("utterances") or []),
+                "knowledge": list(res.get("knowledge") or []),
             }
         if self._explain_cache_enabled and cache_key is not None:
             self._explain_cache_put(cache_key, result)

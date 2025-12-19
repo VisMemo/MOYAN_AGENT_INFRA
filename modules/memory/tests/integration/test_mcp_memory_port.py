@@ -6,7 +6,7 @@ import pytest
 from modules.memory.api.mcp_server import MemoryMCPAdapter
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_mcp_memory_tools_end_to_end():
     adapter = MemoryMCPAdapter.from_defaults()
     # write two semantic entries and one prefer link

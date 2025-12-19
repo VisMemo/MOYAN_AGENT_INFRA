@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import List, Any, Dict
+import asyncio
 import requests
 import hashlib
 import logging
@@ -114,6 +115,7 @@ class QdrantStore:
 
         must: list[Dict[str, Any]] = []
         should: list[Dict[str, Any]] = []
+        must_not: list[Dict[str, Any]] = []
 
         # modality (AND across dimensions, OR within dimension)
         mods = filters.get("modality")
@@ -142,6 +144,17 @@ class QdrantStore:
         elif isinstance(srcs, str) and srcs.strip():
             # be tolerant to single string and coerce to list semantics
             must.append({"key": "metadata.source", "match": {"value": srcs}})
+
+        # internal: exclude sources by default (must_not)
+        ex_srcs = filters.get("__exclude_sources")
+        if isinstance(ex_srcs, list) and ex_srcs:
+            for s in ex_srcs:
+                if s is None:
+                    continue
+                ss = str(s).strip()
+                if not ss:
+                    continue
+                must_not.append({"key": "metadata.source", "match": {"value": ss}})
 
         # tenant_id: 硬租户边界，直接映射到 metadata.tenant_id（若提供）
         tenant_id = filters.get("tenant_id")
@@ -220,12 +233,15 @@ class QdrantStore:
         if about and isinstance(about, list):
             should.extend([{"key": "metadata.memory_about", "match": {"value": a}} for a in about])
 
-        # fold should into filter（Qdrant Filter 仅支持 must/should/must_not）
-        if should and must:
-            return {"must": must, "should": should}
-        if should and not must:
-            return {"should": should}
-        return {"must": must} if must else None
+        # fold into filter（Qdrant Filter 仅支持 must/should/must_not）
+        out: Dict[str, Any] = {}
+        if must:
+            out["must"] = must
+        if should:
+            out["should"] = should
+        if must_not:
+            out["must_not"] = must_not
+        return out or None
 
 
     async def upsert_vectors(self, entries: List[MemoryEntry]) -> None:
@@ -463,8 +479,23 @@ class QdrantStore:
                 pass
             return []
 
-        # Common filter building (safe for per-collection)
-        built_filter = self._build_filter(filters or {})
+        # Common filter building (safe for per-collection).
+        # Default: hide internal index sources unless caller explicitly requests them via filters.source.
+        INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+        eff_filters = dict(filters or {})
+        try:
+            src = eff_filters.get("source")
+            src_list: list[str] = []
+            if isinstance(src, str) and src.strip():
+                src_list = [src.strip()]
+            elif isinstance(src, list):
+                src_list = [str(x).strip() for x in src if x is not None and str(x).strip()]
+            if not set(src_list).intersection(set(INTERNAL_EXCLUDED_SOURCES)):
+                eff_filters["__exclude_sources"] = list(INTERNAL_EXCLUDED_SOURCES)
+        except Exception:
+            eff_filters["__exclude_sources"] = list(INTERNAL_EXCLUDED_SOURCES)
+
+        built_filter = self._build_filter(eff_filters)
 
         # Circuit breaker short-circuit
         import time as _t
@@ -675,7 +706,21 @@ class QdrantStore:
             coll = self.collections.get("text")
             if not coll:
                 return []
-            built_filter = self._build_filter(filters or {})
+            INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+            eff_filters = dict(filters or {})
+            try:
+                src = eff_filters.get("source")
+                src_list: list[str] = []
+                if isinstance(src, str) and src.strip():
+                    src_list = [src.strip()]
+                elif isinstance(src, list):
+                    src_list = [str(x).strip() for x in src if x is not None and str(x).strip()]
+                if not set(src_list).intersection(set(INTERNAL_EXCLUDED_SOURCES)):
+                    eff_filters["__exclude_sources"] = list(INTERNAL_EXCLUDED_SOURCES)
+            except Exception:
+                eff_filters["__exclude_sources"] = list(INTERNAL_EXCLUDED_SOURCES)
+
+            built_filter = self._build_filter(eff_filters)
             url = f"{self.base}/collections/{coll}/points/scroll"
             page_limit = 128
             next_page = None
@@ -772,9 +817,8 @@ class QdrantStore:
         except Exception:
             return {"status": "unknown", "endpoint": self.base}
 
-    async def ensure_collections(self) -> None:
+    def _ensure_collections_sync(self) -> None:
         """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
-        # build spec per modality
         def _create(coll: str, size: int, distance: str) -> None:
             url = f"{self.base}/collections/{coll}"
             # create if missing
@@ -806,6 +850,10 @@ class QdrantStore:
         face_dim = int(((emb.get("face") or {}).get("dim") or 512))
         if self.collections.get("face"):
             _create(self.collections["face"], face_dim, dist)
+
+    async def ensure_collections(self) -> None:
+        """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
+        await asyncio.to_thread(self._ensure_collections_sync)
 
     # ---- Config validation ----
     def _validate_embedding_config(self, emb: Dict[str, Any]) -> None:

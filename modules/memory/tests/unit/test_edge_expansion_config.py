@@ -31,7 +31,7 @@ def _entry(eid: str, text: str, scope: dict) -> MemoryEntry:
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_equivalence_expands_when_in_whitelist():
     svc = _svc_with_inmem()
     scope = {"user_id": ["u"], "memory_domain": "d", "run_id": "r1"}
@@ -58,7 +58,7 @@ async def test_equivalence_expands_when_in_whitelist():
     assert res.neighbors.get(sid, []) == [] or any(res.neighbors.get(sid, []))
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_equivalence_not_expanded_when_whitelist_excludes():
     svc = _svc_with_inmem()
     scope = {"user_id": ["u"], "memory_domain": "d", "run_id": "r1"}
@@ -82,7 +82,7 @@ async def test_equivalence_not_expanded_when_whitelist_excludes():
     assert res.neighbors.get(sid, []) == [], "neighbors should be empty when whitelist excludes relation"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_scope_filter_blocks_and_allows_when_config_toggles():
     svc = _svc_with_inmem()
     scope_a = {"user_id": ["u"], "memory_domain": "d", "run_id": "rA"}
@@ -107,7 +107,7 @@ async def test_scope_filter_blocks_and_allows_when_config_toggles():
     assert res_block.neighbors.get(sid, []) == [] or any(res_block.neighbors.get(sid, []))
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_equivalence_requires_confirm_flag():
     svc = _svc_with_inmem()
     scope = {"user_id": ["u"], "memory_domain": "d", "run_id": "r1"}

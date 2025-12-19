@@ -27,7 +27,7 @@ def _mk_service() -> MemoryService:
     return MemoryService(vectors, graph, audit)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_l1_places_by_time_range_basic() -> None:
     """L1 基础事实：某个时间范围内我去了哪些地方？"""
     svc = _mk_service()
@@ -89,7 +89,7 @@ async def test_l1_places_by_time_range_basic() -> None:
     assert "place:friend_home" not in ids, "时间窗外的地点不应出现"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_l1_meeting_participants_via_search() -> None:
     """L1 基础事实：昨天下午跟我开会的人是谁？"""
     svc = _mk_service()
@@ -143,7 +143,7 @@ async def test_l1_meeting_participants_via_search() -> None:
     assert set(participants) == {"person:me", "person:alice", "person:bob"}
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_l2_entity_event_anchor_inmem() -> None:
     """L2 时序/状态：通过 entity_event_anchor 锚定“回家”相关事件的时间范围。"""
     svc = _mk_service()
@@ -174,7 +174,7 @@ async def test_l2_entity_event_anchor_inmem() -> None:
     assert tr[0] is not None or tr[1] is not None, "时间范围应包含起点或终点"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_l3_cooccurs_partner_for_bob() -> None:
     """L3 多跳/共现：找到经常和 Bob 一起出现、带有 distinguishing 属性的实体。"""
     svc = _mk_service()

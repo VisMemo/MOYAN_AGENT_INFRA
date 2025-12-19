@@ -41,6 +41,7 @@ dependencies = [
   "pyjwt>=2.10.1",
   "qdrant-client>=1.16.1",
   "python-multipart>=0.0.20",
+  "socksio>=1.0.0",
 ]
 
 [project.optional-dependencies]

@@ -1,6 +1,8 @@
 # Graph v0.x — Usage Quickstart
 
-适用范围：Memory 服务 Graph v0.1/0.2/0.3（含 TimeSlice、共现/因果、ASR/空间/状态/知识、身份治理待审）写入与查询。
+说明：这里的 `v0.x` 指 **HTTP API 版本**（例如 `/graph/v0/*`），不是 TKG schema 版本。
+
+适用范围：Memory 服务 Graph API v0 的写入与查询（含 TimeSlice、共现/因果、ASR/空间/状态/知识、身份治理待审），其节点/边语义以 `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/TKG-Graph-v1.0-Ultimate.md` 为准。
 
 ## 端点与头
 - 所有 Graph 接口需 `X-Tenant-ID` 头，禁止跨租户写/查。
@@ -18,7 +20,7 @@
 ## 依赖与前置
 - Memory API（FastAPI + Uvicorn）需与 Neo4j、Qdrant 后端正常连通。
 - Python 侧脚本与 fallback HTTP 写入依赖 `requests>=2.31`；若只通过 `GraphApiClient` 访问，确保该依赖已安装。
-- 运行脚本前请准备 Neo4j 约束（`Neo4jStore._ensure_v0_schema` 会在启动时自动建索引，如失败可查看日志）以及必要的模型权重。
+- 运行脚本前请准备 Neo4j 约束（`Neo4jStore.ensure_schema_v0` 会在服务初始化/启动时 best-effort 建索引，如失败可查看日志）以及必要的模型权重。
 
 ## 最小写入示例
 ```bash

@@ -38,7 +38,7 @@ class _AuditNoop:
         return "v1"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_speech_search_basic():
     svc = MemoryService(_VecStub(), _GraphStub(), _AuditNoop())
     out = await svc.speech_search(keywords=["男子", "说"], filters=SearchFilters(memory_scope="vh::x"))
@@ -48,7 +48,7 @@ async def test_speech_search_basic():
     assert u.get("start") == 12.3 and u.get("end") == 15.7 and u.get("clip") == 3
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_entity_event_anchor_basic():
     svc = MemoryService(_VecStub(), _GraphStub(), _AuditNoop())
     out = await svc.entity_event_anchor(entity="男子", action="进入")

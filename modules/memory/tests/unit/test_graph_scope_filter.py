@@ -38,7 +38,7 @@ class _AuditNoop:
         return None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_memory_scope_passed_to_graph_expansion():
     vec = _VecStub()
     graph = _GraphCapture()

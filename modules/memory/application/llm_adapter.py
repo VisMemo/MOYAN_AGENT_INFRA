@@ -213,6 +213,7 @@ def _glm_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) 
     return LLMAdapter(_fn, kind="glm_http")
 
 
+
 def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) -> Optional[LLMAdapter]:
     """Direct HTTP adapter for OpenRouter chat completions (Google Gemini via OpenRouter).
 
@@ -272,6 +273,62 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
             raise RuntimeError(f"openrouter_http_error: {exc}")
 
     return LLMAdapter(_fn, kind="openrouter_http")
+
+
+def _dashscope_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) -> Optional[LLMAdapter]:
+    """Direct HTTP adapter for DashScope (Qwen) chat completions.
+
+    - Accepts OpenAI-style messages
+    - Uses DashScope's OpenAI-compatible API endpoint
+    """
+    try:
+        import requests  # type: ignore
+    except Exception:
+        return None
+
+    base = (api_base or "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/")
+    url = f"{base}/chat/completions"
+
+    def _fn(messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            mapped_msgs = _map_messages_for_multimodal(messages)
+        except Exception:
+            mapped_msgs = messages
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": mapped_msgs,
+            "stream": False,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            # Follow OpenAI-compatible structure
+            choice = (data.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            content = message.get("content")
+            if isinstance(content, list):
+                # Concatenate text segments
+                texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+                content = "\n".join([t for t in texts if t])
+            if not content:
+                content = choice.get("text") or data.get("output_text") or ""
+            return content or json.dumps(data, ensure_ascii=False)
+        except Exception as exc:
+            raise RuntimeError(f"dashscope_http_error: {exc}")
+
+    return LLMAdapter(_fn, kind="dashscope_http")
+
+
 
 
 def _sglang_http_adapter(
@@ -545,7 +602,14 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
             adapter = _openrouter_http_adapter(model=model, api_key=key, api_base=os.getenv("OPENROUTER_BASE_URL"))
         if adapter is None and not model.startswith("openrouter/"):
             m_final = f"openrouter/{model}"
-    # For openai/ gemini/ qwen/ glm, LiteLLM recognizes by model string and env; keep as-is
+    
+    elif provider == "qwen" or provider == "dashscope":
+        # Use DashScope HTTP adapter for Qwen models
+        key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY")
+        if key:
+            adapter = _dashscope_http_adapter(model=model, api_key=key, api_base=os.getenv("DASHSCOPE_BASE_URL"))
+    
+    # For openai/ gemini/ glm, LiteLLM recognizes by model string and env; keep as-is
     # For openai_compat/custom, prefer env LLM_BASE_URL/LLM_API_KEY; if set, handled by build_llm_from_env fallback
 
     # Build adapter via LiteLLM if not already set by provider-specific logic
