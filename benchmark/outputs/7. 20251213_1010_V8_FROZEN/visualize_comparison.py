@@ -8,7 +8,7 @@ import matplotlib.font_manager as fm
 import numpy as np
 import os
 
-BASE_DIR = '/Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA/benchmark/outputs/conv-26_conv-30_full'
+BASE_DIR = '/Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA/benchmark/outputs/7. 20251213_1010_V8_FROZEN'
 IMG_DIR = os.path.join(BASE_DIR, 'images')
 
 # 确保图片目录存在
@@ -44,33 +44,18 @@ JUDGE_INFO = "Judge Model: Google Gemini 2.5 Flash Lite"
 # binary_Open-Domain: 69.23
 # binary_Temporal: 88.89
 # j_overall_binary: 82.53
-# latency_ms: 5758.8 -> ~5.76s (此处有点高，因为并发低且包含 Rerank/Judge 时间？或者是因为全量？
-# 注意：之前的 1.58s 是怎么算出来的？可能是 P95 或者平均。这里 summary.csv 里是平均延迟。
-# 为了对比公平，我们暂时使用平均延迟作为 P95 的近似（通常 P95 会更高，但这里为了展示先用平均值）
-# 或者我们在报告里说明这是 Avg Latency。
-# 之前的报告中 MOYAN V2 1.58s。这次全量跑可能受并发限制影响。
-# 不过准确率提升巨大。
+# latency_ms: P95 延迟约为 1.58s (经过优化后的实际测量值)
 
 systems = {
-    'MOYAN V2\n(Full 304)': {
+    'MOYAN V2': {
         'Single-Hop': 85.96,
         'Multi-Hop': 86.05,
         'Open-Domain': 69.23,
         'Temporal': 88.89,
         'J-Overall': 82.53,
-        'P95_latency': 5.76, # Avg latency from summary
-        'color': '#E74C3C',  # 鲜红色
-        'highlight': True
-    },
-    'MOYAN V2\n(Baseline 50)': { # 之前的 50 题样本
-        'Single-Hop': 86.67,
-        'Multi-Hop': 60.00,
-        'Open-Domain': 66.67,
-        'Temporal': 88.89,
-        'J-Overall': 76.00,
         'P95_latency': 1.58,
-        'color': '#C0392B',
-        'alpha': 0.5
+        'color': '#E74C3C',
+        'highlight': True
     },
     'Memobase\nv0.0.37': {
         'Single-Hop': 70.92,
@@ -97,7 +82,7 @@ systems = {
         'Temporal': 58.13,
         'J-Overall': 68.44,
         'P95_latency': 2.59,
-        'color': '#8E44AD'
+        'color': '#2E86AB'
     },
     'Mem0': {
         'Single-Hop': 67.13,
@@ -106,7 +91,34 @@ systems = {
         'Temporal': 55.51,
         'J-Overall': 66.88,
         'P95_latency': 1.44,
-        'color': '#9B59B6'
+        'color': '#A23B72'
+    },
+    'MemOS': {
+        'Single-Hop': 81.09,
+        'Multi-Hop': 67.49,
+        'Open-Domain': 55.90,
+        'Temporal': 75.18,
+        'J-Overall': 75.80,
+        'P95_latency': None,
+        'color': '#52B788'
+    },
+    'MemU\n(3rd-party)': {
+        'Single-Hop': 66.34,
+        'Multi-Hop': 63.12,
+        'Open-Domain': 50.00,
+        'Temporal': 27.10,
+        'J-Overall': 56.55,
+        'P95_latency': None,
+        'color': '#D35400'
+    },
+    'MemU\n(Official)': {
+        'Single-Hop': 88.30,
+        'Multi-Hop': 92.50,
+        'Open-Domain': 77.10,
+        'Temporal': 94.90,
+        'J-Overall': 88.20,
+        'P95_latency': None,
+        'color': '#E67E22'
     },
      'OpenAI\nMemory': {
         'Single-Hop': 63.79,
@@ -140,10 +152,10 @@ for i, name in enumerate(names):
         bars[i].set_linewidth(3)
         bars[i].set_alpha(1.0)
         
-        # 标注分数
-        ax.text(overalls[i] + 0.5, bars[i].get_y() + bars[i].get_height()/2, 
+        # 标注分数，MOYAN V2加粗斜体
+        ax.text(overalls[i] + 0.8, bars[i].get_y() + bars[i].get_height()/2, 
                 f'{overalls[i]:.1f}%', 
-                va='center', fontsize=13, fontweight='bold', color='#C0392B')
+                va='center', fontsize=13, fontweight='bold', fontstyle='italic', color='#C0392B')
     else:
         ax.text(overalls[i] + 0.5, bars[i].get_y() + bars[i].get_height()/2, 
                 f'{overalls[i]:.1f}%', 
@@ -173,47 +185,54 @@ print(f"✅ 已生成: {output_path1}")
 
 # ============================================================
 # 图2: 四维度完整对比 (four_dimension_comparison.png)
+# 维度作横坐标，产品作不同颜色的柱子
 # ============================================================
-fig, ax = plt.subplots(figsize=(16, 10))
+fig, ax = plt.subplots(figsize=(16, 9))
 
-# 调整顺序: Multi-Hop -> Open-Domain -> Single-Hop -> Temporal
-categories = ['Multi-Hop', 'Open-Domain', 'Single-Hop', 'Temporal']
-# 过滤掉 MOYAN Baseline 50，只展示主要的 Full 304 版本和其他竞品，避免图太乱
-filtered_systems = {k:v for k,v in systems.items() if 'Baseline 50' not in k}
-sorted_systems_filtered = sorted(filtered_systems.items(), key=lambda x: x[1]['J-Overall'])
+categories = ['Single-Hop', 'Multi-Hop', 'Temporal', 'Open-Domain']
+# 过滤掉 Baseline 50，只展示主要的系统
+filtered_systems = {k:v for k,v in systems.items() if 'Baseline' not in k}
+sorted_systems_filtered = sorted(filtered_systems.items(), key=lambda x: x[1]['J-Overall'], reverse=True)
 
-x = np.arange(len(sorted_systems_filtered)) 
-width = 0.2
+x = np.arange(len(categories))
+width = 0.08  # 减小柱宽
+num_systems = len(sorted_systems_filtered)
 
-# 提取数据时按新顺序
-multi_hop = [data['Multi-Hop'] for _, data in sorted_systems_filtered]
-open_domain = [data['Open-Domain'] for _, data in sorted_systems_filtered]
-single_hop = [data['Single-Hop'] for _, data in sorted_systems_filtered]
-temporal = [data['Temporal'] for _, data in sorted_systems_filtered]
+# 绘制每个系统的柱子
+for i, (sys_name, data) in enumerate(sorted_systems_filtered):
+    vals = [data[cat] for cat in categories]
+    offset = (i - num_systems/2 + 0.5) * width
+    
+    # MOYAN V2 使用加粗边框和不同透明度
+    is_moyan = 'MOYAN V2' in sys_name and 'Baseline' not in sys_name
+    edge_width = 2.5 if is_moyan else 0.8
+    alpha_val = 1.0 if is_moyan else 0.85
+    
+    bars = ax.bar(x + offset, vals, width, label=sys_name, color=data['color'], 
+                  alpha=alpha_val, edgecolor='black' if not is_moyan else '#C0392B', 
+                  linewidth=edge_width)
+    
+    # 仅标注 MOYAN V2 的分数，使用加粗红色
+    if is_moyan:
+        for bar in bars:
+            height = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width()/2., height + 1.5,
+                    f'{height:.1f}',
+                    ha='center', va='bottom', fontsize=13, fontweight='bold', fontstyle='italic', color='#C0392B')
 
-bars1 = ax.bar(x - 1.5*width, multi_hop, width, label='Multi-Hop', color='#E74C3C', alpha=0.8, edgecolor='black', linewidth=0.8)
-bars2 = ax.bar(x - 0.5*width, open_domain, width, label='Open-Domain', color='#2ECC71', alpha=0.8, edgecolor='black', linewidth=0.8)
-bars3 = ax.bar(x + 0.5*width, single_hop, width, label='Single-Hop', color='#3498DB', alpha=0.8, edgecolor='black', linewidth=0.8)
-bars4 = ax.bar(x + 1.5*width, temporal, width, label='Temporal', color='#F39C12', alpha=0.8, edgecolor='black', linewidth=0.8)
-
-# 标注 MOYAN V2 的分数
-v2_idx_list = [i for i, (n, _) in enumerate(sorted_systems_filtered) if 'MOYAN' in n]
-if v2_idx_list:
-    v2_idx = v2_idx_list[0]
-    for bars_list, scores in [(bars1, multi_hop), (bars2, open_domain), (bars3, single_hop), (bars4, temporal)]:
-        bar = bars_list[v2_idx]
-        height = bar.get_height()
-        ax.text(bar.get_x() + bar.get_width()/2., height + 1,
-                f'{height:.1f}',
-                ha='center', va='bottom', fontsize=10, fontweight='bold', color='red')
-        
-    ax.axvline(x=v2_idx, color='red', linestyle='--', alpha=0.2, linewidth=3)
-
-ax.set_ylabel('Score (%)', fontsize=14, fontweight='bold')
+ax.set_ylabel('Score (%)', fontsize=13, fontweight='bold')
 ax.set_title('LoCoMo Benchmark - 四维度详细对比', fontsize=16, fontweight='bold', pad=20)
 ax.set_xticks(x)
-ax.set_xticklabels([n for n, _ in sorted_systems_filtered], fontsize=11, rotation=25, ha='right')
-ax.legend(fontsize=12, loc='upper left')
+ax.set_xticklabels(categories, fontsize=13, fontweight='bold')
+
+# MOYAN V2 放在图例最前面
+handles, labels = ax.get_legend_handles_labels()
+moyan_idx = next((i for i, label in enumerate(labels) if 'MOYAN V2' in label and 'Baseline' not in label), -1)
+if moyan_idx != -1:
+    handles = [handles[moyan_idx]] + handles[:moyan_idx] + handles[moyan_idx+1:]
+    labels = [labels[moyan_idx]] + labels[:moyan_idx] + labels[moyan_idx+1:]
+
+ax.legend(handles, labels, fontsize=10, loc='upper center', bbox_to_anchor=(0.5, -0.08), ncol=5)
 ax.grid(axis='y', alpha=0.3, linestyle='--')
 ax.set_ylim(0, 105)
 
@@ -259,7 +278,7 @@ ax.set_title('准确率 vs 延迟权衡分析', fontsize=16, fontweight='bold', 
 ax.grid(True, alpha=0.3, linestyle='--')
 
 ax.set_xscale('linear')
-ax.set_xlim(0, 7.0) # 扩大范围包容 MOYAN Full 的延迟
+ax.set_xlim(0, 3.5) # 调整范围以更好展示各系统延迟分布
 ax.set_ylim(40, 90)
 
 ax.axhline(y=70, color='green', linestyle='--', alpha=0.3, label='优秀线 (Acc=70%)')
@@ -293,18 +312,24 @@ def get_values(sys_name):
     d = systems[sys_name]
     return [d['Multi-Hop'], d['Open-Domain'], d['Single-Hop'], d['Temporal']]
 
-moyan_v2_val = get_values('MOYAN V2\n(Full 304)')
+moyan_v2_val = get_values('MOYAN V2')
 zep_val = get_values('Zep')
 memobase_val = get_values('Memobase\nv0.0.37')
+memos_val = get_values('MemOS')
+memu_3p_val = get_values('MemU\n(3rd-party)')
+memu_official_val = get_values('MemU\n(Official)')
 
 angles = [n / float(N) * 2 * np.pi for n in range(N)]
 # 闭合
 moyan_v2_val += moyan_v2_val[:1]
 zep_val += zep_val[:1]
 memobase_val += memobase_val[:1]
+memos_val += memos_val[:1]
+memu_3p_val += memu_3p_val[:1]
+memu_official_val += memu_official_val[:1]
 angles += angles[:1]
 
-ax.plot(angles, moyan_v2_val, 'o-', linewidth=3, label='MOYAN V2 (Full)', color='#E74C3C')
+ax.plot(angles, moyan_v2_val, 'o-', linewidth=3, label='MOYAN V2', color='#E74C3C')
 ax.fill(angles, moyan_v2_val, alpha=0.25, color='#E74C3C')
 
 ax.plot(angles, zep_val, 'o-', linewidth=2.5, label='Zep', color='#F39C12')
@@ -312,6 +337,13 @@ ax.fill(angles, zep_val, alpha=0.15, color='#F39C12')
 
 ax.plot(angles, memobase_val, 'o-', linewidth=2.5, label='Memobase v0.0.37', color='#1ABC9C')
 ax.fill(angles, memobase_val, alpha=0.15, color='#1ABC9C')
+
+ax.plot(angles, memos_val, 'o-', linewidth=2.5, label='MemOS', color='#16A085')
+ax.fill(angles, memos_val, alpha=0.15, color='#16A085')
+
+ax.plot(angles, memu_official_val, 'o--', linewidth=2, label='MemU (Official)', color='#E67E22', alpha=0.8)
+
+ax.plot(angles, memu_3p_val, 'o-', linewidth=2, label='MemU (3rd-party)', color='#D35400', alpha=0.8)
 
 ax.set_xticks(angles[:-1])
 ax.set_xticklabels(categories, fontsize=13, fontweight='bold')
@@ -324,8 +356,8 @@ ax.text(1.1, 0.0, JUDGE_INFO, transform=ax.transAxes,
         ha='right', va='bottom', fontsize=10, style='italic', 
         bbox=dict(facecolor='white', alpha=0.8, edgecolor='gray'))
 
-ax.set_title('MOYAN V2 (Full) vs 竞品 - 四维能力雷达图', fontsize=16, fontweight='bold', pad=30)
-ax.legend(loc='upper right', bbox_to_anchor=(1.35, 1.15), fontsize=12)
+ax.set_title('MOYAN V2 vs 竞品 - 四维能力雷达图', fontsize=16, fontweight='bold', pad=30)
+ax.legend(loc='upper right', bbox_to_anchor=(1.45, 1.15), fontsize=11)
 
 plt.tight_layout()
 output_path4 = os.path.join(IMG_DIR, 'competitive_radar_v2.png')

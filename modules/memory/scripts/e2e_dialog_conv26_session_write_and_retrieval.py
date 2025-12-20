@@ -262,6 +262,38 @@ def _render_report_md(aggregate: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def build_judge_from_memory_config() -> Optional["object"]:
+    """Best-effort build of LLMJudge using memory.config.yaml (llm.judge)."""
+    try:
+        from modules.memory.application.config import get_llm_selection  # type: ignore
+        from benchmark.evaluation.llm_judge import JudgeConfig, LLMJudge  # type: ignore
+    except Exception:
+        return None
+
+    cfg = load_memory_config()
+    sel = get_llm_selection(cfg, "judge")
+    provider = str(sel.get("provider") or "").strip().lower()
+    model = str(sel.get("model") or "").strip()
+    if not provider or not model:
+        return None
+
+    backend: Optional[str] = None
+    if provider in {"openai", "openrouter", "anthropic", "gemini", "dashscope"}:
+        backend = provider
+    elif provider == "qwen":
+        # Qwen via DashScope
+        backend = "dashscope"
+
+    if backend is None:
+        return None
+
+    try:
+        cfg_j = JudgeConfig(backend=backend, model=model)
+        return LLMJudge(cfg_j)
+    except Exception:
+        return None
+
+
 async def _run(args: argparse.Namespace) -> int:
     sample = _load_locomo_sample(Path(args.input), str(args.sample_id))
     turns = build_turns_for_session_write(sample)
@@ -299,11 +331,18 @@ async def _run(args: argparse.Namespace) -> int:
     judge_error: str | None = None
     if bool(args.judge):
         try:
-            from benchmark.evaluation.llm_judge import create_judge_from_env
+            from benchmark.evaluation.llm_judge import create_judge_from_env  # type: ignore
 
-            judge = create_judge_from_env()
+            # 1) 优先使用 memory.config.yaml 中的 llm.judge 配置
+            judge = build_judge_from_memory_config()
+            # 2) 若配置缺失或构造失败，则回退到旧的 env 路径
             if judge is None:
-                raise RuntimeError("judge env is not configured (see benchmark/evaluation/llm_judge.py).")
+                judge = create_judge_from_env()
+            if judge is None:
+                raise RuntimeError(
+                    "judge is not configured via memory.config.yaml or environment "
+                    "(see memory.llm.judge and benchmark/evaluation/llm_judge.py)."
+                )
         except Exception as exc:
             judge = None
             judge_error = f"{type(exc).__name__}: {str(exc)[:240]}"

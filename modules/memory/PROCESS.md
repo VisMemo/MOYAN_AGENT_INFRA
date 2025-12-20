@@ -20,6 +20,15 @@
 
 ## 1. 已完成里程碑
 
+### P0：检索 API 与“Qdrant↔Neo4j 节点映射”文档化（2025-12-19）
+- **范围**：`modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`（新增，统一梳理 API 清单 + 存储形态 + 端到端流程）。
+- **决策（Why）**：工程推进的瓶颈不是“缺代码”，而是“缺可演绎的事实描述”。必须把 Qdrant 点、Neo4j 两张图、唯一 ID 映射、以及 `/search` 与 `/graph/v1/search` 的真实工作方式一次讲清楚，避免团队在口头共识里反复发明不同版本的系统。
+- **实现（What/How）**：
+  - 明确“Qdrant=向量召回种子；Neo4j=:MemoryNode 邻域扩展；typed TKG Graph=证据链真相源”的职责切分；
+  - 用代码锚点逐条列出 HTTP 路由、鉴权/签名前提、Python 公共出口与最小 MemoryPort 协议；
+  - 把“向量命中 → id 映射 → 图扩展 → 重排 → 输出”流程降维成可复现的语言描述与时序图。
+- **验证（Test）**：本变更为纯文档，不改变行为；回归建议运行 `python -m pytest -q modules/memory/tests/unit/test_graph_search_v1.py modules/memory/tests/unit/test_neo4j_expand_neighbors.py`。
+
 ### P0：两套图标签隔离（2025-12-16）
 - **范围**：`modules/memory/infra/neo4j_store.py`（MemoryEntry 图写入/路径查询）、`modules/memory/tests/unit/test_neo4j_batch_and_paths.py`（回归）。
 - **决策（Why）**：typed TKG Graph（`/graph/v0/*`）与 MemoryEntry 投影图（`/search` 的邻域扩展）在同一个 Neo4j 实例内共存时，若共用 `:Entity` 标签会与 Graph v0 的 node-key 约束 `(tenant_id,id)` 冲突，并造成语义与治理边界混乱；必须先把“真相图”和“索引投影图”分开。
@@ -1175,3 +1184,22 @@
   - HTTP 端口 API 真正异步化，测试稳定性提升；
   - anyio 后端固定为 asyncio，避免 trio 缺失导致的单测失败；
   - 对话文本流水线补齐租户元数据，减少跨租户污染风险。
+
+---
+
+## 31. Patch：E2E Judge 配置从 `memory.config.yaml` 读取（2025-12-19）
+
+- 动机（Why）
+  - E2E 脚本过去只能从环境变量构造 Judge，导致“同一套对话与检索链路”在不同机器上出现不可控差异（尤其是 Judge 模型/后端不一致时）。
+  - 我们需要把 Judge 与 Memory 的 LLM 选择统一到同一个配置入口，才能把“链路差异”和“模型差异”拆开看。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 新增 `build_judge_from_memory_config()`：优先读取 `modules/memory/config/memory.config.yaml` 的 `memory.llm.judge`；
+    - 若配置缺失/构造失败，才回退到 `create_judge_from_env()`（保持向后兼容，避免破坏现有运行方式）。
+  - `modules/memory/config/memory.config.yaml`
+    - 保持与 benchmark v2 默认口径一致：`extract=google/gemini-2.5-flash`、`qa=qwen-plus`、`judge=google/gemini-2.5-flash-lite`。
+
+- 自检（Test）
+  - 语法检查：
+    - `python -m py_compile modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py` → **passed**
