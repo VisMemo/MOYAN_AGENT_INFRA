@@ -14,6 +14,9 @@
   - 高层编排 API：`memory.session_write(...)` / `memory.retrieval(...)`（客户端库，无新端口）
 - `modules/memory/docs/GRAPH_v1.md`
   - 图模型 v1 与“图扩展”的默认行为（几跳、白名单、上限与治理）
+- `modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`
+  - Qdrant/Neo4j 里分别存什么、如何用唯一 ID 对齐
+  - `/search`（Qdrant ANN → Neo4j 邻域扩展 → 重排）与 `/graph/v1/search`（Graph-first）的全量 API 与端到端流程
 
 ---
 
