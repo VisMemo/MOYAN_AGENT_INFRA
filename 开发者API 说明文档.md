@@ -153,6 +153,57 @@ curl -X POST "http://localhost:8000/write" \
 
 ---
 
+### 2.2.1 会话写入（Session Write，推荐的对话接入方式）
+
+> 重要：`session_write` 不是一个独立的 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + 图谱写入（TKG）+（可选）LLM 抽取。  
+> 适用场景：上游产品在“会话关闭/结束”时，**固定调用一次**，把本次会话的 turn 列表整体写入。
+
+#### 输入：你需要提供什么（最小可用）
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| **tenant_id** | `string` | **Yes** | 租户隔离边界。通常与 Header 的 `X-Tenant-ID` 对齐。 |
+| **user_tokens** | `List[str]` | **Yes** | 用户身份 Token 列表（硬隔离/多身份）。示例：`["u:1001"]` 或 `["u:1001","p:bot"]`。 |
+| **session_id** | `string` | **Yes** | 本次会话的稳定 ID（用于幂等）。同一 `session_id` 重复写入会被 marker 去重（除非显式 overwrite）。 |
+| **memory_domain** | `string` | No | 业务域隔离，默认 `"dialog"`。 |
+| **turns** | `List[Object]` | **Yes** | 对话轮次列表（见下方 Turn Schema）。 |
+
+#### Turn Schema（每一条 turn 的输入规范）
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| **text** / **content** | `string` | **Yes** | turn 的文本内容（二选一）。 |
+| **role** / **speaker** | `string` | Strongly recommended | 角色/说话人。推荐使用 `user/assistant/tool/system`；若缺失会回退为 `"Unknown"`，会显著影响实体/归因与可解释性。 |
+| **timestamp_iso** | `string` | Strongly recommended | ISO8601 时间戳（如 `2025-12-21T10:00:00Z`）。缺失会导致时序相关能力（L2）下降。 |
+| **dia_id** | `string` | No | 上游对话 turn 的稳定定位符（例如 `"D3:16"`）。用于证据对齐与 debug。 |
+| **session_idx** / **session** | `integer` | No | session 分段编号（多 session 对话时使用）。 |
+| **session_date_time** / **session_ref_time** | `string` | No | session 的参考时间（可选）。 |
+
+#### 强约束建议（避免“写了等于没写”）
+
+1. **不要把整段会话拼成一个大字符串只写 1 条 turn**：系统会把它当成 1 个事件，时序与证据粒度都会失真。  
+2. **必须按 turn 切分**：至少按 `role`（user/assistant/tool）拆分成多条 turn。  
+3. **尽量提供 `timestamp_iso`**：否则时序相关问题只能做语义猜测。
+
+#### SDK 调用示例（推荐）
+
+```python
+from modules.memory import session_write
+
+await session_write(
+    svc,
+    tenant_id="moyan_dev",
+    user_tokens=["u:user_123"],
+    session_id="sess_2025_12_21_0001",
+    memory_domain="dialog",
+    turns=[
+        {"dia_id": "1", "role": "user", "text": "我想办领养，需要从哪里开始？", "timestamp_iso": "2025-12-21T10:00:00Z"},
+        {"dia_id": "2", "role": "assistant", "text": "可以先研究机构/律师并准备材料…", "timestamp_iso": "2025-12-21T10:00:05Z"},
+        {"dia_id": "3", "role": "tool", "text": "tool=web_search result=...", "timestamp_iso": "2025-12-21T10:00:08Z"},
+    ],
+)
+```
+
 ### 2.3 更新 (Update)
 
 部分更新已存在记忆的元数据或内容。
@@ -267,4 +318,3 @@ curl -X POST "http://localhost:8000/write" \
 | **409** | 冲突或安全策略拦截（如尝试删除被锁定的记忆）。 |
 | **500** | 服务器内部错误（如数据库连接失败）。 |
 | **504** | 超时（Qdrant 或 Neo4j 响应过慢）。 |
-

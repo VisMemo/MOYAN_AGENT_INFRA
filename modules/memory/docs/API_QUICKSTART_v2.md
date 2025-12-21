@@ -231,7 +231,7 @@ def retrieval(
     *,
     base_url: str,
     tenant_id: str,
-    strategy: str = "dialog_v1",       # "dialog_v1" / "video_v1" 等
+    strategy: str = "dialog_v2",       # "dialog_v1" / "dialog_v2" / "video_v1" 等
     query: str,
     user_tokens: list[str],
     user_match: str = "all",

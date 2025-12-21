@@ -166,7 +166,7 @@ async def retrieval(
     tenant_id: str,
     user_tokens: Sequence[str],
     query: str,
-    strategy: str = "dialog_v1",
+    strategy: str = "dialog_v2",
     topk: int = 30,
     memory_domain: str = "dialog",
     user_match: str = "all",

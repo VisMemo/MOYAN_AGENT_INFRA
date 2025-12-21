@@ -1399,3 +1399,23 @@
 - 使用（Run）
   - 跳过写入、并发 20（探测限流）：
     - `python -m modules.memory.scripts.e2e_dialog_conv26_session_write_and_retrieval --sample-id conv-26 --skip-session-write --concurrency 20 ...`
+
+---
+
+## 39. Patch：`retrieval()` 默认策略切换为 `dialog_v2`（2025-12-21）
+
+- 动机（Why）
+  - 当前工程主线已以 `dialog_v2` 作为默认检索策略（多路并行召回 + 候选池融合 + explain），继续默认 `dialog_v1` 会让调用方在“不传 strategy”时拿到过时基线。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - `retrieval(..., strategy: str = "dialog_v2")`（默认策略改为 v2）
+  - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+    - 对所有 v1 测试显式传 `strategy="dialog_v1"`，避免测试依赖默认值。
+  - `modules/memory/docs/API_QUICKSTART_v2.md`
+    - 更新签名示例默认 strategy 为 `dialog_v2`。
+  - `modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`
+    - 更新文档：默认策略为 `dialog_v2`，`dialog_v1` 作为 benchmark/回归基线。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
