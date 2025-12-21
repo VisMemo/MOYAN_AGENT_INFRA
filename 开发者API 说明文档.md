@@ -1,320 +1,635 @@
-# MOYAN Memory Developer API Reference
+# MOYAN Memory 开发者 API 说明（HTTP）
 
-> **Base URL**: `http://<host>:8000`  
-> **Protocol**: HTTP/1.1 REST  
-> **Content-Type**: `application/json`
+> **Base URL**：`http://<host>:8000`  
+> **协议**：HTTP/1.1 REST（JSON）  
+> **Content-Type**：`application/json`  
+> **租户隔离**：`auth.enabled=false`（开发/实验默认）时，所有请求必须携带 `X-Tenant-ID`；`auth.enabled=true` 时租户从 Token/JWT 解析，但仍建议同时带上 `X-Tenant-ID` 便于排障与显式对齐。
 
-本文档为 MOYAN Memory 模块的 HTTP 接口参考手册。
-
----
-
-## 1. 认证与通用头 (Authentication & Headers)
-
-所有接口均需要以下 Header：
-
-| Header Key | Required | Description | Example |
-| :--- | :--- | :--- | :--- |
-| **X-Tenant-ID** | **YES** | 租户 ID（**硬隔离边界**）。开发模式下必填；生产模式下建议设为 `default` 或实际租户名。 | `moyan_dev` |
-| **Content-Type** | **YES** | 固定值。 | `application/json` |
-| **X-API-Token** | No* | 生产环境鉴权 Token（若开启 `auth.enabled` 则必填）。 | `sk-123456` |
+本文件面向“要接入 MOYAN Memory 的开发者”。目标不是讲架构故事，而是给你一份**可跑通、可对齐、可排障**的接口契约与使用规范。
 
 ---
 
-## 2. 核心接口 (Core Endpoints)
+## 目录
 
-### 2.1 搜索 / 检索 (Search)
+1. [概览](#1-概览)
+2. [鉴权与安全](#2-鉴权与安全)
+3. [快速开始（最小闭环）](#3-快速开始最小闭环)
+4. [核心概念与数据契约](#4-核心概念与数据契约)
+5. [API 参考（HTTP）](#5-api-参考http)
+6. [错误码与重试](#6-错误码与重试)
+7. [限制与性能](#7-限制与性能)
+8. [兼容性与版本治理](#8-兼容性与版本治理)
+9. [最佳实践：对话接入（Session Write）](#9-最佳实践对话接入session-write)
 
-执行混合检索（向量 + 关键词 + 图扩展 + 时效性重排）。
+---
 
-*   **Endpoint**: `/search`
-*   **Method**: `POST`
+## 1. 概览
 
-#### Request Body Schema
+### 1.1 服务定位（你到底在调用什么）
 
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **query** | `string` | **Yes** | 自然语言查询语句。 |
-| **topk** | `integer` | No | 返回结果数量。默认 `10`。 |
-| **expand_graph** | `boolean` | No | 是否开启图邻域扩展。默认 `true`。 |
-| **filters** | `Object` | No | 过滤条件对象（见下表）。 |
+MOYAN Memory 是一个“**可检索的记忆服务**”，核心能力分两层：
 
-**filters 对象详情**:
+1. **Memory 层（召回 + 过滤 +（可选）图扩展 + 重排）**：入口是 `POST /search`。  
+   - 典型用途：Agent 运行时给 LLM 补证据（你不会在这里做 QA 判题）。
+2. **Graph 层（强类型 TKG：实体/事件/证据/时间片…）**：入口是一组 `/graph/v0/*`、`/graph/v1/*`。  
+   - 典型用途：需要“可解释结构”和“精确过滤/枚举/时间轴”的应用。
 
-| Filter Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **tenant_id** | `string` | **Yes** | 必须与 Header 中的 Tenant ID 一致。 |
-| **user_id** | `List[str]` | No | 用户身份 Token 列表（支持多重身份）。例如 `["u:1001", "p:bot"]`。 |
-| **user_match** | `string` | No | 用户匹配模式。`"any"` (命中其一) 或 `"all"` (命中全部)。默认 `"any"`。 |
-| **memory_domain**| `string` | No | 业务域隔离。如 `"dialog"`, `"coding"`。 |
-| **run_id** | `string` | No | 会话/任务 ID 隔离。 |
-| **modality** | `List[str]` | No | 模态过滤。如 `["text"]`。 |
-| **time_range** | `Object` | No | 时间范围。`{"gte": 1700000000, "lte": 1700000100}` (Unix Timestamp)。 |
+一句话：**`/search` 解决“模糊召回”，Graph API 解决“结构化精确查询与证据链”。**
 
-#### Request Example
+### 1.2 你需要关心的最小集成路径
+
+你不需要一上来就用全套接口。最小可用集成是：
+
+1. 写入（推荐：会话结束时一次性写入）  
+   - **高层接入（推荐）**：使用 `session_write`（SDK/Client API；不是 HTTP 端点），把 `turns` 写进去，服务端完成切分/抽取/写图/向量索引。  
+   - **低层接入（兜底）**：直接 `POST /write` 写 `MemoryEntry`（你需要自己决定写什么、怎么切分）。
+2. 检索（Agent 运行时）  
+   - `POST /search` 返回 `hits`（证据候选）+ `neighbors`（可选图扩展）+ `trace`（调试）。
+
+### 1.3 两套检索入口的差异（必须说清）
+
+这里是一个常见误解来源，直接写死：
+
+- `POST /search`：**向量召回（Qdrant ANN）为主**，可选叠加 BM25、图扩展（Neo4j）与时间衰减重排。适合自然语言“隐式”查询。
+- `POST /graph/v1/search`：**图谱侧全文索引/结构化事件搜索**（Neo4j 侧），更偏“关键词/明确实体/明确短语”。它不是向量近似召回的替代品。
+
+所以：如果你的 query 大多是“隐式语义”（用户自然语言问题），**不要指望 Graph-first 直接召回**；正确路线通常是：
+
+1) `/search` 先召回 seeds → 2)（可选）图扩展/解释 → 3) 再做融合/重排/裁剪。
+
+---
+
+## 2. 鉴权与安全
+
+本服务的“安全”分三层：**租户隔离 → 鉴权（Token/JWT） → 变更操作签名（HMAC）**。你需要根据部署配置选择对应集成方式。
+
+### 2.1 必需 Header（所有请求都应带）
+
+| Header | 必需 | 说明 |
+| --- | --- | --- |
+| `Content-Type` | 是（POST/PUT/PATCH） | 固定 `application/json` |
+| `X-Tenant-ID` | 视配置 | `auth.enabled=false` 时 **必须**；`auth.enabled=true` 时 **建议**（租户以 token 解析为准） |
+
+### 2.2 Token / JWT 鉴权（可选）
+
+服务端配置由 `modules/memory/api/server.py` 读取运行时配置：
+
+- `auth.enabled=false`：不校验 token，但会强制要求 `X-Tenant-ID`，并以其作为租户边界。
+- `auth.enabled=true`：需要 `X-API-Token`（或配置的 header 名称），租户从以下路径解析：
+  - JWT：按 `jwks_url/audience/issuer/tenant_claim` 等校验并取 tenant；
+  - token_map：静态 token → tenant 映射；
+  - static_token：单一 token + tenant_id 配置。
+
+> 你不需要猜：服务端会用 `401` 明确告诉你是 `missing_token / invalid_token / unauthorized / tenant_claim_missing`。
+
+### 2.3 变更操作签名（HMAC，按需启用）
+
+当 `auth.signing.required=true` 时，所有“**写/改/删/配置变更**”接口会额外要求签名，防止误写与重放：
+
+- Header 名（默认）：
+  - `X-Signature-Ts`：秒级 Unix 时间戳（整数）
+  - `X-Signature`：HMAC-SHA256 十六进制摘要
+- 时间偏移容忍：默认 `±300s`（可配置）
+
+签名计算方式（与服务端一致）：
+
+```text
+payload = f"{ts}.{request_path}" + "." + raw_request_body_bytes
+signature = hex(hmac_sha256(secret, payload))
+```
+
+其中：
+- `request_path` 只包含路径（例如 `/write`），不含 host/query；
+- `raw_request_body_bytes` 是原始请求体字节串（注意 JSON 空格/字段顺序会影响签名；建议固定序列化方式）；
+- `secret` 由服务端按 tenant 选择（tenant 专属 secret 或 default_secret）。
+
+### 2.4 安全相关的“非功能行为”
+
+- **请求体大小限制**：超过阈值直接 `413`（服务端可配置，默认 10MiB 量级）。
+- **写接口限流**：仅对“变更接口”限流；触发返回 `429` + `Retry-After: 60`。
+- **高成本接口熔断**：`/search`、`/timeline_summary`、`/graph/v1/search` 等属于高成本端点：
+  - 连续失败会短暂熔断，返回 `503 temporarily unavailable` + `Retry-After`；
+  - 单次执行有超时上限（默认 15s，超时为 `504`）。
+
+---
+
+## 3. 快速开始（最小闭环）
+
+本节目标：你复制粘贴就能跑通一条“写入 → 检索”的闭环，并理解返回结构。
+
+### 3.1 基础：健康检查
 
 ```bash
-curl -X POST "http://localhost:8000/search" \
-     -H "Content-Type: application/json" \
-     -H "X-Tenant-ID: moyan_dev" \
-     -d '{
-           "query": "用户喜欢吃什么水果？",
-           "topk": 5,
-           "expand_graph": true,
-           "filters": {
-             "tenant_id": "moyan_dev",
-             "user_id": ["u:user_123"],
-             "user_match": "all",
-             "memory_domain": "dialog"
-           }
-         }'
+curl -sS "http://127.0.0.1:8000/health" -H "X-Tenant-ID: t1"
 ```
 
-#### Response Example
+### 3.2 写入：`POST /write`（最小可用）
 
-```json
-{
-  "hits": [
-    {
-      "id": "mem_uuid_1",
-      "score": 0.85,
-      "payload": {
-        "contents": ["用户说他最爱吃苹果。"],
-        "metadata": { ... }
-      },
-      "vector": null
-    }
-  ],
-  "neighbors": { ... }, // 图扩展结果
-  "trace": { ... }      // 调试信息
-}
-```
-
----
-
-### 2.2 写入 / 记忆存储 (Write)
-
-批量写入记忆条目。系统会自动处理 ID 生成和 Upsert 逻辑。
-
-*   **Endpoint**: `/write`
-*   **Method**: `POST`
-
-#### Request Body Schema
-
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **entries** | `List[Object]` | **Yes** | 记忆条目列表（见下方 `MemoryEntry` 定义）。 |
-| **links** | `List[Object]` | No | 显式构建的边列表（用于手动关联）。 |
-| **upsert** | `boolean` | No | 是否执行覆盖更新。默认 `true`。 |
-| **return_id_map**| `boolean` | No | 是否返回 `逻辑ID -> 真实UUID` 的映射表。默认 `false`。 |
-
-**MemoryEntry 对象详情 (在 entries 列表中)**:
-
-| Entry Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **id** | `string` | No | 唯一 ID。不传由系统生成 UUID。支持临时 ID（需配合 `return_id_map`）。 |
-| **kind** | `string` | **Yes** | 记忆类型。`"episodic"` (事件) 或 `"semantic"` (语义)。 |
-| **modality** | `string` | **Yes** | 模态。`"text"`, `"image"`, `"audio"`. |
-| **contents** | `List[str]` | **Yes** | 内容列表。`contents[0]` 为主内容。 |
-| **metadata** | `Object` | **Yes** | 元数据（见下表）。 |
-
-**metadata 对象详情**:
-
-| Metadata Key | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **tenant_id** | `string` | **Yes** | 租户 ID。 |
-| **user_id** | `List[str]` | No | 归属的用户 Token 列表。 |
-| **memory_domain** | `string` | No | 业务域。 |
-| **source** | `string` | No | 来源标识。如 `"manual"`, `"extraction"`. |
-| **timestamp** | `float` | No | Unix 时间戳。默认当前时间。 |
-
-#### Request Example
+> 注意：写入接口可能要求签名（取决于 `auth.signing.required`）。下例省略签名，适用于未启用签名的开发环境。
 
 ```bash
-curl -X POST "http://localhost:8000/write" \
-     -H "Content-Type: application/json" \
-     -H "X-Tenant-ID: moyan_dev" \
-     -d '{
-           "upsert": true,
-           "entries": [
-             {
-               "kind": "semantic",
-               "modality": "text",
-               "contents": ["用户是一个Python开发者"],
-               "metadata": {
-                 "tenant_id": "moyan_dev",
-                 "user_id": ["u:user_123"],
-                 "memory_domain": "profile",
-                 "source": "manual"
-               }
-             }
-           ]
-         }'
+curl -sS "http://127.0.0.1:8000/write" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "upsert": true,
+    "entries": [
+      {
+        "kind": "semantic",
+        "modality": "text",
+        "contents": ["用户喜欢苹果"],
+        "metadata": {
+          "user_id": ["u:1001"],
+          "memory_domain": "dialog",
+          "source": "manual",
+          "timestamp": 1734775200
+        }
+      }
+    ]
+  }'
+```
+
+### 3.3 检索：`POST /search`
+
+```bash
+curl -sS "http://127.0.0.1:8000/search" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "query": "他喜欢吃什么？",
+    "topk": 10,
+    "expand_graph": true,
+    "graph_backend": "memory",
+    "filters": {
+      "tenant_id": "t1",
+      "user_id": ["u:1001"],
+      "user_match": "any",
+      "memory_domain": "dialog",
+      "modality": ["text"]
+    }
+  }'
+```
+
+你会得到：
+- `hits[]`：候选列表（每条含 `id/score/entry`）
+- `neighbors`：可选图扩展结果（用于解释与邻域补证据）
+- `trace`：调试信息（实验/排障用；不保证稳定字段）
+
+### 3.4 Graph-first：`POST /graph/v1/search`（结构化事件候选）
+
+```bash
+curl -sS "http://127.0.0.1:8000/graph/v1/search" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "query": "Caroline 喜欢什么画",
+    "topk": 10,
+    "include_evidence": true
+  }'
 ```
 
 ---
 
-### 2.2.1 会话写入（Session Write，推荐的对话接入方式）
+## 4. 核心概念与数据契约
 
-> 重要：`session_write` 不是一个独立的 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + 图谱写入（TKG）+（可选）LLM 抽取。  
-> 适用场景：上游产品在“会话关闭/结束”时，**固定调用一次**，把本次会话的 turn 列表整体写入。
+### 4.1 隔离与归属：Tenant / User Token / Domain / Run
 
-#### 输入：你需要提供什么（最小可用）
+| 概念 | 字段 | 作用 | 备注 |
+| --- | --- | --- | --- |
+| 租户隔离 | `X-Tenant-ID` 或 token 中 tenant | 数据硬隔离边界 | 租户混用=灾难 |
+| 用户隔离 | `filters.user_id[]` / `metadata.user_id[]` | 同租户内的强隔离 principal | 可支持多身份（`u:*` + `p:*`） |
+| 业务域隔离 | `filters.memory_domain` / `metadata.memory_domain` | 同用户的不同业务域 | 示例：`dialog/profile/coding` |
+| 会话/任务隔离 | `filters.run_id` / `metadata.run_id` | 强约束“只在某次会话/任务内” | benchmark/实验强烈建议使用 |
 
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **tenant_id** | `string` | **Yes** | 租户隔离边界。通常与 Header 的 `X-Tenant-ID` 对齐。 |
-| **user_tokens** | `List[str]` | **Yes** | 用户身份 Token 列表（硬隔离/多身份）。示例：`["u:1001"]` 或 `["u:1001","p:bot"]`。 |
-| **session_id** | `string` | **Yes** | 本次会话的稳定 ID（用于幂等）。同一 `session_id` 重复写入会被 marker 去重（除非显式 overwrite）。 |
-| **memory_domain** | `string` | No | 业务域隔离，默认 `"dialog"`。 |
-| **turns** | `List[Object]` | **Yes** | 对话轮次列表（见下方 Turn Schema）。 |
+### 4.2 MemoryEntry（/write 的基本写入单位）
 
-#### Turn Schema（每一条 turn 的输入规范）
+`POST /write` 的 `entries[]` 每一项都将被校验为 `MemoryEntry`（见 `modules/memory/contracts/memory_models.py`）。
 
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **text** / **content** | `string` | **Yes** | turn 的文本内容（二选一）。 |
-| **role** / **speaker** | `string` | Strongly recommended | 角色/说话人。推荐使用 `user/assistant/tool/system`；若缺失会回退为 `"Unknown"`，会显著影响实体/归因与可解释性。 |
-| **timestamp_iso** | `string` | Strongly recommended | ISO8601 时间戳（如 `2025-12-21T10:00:00Z`）。缺失会导致时序相关能力（L2）下降。 |
-| **dia_id** | `string` | No | 上游对话 turn 的稳定定位符（例如 `"D3:16"`）。用于证据对齐与 debug。 |
-| **session_idx** / **session** | `integer` | No | session 分段编号（多 session 对话时使用）。 |
-| **session_date_time** / **session_ref_time** | `string` | No | session 的参考时间（可选）。 |
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | `string` | 否 | 不传则服务端生成 UUID；可传“逻辑 id”，配合 `return_id_map=true` 获取映射 |
+| `kind` | `"episodic" \| "semantic"` | 是 | 事件类/语义事实类 |
+| `modality` | `"text" \| "image" \| "audio" \| "structured"` | 是 | 模态 |
+| `contents` | `string[]` | 是 | 主文本在 `contents[0]`（必须是数组） |
+| `vectors` | `{[name: string]: number[]}` | 否 | 预计算向量（缺省则服务端 embedding） |
+| `metadata` | `object` | 是 | 任意键值；建议包含下面的 scoping 字段 |
 
-#### 强约束建议（避免“写了等于没写”）
+建议的 `metadata` 最小集合（强烈建议遵守）：
 
-1. **不要把整段会话拼成一个大字符串只写 1 条 turn**：系统会把它当成 1 个事件，时序与证据粒度都会失真。  
-2. **必须按 turn 切分**：至少按 `role`（user/assistant/tool）拆分成多条 turn。  
-3. **尽量提供 `timestamp_iso`**：否则时序相关问题只能做语义猜测。
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tenant_id` | `string` | 可省略（服务端会从鉴权上下文回填），但建议显式写 |
+| `user_id` | `string[]` | 用户 token 列表 |
+| `memory_domain` | `string` | 业务域 |
+| `run_id` | `string` | 会话/任务 id（可选） |
+| `timestamp` | `number` | Unix 秒级时间戳（可选；用于时序/recency） |
+| `source` | `string` | 来源标识（例如 `manual/extraction/...`） |
 
-#### SDK 调用示例（推荐）
+### 4.3 SearchFilters（/search 的过滤条件）
 
-```python
-from modules.memory import session_write
+`POST /search` 的 `filters` 会被校验为 `SearchFilters`（见 `modules/memory/contracts/memory_models.py`）。常用字段如下：
 
-await session_write(
-    svc,
-    tenant_id="moyan_dev",
-    user_tokens=["u:user_123"],
-    session_id="sess_2025_12_21_0001",
-    memory_domain="dialog",
-    turns=[
-        {"dia_id": "1", "role": "user", "text": "我想办领养，需要从哪里开始？", "timestamp_iso": "2025-12-21T10:00:00Z"},
-        {"dia_id": "2", "role": "assistant", "text": "可以先研究机构/律师并准备材料…", "timestamp_iso": "2025-12-21T10:00:05Z"},
-        {"dia_id": "3", "role": "tool", "text": "tool=web_search result=...", "timestamp_iso": "2025-12-21T10:00:08Z"},
-    ],
-)
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tenant_id` | `string` | 强制租户边界（建议与 header/token 一致） |
+| `user_id` | `string[]` | 用户 token 列表 |
+| `user_match` | `"any" \| "all"` | 用户 token 匹配策略（默认 `any`） |
+| `memory_domain` | `string` | 业务域 |
+| `run_id` | `string` | 会话/任务隔离 |
+| `modality` | `string[]` | 过滤模态（`text/image/audio/structured`） |
+| `time_range` | `{gte?: any, lte?: any}` | 时间范围（通常是 Unix 秒/毫秒；以写入为准） |
+| `memory_type` | `string[]` | `["episodic","semantic"]` |
+| `source` | `string[]` | 来源过滤（例如 `["m3","mem0","ctrl"]`，以及你们内部索引来源） |
+| `entities` | `string[]` | 实体过滤（如果写入时做过实体标注） |
+
+### 4.4 /search 的工作方式（可解释版本）
+
+`POST /search` 的核心是“**先召回，再扩展，再重排**”：
+
+1. 向量召回（Qdrant ANN）：从候选集合里取 topK seeds  
+2.（可选）图扩展（Neo4j）：`expand_graph=true` 时从 seeds 扩展邻域，补充相关证据/节点  
+3. 重排：融合向量/BM25/图信号/时间衰减（权重可通过 `/config/search/rerank` 热更新）
+
+`graph_backend`：
+- `memory`：使用通用 Memory 图扩展（默认，保持兼容）
+- `tkg`：使用 TKG 图扩展（更结构化，但需要对应图已写入）
+
+---
+
+## 5. API 参考（HTTP）
+
+> 规则：每个端点都写清楚 Purpose / Auth / Request / Response / Errors。  
+> 说明：下文“需要签名”仅在 `auth.signing.required=true` 时生效。
+
+### 5.1 健康与指标
+
+#### 5.1.1 健康检查（GET `/health`）
+
+- Purpose：探活（以及后端健康状态）
+- Auth：需要（与部署一致；开发环境仅需 `X-Tenant-ID`）
+- Response：由服务端返回健康信息（结构可能变化）
+
+#### 5.1.2 指标（GET `/metrics`，GET `/metrics_prom`）
+
+- Purpose：服务端指标
+- Auth：需要
+- Response：
+  - `/metrics` 返回 JSON
+  - `/metrics_prom` 返回 Prometheus 文本
+
+### 5.2 检索（POST `/search`）
+
+- Purpose：混合检索（向量召回 + 可选图扩展 + 重排）
+- Auth：需要（高成本端点，可能 `503/504`）
+- Request（body）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `query` | `string` | 是 | - | 自然语言 query |
+| `topk` | `number` | 否 | `10` | 返回 hits 数 |
+| `expand_graph` | `boolean` | 否 | `true` | 是否扩展邻域 |
+| `graph_backend` | `string` | 否 | `memory` | `memory \| tkg` |
+| `threshold` | `number \| null` | 否 | `null` | 召回阈值（向量相似度门限） |
+| `graph_params` | `object \| null` | 否 | `null` | 图扩展参数（覆盖默认） |
+| `filters` | `object \| null` | 否 | `null` | 过滤条件（`SearchFilters`） |
+
+- Response（`SearchResult`）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `hits` | `[{id, score, entry}]` | 候选列表 |
+| `neighbors` | `object` | 图扩展结果摘要（可用于解释/可视化） |
+| `hints` | `string` | 面向 LLM 的压缩提示（可为空） |
+| `trace` | `object` | 调试信息（字段不保证稳定） |
+
+### 5.3 时间线摘要（POST `/timeline_summary`）
+
+- Purpose：按时间粒度聚合检索结果，生成 timeline-friendly 的候选集合
+- Auth：需要（高成本端点）
+- Request（body）：`query/filters/start_time/end_time/max_segments/granularity/include_semantic/topk_per_segment/topk_search/graph_params`
+- Response：结构化的 timeline 结果（实验接口，字段可能随版本演进）
+
+### 5.4 语音搜索（POST `/speech_search`）
+
+- Purpose：对语音/对话类证据做关键词检索（更偏精确）
+- Request：`keywords[]` + 可选 `speaker/time_range/filters/topk`
+
+### 5.5 实体-事件锚点（POST `/entity_event_anchor`）
+
+- Purpose：根据实体 + 动作/时间提示，定位最相关的 Event（用于“什么时候发生了 X”一类问题）
+- Request：`entity`（必填）+ 可选 `action/time_hint/filters/topk/graph_params`
+
+### 5.6 目标/物体搜索（POST `/object_search`）
+
+- Purpose：面向视觉/多模态对象检索的统一入口（实验接口）
+- Request：`objects[]`（必填）+ 可选 `scene/query/modalities/filters/topk/graph_params`
+
+### 5.7 写入（POST `/write`）
+
+- Purpose：批量写入 `MemoryEntry`（向量存储 + 版本化）
+- Auth：需要；**可能需要签名**
+- Request（body）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `entries` | `object[]` | 是 | - | `MemoryEntry` 列表 |
+| `links` | `object[] \| null` | 否 | `null` | `Edge` 列表 |
+| `upsert` | `boolean` | 否 | `true` | 是否 upsert |
+| `return_id_map` | `boolean` | 否 | `false` | 返回逻辑 id → UUID 映射 |
+
+- Response：版本信息（`Version`），若 `return_id_map=true` 则额外包含 `id_map`。
+
+### 5.8 更新（POST `/update`）
+
+- Purpose：更新记忆条目（deep-merge patch）
+- Auth：需要；**可能需要签名**
+- Request：`id`（必填）+ `patch`（必填）+ 可选 `reason/confirm`
+- Errors：安全策略冲突返回 `409`（`SafetyError`）
+
+### 5.9 删除（POST `/delete`）
+
+- Purpose：软删/硬删
+- Auth：需要；**可能需要签名**
+- Request：`id`（必填）+ 可选 `soft=true/reason/confirm`
+
+### 5.10 建边（POST `/link`）
+
+- Purpose：在 Memory 图中创建显式关系边
+- Auth：需要；**可能需要签名**
+- Request：`src_id/dst_id/rel_type`（必填）+ 可选 `weight/confirm`
+
+### 5.11 回滚（POST `/rollback`）
+
+- Purpose：回滚到指定版本（实验/危险）
+- Auth：需要；**可能需要签名**
+- Request：`version`（必填）
+
+### 5.12 批量删除（POST `/batch_delete`）
+
+- Purpose：批量删除（逐条 best-effort；有冲突时返回 `409`）
+- Auth：需要；**可能需要签名**
+- Request：`ids[]`（必填）+ 可选 `soft/reason/confirm`
+
+### 5.13 批量建边（POST `/batch_link`）
+
+- Purpose：批量建边（逐条 best-effort；有冲突时返回 `409`）
+- Auth：需要；**可能需要签名**
+- Request：`links[]`（必填；每项同 `/link` 的 body）+ 可选 `confirm`
+
+### 5.14 等价待审（/equiv/pending*）
+
+> 目的：身份等价关系（EQUIV）走“待审 → 确认/拒绝”的流程，避免直接合并破坏数据。
+
+- `GET /equiv/pending?limit=50`：列出待审对（只读）
+- `POST /equiv/pending/add`：提交待审对（**可能需要签名**）
+- `POST /equiv/pending/confirm`：确认待审对（**可能需要签名**）
+- `POST /equiv/pending/remove`：移除待审对（**可能需要签名**）
+
+`POST /equiv/pending/*` 请求体（`EqPairsBody`）：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pairs` | `[{src_id, dst_id, score?, reason?}]` | 是 | 待审对列表 |
+| `weight` | `number` | 否 | confirm 时可传（用于写入边权重） |
+
+示例：
+
+```bash
+curl -sS "http://127.0.0.1:8000/equiv/pending/add" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "pairs": [{"src_id":"ent_a","dst_id":"ent_b","score":0.92,"reason":"same_face_cluster"}]
+  }'
 ```
 
-### 2.3 更新 (Update)
+### 5.15 运行时热配置（/config/*）
 
-部分更新已存在记忆的元数据或内容。
+> 目的：实验/调参，不建议在生产上“随意开放”。写操作可能需要签名。
 
-*   **Endpoint**: `/update`
-*   **Method**: `POST`
+- `/config/search/rerank`：向量/BM25/图/时间衰减的权重（GET/POST）
+- `/config/graph`：图扩展参数（GET/POST）
+- `/config/search/scoping`：默认 scope 与 fallback（GET/POST）
+- `/config/search/ann`：默认 ANN 模态（GET/POST）
+- `/config/search/modality_weights`：不同模态权重（GET/POST）
 
-#### Request Body Schema
+#### 5.15.1 重排权重（GET/POST `/config/search/rerank`）
 
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **id** | `string` | **Yes** | 目标记忆的 UUID。 |
-| **patch** | `Object` | **Yes** | 需要更新的字段（Deep Merge）。如 `{"metadata": {"verified": true}}`。 |
-| **reason** | `string` | No | 更新原因（用于审计）。 |
+POST body（`RerankWeightsBody`，全字段可选，仅传你要覆盖的）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `alpha_vector` | `number` | 向量得分权重 |
+| `beta_bm25` | `number` | BM25 权重 |
+| `gamma_graph` | `number` | 图信号权重 |
+| `delta_recency` | `number` | 时间衰减权重 |
+| `user_boost` | `number` | user 维度 boost |
+| `domain_boost` | `number` | domain 维度 boost |
+| `session_boost` | `number` | session/run 维度 boost |
+
+#### 5.15.2 图扩展参数（GET/POST `/config/graph`）
+
+POST body（`GraphParamsBody`，全字段可选）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `rel_whitelist` | `string[]` | 允许扩展的关系类型白名单 |
+| `max_hops` | `number` | 最大 hop |
+| `neighbor_cap_per_seed` | `number` | 每个 seed 的邻居上限 |
+| `restrict_to_user` | `boolean` | 是否限制在同 user scope |
+| `restrict_to_domain` | `boolean` | 是否限制在同 domain scope |
+| `allow_cross_user` | `boolean` | 是否允许跨 user |
+| `allow_cross_domain` | `boolean` | 是否允许跨 domain |
+
+#### 5.15.3 Scoping（GET/POST `/config/search/scoping`）
+
+POST body（`ScopingParamsBody`，全字段可选）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `default_scope` | `string` | `session \| domain \| user` |
+| `user_match_mode` | `string` | `any \| all` |
+| `fallback_order` | `string[]` | scope 降级顺序（例如 `["session","domain","user"]`） |
+| `require_user` | `boolean` | 是否强制要求传 user |
+
+#### 5.15.4 ANN 默认模态（GET/POST `/config/search/ann`）
+
+POST body（`AnnParamsBody`）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `default_modalities` | `string[]` | 默认 ANN 模态（例如 `["text","image"]`） |
+| `default_all_modalities` | `boolean` | 省略列表时是否使用所有模态 |
+
+#### 5.15.5 模态权重（GET/POST `/config/search/modality_weights`）
+
+POST body（`ModalityWeightsBody`）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `weights` | `{[modality: string]: number}` | 模态权重映射（例如 `{"text":1.0,"image":0.5}`） |
+
+### 5.16 管理接口（/admin/*）
+
+> 这些接口用于运维与实验，不保证稳定；严禁对公网暴露。
+
+- `POST /admin/ensure_collections`：确保 Qdrant collections 存在（**可能需要签名**）
+- `POST /admin/run_ttl`：立即跑一次 TTL 清理（**可能需要签名**）
+- `POST /admin/decay_edges`：衰减图边权重（注意：当前实现未做 auth 强制；应只在可信网络调用）
+
+### 5.17 Graph-first（Typed TKG Graph）
+
+#### 5.17.1 结构化事件搜索（POST `/graph/v1/search`）
+
+- Purpose：图谱侧事件候选（更偏关键词/明确短语；非向量 ANN）
+- Auth：需要（高成本端点）
+- Request：
+  - `query`（必填）
+  - `topk`（默认 10；服务端会 clamp 到 `1..50`）
+  - `source_id`（可选：限定在某个 segment/source）
+  - `include_evidence`（默认 true）
+
+- Response：
+  - 形如 `{"query": "...", "items": [...]}`；
+  - `items[]` 每项至少包含 `event_id/summary/score`（具体字段取决于底层 store 命中结构）；
+  - 当 `include_evidence=true` 时，会把 `explain_event_evidence` 的 bundle 合并进 item（典型键：`event/entities/places/timeslices/evidences/utterances/knowledge`）。
+
+#### 5.17.2 图写入（POST `/graph/v0/upsert`）
+
+- Purpose：写入强类型 TKG 节点/边（segments/events/entities/knowledge/time_slices…）
+- Auth：需要；**可能需要签名**
+- Request：`GraphUpsertRequest`（服务端会强制注入 tenant_id，防止跨租户写入）
+
+常用节点列表（非穷举）：
+- `segments[]`：`MediaSegment`
+- `utterances[]`：`UtteranceEvidence`
+- `events[]`：`Event`
+- `entities[]`：`Entity`（注意：`name` 可为空，例如 `face1` 这种未命名实体应写入 `cluster_label`/`id` 并允许后续 resolve/merge）
+- `knowledge[]`：`Knowledge`
+- `time_slices[]`：`TimeSlice`
+- `edges[]`：`GraphEdge`
+
+#### 5.17.3 Graph v0 只读查询
+
+- `GET /graph/v0/segments`：按 `source_id/start/end/modality/limit` 过滤列出 segments  
+- `GET /graph/v0/entities/resolve?name=...&type=PERSON&limit=...`：实体解析（name 模糊匹配）  
+- `GET /graph/v0/entities/{entity_id}/timeline?limit=...`：实体事件时间线  
+- `GET /graph/v0/entities/{entity_id}/evidences?subtype=...&source_id=...&limit=...`：实体证据  
+- `GET /graph/v0/events?...`：事件列表（可按 `segment_id/entity_id/place_id/source_id/relation/layer/status` 过滤）  
+- `GET /graph/v0/events/{event_id}`：事件详情  
+- `GET /graph/v0/places?name=...&segment_id=...&covers_timeslice=...&limit=...`：地点列表（name 模糊匹配）  
+- `GET /graph/v0/places/{place_id}`：地点详情  
+- `GET /graph/v0/timeslices?...`：时间片列表（可按 kind / covers_* 过滤）  
+- `GET /graph/v0/timeslices/range?start_iso=...&end_iso=...&kind=...&limit=...`：时间片范围检索  
+- `GET /graph/v0/explain/event/{event_id}`：事件证据链解释（结构化返回 event/entities/places/timeslices/evidences/utterances/knowledge）  
+- `GET /graph/v0/explain/first_meeting?me_id=...&other_id=...`：两实体首次相遇解释
+
+#### 5.17.4 Graph v0 管理接口（危险）
+
+- `POST /graph/v0/admin/ttl/cleanup`：TTL 清理（**可能需要签名**）
+- `GET /graph/v0/admin/export_srot`：导出 SROT 视图（**可能需要签名**）
+- `POST /graph/v0/admin/build_event_relations`：构建 NEXT_EVENT/CAUSES 等（**可能需要签名**）
+- `POST /graph/v0/admin/build_timeslices`：基于 segments 构建 timeslices（**可能需要签名**）
+- `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**）
+- `/graph/v0/admin/equiv/*`：pending/approve/reject（部分写操作可能需要签名）
 
 ---
 
-### 2.4 删除 (Delete)
+## 6. 错误码与重试
 
-*   **Endpoint**: `/delete`
-*   **Method**: `POST`
+| HTTP | 含义 | 你应该怎么做 |
+| --- | --- | --- |
+| 400 | 参数/缺 header | 修参数；开发环境缺 `X-Tenant-ID` 直接补上 |
+| 401 | 鉴权/签名失败 | 检查 token、tenant、签名 ts/secret、时钟偏移 |
+| 404 | 资源不存在 | 检查 id 是否属于当前 tenant |
+| 409 | 安全策略冲突 | 需要 `confirm=true` 或调整操作（避免误删/误写） |
+| 413 | 请求体过大 | 减小 payload（对话建议按 turn 分批） |
+| 422 | schema 校验失败 | 对齐字段类型/枚举值（常见于 graph upsert） |
+| 429 | 限流 | 按 `Retry-After` 退避重试 |
+| 503 | 熔断/临时不可用 | 按 `Retry-After` 退避重试 |
+| 504 | 高成本端点超时 | 降低 topk/关闭扩展/缩小过滤范围后重试 |
+| 5xx | 服务端错误 | 结合 `trace`/服务端日志排障 |
 
-#### Request Body Schema
-
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **id** | `string` | **Yes** | 目标记忆的 UUID。 |
-| **soft** | `boolean` | No | 是否软删除（标记删除）。默认 `true`。 |
-
----
-
-## 3. 图谱专用接口 (Graph-First APIs)
-
-这些接口直接操作底层的 **Typed TKG Graph** (真相图)，用于需要精确 Schema 和证据链的场景。
-
-### 3.1 结构化事件搜索 (Graph Search V1)
-
-*   **Endpoint**: `/graph/v1/search`
-*   **Method**: `POST`
-
-#### Request Body Schema
-
-| Field | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| **query** | `string` | **Yes** | 查询语句。使用图谱全文索引召回。 |
-| **topk** | `integer` | No | 默认 `10`。 |
-| **include_evidence**| `boolean` | No | 是否返回挂载的 Evidence 详情。默认 `true`。 |
-
-#### Response Example
-
-```json
-{
-  "items": [
-    {
-      "event_id": "evt_abc123",
-      "summary": "Alice和Bob在会议室开会",
-      "score": 1.25,
-      "entities": [ ... ],
-      "evidences": [ ... ], // 具体的 OCR/ASR 证据片段
-      "utterances": [ ... ] // 具体的对话原句
-    }
-  ]
-}
-```
+重试建议（务实版）：
+- 仅对 `429/503/504` 做有限重试（指数退避 + 上限），其余当作“代码/数据问题”修正再试。
 
 ---
 
-### 3.2 图节点写入 (Graph Upsert V0)
+## 7. 限制与性能
 
-写入符合 TKG Schema 的强类型节点（Event, Entity, Evidence 等）。
+### 7.1 请求体大小
 
-*   **Endpoint**: `/graph/v0/upsert`
-*   **Method**: `POST`
+- POST/PUT/PATCH 超过阈值直接 `413`。
+- 对话写入强烈建议：**turn 粒度**而不是“整段拼接”。
 
-#### Request Body Example
+### 7.2 写接口限流
 
-```json
-{
-  "events": [
-    {
-      "id": "evt_01",
-      "summary": "项目启动会",
-      "t_abs_start": "2024-01-01T10:00:00Z"
-    }
-  ],
-  "entities": [
-    {
-      "id": "ent_bob",
-      "type": "PERSON",
-      "name": "Bob"
-    }
-  ],
-  "edges": [
-    {
-      "src_id": "evt_01",
-      "dst_id": "ent_bob",
-      "rel_type": "INVOLVES"
-    }
-  ]
-}
-```
+- 限流只作用于变更接口（写/改/删/配置/graph upsert/admin）。
+- 触发时返回 `429` + `Retry-After: 60`。
+
+### 7.3 高成本端点：超时与熔断
+
+高成本端点：
+- `POST /search`
+- `POST /timeline_summary`
+- `POST /graph/v1/search`
+
+行为：
+- 单次超时：`504`
+- 熔断打开：`503`（附带 `Retry-After`）
 
 ---
 
-## 4. 状态码 (Status Codes)
+## 8. 兼容性与版本治理
 
-| Code | Description |
-| :--- | :--- |
-| **200** | 成功。 |
-| **400** | 请求参数错误（如缺少 Tenant ID，JSON 格式错误）。 |
-| **403** | 鉴权失败（Token 无效）。 |
-| **409** | 冲突或安全策略拦截（如尝试删除被锁定的记忆）。 |
-| **500** | 服务器内部错误（如数据库连接失败）。 |
-| **504** | 超时（Qdrant 或 Neo4j 响应过慢）。 |
+### 8.1 版本路径
+
+- Memory HTTP：当前为“未显式版本化”的稳定路径（如 `/search`、`/write`）。破坏性变更应新增新端点而不是改语义。
+- Graph HTTP：
+  - `/graph/v0/*`：稳定读写（出现破坏性变更时 **新增 v1**，v0 保持可用）
+  - `/graph/v1/*`：承载新一代能力（例如更强的 event search）
+
+### 8.2 兼容性底线
+
+- 新增字段必须向后兼容（旧客户端忽略即可）。
+- 破坏性变更必须通过新增路径/新增字段承载，并在文档中明确标注迁移方式。
+
+---
+
+## 9. 最佳实践：对话接入（Session Write）
+
+> 重要：`session_write` 不是独立 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + `/graph/v0/upsert` +（可选）LLM 抽取。
+
+### 9.1 你应该在什么时候调用
+
+上游产品在检测到“会话关闭/结束”时，固定调用一次，把本次会话的 turn 列表整体交给 Memory。
+
+### 9.2 你需要提供什么（最小可用）
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `tenant_id` | `string` | 是 | 租户隔离边界 |
+| `user_tokens` | `string[]` | 是 | 用户身份 token 列表 |
+| `session_id` | `string` | 是 | 会话稳定 ID（用于幂等/去重） |
+| `memory_domain` | `string` | 否 | 默认 `dialog` |
+| `turns` | `object[]` | 是 | turn 列表（见下节） |
+
+### 9.3 Turn Schema（无损原话是硬约束）
+
+> “无损”意思是：你可以过滤噪音，但**保留下来的文本必须保持原句不改写**，否则证据对齐与解释链会失真。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `text` / `content` | `string` | 是 | 原话文本（二选一） |
+| `role` / `speaker` | `string` | 强烈建议 | 推荐 `user/assistant/tool/system`；缺失会影响归因与实体抽取 |
+| `timestamp_iso` | `string` | 强烈建议 | ISO8601（用于 L2 时序能力） |
+| `dia_id` | `string` | 否 | 上游 turn 稳定定位符（用于证据对齐） |
+
+关于“未命名实体”的处理（例如 `face1`）：
+- 不要强行造名字；允许 `name=null`，用稳定 `id/cluster_label/manual_name` 后续再 merge/resolve。
+
+### 9.4 强约束建议（别写成“无用之功”）
+
+1. 不要把整段会话拼成一个大字符串只写 1 条 turn  
+2. 必须按 turn 切分（至少按 role）  
+3. 尽量提供 `timestamp_iso`（否则时序问题只能语义猜）  
