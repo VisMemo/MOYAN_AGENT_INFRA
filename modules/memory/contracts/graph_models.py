@@ -71,6 +71,7 @@ class UtteranceEvidence(Provenanced):
 class Entity(Provenanced):
     id: str
     type: str
+    name: Optional[str] = None
     cluster_label: Optional[str] = None
     manual_name: Optional[str] = None
 

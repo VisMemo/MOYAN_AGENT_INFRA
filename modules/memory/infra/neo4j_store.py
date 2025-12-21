@@ -129,6 +129,7 @@ class Neo4jStore:
                     "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
                     "CREATE FULLTEXT INDEX tkg_utterance_text_v1 IF NOT EXISTS FOR (n:UtteranceEvidence) ON EACH [n.raw_text]",
                     "CREATE FULLTEXT INDEX tkg_evidence_text_v1 IF NOT EXISTS FOR (n:Evidence) ON EACH [n.text]",
+                    "CREATE FULLTEXT INDEX tkg_entity_name_v1 IF NOT EXISTS FOR (n:Entity) ON EACH [n.name, n.manual_name, n.cluster_label]",
                 ]
                 for stmt in statements:
                     try:
@@ -856,6 +857,162 @@ LIMIT $limit
             reverse=True,
         )
         return items[:bounded_limit]
+
+    async def query_entities_by_name(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        entity_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Resolve entities by name/alias using fulltext (preferred) with CONTAINS fallback."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = str(name or "").strip()
+        if not q:
+            return []
+        bounded_limit = max(1, min(int(limit), 200))
+        etype = str(entity_type).strip() if entity_type is not None else None
+
+        def _rows_to_hits(rows: Iterable[Any], *, matched: str) -> List[Dict[str, Any]]:
+            hits: List[Dict[str, Any]] = []
+            for row in rows:
+                ent = row.get("entity")
+                if not ent:
+                    continue
+                props = dict(ent)
+                ent_id = props.get("id")
+                if not ent_id:
+                    continue
+                hits.append(
+                    {
+                        "entity_id": ent_id,
+                        "name": props.get("name") or props.get("manual_name") or props.get("cluster_label"),
+                        "type": props.get("type"),
+                        "score": float(row.get("score") or 0.0),
+                        "matched": matched,
+                    }
+                )
+            return hits
+
+        def _query_fulltext(sess) -> List[Dict[str, Any]]:  # type: ignore[no-untyped-def]
+            cypher = """
+CALL db.index.fulltext.queryNodes('tkg_entity_name_v1', $q) YIELD node, score
+WITH node AS ent, score
+WHERE ent.tenant_id = $tenant
+  AND ($etype IS NULL OR toLower(ent.type) = toLower($etype))
+RETURN ent AS entity, score AS score
+ORDER BY score DESC
+LIMIT $limit
+"""
+            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            return _rows_to_hits(rows, matched="fulltext")
+
+        def _query_contains(sess) -> List[Dict[str, Any]]:  # type: ignore[no-untyped-def]
+            cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE ($etype IS NULL OR toLower(ent.type) = toLower($etype))
+  AND toLower(coalesce(ent.name, ent.manual_name, ent.cluster_label, "")) CONTAINS toLower($q)
+RETURN ent AS entity, 1.0 AS score
+ORDER BY coalesce(ent.updated_at, ent.created_at, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            return _rows_to_hits(rows, matched="contains")
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                try:
+                    hits = _query_fulltext(sess)
+                    if hits:
+                        return hits
+                except Exception:
+                    pass
+                return _query_contains(sess)
+        except Exception:
+            return []
+
+    async def query_time_slices_by_range(
+        self,
+        *,
+        tenant_id: str,
+        start_iso: Optional[str],
+        end_iso: Optional[str],
+        kind: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """Query TimeSlice nodes that overlap a [start,end] time window (absolute time only)."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        start_raw = str(start_iso or "").strip()
+        end_raw = str(end_iso or "").strip()
+        if not start_raw and not end_raw:
+            return []
+        bounded_limit = max(1, min(int(limit), 500))
+
+        cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant})
+WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+  AND ($kind IS NULL OR ts.kind = $kind)
+  AND ($start IS NULL OR ts.t_abs_end >= datetime($start))
+  AND ($end IS NULL OR ts.t_abs_start <= datetime($end))
+OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+OPTIONAL MATCH (ts)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+WITH ts,
+     collect(DISTINCT seg.id) AS segment_ids,
+     collect(DISTINCT ev.id) AS event_ids
+RETURN ts AS timeslice,
+       segment_ids,
+       event_ids
+ORDER BY ts.t_abs_start ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    kind=kind,
+                    start=(start_raw if start_raw else None),
+                    end=(end_raw if end_raw else None),
+                    limit=int(bounded_limit),
+                )
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    ts = row.get("timeslice")
+                    if not ts:
+                        continue
+                    props = dict(ts)
+                    items.append(
+                        {
+                            "id": props.get("id"),
+                            "kind": props.get("kind"),
+                            "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                            "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                            "t_media_start": props.get("t_media_start"),
+                            "t_media_end": props.get("t_media_end"),
+                            "time_origin": props.get("time_origin"),
+                            "granularity_level": props.get("granularity_level"),
+                            "segment_ids": list(row.get("segment_ids") or []),
+                            "event_ids": list(row.get("event_ids") or []),
+                        }
+                    )
+                return items
+        except Exception:
+            return []
 
     async def query_first_meeting(
         self,

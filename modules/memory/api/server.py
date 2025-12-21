@@ -12,7 +12,7 @@ import hashlib
 import httpx
 import jwt
 from jwt import InvalidTokenError, PyJWKClient
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import PlainTextResponse
 try:
     from dotenv import load_dotenv  # type: ignore
@@ -1604,6 +1604,34 @@ async def graph_entity_evidences(
         raise
 
 
+@app.get("/graph/v0/entities/resolve")
+async def graph_entities_resolve(
+    request: Request,
+    name: str,
+    entity_type: Optional[str] = Query(None, alias="type"),
+    limit: int = 20,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 200))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.resolve_entities(
+            tenant_id=tenant_id,
+            name=name,
+            entity_type=entity_type,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("entities.resolve", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("entities.resolve", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("entities.resolve", started, "server_error")
+        raise
+
+
 @app.get("/graph/v0/events")
 async def graph_list_events(
     request: Request,
@@ -1884,6 +1912,36 @@ async def graph_list_timeslices(
         raise
     except Exception:
         _record_graph_metrics("timeslices.list", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/timeslices/range")
+async def graph_list_timeslices_range(
+    request: Request,
+    start_iso: Optional[str] = None,
+    end_iso: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 200,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_time_slices_by_range(
+            tenant_id=tenant_id,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            kind=kind,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.range", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.range", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.range", started, "server_error")
         raise
 
 

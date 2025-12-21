@@ -9,6 +9,7 @@ from modules.memory.domain.dialog_text_pipeline_v1 import (
     event_record_to_entry,
     fact_item_to_entry,
     generate_uuid,
+    parse_datetime,
     timeslice_record_to_entry,
 )
 
@@ -17,6 +18,11 @@ def test_dialog_v1_uuid_generation_matches_benchmark() -> None:
     assert generate_uuid("locomo.events", "conv-26_D1_3") == bench_step3._generate_uuid("locomo.events", "conv-26_D1_3")
     assert generate_uuid("locomo.timeslices", "conv-26_session_1_ts") == bench_step3._generate_uuid("locomo.timeslices", "conv-26_session_1_ts")
     assert generate_uuid("locomo.facts", "fact:conv-26:0") == bench_step3._generate_uuid("locomo.facts", "fact:conv-26:0")
+
+
+def test_dialog_v1_parse_datetime_parses_locomo_datetime() -> None:
+    _ts, iso = parse_datetime("1:14 pm on 25 May, 2023")
+    assert iso.startswith("2023-05-25T13:14")
 
 
 def test_dialog_v1_event_conversion_matches_benchmark_step3() -> None:

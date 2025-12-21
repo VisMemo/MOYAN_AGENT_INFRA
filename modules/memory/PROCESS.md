@@ -20,6 +20,29 @@
 
 ## 1. 已完成里程碑
 
+### P0：dialog_v2 并行召回与图侧能力扩展（2025-12-20）
+- **范围**：
+  - `modules/memory/retrieval.py`：新增 `dialog_v2`（Event-first + 三路并行 + 动态补位 + 有界 explain）。
+  - `modules/memory/contracts/graph_models.py`：`Entity.name` 字段补齐。
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`：Entity 写入补齐 `name`（与 speaker label 对齐）。
+  - `modules/memory/infra/neo4j_store.py`：新增 Entity name fulltext 索引与 `query_entities_by_name` / `query_time_slices_by_range`。
+  - `modules/memory/application/graph_service.py` / `modules/memory/application/service.py`：新增实体解析、时间片范围与 graph-first 查询入口。
+  - `modules/memory/api/server.py`：新增 `/graph/v0/entities/resolve` 与 `/graph/v0/timeslices/range`。
+  - `modules/memory/adapters/http_memory_port.py` / `modules/memory/ports/memory_port.py`：扩展对话检索所需图 API。
+  - 测试：`modules/memory/tests/unit/test_retrieval_dialog_v2.py`。
+- **决策（Why）**：
+  - 仅靠向量“单路漏斗”无法表达 Event/Entity/TimeSlice 的结构偏好；必须并行召回并在 Event 维度统一候选池；
+  - Neo4j graph-first 依赖 fulltext（字面锚点强）而非向量语义，因此需要与 utterance 向量索引并行互补；
+  - TimeSlice 绝对时间在对话数据中可能缺失，必须允许 Route_T 自适应降级，避免扫库与误匹配。
+- **实现（What/How）**：
+  - `dialog_v2`：E_graph（/graph/v1/search）硬保留 + E_vec（utterance index）动态补位，三路并行汇聚 Event 候选池（K=50），去重后 topN seeds 做 explain；
+  - Entity 路：优先走 `entities/resolve` fulltext；无结果时用 deterministic ID 兜底；
+  - Time 路：仅当有可靠绝对时间窗口才触发 `/graph/v0/timeslices/range`，否则直接降级为空；
+  - 输出保持 benchmark 兼容结构（evidence/evidence_details/debug），不破坏 dialog_v1。
+- **验证（Test）**：
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+
 ### P0：检索 API 与“Qdrant↔Neo4j 节点映射”文档化（2025-12-19）
 - **范围**：`modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`（新增，统一梳理 API 清单 + 存储形态 + 端到端流程）。
 - **决策（Why）**：工程推进的瓶颈不是“缺代码”，而是“缺可演绎的事实描述”。必须把 Qdrant 点、Neo4j 两张图、唯一 ID 映射、以及 `/search` 与 `/graph/v1/search` 的真实工作方式一次讲清楚，避免团队在口头共识里反复发明不同版本的系统。
@@ -1203,3 +1226,139 @@
 - 自检（Test）
   - 语法检查：
     - `python -m py_compile modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py` → **passed**
+
+---
+
+## 32. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
+
+- 动机（Why）
+  - dialog_v2 依赖图谱路由（E_graph/EN/T），但 quickstart 缺少对应端点说明；
+  - 需要一个集成层测试验证“图谱先召回 + 向量补位”的并行路径在 MemoryService 上可跑通。
+
+- 实现（What）
+  - `modules/memory/docs/API_QUICKSTART_v2.md`
+    - 增加 `/graph/v1/search`、`/graph/v0/entities/resolve`、`/graph/v0/timeslices/range` 的最小调用示例与返回说明。
+  - `modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py`
+    - 新增 dialog_v2 集成测试：Stub graph store + InMemVectorStore，验证 E_graph 保留与 E_vec 补位。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
+
+- 结论（Done）
+  - dialog_v2 的图谱端点在 quickstart 中有了最小用法；
+  - 通过集成测试锁定“图谱候选保留 + 向量补位”的关键行为。
+
+---
+
+## 33. Patch：dialog_v2 融合策略修正（Graph Cap + RRF + Fact 路由）（2025-12-20）
+
+- 动机（Why）
+  - Graph-first 倒排召回容易吞掉候选池，导致向量/知识路由被挤出；
+  - L2/L4 任务缺显式时间锚时，必须依赖 Knowledge/Fact 作为时间与关系表述入口；
+  - 原始分数加权尺度不一致，RRF 更稳定。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - dialog_v2 增加 `fact_search`（Knowledge/Fact 路由）并映射到 event_id；
+    - 引入 `graph_cap` 与 RRF 融合（`rrf_k`），降低倒排噪声占比；
+    - L2/L4 QA evidence 设定默认上限（降低噪声干扰）。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+    - 新增 fact 路由单测，确保 event_id 映射可用。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
+
+- 结论（Done）
+  - dialog_v2 候选池不会被 E_graph 全量吞掉；
+  - fact 路由进入候选池，为 L2/L4/L5 提供语义时间锚点。
+
+---
+
+## 34. Patch：TKG 知识抽取提示词增强（Temporal Grounding 强约束 + One-shot）（2025-12-21）
+
+- 动机（Why）
+  - 现有抽取经常漏填 `temporal_grounding`，导致 L2/L4 时间推理证据缺口；
+  - 需要通过强约束 + one-shot 明确“时间表达必须落地”的行为。
+
+- 实现（What）
+  - `modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 增加 temporal grounding 强约束规则与 one-shot 示例。
+  - `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 与生产 prompt 同步，保证 benchmark 对齐。
+
+- 测试（Test）
+  - 未运行（仅文案更新，后续可运行 `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`）。
+
+- 结论（Done）
+  - temporal grounding 输出门槛提高，降低“有时间表达却空数组”的失败率。
+
+---
+
+## 35. Patch：TKG Knowledge 写入保留 temporal_grounding/mentions（2025-12-21）
+
+- 动机（Why）
+  - 抽取层已生成 temporal_grounding/mentions，但图构建阶段丢弃，导致 L2/L4 时间推理证据缺口。
+
+- 实现（What）
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - Knowledge.data 写入 `temporal_grounding` 与 `mentions`，保持抽取输出完整性。
+
+- 测试（Test）
+  - 未运行（逻辑字段透传，后续配合抽取输出手动核查）。
+
+- 结论（Done）
+  - Knowledge 节点保留时间锚信息，为检索与 QA 时间约束提供基础。
+
+---
+
+## 36. Patch：E2E 时间戳修复 + QA Top30 + QA 模型切换（2025-12-20）
+
+- 动机（Why）
+  - `dialog_v2` 的 L2/L1 分数被“写入时间戳错误 + QA 证据截断”系统性拖垮，导致实验结论不可用；
+  - 需要提供一个“跳过写入”的 rerun 模式，用同一份 DB 数据快速对比 QA/Prompt 改动的影响。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 复用 `modules/memory/domain/dialog_text_pipeline_v1.parse_datetime()`，避免脚本内错误正则导致的时间戳回退；
+    - 增加 `--skip-session-write`，允许跳过抽取与写入，直接复用现有 DB 做 retrieval+QA+judge 对比。
+  - `modules/memory/scripts/e2e_dialog_conv30_session_write_and_retrieval.py`
+    - 同步修复时间解析并增加 `--skip-session-write`（保持脚本一致性）。
+  - `modules/memory/application/qa_dialog_v1.py`
+    - QA prompt 证据条数上限从 15 提升到 30（用于恢复 baseline，降低“gold 在 top30 但不在 top15”的系统性失败）。
+  - `modules/memory/config/memory.config.yaml`
+    - QA 模型切换为 `dashscope/qwen-flash`（需要 `DASHSCOPE_API_KEY` 或 `QWEN_API_KEY`）。
+
+- 测试（Test）
+  - `python -m py_compile`（见本次改动文件）→ 预期通过
+  - `pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py` → 覆盖 QA Top30 截断
+  - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` → 覆盖 LoCoMo datetime 解析
+
+- 结论（Done）
+  - E2E 写入时间戳不再被错误回退到默认时间；
+  - QA 端能看到 top30 证据，baseline 更可信；
+  - rerun 可以选择跳过写入，便于做“只变 QA/Prompt”的可比实验。
+
+---
+
+## 37. Patch：QA 切换 OpenRouter grok + dialog_v2 候选事件 ID 合并与多路命中加分（2025-12-21）
+
+- 动机（Why）
+  - L1 错题里存在“gold 已在 top30 但 QA 答错”和“多路检索命中同一事件却无法在候选池内合并”的问题；
+  - 先做最小变动：不改 prompt、不改 topK/候选池大小，只验证更强 QA 模型与事件 ID 合并能否带来稳定增益。
+
+- 实现（What）
+  - `modules/memory/config/memory.config.yaml`
+    - QA 模型切换为 `openrouter/x-ai/grok-4.1-fast`（需要 `OPENROUTER_API_KEY`）。
+  - `modules/memory/retrieval.py`
+    - `dialog_v2`：对逻辑事件 ID（`conv-xx_Dy_z`）与 TKG event id（UUID）做 canonicalization 合并，避免多路命中时候选分裂；
+    - `dialog_v2`：新增“多路命中加分” `_multi_bonus`（默认权重 `multi=0.03`），让多路命中的事件排序更靠前；
+    - explain 阶段始终使用 `tkg_event_id` 调用图接口，避免逻辑 ID 误入 explain。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+    - 新增单测：验证逻辑 ID 与 TKG ID 能在 dialog_v2 内合并，且 explain 使用 TKG id。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
+
+- 结论（Done）
+  - QA 模型已切换为 OpenRouter grok fast；
+  - dialog_v2 候选池内的“同事件多路命中”能合并并获得小幅排序提升，为后续 L1 召回/排序诊断提供更干净的对比基线。

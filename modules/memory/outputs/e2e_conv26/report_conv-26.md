@@ -4,7 +4,7 @@
 - sample_id: `conv-26`
 - queries: `199`
 - judge_enabled: `True`
-- accuracy: `0.7121`
+- accuracy: `0.5829`
 
 ## Accuracy By Task
 - L1: 0/32 (0.0000)
@@ -14,8 +14,8 @@
 - L5: 0/47 (0.0000)
 
 ## Latency (ms)
-- write_total_ms: count=1 p50=122814.34 p90=122814.34 p95=122814.34 p99=122814.34 mean=122814.34
-- retrieval_wall_ms: count=199 p50=4547.05 p90=7714.57 p95=8708.13 p99=9898.18 mean=4820.92
-- retrieval_stage_ms: count=199 p50=1032.48 p90=1428.21 p95=1843.22 p99=2457.69 mean=1112.53
-- qa_stage_ms: count=199 p50=3364.25 p90=6550.45 p95=7137.55 p99=8708.49 mean=3622.91
-- total_stage_ms: count=199 p50=4546.60 p90=7714.13 p95=8707.66 p99=9897.74 mean=4820.47
+- write_total_ms: count=1 p50=92872.62 p90=92872.62 p95=92872.62 p99=92872.62 mean=92872.62
+- retrieval_wall_ms: count=199 p50=3347.00 p90=4343.42 p95=4598.84 p99=5351.97 mean=3060.15
+- retrieval_stage_ms: count=199 p50=3346.81 p90=4342.75 p95=4598.59 p99=5351.20 mean=3059.64
+- qa_stage_ms: count=199 p50=2410.75 p90=3293.89 p95=3518.35 p99=4357.22 mean=2145.18
+- total_stage_ms: count=199 p50=3346.81 p90=4342.76 p95=4598.60 p99=5351.20 mean=3059.64
