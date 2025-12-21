@@ -20,6 +20,21 @@
 
 ## 1. 已完成里程碑
 
+### P2：实验输出规范化与核心洞察文档化（2025-12-21）
+- **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
+- **决策（Why）**：
+  - 实验输出不仅是“分数的堆砌”，更是“决策的底座”。随手记录的笔记难以被新加入的开发者（或 AI Agent）高效演绎；
+  - 必须明确“QA 模型”与“Top-K”这两大核心变量的 Trade-off，将其沉淀为工程共识，而非隐藏在代码注释或个人头脑中。
+- **实现（What/How）**：
+  - **权衡体系化**：将 QA 模型（qwen-flash vs grok-fast）的质量与延时权衡，以及 Top-K（30 vs 15）的精度与 Token 效率权衡正式文档化；
+  - **规范落地**：定义了 `e2e_[dataset]_[model]_[config]_[version]` 的目录命名规范，防止输出目录沦为混乱的垃圾场；
+  - **产出标准化**：明确了每个实验必须包含 `results_*.jsonl`（Trace）、`aggregate_*.json`（Metrics）和 `report_*.md`（Analysis）。
+- **验证（Test）**：
+  - 检查 `modules/memory/outputs/` 下现有文件夹的命名契合度；
+  - 确保 README 内容准确反映了近期 `conv26` 数据集的实验结论。
+
+---
+
 ### P0：dialog_v2 并行召回与图侧能力扩展（2025-12-20）
 - **范围**：
   - `modules/memory/retrieval.py`：新增 `dialog_v2`（Event-first + 三路并行 + 动态补位 + 有界 explain）。
@@ -1362,3 +1377,25 @@
 - 结论（Done）
   - QA 模型已切换为 OpenRouter grok fast；
   - dialog_v2 候选池内的“同事件多路命中”能合并并获得小幅排序提升，为后续 L1 召回/排序诊断提供更干净的对比基线。
+
+---
+
+## 38. Patch：E2E 并发跑批（2025-12-21）
+
+- 动机（Why）
+  - 端到端评测主要耗时在 QA / Judge 的远端 LLM 调用，串行执行会把 wall time 拉得非常长；
+  - 需要一个简单、可控的并发开关来探测限流与提升吞吐（先用 concurrency=20 试探）。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 新增参数 `--concurrency`：用 asyncio semaphore 并发执行每条 query 的 retrieval+QA，并将 judge 放入 `asyncio.to_thread` 避免阻塞 event loop；
+    - 保持统计与落盘在单锁内，避免并发写文件与计数错乱。
+  - `modules/memory/tests/unit/test_e2e_locomo_helpers.py`
+    - 新增轻量单测：覆盖 `_resolve_queries_path` / `_discover_sample_ids`，确保 `--sample-id 0` 的“全量样本发现”逻辑稳定。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_e2e_locomo_helpers.py` → **passed**
+
+- 使用（Run）
+  - 跳过写入、并发 20（探测限流）：
+    - `python -m modules.memory.scripts.e2e_dialog_conv26_session_write_and_retrieval --sample-id conv-26 --skip-session-write --concurrency 20 ...`

@@ -418,8 +418,40 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
     total = 0
     by_task_running: Dict[str, Dict[str, int]] = {}
     log_every = int(args.log_every or 0)
-    with out_path.open("w", encoding="utf-8") as f:
-        for i, q in enumerate(queries, 1):
+    concurrency = max(1, int(getattr(args, "concurrency", 1) or 1))
+    completed = 0
+    last_print = 0
+    lock = asyncio.Lock()
+    sem = asyncio.Semaphore(concurrency)
+
+    def _maybe_print_progress(*, total_ms: float) -> None:
+        nonlocal last_print
+        if log_every <= 0:
+            return
+        if completed == len(queries) or completed == 1 or (completed - last_print) >= log_every:
+            last_print = completed
+        else:
+            return
+
+        lat_msg = f", total_ms={total_ms:.1f}"
+        if total > 0:
+            acc = correct / total
+            acc_msg = f" acc={acc * 100:.1f}%"
+            task_bits: List[str] = []
+            for t in sorted(by_task_running.keys()):
+                b = by_task_running[t]
+                if b.get("count"):
+                    task_acc = (b["correct"] / b["count"]) * 100
+                    task_bits.append(f"{t}={task_acc:.1f}%")
+            task_msg = f" tasks[{', '.join(task_bits)}]" if task_bits else ""
+        else:
+            acc_msg = " acc=n/a"
+            task_msg = ""
+        print(f"progress {completed}/{len(queries)}{lat_msg}{acc_msg}{task_msg}", flush=True)
+
+    async def _run_one_query(q: LocomoQuery) -> None:
+        nonlocal completed, correct, total, judge_error
+        async with sem:
             q0 = asyncio.get_event_loop().time()
             res = await retrieval(
                 svc,
@@ -439,7 +471,6 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                 tkg_explain=bool(args.tkg_explain),
             )
             q_wall_ms = (asyncio.get_event_loop().time() - q0) * 1000.0
-            retrieval_wall_ms.append(q_wall_ms)
 
             row: Dict[str, Any] = {
                 "sample_id": session_id,
@@ -453,10 +484,6 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                 "debug": res.get("debug") or {},
             }
 
-            # Latency accounting:
-            # - total: wall time of the `retrieval(...)` call (includes QA if enabled)
-            # - qa: prefer the QA generator call time reported by retrieval (best-effort)
-            # - retrieval_only: total - qa (clamped)
             plan = (row.get("debug") or {}).get("plan") or {}
             qa_ms = 0.0
             if isinstance(plan, dict) and plan.get("qa_latency_ms") is not None:
@@ -466,59 +493,57 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                     qa_ms = 0.0
             total_ms = float(q_wall_ms)
             retrieval_only_ms = max(0.0, total_ms - qa_ms)
-            retrieval_stage_ms.append(retrieval_only_ms)
-            qa_stage_ms.append(qa_ms)
-            total_stage_ms.append(total_ms)
-
 
             calls = (row.get("debug") or {}).get("executed_calls") or []
-            if isinstance(calls, list):
-                for c in calls:
-                    if not isinstance(c, dict):
-                        continue
-                    api = str(c.get("api") or "")
-                    lat = c.get("latency_ms")
-                    if api and lat is not None:
-                        per_api_ms.setdefault(api, []).append(float(lat))
 
+            verdict: Optional[bool] = None
             if judge is not None and bool(args.with_answer):
                 try:
-                    jr = judge.evaluate_binary(q.text, str(row.get("answer") or ""), q.ground_truth)
+                    jr = await asyncio.to_thread(judge.evaluate_binary, q.text, str(row.get("answer") or ""), q.ground_truth)
                     row["j_score"] = jr.to_dict()
-                    correct += int(float(jr.score) >= 1.0)
-                    total += 1
-                    bucket = by_task_running.setdefault(str(q.task), {"count": 0, "correct": 0})
-                    bucket["count"] += 1
-                    bucket["correct"] += int(float(jr.score) >= 1.0)
+                    verdict = bool(float(jr.score) >= 1.0)
                 except Exception as exc:
                     msg = f"{type(exc).__name__}: {str(exc)[:240]}"
                     row["j_score_error"] = msg
                     judge_error = judge_error or msg
-
                     if bool(args.judge_required):
                         raise
 
-            results_rows.append(row)
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            if log_every > 0 and (i == 1 or i % log_every == 0 or i == len(queries)):
-                lat_msg = f", total_ms={total_ms:.1f}"
-                if total > 0:
-                    acc = correct / total
-                    acc_msg = f" acc={acc * 100:.1f}%"
-                    task_bits: List[str] = []
-                    for t in sorted(by_task_running.keys()):
-                        b = by_task_running[t]
-                        if b.get("count"):
-                            task_acc = (b["correct"] / b["count"]) * 100
-                            task_bits.append(f"{t}={task_acc:.1f}%")
-                    task_msg = f" tasks[{', '.join(task_bits)}]" if task_bits else ""
-                else:
-                    acc_msg = " acc=n/a"
-                    task_msg = ""
-                print(
-                    f"progress {i}/{len(queries)}{lat_msg}{acc_msg}{task_msg}",
-                    flush=True,
-                )
+            async with lock:
+                retrieval_wall_ms.append(q_wall_ms)
+                retrieval_stage_ms.append(retrieval_only_ms)
+                qa_stage_ms.append(qa_ms)
+                total_stage_ms.append(total_ms)
+
+                if isinstance(calls, list):
+                    for c in calls:
+                        if not isinstance(c, dict):
+                            continue
+                        api = str(c.get("api") or "")
+                        lat = c.get("latency_ms")
+                        if api and lat is not None:
+                            per_api_ms.setdefault(api, []).append(float(lat))
+
+                if verdict is not None:
+                    total += 1
+                    correct += int(bool(verdict))
+                    bucket = by_task_running.setdefault(str(q.task), {"count": 0, "correct": 0})
+                    bucket["count"] += 1
+                    bucket["correct"] += int(bool(verdict))
+
+                results_rows.append(row)
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                completed += 1
+                _maybe_print_progress(total_ms=total_ms)
+
+    with out_path.open("w", encoding="utf-8") as f:
+        if concurrency <= 1:
+            for q in queries:
+                await _run_one_query(q)
+        else:
+            tasks = [asyncio.create_task(_run_one_query(q)) for q in queries]
+            for t in asyncio.as_completed(tasks):
+                await t
 
     latency = {
         "write_total_ms": _latency_stats([write_latency_ms]),
@@ -604,6 +629,7 @@ def main() -> int:
     p.add_argument("--limit", default=0, type=int)
     p.add_argument("--output-dir", default="modules/memory/outputs/e2e_conv26")
     p.add_argument("--log-every", default=10, type=int, help="Print progress every N queries (0 disables).")
+    p.add_argument("--concurrency", default=1, type=int, help="Concurrent queries (default: 1). Start with 20 to probe rate limits.")
     args = p.parse_args()
 
     if not bool(args.keep_proxies):
