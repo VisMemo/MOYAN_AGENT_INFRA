@@ -88,8 +88,8 @@ memory:
       model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
     # QA 回答生成 LLM
     qa:
-      provider: dashscope
-      model: qwen-flash  # via OpenRouter (requires OPENROUTER_API_KEY)
+      provider: openrouter
+      model: x-ai/grok-4.1-fast  # via OpenRouter (requires OPENROUTER_API_KEY)
     # Judge 评测 LLM
     judge:
       provider: openrouter
