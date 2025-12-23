@@ -3256,13 +3256,19 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         effective_tenant = ctx.get("memory_api_tenant") or tenant_id
                         if effective_tenant:
                             headers["X-Tenant-ID"] = str(effective_tenant)
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
-                            if resp.status_code != 200:
-                                msg = f"graph_write_failed: {resp.status_code} {resp.text}"
-                                if graph_required:
-                                    raise AdapterError(msg)
-                                logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
+                        try:
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
+                        except Exception as exc:
+                            if graph_required:
+                                raise AdapterError(f"graph_write_failed: {exc}") from exc
+                            logging.warning(f"Graph upsert failed: {exc}")
+                            resp = None
+                        if resp is not None and resp.status_code != 200:
+                            msg = f"graph_write_failed: {resp.status_code} {resp.text}"
+                            if graph_required:
+                                raise AdapterError(msg)
+                            logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
                 else:
                     if graph_required:
                         raise AdapterError("graph_write_missing_target")

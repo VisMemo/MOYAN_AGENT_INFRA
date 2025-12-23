@@ -1671,3 +1671,15 @@ if detection_events:
   - 通过（隔离系统插件）：  
     `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_api_ingest_validation.py -q`  
     结果：1 passed（`joblib` 权限警告，不影响结果）
+
+## 2025-12-23 P1 GraphUpsert 网络异常强制失败（HTTP path）
+
+- 代码实现
+  - `modules/memorization_agent/application/pipeline_steps.py`：
+    - HTTP GraphUpsert 请求异常（timeout/connection）在 `graph_write_required=True` 时抛 `AdapterError`；
+    - 非必需时仅 warning，不再静默吞掉。
+  - 新增用例：`modules/memorization_agent/tests/unit/test_graph_write_http_failure.py`
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_graph_write_http_failure.py -q`  
+    结果：1 passed（`joblib` 权限警告，不影响结果）
