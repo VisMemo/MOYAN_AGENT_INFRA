@@ -21,6 +21,16 @@ class _VG:
         self.edges = []
 
 
+class _VGOverlap:
+    def __init__(self):
+        self.nodes = {
+            1: _Node("episodic", ["A <face_1>"], 0.0, "c1"),
+            2: _Node("episodic", ["B <face_2>"], 1.0, "c1"),
+            3: _Node("episodic", ["C <face_1>"], 2.0, "c1"),
+        }
+        self.edges = []
+
+
 def test_hot_reload_cooccurs_params():
     vg = _VG()
     mapper = VideoGraphMapper()
@@ -45,4 +55,19 @@ def test_hot_reload_cooccurs_params():
         assert len(co3) == 0
     finally:
         # reset to defaults to avoid impacting other tests
+        reset_cooccurs_defaults()
+
+
+def test_cooccurs_entity_overlap_requires_same_tag():
+    vg = _VGOverlap()
+    mapper = VideoGraphMapper()
+    reset_cooccurs_defaults()
+    try:
+        set_cooccurs_override(time_window_s=10.0, entity_overlap_only=True, max_pairs_per_clip=20)
+        _, edges = mapper.map(vg, defaults={})
+        co = [e for e in edges if isinstance(e, Edge) and e.rel_type == "co_occurs"]
+        assert len(co) == 1
+        assert co[0].src_id == "tmp-vg-1"
+        assert co[0].dst_id == "tmp-vg-3"
+    finally:
         reset_cooccurs_defaults()

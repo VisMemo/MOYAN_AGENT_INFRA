@@ -469,15 +469,15 @@ class VideoGraphMapper:
             pass
 
         import re
-        tag_re = re.compile(r"<(face|voice)_\d+>", re.IGNORECASE)
+        tag_re = re.compile(r"<(?:face|voice)_\d+>", re.IGNORECASE)
 
-        def _entities_from_text(md: Dict[str, Any]) -> set:
-            ents = set()
+        def _entities_from_text(md: Dict[str, Any]) -> set[str]:
+            ents: set[str] = set()
             texts = md.get("contents") or []
             if isinstance(texts, list):
                 for t in texts:
-                    for m in tag_re.findall(str(t)):
-                        ents.add(m)
+                    for m in tag_re.finditer(str(t)):
+                        ents.add(m.group(0).lower())
             return ents
 
         for clip, groups in by_clip.items():

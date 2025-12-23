@@ -1604,3 +1604,23 @@ if detection_events:
   - `modules/memorization_agent/tests/unit/test_step_slice_source_id_unittest.py`
     - 覆盖：run_id 优先 / 无 run_id 回退 basename。
   - 本地运行：`.venv/bin/python -m unittest modules.memorization_agent.tests.unit.test_step_slice_source_id_unittest -v`
+
+## 2025-12-23 P0 co_occurs 实体重叠误判修复（face/voice ID 丢失）
+
+- 问题
+  - `entity_overlap_only=True` 时，co_occurs 只区分 face/voice 类型，不区分具体 ID。
+  - 结果：`<face_1>` 与 `<face_2>` 被误判为“实体重叠”，生成多余 co_occurs 边。
+
+- 修复
+  - `modules/memorization_agent/application/videograph_to_memory.py`
+    - 实体抽取改为匹配完整标签 `<face_1>/<voice_2>`，不再丢失 ID。
+    - `entity_overlap_only` 仅在标签完全一致时才连边。
+
+- 测试验证
+  - `modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py`
+    - 新增 `test_cooccurs_entity_overlap_requires_same_tag`：不同 face ID 不应生成 co_occurs。
+  - 运行：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_cooccurs_hot_reload.py -q`
+  - 结果：2 passed
+
+- 评估
+  - 修复减少误连边，提升图谱质量与检索可用性；不改变公共 API，兼容性风险低。
