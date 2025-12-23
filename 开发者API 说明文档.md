@@ -57,11 +57,138 @@ MOYAN Memory 是一个“**可检索的记忆服务**”，核心能力分两层
 
 1) `/search` 先召回 seeds → 2)（可选）图扩展/解释 → 3) 再做融合/重排/裁剪。
 
+### 1.4 API 全景图（架构师视图）
+
+#### 纯文本结构树 (Text Tree)
+```text
+Memory Server (Service Root)
+│
+├── 📦 1. 写入与生命周期 (Write & Lifecycle)
+│   ├── POST /write                 (原子写入：存文本/向量)
+│   ├── POST /update                (更新条目)
+│   ├── POST /delete                (删除条目)
+│   ├── POST /link                  (创建关联)
+│   ├── POST /batch_delete          (批量删除)
+│   └── POST /rollback              (版本回滚)
+│
+├── 🔍 2. 核心检索 (Core Search)
+│   ├── POST /search                (★ 主入口：混合检索 + 图扩展)
+│   ├── POST /timeline_summary      (时间轴摘要)
+│   ├── POST /speech_search         (语音关键词搜索)
+│   ├── POST /entity_event_anchor   (时空锚点定位)
+│   └── POST /object_search         (视觉对象搜索)
+│
+├── 🕸️ 3. 图谱专区 (Graph / TKG)
+│   ├── POST /graph/v1/search       (结构化事件搜索)
+│   ├── POST /graph/v0/upsert       (图节点写入)
+│   ├── GET  /graph/v0/events/{id}  (事件详情)
+│   ├── GET  /graph/v0/entities/{id}(实体详情)
+│   └── GET  /graph/v0/explain/*    (证据链解释)
+│
+├── 🤖 4. Agent SDK 专用 (Agent Integration)
+│   ├── POST /ingest/dialog/v1      (会话提交)
+│   ├── GET  /ingest/jobs/{id}      (任务状态)
+│   └── POST /retrieval/dialog/v2   (会话检索)
+│
+└── ⚙️ 5. 配置与运维 (Ops)
+    ├── GET  /health                (健康检查)
+    ├── GET  /metrics               (监控指标)
+    └── POST /config/search/*       (动态调参)
+```
+
+#### 系统功能拓扑图
+```mermaid
+graph LR
+    %% 样式定义
+    classDef base fill:#f9f9f9,stroke:#333,stroke-width:1px;
+    classDef core fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
+    classDef agent fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
+    classDef graph_style fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px;
+
+    Server(Memory Server):::base
+
+    %% 模块分组
+    subgraph Core_Search [🔍 通用检索模块]
+        direction TB
+        S1[POST /search]:::core
+        S2[POST /timeline_summary]:::core
+    end
+
+    subgraph Atomic_Write [📦 原子写入模块]
+        direction TB
+        W1[POST /write]:::base
+        W2[POST /update]:::base
+        W3[POST /delete]:::base
+    end
+
+    subgraph Graph_TKG [🕸️ 图谱 TKG 模块]
+        direction TB
+        G1[POST /graph/v1/search]:::graph_style
+        G2[POST /graph/v0/upsert]:::graph_style
+        G3[GET /graph/v0/events]:::graph_style
+    end
+
+    subgraph Agent_SDK [🤖 SDK 专用接口]
+        direction TB
+        A1[POST /ingest/dialog/v1]:::agent
+        A2[POST /retrieval/dialog/v2]:::agent
+    end
+
+    %% 连接关系
+    Server --- Core_Search
+    Server --- Atomic_Write
+    Server --- Graph_TKG
+    Server --- Agent_SDK
+
+    %% 简单的说明连线
+    A1 -.->|底层调用| W1
+    A1 -.->|底层调用| G2
+    S1 -.->|包含| G1
+```
+
+#### 模块职责速查
+| 模块 | 核心职责 | 谁来用？ |
+| :--- | :--- | :--- |
+| **Agent SDK 专用** | **傻瓜式接入**。只暴露"会话"概念，屏蔽底层图与向量细节。 | **Python 业务开发 (90%)** |
+| **通用检索** | **能力全集**。提供最灵活的混合检索参数 (topk, weights, filters)。 | 搜索重度用户 / 高级 Agent |
+| **原子写入** | **数据底座**。不限数据格式 (Note, WebPage, Code)，怎么存怎么写。 | 爬虫 / 笔记应用开发 |
+| **图谱 TKG** | **结构化数据**。直接操作点、边、事件、时间片。 | 前端可视化 / 深度推理引擎 |
+
 ---
 
 ## 2. 鉴权与安全
 
 本服务的“安全”分三层：**租户隔离 → 鉴权（Token/JWT） → 变更操作签名（HMAC）**。你需要根据部署配置选择对应集成方式。
+
+#### 安全校验流程图
+```mermaid
+graph TD
+    Req[Request 进入] --> Header{检查 X-Tenant-ID}
+    Header -- 缺失 --> 400[400 Bad Request]
+    Header -- 存在 --> Auth{Auth Enabled?}
+    
+    Auth -- False --> Sign{需签名?}
+    Auth -- True --> Token{Token 有效?}
+    
+    Token -- 无效/过期 --> 401[401 Unauthorized]
+    Token -- 有效 --> Sign
+    
+    Sign -- 不需要 --> Limit{限流检查}
+    Sign -- 需要 --> HMAC{签名正确?}
+    
+    HMAC -- 错误 --> 401[401 Signature Error]
+    HMAC -- 正确 --> Limit
+    
+    Limit -- 触发 --> 429[429 Too Many Requests]
+    Limit -- 通过 --> API[进入业务逻辑]
+    
+    style Req fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style API fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style 400 fill:#ffebee,stroke:#c62828
+    style 401 fill:#ffebee,stroke:#c62828
+    style 429 fill:#ffebee,stroke:#c62828
+```
+
 
 ### 2.1 必需 Header（所有请求都应带）
 
@@ -194,6 +321,25 @@ curl -sS "http://127.0.0.1:8000/graph/v1/search" \
 
 ### 4.1 隔离与归属：Tenant / User Token / Domain / Run
 
+#### 数据隔离层级模型
+```mermaid
+graph TD
+    Tenant[🏢 Tenant 租户] -->|物理隔离| User[👤 User 用户]
+    User -->|逻辑隔离| Domain[OLD: 业务域 (Domain)]
+    
+    subgraph Scope_Control [Scope 控制]
+        Domain -->|分类存储| Entry_A[记忆 A]
+        Domain -->|分类存储| Entry_B[记忆 B]
+        Domain -->|Session 隔离| Run[🏃 Run/Session]
+        Run -->|临时上下文| Entry_C[记忆 C]
+    end
+    
+    style Tenant fill:#e1f5fe,stroke:#0288d1
+    style User fill:#e0f2f1,stroke:#00897b
+    style Run fill:#fff3e0,stroke:#f57c00
+```
+
+
 | 概念 | 字段 | 作用 | 备注 |
 | --- | --- | --- | --- |
 | 租户隔离 | `X-Tenant-ID` 或 token 中 tenant | 数据硬隔离边界 | 租户混用=灾难 |
@@ -246,6 +392,36 @@ curl -sS "http://127.0.0.1:8000/graph/v1/search" \
 ### 4.4 /search 的工作方式（可解释版本）
 
 `POST /search` 的核心是“**先召回，再扩展，再重排**”：
+
+#### 混合检索漏斗图
+```mermaid
+graph LR
+    Query(User Query) --> ANN[1. 向量近似召回<br/>Qdrant]
+    Query --> Graph[2. 倒排/图检索<br/>Neo4j]
+    
+    ANN -->|TopK Seeds| Expansion{3. 扩展图?}
+    Graph -->|Hits| Rerank
+    
+    Expansion -- Yes --> Neighbors[各 Seed 的由近及远邻居]
+    Expansion -- No --> Rerank
+    
+    Neighbors --> Rerank[4. 混合重排 <br/> Reranker]
+    
+    subgraph Rerank_Factors [打分因子]
+        Score_Vec[向量分]
+        Score_BM25[关键词分]
+        Score_Time[时间衰减]
+        Score_Graph[图结构分]
+    end
+    
+    Rerank_Factors -.-> Rerank
+    Rerank --> Final[最终 Evidence 列表]
+
+    style Query fill:#e3f2fd,stroke:#1565c0
+    style Final fill:#e8f5e9,stroke:#2e7d32
+    style Rerank_Factors fill:#fff3e0,stroke:#ef6c00,stroke-dasharray: 5 5
+```
+
 
 1. 向量召回（Qdrant ANN）：从候选集合里取 topK seeds  
 2.（可选）图扩展（Neo4j）：`expand_graph=true` 时从 seeds 扩展邻域，补充相关证据/节点  
@@ -600,6 +776,38 @@ POST body（`ModalityWeightsBody`）：
 ## 9. 最佳实践：对话接入（Session Write）
 
 > 重要：`session_write` 不是独立 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + `/graph/v0/upsert` +（可选）LLM 抽取。
+
+#### 服务端异步处理管线
+```mermaid
+graph TD
+    Client[Client / SDK] -->|POST| API[Ingest API<br/>/ingest/dialog/v1]
+    
+    API -->|1. Enqueue| Queue[(Job Queue<br/>Redis/Mem)]
+    API -- Return Job ID --> Client
+    
+    Queue -->|2. Dequeue| Worker[Async Worker]
+    
+    subgraph Stage2 [清洗与切分]
+        Worker --> Valid{校验}
+        Valid --> Chunk[Turn 分块]
+    end
+    
+    subgraph Stage3 [理解与存储]
+        Chunk --> LLM[LLM 抽取器]
+        LLM -->|Entities/Rels| Graph_Writer
+        LLM -->|Semantics| Vec_Writer
+        
+        Graph_Writer --> TKG[(TKG Graph)]
+        Vec_Writer --> Vec[(Vector DB)]
+    end
+    
+    style Client fill:#e3f2fd
+    style API fill:#fff3e0
+    style Worker fill:#f3e5f5
+    style TKG fill:#e8f5e9
+    style Vec fill:#e8f5e9
+```
+
 
 ### 9.1 你应该在什么时候调用
 
