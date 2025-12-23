@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
@@ -15,6 +15,8 @@ from modules.memorization_agent.adapters.sqlite_identity_registry import SqliteI
 from modules.memorization_agent.adapters.sqlite_job_store import SqliteJobStore
 from modules.memorization_agent.adapters.sqlite_person_registry import SqlitePersonRegistry
 from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
+from modules.memorization_agent.application.memory_config import resolve_memory_api_url
+from modules.memorization_agent.application.pipeline_runner import PipelineRunner, build_pipeline_runner
 from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memorization_agent.api.graph_client import GraphApiClient
 
@@ -97,45 +99,6 @@ class JobStatusResponse(BaseModel):
     error: Optional[str] = None
 
 
-PipelineRunner = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
-
-
-def _default_pipeline_runner() -> Tuple[PipelineRunner, Dict[str, Any]]:
-    from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
-    from modules.memorization_agent.application import pipeline_steps as steps
-
-    cfg_path = os.getenv("MEMA_CONFIG")
-    cfg = load_memorization_config(cfg_path)
-    pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
-    orch_cfg = OrchestratorConfig(
-        concurrency=int(pipe_cfg.get("concurrency", 1)),
-        max_retries=int(pipe_cfg.get("max_retries", 2)),
-        backoff_base_ms=int(pipe_cfg.get("backoff_base_ms", 200)),
-        backoff_max_ms=int(pipe_cfg.get("backoff_max_ms", 1500)),
-        cache_dir=str(pipe_cfg.get("cache_dir", ".cache/memorization")),
-        artifacts_dir=str(pipe_cfg.get("artifacts_dir", ".artifacts/memorization")),
-        summary_enabled=True,
-        summary_sample=float(pipe_cfg.get("summary_sample", 1.0)),
-    )
-    orch = Orchestrator(orch_cfg)
-    orch.define_dag(
-        [
-            ("probe", lambda ctx: steps.step_probe(ctx), []),
-            ("slice", lambda ctx: steps.step_slice(ctx), ["probe"]),
-            ("vision", lambda ctx: steps.step_vision(ctx), ["slice"]),
-            ("audio", lambda ctx: steps.step_audio(ctx), ["slice"]),
-            ("semantic_enhance", lambda ctx: steps.step_semantic_enhance(ctx), ["vision", "audio"]),
-            ("fusion", lambda ctx: steps.step_fusion(ctx), ["vision", "audio"]),
-            ("build_graph", lambda ctx: steps.step_build_graph(ctx), ["fusion", "semantic_enhance"]),
-            ("write_memory", lambda ctx: steps.step_write_memory(ctx), ["build_graph"]),
-            ("report", lambda ctx: steps.step_report(ctx), ["write_memory"]),
-        ]
-    )
-
-    async def _runner(video_path: str, routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
-        return await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx={})
-
-    return _runner, cfg
 
 
 def _build_routing_ctx(
@@ -182,10 +145,21 @@ def create_app(
     person_registry = person_registry or (SqlitePersonRegistry(db_path) if db_path else None)
     identity_registry = identity_registry or (SqliteIdentityRegistry(db_path) if db_path else None)
 
-    if pipeline_runner is None or cfg is None:
-        runner, loaded_cfg = _default_pipeline_runner()
-        pipeline_runner = pipeline_runner or runner
-        cfg = cfg or loaded_cfg
+    use_default_pipeline = pipeline_runner is None
+    if cfg is None:
+        cfg = load_memorization_config(os.getenv("MEMA_CONFIG"))
+    memory_api_url = resolve_memory_api_url(cfg)
+
+    if use_default_pipeline:
+        def _extra_ctx_provider(routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
+            extra: Dict[str, Any] = {"graph_write_required": True}
+            if memory_api_url:
+                tenant = str(routing_ctx.get("tenant_id") or "default")
+                extra["memory_client"] = GraphApiClient(memory_api_url, tenant)
+                extra["memory_api_url"] = memory_api_url
+            return extra
+
+        pipeline_runner = build_pipeline_runner(cfg, extra_ctx_provider=_extra_ctx_provider)
 
     app = FastAPI(title="Memorization Agent SaaS API", version="v0")
 
@@ -198,10 +172,9 @@ def create_app(
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
 
     def _memory_client(tenant_id: str) -> GraphApiClient:
-        base = os.getenv("MEMA_MEMORY_API_BASE", "").strip()
-        if not base:
-            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_BASE_required")
-        return GraphApiClient(base, tenant_id)
+        if not memory_api_url:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_URL_required")
+        return GraphApiClient(memory_api_url, tenant_id)
 
     @app.post("/v1/admin/api_keys")
     async def admin_create_api_key(body: Dict[str, Any], request: Request) -> Dict[str, Any]:
@@ -446,6 +419,8 @@ def create_app(
 
     @app.post("/v1/jobs/ingest", response_model=IngestJobResponse)
     async def create_ingest_job(req: IngestJobRequest, tenant_id: str = Depends(_tenant_id)):
+        if not str(tenant_id or "").strip():
+            raise HTTPException(status_code=400, detail="missing_tenant_id")
         video_path = req.video_path
         if req.upload_id:
             video_path = blob_store.resolve_path(tenant_id=tenant_id, blob_id=req.upload_id, kind="video")
@@ -455,6 +430,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="missing_video_input")
         if not os.path.exists(video_path):
             raise HTTPException(status_code=400, detail="video_path_not_found")
+        if use_default_pipeline and not memory_api_url:
+            raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_URL_required")
 
         payload = req.model_dump()
         payload["tenant_id"] = tenant_id

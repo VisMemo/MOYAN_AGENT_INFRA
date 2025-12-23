@@ -112,11 +112,14 @@
 - 脚本：`modules/memorization_agent/scripts/ci_ingest_smoke.sh`  
 - 需求：已启动 ops server（监听 /ingest）、Memory 服务可达；环境变量：  
   - `MEMA_DEMO_VIDEO`（小视频路径，必填）  
-  - `MEMORY_API_URL`、`MEMORY_API_TOKEN`、`TENANT_ID`（默认 t1，可覆盖）  
+  - `MEMA_MEMORY_API_URL`（推荐；兼容 `MEMORY_API_URL`）  
+  - `MEMORY_API_TOKEN`（可选，若 Memory 开启鉴权才需要）  
+  - `TENANT_ID`（默认 t1，可覆盖）  
   - 可选：`MEMA_OPS_URL`（默认为 http://127.0.0.1:8081）  
+  - 可选：`MEMA_SKIP_GRAPH_CHECK=1`（只跑 ingest，不验证 graph）  
 - 运行示例：  
   ```bash
-  MEMA_DEMO_VIDEO=/path/demo.mp4 MEMORY_API_URL=http://127.0.0.1:8000 \
+  MEMA_DEMO_VIDEO=/path/demo.mp4 MEMA_MEMORY_API_URL=http://127.0.0.1:8000 \
   MEMORY_API_TOKEN=... TENANT_ID=t1 \
   modules/memorization_agent/scripts/ci_ingest_smoke.sh
   ```  

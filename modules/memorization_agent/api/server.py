@@ -16,6 +16,7 @@ import os
 import re
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,13 +25,18 @@ from fastapi.responses import FileResponse
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
-from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memorization_agent.application.config import (
     build_routing_context,
     load_memorization_config,
 )
+from modules.memorization_agent.application.memory_config import resolve_memory_api_url
 from modules.memorization_agent.application.metrics import metrics_text
-from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
+from modules.memorization_agent.application.orchestrator import Orchestrator
+from modules.memorization_agent.application.pipeline_runner import (
+    build_orchestrator,
+    default_dag,
+    extract_sampling_log,
+)
 from modules.memorization_agent.application.runtime_config import as_dict as runtime_as_dict
 from modules.memorization_agent.application import runtime_config as rtconf
 from modules.memorization_agent.application.services.routing import build_routing_headers
@@ -51,55 +57,43 @@ except Exception:
 
 
 # --- runtime orchestrator/cache ---
-_RUNTIME: Dict[str, Any] = {"orch": None, "cfg": None, "sampling_log": {}}
+_RUNTIME: Dict[str, Any] = {"orch": None, "cfg": None, "sampling_log": {}, "orch_cfg": None, "memory_api_url": None}
 _TASKS: Dict[str, Dict[str, Any]] = {}
 _TASK_LOCK = asyncio.Lock()
 
 _SAFE_EVIDENCE_ID = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 
 
-def _define_default_dag():
-    """Keep in sync with scripts/watch_and_run.py."""
-
-    return [
-        ("probe", lambda ctx: steps.step_probe(ctx), []),
-        ("slice", lambda ctx: steps.step_slice(ctx), ["probe"]),
-        ("vision", lambda ctx: steps.step_vision(ctx), ["slice"]),
-        ("audio", lambda ctx: steps.step_audio(ctx), ["slice"]),
-        ("semantic_enhance", lambda ctx: steps.step_semantic_enhance(ctx), ["vision", "audio"]),
-        ("fusion", lambda ctx: steps.step_fusion(ctx), ["vision", "audio"]),
-        ("build_graph", lambda ctx: steps.step_build_graph(ctx), ["fusion", "semantic_enhance"]),
-        ("write_memory", lambda ctx: steps.step_write_memory(ctx), ["build_graph"]),
-        ("report", lambda ctx: steps.step_report(ctx), ["write_memory"]),
-    ]
-
-
-def _ensure_runtime() -> Tuple[Orchestrator, Dict[str, Any], Dict[str, Any]]:
+def _ensure_runtime() -> Tuple[Orchestrator, Dict[str, Any], Dict[str, Any], Any, str | None]:
     if _RUNTIME["orch"] is not None:
-        return _RUNTIME["orch"], _RUNTIME["cfg"], _RUNTIME["sampling_log"]
+        return (
+            _RUNTIME["orch"],
+            _RUNTIME["cfg"],
+            _RUNTIME["sampling_log"],
+            _RUNTIME["orch_cfg"],
+            _RUNTIME["memory_api_url"],
+        )
     cfg_path = os.getenv("MEMA_CONFIG")
     cfg = load_memorization_config(cfg_path)
-    pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
-    orch_cfg = OrchestratorConfig(
-        concurrency=int(pipe_cfg.get("concurrency", 1)),
-        max_retries=int(pipe_cfg.get("max_retries", 2)),
-        backoff_base_ms=int(pipe_cfg.get("backoff_base_ms", 200)),
-        backoff_max_ms=int(pipe_cfg.get("backoff_max_ms", 1500)),
-        cache_dir=str(pipe_cfg.get("cache_dir", ".cache/memorization")),
-        artifacts_dir=str(pipe_cfg.get("artifacts_dir", ".artifacts/memorization")),
-        summary_enabled=True,
-        summary_sample=float(pipe_cfg.get("summary_sample", 1.0)),
+    orch, orch_cfg = build_orchestrator(cfg)
+    sampling_log = extract_sampling_log(cfg)
+    memory_api_url = resolve_memory_api_url(cfg)
+    _RUNTIME.update(
+        {"orch": orch, "cfg": cfg, "sampling_log": sampling_log, "orch_cfg": orch_cfg, "memory_api_url": memory_api_url}
     )
-    orch = Orchestrator(orch_cfg)
-    orch.define_dag(_define_default_dag())
-    sampling_log = (pipe_cfg.get("sampling_log") or {}) if isinstance(pipe_cfg.get("sampling_log"), dict) else {}
-    _RUNTIME.update({"orch": orch, "cfg": cfg, "sampling_log": sampling_log})
-    return orch, cfg, sampling_log
+    return orch, cfg, sampling_log, orch_cfg, memory_api_url
 
 
 async def _run_pipeline(video_path: str, routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
-    orch, cfg, sampling_log = _ensure_runtime()
-    return await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx={"sampling_log": sampling_log})
+    orch, _, sampling_log, orch_cfg, memory_api_url = _ensure_runtime()
+    extra_ctx: Dict[str, Any] = {
+        "sampling_log": sampling_log,
+        "orchestrator_config": asdict(orch_cfg),
+        "graph_write_required": True,
+    }
+    if memory_api_url:
+        extra_ctx["memory_api_url"] = memory_api_url
+    return await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx=extra_ctx)
 
 
 def _routing_with_overrides(
@@ -248,18 +242,25 @@ async def set_co_occurs(body: Dict[str, Any]):
 
 @app.post("/ingest", response_model=IngestResponse)
 async def ingest(req: IngestRequest):
+    tenant_id = str(req.tenant_id or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="missing_tenant_id")
+
     # Basic file presence check to fail fast
     if not os.path.exists(req.path):
         raise HTTPException(status_code=400, detail="path_not_found")
 
     # Initialize runtime (orch + cfg) early to surface config errors upfront
-    _, cfg, _ = _ensure_runtime()
+    _, cfg, _, _, memory_api_url = _ensure_runtime()
+    if not memory_api_url:
+        raise HTTPException(status_code=400, detail="MEMA_MEMORY_API_URL_required")
 
-    task_id = req.run_id or f"task-{uuid.uuid4().hex}"
+    run_id = str(req.run_id or "").strip()
+    task_id = run_id or f"task-{uuid.uuid4().hex}"
     routing_ctx = _routing_with_overrides(
         cfg=cfg,
         video_path=req.path,
-        tenant_id=req.tenant_id,
+        tenant_id=tenant_id,
         run_id=task_id,  # keep run_id == task_id for traceability if not provided
         trace_id=req.trace_id,
         user_ids=req.user_ids,
@@ -314,7 +315,7 @@ async def ingest_status_slim(task_id: str):
     routing_ctx = _minimal_routing_ctx(data.get("routing_ctx"))
     progress = {
         "routing_ctx": routing_ctx,
-        "steps_total": len(_define_default_dag()),
+        "steps_total": len(default_dag()),
     }
 
     if data.get("status") in ("succeeded", "failed"):
@@ -342,7 +343,7 @@ async def get_face_image(evidence_id: str):
     if not _SAFE_EVIDENCE_ID.match(ev_id):
         raise HTTPException(status_code=400, detail="invalid_evidence_id")
 
-    orch, _, _ = _ensure_runtime()
+    orch, _, _, _, _ = _ensure_runtime()
     base = (Path(orch.cfg.artifacts_dir).resolve() / "evidence_media" / "faces").resolve()
     path = (base / f"{ev_id}.jpg").resolve()
     if not str(path).startswith(str(base)):

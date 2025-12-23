@@ -1624,3 +1624,50 @@ if detection_events:
 
 - 评估
   - 修复减少误连边，提升图谱质量与检索可用性；不改变公共 API，兼容性风险低。
+
+## 2025-12-23 P0 ingest 图写入 + 配置统一（GraphUpsert 强制失败）
+
+- 代码实现
+  - `modules/memorization_agent/application/memory_config.py`：新增 `MEMA_MEMORY_API_URL` 解析 + 旧变量告警。
+  - `modules/memorization_agent/application/pipeline_runner.py`：抽出默认 DAG / orchestrator / sampling_log 组装。
+  - `modules/memorization_agent/api/server.py`：`/ingest` 注入 `memory_api_url` + `graph_write_required`，缺配置直接 400。
+  - `modules/memorization_agent/api/saas_server.py`：SaaS ingest 注入 `GraphApiClient`；GraphUpsert 失败 → 任务失败。
+  - `modules/memorization_agent/application/pipeline_steps.py`：GraphUpsert 失败抛 `AdapterError`，不再吞掉。
+  - 脚本对齐：`watch_and_run.py` / `queue_worker_example.py` / `e2e_minimal_demo.py` / `run_real_pipeline.py` 使用统一 DAG 与新配置。
+  - `modules/memorization_agent/tests/unit/test_api_ingest.py`：更新 `_ensure_runtime` mock 返回值。
+
+- 测试/验证
+  - `uv run pytest modules/memorization_agent/tests/unit/test_api_ingest.py -q`
+    - 失败：`matplotlib`/`numpy` ABI 不兼容（`_ARRAY_API not found`）。
+    - 同时提示缺少 `pytest_asyncio`，异步用例无法执行。
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest ... -p pytest_asyncio`
+    - 失败：`pytest_asyncio` 未安装。
+
+- 文档记录
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/README.md`
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/RUNBOOK.md`
+
+- 评估
+  - `/ingest` 与 SaaS ingest 现在会写 Graph；Memory API 不可达时显式失败，避免“成功但图为空”。
+  - 需要补齐 `pytest_asyncio` 或隔离系统插件后再跑 CI 级测试。
+
+## 2025-12-23 P1 ingest 校验 + CI smoke 补齐（tenant 强制 + graph check 可跳过）
+
+- 代码实现
+  - `modules/memorization_agent/api/server.py`：`/ingest` 强制 `tenant_id`，空值直接 400；`run_id` 为空时默认 task_id。
+  - `modules/memorization_agent/api/saas_server.py`：`/v1/jobs/ingest` 防御式校验 `tenant_id`。
+  - `modules/memorization_agent/scripts/ci_ingest_smoke.sh`：切换到 `MEMA_MEMORY_API_URL` 体系，`MEMORY_API_TOKEN` 可选，新增 `MEMA_SKIP_GRAPH_CHECK=1`。
+  - `modules/memorization_agent/tests/unit/test_api_ingest.py`：补齐缺失 tenant_id 的 `path_not_found` 回归。
+  - `modules/memorization_agent/tests/unit/test_api_ingest_validation.py`：新增 ingest 校验用例（httpx ASGITransport）。
+
+- 文档记录
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/README.md`
+  - `modules/memorization_agent/docs/08-Trigger_and_E2E_Plan.md`
+  - `modules/memorization_agent/docs/09-Ingest_Test_Setup.md`
+
+- 测试
+  - 失败（外部插件触发其他测试导入 `matplotlib`/`numpy`）：  
+    `UV_CACHE_DIR=.uv-cache uv run pytest modules/memorization_agent/tests/unit/test_api_ingest_validation.py -q`
+  - 通过（隔离系统插件）：  
+    `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_api_ingest_validation.py -q`  
+    结果：1 passed（`joblib` 权限警告，不影响结果）

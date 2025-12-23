@@ -11,7 +11,7 @@
 ### 1.1 运行中的 Memory 服务
 - Memory FastAPI 必须已启动，并能访问 Graph 端点：`/graph/v0/upsert`、`/graph/v0/segments`。
 - 你需要准备：
-  - `MEMORY_API_URL`（例如 `http://127.0.0.1:8000`）
+  - `MEMA_MEMORY_API_URL`（推荐，例如 `http://127.0.0.1:8000`；兼容 `MEMORY_API_URL`）
   - `MEMORY_API_TOKEN`（若 Memory 开启了 auth）
   - `TENANT_ID`（例如 `t1`）
 
@@ -120,7 +120,7 @@ curl -H "Authorization: Bearer $MEMORY_API_TOKEN" \
 如果你想用脚本一次性跑完提交→轮询→graph 校验：
 ```bash
 MEMA_DEMO_VIDEO=/path/to/demo.mp4 \
-MEMORY_API_URL=http://127.0.0.1:8000 \
+MEMA_MEMORY_API_URL=http://127.0.0.1:8000 \
 MEMORY_API_TOKEN=... \
 TENANT_ID=t1 \
 modules/memorization_agent/scripts/ci_ingest_smoke.sh
@@ -142,4 +142,3 @@ modules/memorization_agent/scripts/ci_ingest_smoke.sh
 
 - `/ingest` 的任务状态只存在进程内存里，重启 server 后会丢失。
 - 重放同一视频：再次 POST `/ingest` 即可；Graph upsert 是幂等写入（tenant+id），重复不会破坏数据。
-

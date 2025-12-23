@@ -29,7 +29,7 @@ async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
 
         # stub runtime to avoid loading real configs/deps
         def fake_ensure_runtime():
-            return object(), {"routing": {}, "pipeline": {}}, {}
+            return object(), {"routing": {}, "pipeline": {}}, {}, object(), "http://memory.local"
 
         monkeypatch.setattr(server, "_ensure_runtime", fake_ensure_runtime)
 
@@ -81,7 +81,13 @@ async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
 async def test_ingest_missing_path(tmp_path):
     async def _run():
         async with httpx.AsyncClient(transport=_asgi_transport(server.app), base_url="http://test") as client:
-            resp = await client.post("/ingest", json={"path": os.path.join(tmp_path, "nope.mp4")})
+            resp = await client.post(
+                "/ingest",
+                json={
+                    "path": os.path.join(tmp_path, "nope.mp4"),
+                    "tenant_id": "t-test",
+                },
+            )
             assert resp.status_code == 400
             assert resp.json()["detail"] == "path_not_found"
 

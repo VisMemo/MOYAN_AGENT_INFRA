@@ -1388,6 +1388,128 @@ RETURN pl AS place,
 
         if self._cb_open_until and _t.time() < self._cb_open_until:
             return []
+        if not self._driver:
+            return []
+        eid = (entity_id or "").strip()
+        if not eid:
+            return []
+        try:
+            lim = int(limit)
+        except Exception:
+            lim = 200
+        if lim <= 0:
+            return []
+
+        cypher_evidence = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (evd:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent)
+WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+OPTIONAL MATCH (seg:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(evd)
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+RETURN seg.id AS segment_id,
+       coalesce(seg.source_id, evd.source_id) AS source_id,
+       seg.t_media_start AS t_media_start,
+       seg.t_media_end AS t_media_end,
+       evd.id AS evidence_id,
+       evd.subtype AS evidence_subtype,
+       evd.confidence AS confidence,
+       evd.text AS text,
+       evd.offset_in_segment AS offset_in_segment,
+       evd.utterance_id AS utterance_id
+ORDER BY coalesce(seg.t_media_start, 0.0) ASC, coalesce(evd.confidence, 0.0) DESC
+LIMIT $limit
+"""
+
+        cypher_utterance = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (utt:UtteranceEvidence {tenant_id: $tenant})-[:SPOKEN_BY]->(ent)
+WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+OPTIONAL MATCH (seg:MediaSegment {tenant_id: $tenant, id: utt.segment_id})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+RETURN coalesce(seg.id, utt.segment_id) AS segment_id,
+       seg.source_id AS source_id,
+       coalesce(seg.t_media_start, utt.t_media_start) AS t_media_start,
+       coalesce(seg.t_media_end, utt.t_media_end) AS t_media_end,
+       utt.id AS utterance_id,
+       utt.raw_text AS raw_text,
+       utt.speaker_track_id AS speaker_track_id,
+       utt.asr_model_version AS asr_model_version,
+       utt.lang AS lang
+ORDER BY coalesce(seg.t_media_start, utt.t_media_start, 0.0) ASC
+LIMIT $limit
+"""
+
+        def _float_or_none(val: Any) -> Optional[float]:
+            try:
+                if val is None:
+                    return None
+                return float(val)
+            except Exception:
+                return None
+
+        def _sort_key(item: Dict[str, Any]) -> tuple:
+            t_start = _float_or_none(item.get("t_media_start"))
+            conf = _float_or_none(item.get("confidence")) or 0.0
+            return (t_start is None, t_start or 0.0, -conf)
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                items: List[Dict[str, Any]] = []
+                ev_rows = sess.run(cypher_evidence, tenant=tenant_id, entity_id=eid, limit=lim)
+                for row in ev_rows:
+                    items.append(
+                        {
+                            "segment_id": row.get("segment_id"),
+                            "source_id": row.get("source_id"),
+                            "t_media_start": _float_or_none(row.get("t_media_start")),
+                            "t_media_end": _float_or_none(row.get("t_media_end")),
+                            "evidence_id": row.get("evidence_id"),
+                            "evidence_subtype": row.get("evidence_subtype"),
+                            "confidence": _float_or_none(row.get("confidence")),
+                            "text": row.get("text"),
+                            "offset_in_segment": _float_or_none(row.get("offset_in_segment")),
+                            "utterance_id": row.get("utterance_id"),
+                            "kind": "evidence",
+                        }
+                    )
+
+                utt_rows = sess.run(cypher_utterance, tenant=tenant_id, entity_id=eid, limit=lim)
+                for row in utt_rows:
+                    t_start = _float_or_none(row.get("t_media_start"))
+                    t_end = _float_or_none(row.get("t_media_end"))
+                    utt_id = row.get("utterance_id")
+                    items.append(
+                        {
+                            "segment_id": row.get("segment_id"),
+                            "source_id": row.get("source_id"),
+                            "t_media_start": t_start,
+                            "t_media_end": t_end,
+                            "evidence_id": utt_id,
+                            "utterance_id": utt_id,
+                            "text": row.get("raw_text"),
+                            "speaker_track_id": row.get("speaker_track_id"),
+                            "asr_model_version": row.get("asr_model_version"),
+                            "lang": row.get("lang"),
+                            "evidence_subtype": "utterance",
+                            "kind": "utterance",
+                        }
+                    )
+
+            items.sort(key=_sort_key)
+            return items[:lim]
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.query_entity_timeline.failed",
+                extra={
+                    "event": "neo4j.query_entity_timeline",
+                    "tenant_id": tenant_id,
+                    "entity_id": eid,
+                    "status": "error",
+                    "reason": str(exc),
+                },
+                exc_info=True,
+            )
+            return []
 
     async def build_event_relations(
         self,
@@ -1515,21 +1637,6 @@ LIMIT $limit
             except Exception:
                 pass
             return {"next_event": 0, "causes": 0}
-        if not self._driver:
-            return []
-
-        cypher = (
-            "MATCH (s:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(ev:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent:Entity {id: $entity_id, tenant_id: $tenant}) "
-            "RETURN s.id AS segment_id, s.source_id AS source_id, s.t_media_start AS t_media_start, s.t_media_end AS t_media_end, ev.id AS evidence_id, ev.offset_in_segment AS offset_in_segment, ev.subtype AS evidence_subtype "
-            "ORDER BY s.t_media_start ASC LIMIT $limit"
-        )
-        try:
-            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
-                rows = sess.run(cypher, tenant=tenant_id, entity_id=entity_id, limit=int(limit))
-                return [dict(row) for row in rows]
-        except Exception:
-            return []
-
     async def query_time_slices(
         self,
         *,

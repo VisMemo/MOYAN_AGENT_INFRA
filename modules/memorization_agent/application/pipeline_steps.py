@@ -84,7 +84,7 @@ from modules.memory.application.embedding_adapter import build_image_embedding_f
 from modules.shared.infra.blob_store import save_bytes, ensure_dir
 from modules.shared.infra.blob_store import build_blob_store, FSBlobStore
 from modules.shared.lib.image_hash import average_hash_b64, is_similar
-from .errors import SlicingError
+from .errors import SlicingError, AdapterError
 
 logger = logging.getLogger(__name__)
 
@@ -1998,6 +1998,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
     rctx = ctx.get("routing_ctx", {}) or {}
     print(f"[DEBUG] tenant_id: {rctx.get('tenant_id')}")
     print(f"[DEBUG] enable_graph_write: {rctx.get('enable_graph_write', True)}")
+    graph_enabled = bool(rctx.get("enable_graph_write", True))
+    graph_required = bool(ctx.get("graph_write_required") or rctx.get("graph_write_required"))
 
     stage_started = time.perf_counter()
     graph_edges_written = 0
@@ -3197,7 +3199,11 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         print(f"[DEBUG] time_slices={len(graph_time_slices)}")
         print(f"[DEBUG] utterances={len(graph_utterances)}")
 
-        if tenant_id and (
+        if not graph_enabled:
+            if graph_required:
+                raise AdapterError("graph_write_disabled")
+            ctx.setdefault("_diag", {})["graph_write_disabled"] = True
+        elif tenant_id and (
             graph_segments
             or graph_evidences
             or graph_entities
@@ -3225,34 +3231,48 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     persist_stage_artifact(ctx, "graph_upsert_request", req.model_dump())
                 except Exception:
                     pass
-                # Best-effort: call memory graph if available in ctx
                 mem_client = ctx.get("memory_client")
+                api_base = (ctx.get("memory_api_url") or "").rstrip("/")
                 if mem_client and hasattr(mem_client, "graph_upsert_v0"):
-                    await mem_client.graph_upsert_v0(req, tenant_id=tenant_id)
+                    try:
+                        await mem_client.graph_upsert_v0(req, tenant_id=tenant_id)
+                    except Exception as exc:
+                        if graph_required:
+                            raise AdapterError(f"graph_write_failed: {exc}") from exc
+                        logging.warning(f"Graph upsert failed: {exc}")
+                elif api_base:
+                    try:
+                        import httpx
+                    except Exception as exc:
+                        if graph_required:
+                            raise AdapterError("graph_write_httpx_missing") from exc
+                        logging.warning("Graph upsert skipped: httpx not available")
+                        httpx = None  # type: ignore
+                    if httpx:
+                        url = f"{api_base}/graph/v0/upsert"
+                        headers = {"Content-Type": "application/json"}
+                        if ctx.get("memory_api_token"):
+                            headers["X-API-Token"] = str(ctx.get("memory_api_token"))
+                        effective_tenant = ctx.get("memory_api_tenant") or tenant_id
+                        if effective_tenant:
+                            headers["X-Tenant-ID"] = str(effective_tenant)
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
+                            if resp.status_code != 200:
+                                msg = f"graph_write_failed: {resp.status_code} {resp.text}"
+                                if graph_required:
+                                    raise AdapterError(msg)
+                                logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
                 else:
-                    # Fallback: call public HTTP API if app_url provided
-                    api_base = (ctx.get("memory_api_url") or "").rstrip("/")
-                    if api_base:
-                        try:
-                            import httpx
-                        except Exception:
-                            httpx = None  # type: ignore
-                        if httpx:
-                            url = f"{api_base}/graph/v0/upsert"
-                            headers = {"Content-Type": "application/json"}
-                            if ctx.get("memory_api_token"):
-                                headers["X-API-Token"] = str(ctx.get("memory_api_token"))
-                            # Use explicit tenant OR fallback to routing_ctx tenant
-                            effective_tenant = ctx.get("memory_api_tenant") or tenant_id
-                            if effective_tenant:
-                                headers["X-Tenant-ID"] = str(effective_tenant)
-                            async with httpx.AsyncClient(timeout=10.0) as client:
-                                # Use mode="json" to handle datetime serialization
-                                resp = await client.post(url, json=req.model_dump(mode="json"), headers=headers)
-                                if resp.status_code != 200:
-                                    logging.warning(f"Graph upsert failed: {resp.status_code} {resp.text}")
+                    if graph_required:
+                        raise AdapterError("graph_write_missing_target")
+                    logging.warning("Graph upsert skipped: missing memory_client and memory_api_url")
+            except AdapterError:
+                raise
             except Exception as e:
                 logging.warning(f"Graph upsert exception: {e}")
+    except AdapterError:
+        raise
     except Exception as e:
         logging.warning(f"Graph v0.1 assembly exception: {e}")
 

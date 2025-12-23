@@ -1203,3 +1203,36 @@
 - 自检（Test）
   - 语法检查：
     - `python -m py_compile modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py` → **passed**
+
+---
+
+## 32. Patch：实体时间线落地（/graph/v0/entities/{id}/timeline）（2025-12-23）
+
+- 动机（Why）
+  - `/graph/v0/entities/{id}/timeline` 直接 500（store 方法空实现），前端/调试接口不可用。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_entity_timeline` 补全：按 `Evidence -> Entity` + `UtteranceEvidence -> Entity` 拉取时间线条目；
+    - 返回字段统一为 `{segment_id, source_id, t_media_start, t_media_end, evidence_id, ...}`，并标注 `kind`。
+  - 单测新增：
+    - `modules/memory/tests/unit/test_neo4j_entity_timeline.py`（Fake driver 合并 evidence + utterance）
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_neo4j_entity_timeline.py -q`
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）
+
+---
+
+## 33. Patch：清理 build_event_relations 死代码（2025-12-23）
+
+- 动机（Why）
+  - `build_event_relations` 尾部残留一段不可达的查询代码，且引用未定义 `entity_id`，潜在维护风险。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - 删除 `build_event_relations` 末尾的死代码块（Evidence/Entity 查询）。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_graph_event_relations.py -q`
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）

@@ -171,7 +171,15 @@ async def run_pipeline():
 
     tenant_id = _env_str("MEMA_TENANT_ID", "test_tenant")
     memory_mode = _env_str("MEMA_MEMORY_MODE", "http")
-    memory_base_url = _env_str("MEMA_MEMORY_BASE_URL", "http://127.0.0.1:8000")
+    memory_base_url = _env_str("MEMA_MEMORY_BASE_URL", "")
+    if not memory_base_url:
+        try:
+            from modules.memorization_agent.application.memory_config import resolve_memory_api_url
+            memory_base_url = resolve_memory_api_url({}) or ""
+        except Exception:
+            memory_base_url = ""
+    if not memory_base_url:
+        memory_base_url = "http://127.0.0.1:8000"
     user_ids = _env_csv("MEMA_USER_ID", ["subject_1"])
     memory_domain = _env_str("MEMA_MEMORY_DOMAIN", "general")
     run_id = _env_str("MEMA_RUN_ID", os.path.basename(video_path))

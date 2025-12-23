@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
-from typing import Any, Dict, Optional
+from dataclasses import asdict
+from typing import Any, Dict, Optional, Tuple
 
-from modules.memorization_agent.application import pipeline_steps as steps
 from modules.memorization_agent.application.config import (
     build_routing_context,
     load_memorization_config,
 )
+from modules.memorization_agent.application.memory_config import resolve_memory_api_url
+from modules.memorization_agent.application.pipeline_runner import build_orchestrator, extract_sampling_log
 from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
 
@@ -48,41 +49,23 @@ def nack_task(task: Dict[str, Any], *, retry: bool = True) -> None:
 
 
 # ---- orchestrator setup ----
-def _define_default_dag():
-    return [
-        ("probe", lambda ctx: steps.step_probe(ctx), []),
-        ("slice", lambda ctx: steps.step_slice(ctx), ["probe"]),
-        ("vision", lambda ctx: steps.step_vision(ctx), ["slice"]),
-        ("audio", lambda ctx: steps.step_audio(ctx), ["slice"]),
-        ("semantic_enhance", lambda ctx: steps.step_semantic_enhance(ctx), ["vision", "audio"]),
-        ("fusion", lambda ctx: steps.step_fusion(ctx), ["vision", "audio"]),
-        ("build_graph", lambda ctx: steps.step_build_graph(ctx), ["fusion", "semantic_enhance"]),
-        ("write_memory", lambda ctx: steps.step_write_memory(ctx), ["build_graph"]),
-        ("report", lambda ctx: steps.step_report(ctx), ["write_memory"]),
-    ]
-
-
-def _build_orchestrator() -> tuple[Orchestrator, Dict[str, Any], Dict[str, Any]]:
+def _build_runtime() -> Tuple[Orchestrator, OrchestratorConfig, Dict[str, Any], Dict[str, Any], str | None]:
     cfg_path = os.getenv("MEMA_CONFIG")
     cfg = load_memorization_config(cfg_path)
-    pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
-    orch_cfg = OrchestratorConfig(
-        concurrency=int(pipe_cfg.get("concurrency", 1)),
-        max_retries=int(pipe_cfg.get("max_retries", 2)),
-        backoff_base_ms=int(pipe_cfg.get("backoff_base_ms", 200)),
-        backoff_max_ms=int(pipe_cfg.get("backoff_max_ms", 1500)),
-        cache_dir=str(pipe_cfg.get("cache_dir", ".cache/memorization")),
-        artifacts_dir=str(pipe_cfg.get("artifacts_dir", ".artifacts/memorization")),
-        summary_enabled=True,
-        summary_sample=float(pipe_cfg.get("summary_sample", 1.0)),
-    )
-    orch = Orchestrator(orch_cfg)
-    orch.define_dag(_define_default_dag())
-    sampling_log = (pipe_cfg.get("sampling_log") or {}) if isinstance(pipe_cfg.get("sampling_log"), dict) else {}
-    return orch, cfg, sampling_log
+    orch, orch_cfg = build_orchestrator(cfg)
+    sampling_log = extract_sampling_log(cfg)
+    memory_api_url = resolve_memory_api_url(cfg)
+    return orch, orch_cfg, cfg, sampling_log, memory_api_url
 
 
-async def process_task(task: Dict[str, Any], orch: Orchestrator, cfg: Dict[str, Any], sampling_log: Dict[str, Any]) -> Dict[str, Any]:
+async def process_task(
+    task: Dict[str, Any],
+    orch: Orchestrator,
+    orch_cfg: OrchestratorConfig,
+    cfg: Dict[str, Any],
+    sampling_log: Dict[str, Any],
+    memory_api_url: str | None,
+) -> Dict[str, Any]:
     path = task.get("path")
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"input not found: {path}")
@@ -99,11 +82,17 @@ async def process_task(task: Dict[str, Any], orch: Orchestrator, cfg: Dict[str, 
         rctx["memory_domain"] = task["memory_domain"]
     # Recompute routing headers after task-level overrides to keep HTTP attribution correct.
     rctx["routing_headers"] = build_routing_headers(rctx)
-    return await orch.process_video(path, routing_ctx=rctx, extra_ctx={"sampling_log": sampling_log})
+    extra_ctx: Dict[str, Any] = {
+        "sampling_log": sampling_log,
+        "orchestrator_config": asdict(orch_cfg),
+    }
+    if memory_api_url:
+        extra_ctx["memory_api_url"] = memory_api_url
+    return await orch.process_video(path, routing_ctx=rctx, extra_ctx=extra_ctx)
 
 
 async def main_loop() -> None:
-    orch, cfg, slog = _build_orchestrator()
+    orch, orch_cfg, cfg, slog, memory_api_url = _build_runtime()
     backoff = 0.2
     while True:
         task = fetch_task()
@@ -113,7 +102,7 @@ async def main_loop() -> None:
             continue
         backoff = 0.2
         try:
-            res = await process_task(task, orch, cfg, slog)
+            res = await process_task(task, orch, orch_cfg, cfg, slog, memory_api_url)
             ack_task(task)
             # optional: log res["summary"]
         except Exception:
