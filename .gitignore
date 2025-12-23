@@ -138,3 +138,5 @@ qdrant_storage/
 # Local-only scratch/context
 infra_context.md
 .hypothesis/
+benchmark/data/LongMemEval/longmemeval_m_cleaned.json
+benchmark/data/LongMemEval/longmemeval_s_cleaned.json

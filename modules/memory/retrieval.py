@@ -588,6 +588,11 @@ async def retrieval(
         answer_text = ""
         try:
             from modules.memory.application.qa_dialog_v1 import QA_SYSTEM_PROMPT_GENERAL, build_qa_user_prompt
+            from modules.memory.application.qa_longmemeval import (
+                build_longmemeval_prompts,
+                extract_question_date_from_time_hints,
+                should_use_longmemeval_prompt,
+            )
         except Exception as exc:
             raise RuntimeError(f"qa_prompt_import_failed: {exc}") from exc
 
@@ -633,10 +638,20 @@ async def retrieval(
         elif qa_generate is None:
             answer_text = "Unable to answer in dummy mode."
         else:
-            user_prompt = build_qa_user_prompt(query=q, task=str(task or "GENERAL"), evidence=list(evidence_for_qa))
+            question_date = extract_question_date_from_time_hints(time_hints)
+            system_prompt = QA_SYSTEM_PROMPT_GENERAL
+            if should_use_longmemeval_prompt(memory_domain=str(memory_domain), task=str(task or "")) and question_date:
+                system_prompt, user_prompt = build_longmemeval_prompts(
+                    question=q,
+                    question_date=str(question_date),
+                    evidence=list(evidence_for_qa),
+                    task=str(task or ""),
+                )
+            else:
+                user_prompt = build_qa_user_prompt(query=q, task=str(task or "GENERAL"), evidence=list(evidence_for_qa))
             qa_start = time.perf_counter()
             try:
-                answer_text = str(await asyncio.to_thread(qa_generate, QA_SYSTEM_PROMPT_GENERAL, user_prompt)).strip()
+                answer_text = str(await asyncio.to_thread(qa_generate, system_prompt, user_prompt)).strip()
             except Exception:
                 answer_text = "Unable to generate answer due to an error."
             qa_latency_ms = (time.perf_counter() - qa_start) * 1000
@@ -1295,6 +1310,11 @@ async def _retrieval_dialog_v2(
         answer_text = ""
         try:
             from modules.memory.application.qa_dialog_v1 import QA_SYSTEM_PROMPT_GENERAL, build_qa_user_prompt
+            from modules.memory.application.qa_longmemeval import (
+                build_longmemeval_prompts,
+                extract_question_date_from_time_hints,
+                should_use_longmemeval_prompt,
+            )
         except Exception as exc:
             raise RuntimeError(f"qa_prompt_import_failed: {exc}") from exc
 
@@ -1328,10 +1348,20 @@ async def _retrieval_dialog_v2(
         elif qa_generate is None:
             answer_text = "Unable to answer in dummy mode."
         else:
-            user_prompt = build_qa_user_prompt(query=q, task=str(task or "GENERAL"), evidence=list(evidence_for_qa))
+            question_date = extract_question_date_from_time_hints(time_hints)
+            system_prompt = QA_SYSTEM_PROMPT_GENERAL
+            if should_use_longmemeval_prompt(memory_domain=str(memory_domain), task=str(task or "")) and question_date:
+                system_prompt, user_prompt = build_longmemeval_prompts(
+                    question=q,
+                    question_date=str(question_date),
+                    evidence=list(evidence_for_qa),
+                    task=str(task or ""),
+                )
+            else:
+                user_prompt = build_qa_user_prompt(query=q, task=str(task or "GENERAL"), evidence=list(evidence_for_qa))
             qa_start = time.perf_counter()
             try:
-                answer_text = str(await asyncio.to_thread(qa_generate, QA_SYSTEM_PROMPT_GENERAL, user_prompt)).strip()
+                answer_text = str(await asyncio.to_thread(qa_generate, system_prompt, user_prompt)).strip()
             except Exception:
                 answer_text = "Unable to generate answer due to an error."
             qa_latency_ms = (time.perf_counter() - qa_start) * 1000

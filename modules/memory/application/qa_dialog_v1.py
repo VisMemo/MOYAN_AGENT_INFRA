@@ -31,7 +31,7 @@ def build_qa_user_prompt(*, query: str, task: str, evidence: List[Dict[str, Any]
     for idx, e in enumerate(evidence[:QA_EVIDENCE_LIMIT], 1):
         eid = e.get("event_id", f"e{idx}")
         ts = e.get("timestamp")
-        text = (e.get("text") or "")[:400]
+        text = str(e.get("text") or "")
         source = e.get("source", "unknown")
         if source == "fact_search":
             entry_type = "Fact"

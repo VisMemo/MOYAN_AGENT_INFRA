@@ -1,0 +1,32 @@
+{
+  "started_ms": 1766503168115,
+  "base_url_requested": "local",
+  "base_url": "local",
+  "server_started_by_script": false,
+  "server_mode": "local",
+  "failure_path": {
+    "probe": "failure_path",
+    "tenant_id": "tenant_e2e",
+    "session_id": "e2e_fail_b313aa",
+    "event_id": "09fee8a6-23d2-599b-bafb-1ca4c9517cc0",
+    "write_error": null,
+    "neo4j_event_exists": true,
+    "neo4j_event_published": false,
+    "graph_explain_filtered_out": true,
+    "search_hits": 3,
+    "vector_count": 0
+  },
+  "incremental_commit": {
+    "probe": "incremental_commit",
+    "tenant_id": "tenant_e2e",
+    "session_id": "e2e_inc_7f661e",
+    "job_id_1": "job_44ee53aa41d0",
+    "job_id_2": "job_aa6a641d44c1",
+    "cursor_after_commit_1": "t0003",
+    "cursor_after_commit_2": "t0005",
+    "submitted_turns_commit_1": 3,
+    "submitted_turns_commit_2": 2,
+    "path": "local"
+  },
+  "finished_ms": 1766503171446
+}

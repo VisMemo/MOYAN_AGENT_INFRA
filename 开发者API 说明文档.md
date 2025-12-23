@@ -241,6 +241,7 @@ curl -sS "http://127.0.0.1:8000/graph/v1/search" \
 | `memory_type` | `string[]` | `["episodic","semantic"]` |
 | `source` | `string[]` | 来源过滤（例如 `["m3","mem0","ctrl"]`，以及你们内部索引来源） |
 | `entities` | `string[]` | 实体过滤（如果写入时做过实体标注） |
+| `published` | `boolean` | 仅返回已发布节点（默认 `true`；`false` 仅用于内部排障） |
 
 ### 4.4 /search 的工作方式（可解释版本）
 

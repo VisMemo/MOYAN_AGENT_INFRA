@@ -24,6 +24,7 @@
               "ttl_range": {"type": "object"},
               "memory_type": {"type": "array", "items": {"type": "string"}},
               "source": {"type": "array", "items": {"type": "string"}},
+              "published": {"type": "boolean", "description": "Filter by publish state (default true; unpublished is hidden)."},
               "user_id": {"type": "array", "items": {"type": "string"}, "description": "Object isolation principal. Pass 1 or more subject ids."},
               "user_match": {"type": "string", "enum": ["any", "all"], "default": "any"},
               "memory_domain": {"type": "string", "description": "Domain scoping (e.g., work/home/system)."},

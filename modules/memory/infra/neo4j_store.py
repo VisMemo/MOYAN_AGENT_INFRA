@@ -506,6 +506,7 @@ class Neo4jStore:
             filters.append("s.modality = $modality")
             params["modality"] = modality
         filters.append("(s.expires_at IS NULL OR s.expires_at > datetime())")
+        filters.append("(s.published IS NULL OR s.published = true)")
 
         where_clause = " AND ".join(filters)
         cypher = (
@@ -563,11 +564,16 @@ class Neo4jStore:
         cypher = """
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+  WHERE (ent.published IS NULL OR ent.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
+  WHERE (ev2.published IS NULL OR ev2.published = true)
 WITH ev, seg, collect(DISTINCT ent.id) AS entity_ids, collect(DISTINCT pl.id) AS place_ids,
      collect(DISTINCT rel) AS rels
 WHERE ($segment_id IS NULL OR (seg IS NOT NULL AND seg.id = $segment_id))
@@ -700,8 +706,10 @@ LIMIT $limit
 CALL db.index.fulltext.queryNodes('tkg_event_summary_v1', $q) YIELD node, score
 WITH node AS ev, score
 WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 WITH ev, score, seg
 WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
 RETURN ev AS event, score AS score, seg.source_id AS source_id
@@ -711,9 +719,11 @@ LIMIT $limit
         event_contains = """
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
   AND toLower(ev.summary) CONTAINS toLower($q)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 WITH ev, seg
 WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
 RETURN ev AS event, 1.0 AS score, seg.source_id AS source_id
@@ -725,10 +735,13 @@ LIMIT $limit
 CALL db.index.fulltext.queryNodes('tkg_utterance_text_v1', $q) YIELD node, score
 WITH node AS utt, score
 WHERE utt.tenant_id = $tenant AND (utt.expires_at IS NULL OR utt.expires_at > datetime())
+  AND (utt.published IS NULL OR utt.published = true)
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 WITH ev, max(score) AS score, seg
 WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
 RETURN ev AS event, score AS score, seg.source_id AS source_id
@@ -738,11 +751,14 @@ LIMIT $limit
         utt_contains = """
 MATCH (utt:UtteranceEvidence {tenant_id: $tenant})
 WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+  AND (utt.published IS NULL OR utt.published = true)
   AND toLower(utt.raw_text) CONTAINS toLower($q)
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 WITH ev, seg
 WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
 RETURN ev AS event, 0.8 AS score, seg.source_id AS source_id
@@ -754,10 +770,13 @@ LIMIT $limit
 CALL db.index.fulltext.queryNodes('tkg_evidence_text_v1', $q) YIELD node, score
 WITH node AS evd, score
 WHERE evd.tenant_id = $tenant AND (evd.expires_at IS NULL OR evd.expires_at > datetime())
+  AND (evd.published IS NULL OR evd.published = true)
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 WITH ev, max(score) AS score, seg
 WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
 RETURN ev AS event, score AS score, seg.source_id AS source_id
@@ -767,10 +786,12 @@ LIMIT $limit
         evd_contains = """
 MATCH (evd:Evidence {tenant_id: $tenant})
 WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+  AND (evd.published IS NULL OR evd.published = true)
   AND evd.text IS NOT NULL
   AND toLower(evd.text) CONTAINS toLower($q)
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 WITH ev, seg
@@ -906,6 +927,7 @@ LIMIT $limit
 CALL db.index.fulltext.queryNodes('tkg_entity_name_v1', $q) YIELD node, score
 WITH node AS ent, score
 WHERE ent.tenant_id = $tenant
+  AND (ent.published IS NULL OR ent.published = true)
   AND ($etype IS NULL OR toLower(ent.type) = toLower($etype))
 RETURN ent AS entity, score AS score
 ORDER BY score DESC
@@ -918,6 +940,7 @@ LIMIT $limit
             cypher = """
 MATCH (ent:Entity {tenant_id: $tenant})
 WHERE ($etype IS NULL OR toLower(ent.type) = toLower($etype))
+  AND (ent.published IS NULL OR ent.published = true)
   AND toLower(coalesce(ent.name, ent.manual_name, ent.cluster_label, "")) CONTAINS toLower($q)
 RETURN ent AS entity, 1.0 AS score
 ORDER BY coalesce(ent.updated_at, ent.created_at, datetime({epochMillis: 0})) DESC
@@ -964,13 +987,16 @@ LIMIT $limit
         cypher = """
 MATCH (ts:TimeSlice {tenant_id: $tenant})
 WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+  AND (ts.published IS NULL OR ts.published = true)
   AND ($kind IS NULL OR ts.kind = $kind)
   AND ($start IS NULL OR ts.t_abs_end >= datetime($start))
   AND ($end IS NULL OR ts.t_abs_start <= datetime($end))
 OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ts)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
   WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
 WITH ts,
      collect(DISTINCT seg.id) AS segment_ids,
      collect(DISTINCT ev.id) AS event_ids
@@ -1036,10 +1062,13 @@ MATCH (ev:Event {tenant_id: $tenant})
 MATCH (ev)-[:INVOLVES]->(me:Entity {tenant_id: $tenant, id: $me_id})
 MATCH (ev)-[:INVOLVES]->(other:Entity {tenant_id: $tenant, id: $other_id})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
   WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+    AND (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
   WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+    AND (evd.published IS NULL OR evd.published = true)
 WITH ev, pl, collect(DISTINCT evd.id) AS evidence_ids
 ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
 LIMIT 1
@@ -1100,12 +1129,16 @@ RETURN ev AS event,
         cypher = """
 MATCH (pl:Place {tenant_id: $tenant})
 WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+  AND (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
   WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+    AND (ts.published IS NULL OR ts.published = true)
 WITH pl,
      collect(DISTINCT seg.id) AS segment_ids,
      collect(DISTINCT seg.source_id) AS source_ids,
@@ -1174,14 +1207,21 @@ LIMIT $limit
         cypher = """
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+  WHERE (ent.published IS NULL OR ent.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
+  WHERE (evd.published IS NULL OR evd.published = true)
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+    AND (ts.published IS NULL OR ts.published = true)
 OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
+  WHERE (ev2.published IS NULL OR ev2.published = true)
 RETURN ev AS event,
        collect(DISTINCT seg) AS segments,
        collect(DISTINCT ent.id) AS entity_ids,
@@ -1262,19 +1302,28 @@ RETURN ev AS event,
         cypher = """
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+  WHERE (ent.published IS NULL OR ent.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
   WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+    AND (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
   WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+    AND (evd.published IS NULL OR evd.published = true)
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(utt:UtteranceEvidence {tenant_id: $tenant})
   WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+    AND (utt.published IS NULL OR utt.published = true)
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+    AND (ts.published IS NULL OR ts.published = true)
 OPTIONAL MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev)
   WHERE (k.expires_at IS NULL OR k.expires_at > datetime())
+    AND (k.published IS NULL OR k.published = true)
 OPTIONAL MATCH (k)-[:STATED_BY]->(kent:Entity {tenant_id: $tenant})
+  WHERE (kent.published IS NULL OR kent.published = true)
 OPTIONAL MATCH (k)-[:SUPPORTED_BY]->(kutt:UtteranceEvidence {tenant_id: $tenant})
+  WHERE (kutt.published IS NULL OR kutt.published = true)
 RETURN ev AS event,
        collect(DISTINCT ent) AS entities,
        collect(DISTINCT pl) AS places,
@@ -1410,10 +1459,13 @@ RETURN ev AS event,
 MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
 MATCH (evd:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent)
 WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
+  AND (ent.published IS NULL OR ent.published = true)
+  AND (evd.published IS NULL OR evd.published = true)
   AND ($subtype IS NULL OR evd.subtype = $subtype)
   AND ($source_id IS NULL OR evd.source_id = $source_id)
 OPTIONAL MATCH (seg:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(evd)
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 RETURN evd AS evidence,
        seg.id AS segment_id,
        seg.t_media_start AS segment_t_media_start,
@@ -1491,12 +1543,16 @@ LIMIT $limit
         cypher = """
 MATCH (pl:Place {id: $place_id, tenant_id: $tenant})
 WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+  AND (pl.published IS NULL OR pl.published = true)
 OPTIONAL MATCH (ev:Event {tenant_id: $tenant})-[:OCCURS_AT]->(pl)
   WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+    AND (ts.published IS NULL OR ts.published = true)
 RETURN pl AS place,
        collect(DISTINCT ev.id) AS event_ids,
        collect(DISTINCT seg) AS segments,
@@ -1573,7 +1629,8 @@ MATCH (ev:Event {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
 WITH ev, seg, pl
-WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+WHERE (ev.published IS NULL OR ev.published = true)
+  AND ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
   AND ($place_id IS NULL OR (pl IS NOT NULL AND pl.id = $place_id))
 RETURN ev.id AS id,
        ev.t_abs_start AS t_abs_start,
@@ -1677,6 +1734,9 @@ LIMIT $limit
 
         cypher = (
             "MATCH (s:MediaSegment {tenant_id: $tenant})-[:CONTAINS_EVIDENCE]->(ev:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent:Entity {id: $entity_id, tenant_id: $tenant}) "
+            "WHERE (s.published IS NULL OR s.published = true) "
+            "AND (ev.published IS NULL OR ev.published = true) "
+            "AND (ent.published IS NULL OR ent.published = true) "
             "RETURN s.id AS segment_id, s.source_id AS source_id, s.t_media_start AS t_media_start, s.t_media_end AS t_media_end, ev.id AS evidence_id, ev.offset_in_segment AS offset_in_segment, ev.subtype AS evidence_subtype "
             "ORDER BY s.t_media_start ASC LIMIT $limit"
         )
@@ -1706,10 +1766,13 @@ LIMIT $limit
         cypher = """
 MATCH (ts:TimeSlice {tenant_id: $tenant})
 WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
+  AND (ts.published IS NULL OR ts.published = true)
 OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
 OPTIONAL MATCH (ts)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
   WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
 WITH ts,
      collect(DISTINCT seg.id) AS segment_ids,
      collect(DISTINCT ev.id) AS event_ids
@@ -2436,6 +2499,29 @@ RETURN count(*) AS updated
         except Exception as e:
             return {"status": "unknown", "error": str(e)}
 
+    async def set_nodes_published(self, *, tenant_id: str, node_ids: List[str], published: bool = True) -> int:
+        if not self._driver or not node_ids:
+            return 0
+        updated = 0
+        try:
+            ids = [str(x) for x in node_ids if str(x).strip()]
+            if not ids:
+                return 0
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                res = sess.run(
+                    "MATCH (n {tenant_id: $tenant}) WHERE n.id IN $ids "
+                    "SET n.published = $pub RETURN count(n) AS cnt",
+                    tenant=str(tenant_id),
+                    ids=ids,
+                    pub=bool(published),
+                )
+                row = res.single()
+                if row and row.get("cnt") is not None:
+                    updated = int(row.get("cnt") or 0)
+        except Exception:
+            return 0
+        return updated
+
     async def expand_neighbors(
         self,
         seed_ids: List[str],
@@ -2467,6 +2553,7 @@ RETURN count(*) AS updated
                     # hop=1
                     where_parts = []
                     params = {"sid": sid}
+                    where_parts.append("(n.published IS NULL OR n.published = true)")
                     if rels:
                         where_parts.append("type(r) IN $rels")
                         params["rels"] = rels
@@ -2501,6 +2588,7 @@ RETURN count(*) AS updated
                     if max_hops >= 2:
                         params2 = {"sid": sid}
                         where_parts2 = []
+                        where_parts2.append("(n.published IS NULL OR n.published = true)")
                         if rels:
                             where_parts2.append("type(r1) IN $rels AND type(r2) IN $rels")
                             params2["rels"] = rels
@@ -2739,7 +2827,7 @@ RETURN count(*) AS updated
             for sid in seed_ids:
                 items: List[Dict[str, Any]] = []
                 # hop1
-                where_parts = ["coalesce(r.weight,0.0) >= $minw"]
+                where_parts = ["coalesce(r.weight,0.0) >= $minw", "(n.published IS NULL OR n.published = true)"]
                 params = {"sid": sid, "minw": float(min_weight)}
                 if rels:
                     where_parts.append("type(r) IN $rels")

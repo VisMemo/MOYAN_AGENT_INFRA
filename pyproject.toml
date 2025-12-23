@@ -86,7 +86,7 @@ docs = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["modules*"]
+include = ["modules*", "omem*"]
 
 [tool.pytest.ini_options]
 markers = [
