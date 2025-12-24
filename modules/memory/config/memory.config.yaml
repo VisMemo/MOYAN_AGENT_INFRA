@@ -89,7 +89,7 @@ memory:
     # QA 回答生成 LLM
     qa:
       provider: openrouter
-      model: openai/gpt-4o-mini  # via OpenRouter (requires OPENROUTER_API_KEY)
+      model: x-ai/grok-4.1-fast  # via OpenRouter (requires OPENROUTER_API_KEY)
     # Judge 评测 LLM
     judge:
       provider: openrouter
