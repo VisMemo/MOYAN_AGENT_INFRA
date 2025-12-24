@@ -119,6 +119,88 @@
 
 **3. "Never break userspace" - 我的铁律**
 
+---
+
+## 常用：实验用数据库重置（Qdrant + Neo4j）
+
+> 目的：保证每次实验可比性（不混历史数据）；并确保清空后集合仍可用（必要时自动重建）。
+
+### 0) 前置
+
+```bash
+cd /Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA
+source .venv/bin/activate
+set -a; source .env; set +a
+```
+
+### 1) Qdrant：清空 points（默认），不要删集合
+
+**推荐**：只清空点，保留 collection 的 schema（最快、最稳，不会因为缺集合导致后续写入失败）。
+
+```bash
+QDRANT_HOST="${QDRANT_HOST:-127.0.0.1}"
+QDRANT_PORT="${QDRANT_PORT:-6333}"
+QDRANT_API_KEY="${QDRANT_API_KEY:-}"
+QDRANT_BASE="http://${QDRANT_HOST}:${QDRANT_PORT}"
+
+qhdr=()
+if [ -n "$QDRANT_API_KEY" ]; then qhdr=(-H "api-key: ${QDRANT_API_KEY}"); fi
+
+for col in memory_text memory_image memory_audio memory_clip_image memory_face; do
+  # delete ALL points in collection (ignore if collection missing)
+  curl -sS -X POST "${QDRANT_BASE}/collections/${col}/points/delete" \
+    "${qhdr[@]}" -H "Content-Type: application/json" \
+    -d '{"filter":{"must":[]}}' >/dev/null || true
+  echo "qdrant clear points: ${col}"
+done
+```
+
+### 2) Qdrant：确保集合存在（如果你确实删过集合）
+
+如果你之前手动删了 collection，先“重建集合”再跑实验，避免写入时报错。
+
+```bash
+QDRANT_HOST="${QDRANT_HOST:-127.0.0.1}"
+QDRANT_PORT="${QDRANT_PORT:-6333}"
+QDRANT_API_KEY="${QDRANT_API_KEY:-}"
+QDRANT_BASE="http://${QDRANT_HOST}:${QDRANT_PORT}"
+
+qhdr=()
+if [ -n "$QDRANT_API_KEY" ]; then qhdr=(-H "api-key: ${QDRANT_API_KEY}"); fi
+
+create_col () {
+  local name="$1"
+  local dim="$2"
+  curl -sS -X PUT "${QDRANT_BASE}/collections/${name}" \
+    "${qhdr[@]}" -H "Content-Type: application/json" \
+    -d "{\"vectors\":{\"size\":${dim},\"distance\":\"Cosine\"}}" >/dev/null
+  echo "qdrant ensure collection: ${name} (dim=${dim})"
+}
+
+create_col memory_text 1536
+create_col memory_image 512
+create_col memory_audio 192
+create_col memory_clip_image 512
+create_col memory_face 512
+```
+
+> 维度来源：`modules/memory/config/memory.config.yaml`（text=1536, image=512, clip_image=512, audio=192, face=512）。
+
+### 3) Neo4j：清空全图
+
+```bash
+NEO4J_HTTP="${NEO4J_HTTP:-http://127.0.0.1:7474}"
+NEO4J_USER="${NEO4J_USER:-neo4j}"
+NEO4J_PASSWORD="${NEO4J_PASSWORD:-password}"
+
+curl -sS -u "${NEO4J_USER}:${NEO4J_PASSWORD}" \
+  -H "Content-Type: application/json" \
+  -d '{"statements":[{"statement":"MATCH (n) DETACH DELETE n"}]}' \
+  "${NEO4J_HTTP}/db/neo4j/tx/commit" >/dev/null
+
+echo "neo4j clear graph: done"
+```
+
 “我们绝不破坏用户空间！”
 
 *   任何导致现有程序崩溃的改动都是Bug，无论其“理论上”多么正确。

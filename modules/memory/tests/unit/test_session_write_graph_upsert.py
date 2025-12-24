@@ -31,6 +31,9 @@ class _CapturingStore:
             raise RuntimeError("neo4j_timeout")
         self.graph_reqs.append(body)
 
+    async def publish_entries(self, *args, **kwargs):
+        return await self._svc.publish_entries(*args, **kwargs)
+
 
 def test_session_write_graph_upsert_best_effort_calls_graph_upsert() -> None:
     async def _run() -> None:

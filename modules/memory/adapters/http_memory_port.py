@@ -208,3 +208,63 @@ class HttpMemoryPort:
         data = await self._request_json("GET", f"/graph/v0/explain/event/{str(event_id)}", payload=None, params=None)
         item = data.get("item") or {}
         return dict(item) if isinstance(item, dict) else {}
+
+    async def graph_search_v1(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        topk: int = 10,
+        source_id: Optional[str] = None,
+        include_evidence: bool = True,
+    ) -> dict:
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        payload: Dict[str, Any] = {
+            "query": str(query or ""),
+            "topk": int(topk),
+            "include_evidence": bool(include_evidence),
+        }
+        if source_id is not None:
+            payload["source_id"] = str(source_id)
+        data = await self._request_json("POST", "/graph/v1/search", payload=payload)
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def graph_resolve_entities(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        entity_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[dict]:
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        params: Dict[str, Any] = {"name": str(name), "limit": int(limit)}
+        if entity_type is not None:
+            params["type"] = str(entity_type)
+        data = await self._request_json("GET", "/graph/v0/entities/resolve", payload=None, params=params)
+        items = data.get("items") or []
+        return list(items) if isinstance(items, list) else []
+
+    async def graph_list_timeslices_range(
+        self,
+        *,
+        tenant_id: str,
+        start_iso: Optional[str],
+        end_iso: Optional[str],
+        kind: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[dict]:
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        params: Dict[str, Any] = {"limit": int(limit)}
+        if start_iso is not None:
+            params["start_iso"] = str(start_iso)
+        if end_iso is not None:
+            params["end_iso"] = str(end_iso)
+        if kind is not None:
+            params["kind"] = str(kind)
+        data = await self._request_json("GET", "/graph/v0/timeslices/range", payload=None, params=params)
+        items = data.get("items") or []
+        return list(items) if isinstance(items, list) else []

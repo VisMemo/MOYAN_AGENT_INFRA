@@ -131,11 +131,11 @@ class InMemGraphStore:
                         def _acc(target: str, rel: str, w: float) -> None:
                             if target == sid:
                                 return
+                            tgt = self._nodes.get(target)
+                            if tgt is None or tgt.published is False:
+                                return
                             # apply user/domain restrictions if requested
                             if restrict_to_user and user_ids:
-                                tgt = self._nodes.get(target)
-                                if tgt is None:
-                                    return
                                 e_users_raw = tgt.metadata.get("user_id")
                                 if e_users_raw is None:
                                     return

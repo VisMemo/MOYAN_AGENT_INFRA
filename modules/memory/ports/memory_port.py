@@ -86,3 +86,35 @@ class MemoryPort(Protocol):
 
     async def graph_explain_event_evidence(self, *, tenant_id: str, event_id: str) -> dict:
         """Fetch an explain-style evidence chain for an event (TKG-first)."""
+
+    async def graph_search_v1(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        topk: int = 10,
+        source_id: Optional[str] = None,
+        include_evidence: bool = True,
+    ) -> dict:
+        """Graph-first search over typed TKG events (returns items with event_id + optional evidence)."""
+
+    async def graph_resolve_entities(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        entity_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[dict]:
+        """Resolve entities by name/alias (best-effort)."""
+
+    async def graph_list_timeslices_range(
+        self,
+        *,
+        tenant_id: str,
+        start_iso: Optional[str],
+        end_iso: Optional[str],
+        kind: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[dict]:
+        """List TimeSlice nodes overlapping an absolute time window."""

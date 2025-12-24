@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-"""E2E sanity run for LoCoMo conv-26 using high-level APIs:
+"""E2E sanity run for LoCoMo using high-level APIs:
 
 - Write: modules.memory.session_write(...) (TKG-first; real LLM knowledge extraction)
 - Retrieve: modules.memory.retrieval(...) (dialog_v1; backend=tkg)
@@ -12,9 +12,11 @@ LLM extraction -> TKG graph upsert -> vector indexes -> retrieval(+QA) -> (optio
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +29,7 @@ from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.retrieval import retrieval
 from modules.memory.session_write import session_write
+from modules.memory.domain.dialog_text_pipeline_v1 import parse_datetime as _parse_datetime
 
 
 @dataclass(frozen=True)
@@ -36,41 +39,6 @@ class LocomoQuery:
     ground_truth: str
     task: str
     evidence_ids: List[str]
-
-
-def _parse_datetime(dt_str: str) -> Tuple[float, str]:
-    """Match benchmark/scripts/step1_convert_events.py::parse_datetime behavior."""
-    try:
-        match = re.match(r"(\\d+):(\\d+)\\s*(am|pm)\\s+on\\s+(\\d+)\\s+(\\w+),?\\s*(\\d{4})", dt_str, re.I)
-        if match:
-            hour, minute, ampm, day, month_name, year = match.groups()
-            hour_i = int(hour)
-            minute_i = int(minute)
-            if ampm.lower() == "pm" and hour_i != 12:
-                hour_i += 12
-            elif ampm.lower() == "am" and hour_i == 12:
-                hour_i = 0
-            months = {
-                "january": 1,
-                "february": 2,
-                "march": 3,
-                "april": 4,
-                "may": 5,
-                "june": 6,
-                "july": 7,
-                "august": 8,
-                "september": 9,
-                "october": 10,
-                "november": 11,
-                "december": 12,
-            }
-            month_i = months.get(month_name.lower(), 1)
-            dt = datetime(int(year), month_i, int(day), hour_i, minute_i)
-            return dt.timestamp(), dt.isoformat()
-    except Exception:
-        pass
-    default_dt = datetime(2023, 5, 1, 12, 0)
-    return default_dt.timestamp(), default_dt.isoformat()
 
 
 def _load_locomo_sample(path: Path, sample_id: str) -> Dict[str, Any]:
@@ -222,10 +190,26 @@ def _task_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     for r in rows:
         task = str(r.get("task") or "UNKNOWN")
         j = r.get("j_score") or {}
-        correct = float(j.get("binary_correct") or 0.0)
-        bucket = by_task.setdefault(task, {"count": 0, "correct": 0})
+        verdict: Optional[bool] = None
+        # Accept multiple shapes across judge implementations.
+        try:
+            if "binary_correct" in j:
+                verdict = bool(float(j.get("binary_correct") or 0.0) >= 1.0)
+            elif "score" in j:
+                verdict = bool(float(j.get("score") or 0.0) >= 1.0)
+            elif "label" in j:
+                verdict = str(j.get("label") or "").strip().upper() == "CORRECT"
+            elif "binary_label" in j:
+                verdict = str(j.get("binary_label") or "").strip().upper() == "CORRECT"
+        except Exception:
+            verdict = None
+
+        bucket = by_task.setdefault(task, {"count": 0, "correct": 0, "skipped": 0})
+        if verdict is None:
+            bucket["skipped"] += 1
+            continue
         bucket["count"] += 1
-        bucket["correct"] += int(correct >= 1.0)
+        bucket["correct"] += int(bool(verdict))
     for t, b in by_task.items():
         c = int(b.get("count") or 0)
         ok = int(b.get("correct") or 0)
@@ -235,7 +219,7 @@ def _task_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _render_report_md(aggregate: Dict[str, Any]) -> str:
     lines: List[str] = []
-    lines.append("# E2E Report: session_write + retrieval (conv-26)")
+    lines.append(f"# E2E Report: session_write + retrieval ({aggregate.get('sample_id')})")
     lines.append("")
     lines.append("## Summary")
     lines.append(f"- sample_id: `{aggregate.get('sample_id')}`")
@@ -262,12 +246,35 @@ def _render_report_md(aggregate: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _load_llm_judge_module() -> Optional[Any]:
+    """Load benchmark/evaluation/llm_judge.py without importing benchmark.evaluation.__init__."""
+    try:
+        root = Path(__file__).resolve().parents[3]
+        llm_path = root / "benchmark" / "evaluation" / "llm_judge.py"
+        spec = importlib.util.spec_from_file_location("llm_judge_local", llm_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)  # type: ignore[call-arg]
+        return mod
+    except Exception:
+        return None
+
+
 def build_judge_from_memory_config() -> Optional["object"]:
     """Best-effort build of LLMJudge using memory.config.yaml (llm.judge)."""
     try:
         from modules.memory.application.config import get_llm_selection  # type: ignore
-        from benchmark.evaluation.llm_judge import JudgeConfig, LLMJudge  # type: ignore
     except Exception:
+        return None
+
+    judge_mod = _load_llm_judge_module()
+    if judge_mod is None:
+        return None
+    JudgeConfig = getattr(judge_mod, "JudgeConfig", None)
+    LLMJudge = getattr(judge_mod, "LLMJudge", None)
+    if JudgeConfig is None or LLMJudge is None:
         return None
 
     cfg = load_memory_config()
@@ -288,18 +295,50 @@ def build_judge_from_memory_config() -> Optional["object"]:
         return None
 
     try:
-        cfg_j = JudgeConfig(backend=backend, model=model)
+        cfg_j = JudgeConfig(backend=backend, model=model)  # type: ignore[call-arg]
         return LLMJudge(cfg_j)
     except Exception:
         return None
 
 
-async def _run(args: argparse.Namespace) -> int:
-    sample = _load_locomo_sample(Path(args.input), str(args.sample_id))
-    turns = build_turns_for_session_write(sample)
+def _resolve_queries_path(queries_arg: str, sample_id: str) -> Path:
+    """
+    Backward compatible:
+    - If `--queries` points to a file, use it directly.
+    - If it points to a directory, assume LoCoMo layout:
+        <queries_dir>/<sample_id>/queries.jsonl
+    """
+    p = Path(str(queries_arg))
+    if p.is_file():
+        return p
+    if p.is_dir():
+        return p / sample_id / "queries.jsonl"
+    # If it doesn't exist yet, treat it as a directory path for future output.
+    if str(p).endswith(".jsonl"):
+        return p
+    return p / sample_id / "queries.jsonl"
+
+
+def _discover_sample_ids(queries_arg: str) -> List[str]:
+    p = Path(str(queries_arg))
+    if p.is_file():
+        raise ValueError("--sample-id=0 requires --queries to be a directory, not a single queries.jsonl file.")
+    if not p.exists():
+        raise ValueError(f"--queries directory not found: {p}")
+    ids: List[str] = []
+    for qf in sorted(p.glob("*/queries.jsonl")):
+        if qf.is_file():
+            ids.append(qf.parent.name)
+    if not ids:
+        raise ValueError(f"no queries.jsonl found under: {p}")
+    return ids
+
+
+async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Path) -> int:
+    sample = _load_locomo_sample(Path(args.input), str(sample_id))
 
     tenant_id = str(args.tenant)
-    session_id = str(args.sample_id)
+    session_id = str(sample_id)
     user_id = f"{str(args.user_prefix).rstrip('_')}_{session_id}"
 
     svc = build_service_from_env()
@@ -308,51 +347,65 @@ async def _run(args: argparse.Namespace) -> int:
     if int(args.extract_sessions_per_call or 0) > 0:
         os.environ["MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL"] = str(int(args.extract_sessions_per_call))
 
-    t0 = asyncio.get_event_loop().time()
-    w = await session_write(
-        svc,
-        tenant_id=tenant_id,
-        user_tokens=[user_id],
-        session_id=session_id,
-        turns=turns,
-        memory_domain=str(args.memory_domain),
-        overwrite_existing=bool(args.overwrite_existing),
-        graph_policy=str(args.graph_policy),
-        llm_policy=str(args.llm_policy),
-    )
-    write_latency_ms = (asyncio.get_event_loop().time() - t0) * 1000.0
-    print(f"✓ session_write: status={w['status']} marker={w['marker_id']} version={w.get('version')}")
+    write_latency_ms = 0.0
+    if bool(args.skip_session_write):
+        print("↪ session_write skipped (--skip-session-write)", flush=True)
+    else:
+        turns = build_turns_for_session_write(sample)
+        t0 = asyncio.get_event_loop().time()
+        w = await session_write(
+            svc,
+            tenant_id=tenant_id,
+            user_tokens=[user_id],
+            session_id=session_id,
+            turns=turns,
+            memory_domain=str(args.memory_domain),
+            overwrite_existing=bool(args.overwrite_existing),
+            graph_policy=str(args.graph_policy),
+            llm_policy=str(args.llm_policy),
+        )
+        write_latency_ms = (asyncio.get_event_loop().time() - t0) * 1000.0
+        print(f"✓ session_write: status={w['status']} marker={w['marker_id']} version={w.get('version')}", flush=True)
 
-    queries = load_locomo_queries(Path(args.queries))
+    queries_path = _resolve_queries_path(str(args.queries), session_id)
+    queries = load_locomo_queries(queries_path)
     if args.limit and int(args.limit) > 0:
         queries = queries[: int(args.limit)]
+    print(f"✓ queries loaded: {len(queries)} ({queries_path})", flush=True)
 
     judge = None
     judge_error: str | None = None
     if bool(args.judge):
         try:
-            from benchmark.evaluation.llm_judge import create_judge_from_env  # type: ignore
+            judge_mod = _load_llm_judge_module()
+            create_judge_from_env = getattr(judge_mod, "create_judge_from_env", None) if judge_mod else None
 
             # 1) 优先使用 memory.config.yaml 中的 llm.judge 配置
             judge = build_judge_from_memory_config()
             # 2) 若配置缺失或构造失败，则回退到旧的 env 路径
-            if judge is None:
+            if judge is None and callable(create_judge_from_env):
                 judge = create_judge_from_env()
+            
             if judge is None:
-                raise RuntimeError(
-                    "judge is not configured via memory.config.yaml or environment "
-                    "(see memory.llm.judge and benchmark/evaluation/llm_judge.py)."
-                )
+                 print("⚠️ judge not configured in memory.config.yaml or env, skipping.", flush=True)
+        except ImportError as e:
+            import traceback
+            traceback.print_exc()
+            judge = None
+            judge_error = f"{type(e).__name__}: {str(e)[:240]}"
+            if bool(args.judge_required):
+                raise
+            print(f"⚠️ judge disabled (best-effort): {judge_error}", flush=True)
         except Exception as exc:
             judge = None
             judge_error = f"{type(exc).__name__}: {str(exc)[:240]}"
             if bool(args.judge_required):
                 raise
-            print(f"⚠️ judge disabled (best-effort): {judge_error}")
+            print(f"⚠️ judge disabled (best-effort): {judge_error}", flush=True)
 
-    out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"results_{session_id}.jsonl"
+    print(f"✓ writing results to {out_path}", flush=True)
 
     results_rows: List[Dict[str, Any]] = []
     retrieval_wall_ms: List[float] = []
@@ -363,15 +416,49 @@ async def _run(args: argparse.Namespace) -> int:
 
     correct = 0
     total = 0
-    with out_path.open("w", encoding="utf-8") as f:
-        for q in queries:
+    by_task_running: Dict[str, Dict[str, int]] = {}
+    log_every = int(args.log_every or 0)
+    concurrency = max(1, int(getattr(args, "concurrency", 1) or 1))
+    completed = 0
+    last_print = 0
+    lock = asyncio.Lock()
+    sem = asyncio.Semaphore(concurrency)
+
+    def _maybe_print_progress(*, total_ms: float) -> None:
+        nonlocal last_print
+        if log_every <= 0:
+            return
+        if completed == len(queries) or completed == 1 or (completed - last_print) >= log_every:
+            last_print = completed
+        else:
+            return
+
+        lat_msg = f", total_ms={total_ms:.1f}"
+        if total > 0:
+            acc = correct / total
+            acc_msg = f" acc={acc * 100:.1f}%"
+            task_bits: List[str] = []
+            for t in sorted(by_task_running.keys()):
+                b = by_task_running[t]
+                if b.get("count"):
+                    task_acc = (b["correct"] / b["count"]) * 100
+                    task_bits.append(f"{t}={task_acc:.1f}%")
+            task_msg = f" tasks[{', '.join(task_bits)}]" if task_bits else ""
+        else:
+            acc_msg = " acc=n/a"
+            task_msg = ""
+        print(f"progress {completed}/{len(queries)}{lat_msg}{acc_msg}{task_msg}", flush=True)
+
+    async def _run_one_query(q: LocomoQuery) -> None:
+        nonlocal completed, correct, total, judge_error
+        async with sem:
             q0 = asyncio.get_event_loop().time()
             res = await retrieval(
                 svc,
                 tenant_id=tenant_id,
                 user_tokens=[user_id],
                 query=q.text,
-                strategy="dialog_v1",
+                strategy="dialog_v2",
                 memory_domain=str(args.memory_domain),
                 user_match="all",
                 run_id=session_id,
@@ -384,7 +471,6 @@ async def _run(args: argparse.Namespace) -> int:
                 tkg_explain=bool(args.tkg_explain),
             )
             q_wall_ms = (asyncio.get_event_loop().time() - q0) * 1000.0
-            retrieval_wall_ms.append(q_wall_ms)
 
             row: Dict[str, Any] = {
                 "sample_id": session_id,
@@ -399,41 +485,65 @@ async def _run(args: argparse.Namespace) -> int:
             }
 
             plan = (row.get("debug") or {}).get("plan") or {}
-            if isinstance(plan, dict):
-                if plan.get("retrieval_latency_ms") is not None:
-                    retrieval_stage_ms.append(float(plan.get("retrieval_latency_ms")))
-                if plan.get("qa_latency_ms") is not None:
-                    qa_stage_ms.append(float(plan.get("qa_latency_ms")))
-                if plan.get("total_latency_ms") is not None:
-                    total_stage_ms.append(float(plan.get("total_latency_ms")))
-
+            qa_ms = 0.0
+            if isinstance(plan, dict) and plan.get("qa_latency_ms") is not None:
+                try:
+                    qa_ms = max(0.0, float(plan.get("qa_latency_ms") or 0.0))
+                except Exception:
+                    qa_ms = 0.0
+            total_ms = float(q_wall_ms)
+            retrieval_only_ms = max(0.0, total_ms - qa_ms)
 
             calls = (row.get("debug") or {}).get("executed_calls") or []
-            if isinstance(calls, list):
-                for c in calls:
-                    if not isinstance(c, dict):
-                        continue
-                    api = str(c.get("api") or "")
-                    lat = c.get("latency_ms")
-                    if api and lat is not None:
-                        per_api_ms.setdefault(api, []).append(float(lat))
 
+            verdict: Optional[bool] = None
             if judge is not None and bool(args.with_answer):
                 try:
-                    jr = judge.evaluate_binary(q.text, str(row.get("answer") or ""), q.ground_truth)
+                    jr = await asyncio.to_thread(judge.evaluate_binary, q.text, str(row.get("answer") or ""), q.ground_truth)
                     row["j_score"] = jr.to_dict()
-                    correct += int(float(jr.score) >= 1.0)
-                    total += 1
+                    verdict = bool(float(jr.score) >= 1.0)
                 except Exception as exc:
                     msg = f"{type(exc).__name__}: {str(exc)[:240]}"
                     row["j_score_error"] = msg
                     judge_error = judge_error or msg
-
                     if bool(args.judge_required):
                         raise
 
-            results_rows.append(row)
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            async with lock:
+                retrieval_wall_ms.append(q_wall_ms)
+                retrieval_stage_ms.append(retrieval_only_ms)
+                qa_stage_ms.append(qa_ms)
+                total_stage_ms.append(total_ms)
+
+                if isinstance(calls, list):
+                    for c in calls:
+                        if not isinstance(c, dict):
+                            continue
+                        api = str(c.get("api") or "")
+                        lat = c.get("latency_ms")
+                        if api and lat is not None:
+                            per_api_ms.setdefault(api, []).append(float(lat))
+
+                if verdict is not None:
+                    total += 1
+                    correct += int(bool(verdict))
+                    bucket = by_task_running.setdefault(str(q.task), {"count": 0, "correct": 0})
+                    bucket["count"] += 1
+                    bucket["correct"] += int(bool(verdict))
+
+                results_rows.append(row)
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                completed += 1
+                _maybe_print_progress(total_ms=total_ms)
+
+    with out_path.open("w", encoding="utf-8") as f:
+        if concurrency <= 1:
+            for q in queries:
+                await _run_one_query(q)
+        else:
+            tasks = [asyncio.create_task(_run_one_query(q)) for q in queries]
+            for t in asyncio.as_completed(tasks):
+                await t
 
     latency = {
         "write_total_ms": _latency_stats([write_latency_ms]),
@@ -449,6 +559,7 @@ async def _run(args: argparse.Namespace) -> int:
         "queries": len(queries),
         "judge_enabled": bool(judge is not None),
         "judge_error": judge_error,
+        "judged": total,
         "correct": correct,
         "accuracy": (correct / total if total else None),
         "by_task": (_task_summary(results_rows) if bool(judge is not None) and bool(args.with_answer) else {}),
@@ -457,20 +568,46 @@ async def _run(args: argparse.Namespace) -> int:
     agg_path = out_dir / f"aggregate_{session_id}.json"
     agg_path.write_text(json.dumps(agg, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / f"report_{session_id}.md").write_text(_render_report_md(agg), encoding="utf-8")
-    print(f"✓ wrote {len(queries)} results -> {out_path}")
-    print(f"✓ aggregate -> {agg_path}")
+    print(f"✓ wrote {len(queries)} results -> {out_path}", flush=True)
+    print(f"✓ aggregate -> {agg_path}", flush=True)
+    return 0
+
+
+async def _run(args: argparse.Namespace) -> int:
+    raw_sample_id = str(args.sample_id).strip()
+    if raw_sample_id == "0":
+        sample_ids = _discover_sample_ids(str(args.queries))
+    else:
+        sample_ids = [raw_sample_id]
+
+    base_out_dir = Path(args.output_dir)
+    for idx, sid in enumerate(sample_ids, 1):
+        print(f"=== [{idx}/{len(sample_ids)}] sample_id={sid} ===", flush=True)
+        out_dir = (base_out_dir / sid) if raw_sample_id == "0" else base_out_dir
+        rc = await _run_one_sample(args, sid, out_dir)
+        if rc != 0:
+            return rc
     return 0
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="E2E conv-26 using memory.session_write + memory.retrieval (TKG-first).")
+    p = argparse.ArgumentParser(description="E2E LoCoMo using memory.session_write + memory.retrieval (TKG-first).")
     p.add_argument("--input", default="benchmark/data/locomo/raw/locomo10.json")
-    p.add_argument("--queries", default="benchmark/data/locomo/step1_events/conv-26/queries.jsonl")
-    p.add_argument("--sample-id", default="conv-26")
+    p.add_argument(
+        "--queries",
+        default="benchmark/data/locomo/step1_events",
+        help="Path to queries.jsonl OR a directory that contains <sample_id>/queries.jsonl.",
+    )
+    p.add_argument("--sample-id", default="conv-26", help='LoCoMo sample_id (e.g. conv-26). Use "0" to run all.')
     p.add_argument("--tenant", default="locomo_bench")
     p.add_argument("--user-prefix", default="locomo_user")
     p.add_argument("--memory-domain", default="dialog")
     p.add_argument("--overwrite-existing", action="store_true")
+    p.add_argument(
+        "--skip-session-write",
+        action="store_true",
+        help="Skip session_write (no LLM extraction / no vector+graph writes); reuse existing DB state.",
+    )
     p.add_argument("--backend", default="tkg", choices=["tkg", "memory"])
     p.add_argument("--tkg-explain", action="store_true", help="Enable TKG explain expansion (default off in this script).")
     p.add_argument("--with-answer", action="store_true")
@@ -491,6 +628,8 @@ def main() -> int:
     p.add_argument("--topk", default=30, type=int)
     p.add_argument("--limit", default=0, type=int)
     p.add_argument("--output-dir", default="modules/memory/outputs/e2e_conv26")
+    p.add_argument("--log-every", default=10, type=int, help="Print progress every N queries (0 disables).")
+    p.add_argument("--concurrency", default=1, type=int, help="Concurrent queries (default: 1). Start with 20 to probe rate limits.")
     args = p.parse_args()
 
     if not bool(args.keep_proxies):

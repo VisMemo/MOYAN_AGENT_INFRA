@@ -15,6 +15,7 @@ from typing import Any, Dict, List
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "dialog_qa_system_prompt_general_v1.txt"
 QA_SYSTEM_PROMPT_GENERAL = _PROMPT_PATH.read_text(encoding="utf-8")
+QA_EVIDENCE_LIMIT = 30
 
 
 def build_qa_user_prompt(*, query: str, task: str, evidence: List[Dict[str, Any]]) -> str:
@@ -27,10 +28,10 @@ def build_qa_user_prompt(*, query: str, task: str, evidence: List[Dict[str, Any]
         )
 
     lines: List[str] = []
-    for idx, e in enumerate(evidence[:15], 1):
+    for idx, e in enumerate(evidence[:QA_EVIDENCE_LIMIT], 1):
         eid = e.get("event_id", f"e{idx}")
         ts = e.get("timestamp")
-        text = (e.get("text") or "")[:400]
+        text = str(e.get("text") or "")
         source = e.get("source", "unknown")
         if source == "fact_search":
             entry_type = "Fact"
@@ -48,4 +49,3 @@ def build_qa_user_prompt(*, query: str, task: str, evidence: List[Dict[str, Any]
         f"{ev_text}\n\n"
         "Based on the evidence above, provide the best answer. Focus on facts and details mentioned."
     )
-

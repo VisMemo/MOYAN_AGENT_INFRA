@@ -19,6 +19,7 @@ class Provenanced(BaseModel):
     provenance: Optional[Provenance] = None
     ttl: Optional[float] = None
     importance: Optional[float] = None
+    published: Optional[bool] = None
     memory_strength: Optional[float] = None
     last_accessed_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
@@ -71,6 +72,7 @@ class UtteranceEvidence(Provenanced):
 class Entity(Provenanced):
     id: str
     type: str
+    name: Optional[str] = None
     cluster_label: Optional[str] = None
     manual_name: Optional[str] = None
 

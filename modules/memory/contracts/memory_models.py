@@ -22,6 +22,7 @@ class MemoryEntry(BaseModel):
     contents: List[str] = Field(default_factory=list)
     vectors: Optional[Dict[str, List[float]]] = None  # e.g. {"text": [...], "image": [...], "audio": [...]}
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    published: Optional[bool] = None
 
     @field_validator("contents", mode="before")
     @classmethod
@@ -90,6 +91,7 @@ class SearchFilters(BaseModel):
     memory_type: Optional[List[str]] = None  # ["episodic","semantic"]
     source: Optional[List[str]] = None  # ["m3","mem0","ctrl"]
     threshold: Optional[float] = None
+    published: Optional[bool] = None
     # New scoping filters
     tenant_id: Optional[str] = None      # optional hard tenant boundary for vector store
     user_id: Optional[List[str]] = None  # strong isolation principal (can be multiple)
