@@ -27,6 +27,25 @@
   - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
 - **验证（Test）**：未运行（配置变更）。
 
+### P0：SaaS Phase2 适配（Scope/X-Request-ID/Usage WAL）（2025-12-25）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 scope 解析/校验、X-Request-ID 透传、usage WAL 启停与写入事件落地。
+  - `modules/memory/infra/usage_wal.py`：新增 SQLite WAL 与异步 flush。
+  - `modules/memory/infra/ingest_job_store.py`：新增 `api_key_id`/`request_id` 字段与 schema 扩展。
+  - `modules/memory/scripts/e2e_ingest_contracts.py`：适配新的 create_job 入参。
+  - `modules/memory/tests/unit/test_api_auth_security.py`：新增 JWT scope 约束用例。
+- **决策（Why）**：
+  - SaaS 控制面需要可靠用量计量（at-least-once），不能 best-effort；
+  - 作用域必须由服务端统一裁决，避免 SDK 伪造权限；
+  - X-Request-ID 贯穿网关与数据面，便于链路追踪。
+- **实现（What/How）**：
+  - JWT claims 中解析 `scopes`/`scope` 并在路由级做最小权限校验（legacy token 兼容）；
+  - 中间件生成/透传 `X-Request-ID`；
+  - Stage3 完成时写入 usage WAL，后台批量 flush 至控制面。
+- **验证（Test）**：
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_http.py modules/memory/tests/unit/test_api_auth_security.py modules/memory/tests/unit/test_api_scope_coverage.py -q`
+  - **结果**：通过（19 passed）。
+
 ### P2：实验输出规范化与核心洞察文档化（2025-12-21）
 - **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
 - **决策（Why）**：

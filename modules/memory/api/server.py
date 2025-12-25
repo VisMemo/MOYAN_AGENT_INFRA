@@ -4,8 +4,9 @@ import asyncio
 import hmac
 import os
 import threading
+import uuid
 from datetime import datetime, timezone
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 import logging
 import time
@@ -54,6 +55,7 @@ from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
+from modules.memory.infra.usage_wal import UsageWAL, UsageWALSettings
 from modules.memory.retrieval import retrieval
 from modules.memory.session_write import session_write
 from urllib.parse import urlparse, urlunparse
@@ -68,6 +70,34 @@ DEFAULT_JWKS_CACHE_SECONDS = 300
 INGEST_RETRY_DELAYS_S = [60, 300, 1800, 7200]
 INGEST_MAX_RETRY_ATTEMPTS = int(os.getenv("MEMORY_INGEST_MAX_RETRY_ATTEMPTS", "0") or 0)
 
+PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
+PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
+    "/ingest/dialog/v1": "memory.write",
+    "/ingest/jobs/": "memory.read",
+    "/ingest/sessions/": "memory.read",
+    "/retrieval/dialog/v2": "memory.read",
+    "/search": "memory.read",
+    "/timeline_summary": "memory.read",
+    "/object_search": "memory.read",
+    "/speech_search": "memory.read",
+    "/entity_event_anchor": "memory.read",
+    "/write": "memory.admin",
+    "/update": "memory.admin",
+    "/delete": "memory.admin",
+    "/link": "memory.admin",
+    "/rollback": "memory.admin",
+    "/batch_delete": "memory.admin",
+    "/batch_link": "memory.admin",
+    "/equiv/pending": "memory.admin",
+    "/equiv/pending/add": "memory.admin",
+    "/equiv/pending/confirm": "memory.admin",
+    "/equiv/pending/remove": "memory.admin",
+    "/graph/v0/": "memory.admin",
+    "/graph/v1/": "memory.read",
+    "/config/": "memory.admin",
+    "/admin/": "memory.admin",
+}
+
 
 class AuthContext(TypedDict, total=False):
     tenant_id: str
@@ -75,6 +105,7 @@ class AuthContext(TypedDict, total=False):
     claims: Dict[str, Any]
     token: str
     method: str
+    scopes: List[str]
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("memory.audit")
@@ -480,14 +511,67 @@ def _tenant_from_headers(request: Request) -> str:
     return str(tenant)
 
 
+def _extract_bearer_token(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    parts = val.split()
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1]
+    return val
+
+
+def _normalize_scopes(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace(",", " ").split() if p.strip()]
+        return list(sorted(dict.fromkeys(parts)))
+    if isinstance(raw, list):
+        parts = [str(p).strip() for p in raw if str(p).strip()]
+        return list(sorted(dict.fromkeys(parts)))
+    return []
+
+
+def _required_scope_for_path(path: str) -> Optional[str]:
+    if path in PUBLIC_PATHS:
+        return None
+    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
+        if pattern.endswith("/") and path.startswith(pattern):
+            return scope
+        if path == pattern:
+            return scope
+    return "memory.admin"
+
+
+def _check_scope(ctx: AuthContext, required_scope: Optional[str]) -> None:
+    if required_scope is None:
+        return
+    if ctx.get("method") == "disabled":
+        return
+    scopes = list(ctx.get("scopes") or [])
+    if not scopes:
+        # Legacy tokens without scopes: allow to preserve userspace compatibility.
+        return
+    if "memory.admin" in scopes:
+        return
+    if required_scope not in scopes:
+        raise HTTPException(status_code=403, detail="insufficient_scope")
+
+
 def _authenticate_request(request: Request) -> AuthContext:
     settings = _auth_settings()
     header = settings.get("header") or "X-API-Token"
     token = request.headers.get(header, "")
+    if str(header).lower() == "authorization":
+        token = _extract_bearer_token(token)
+    if not token:
+        auth_header = request.headers.get("Authorization") or request.headers.get("authorization") or ""
+        token = _extract_bearer_token(auth_header)
     ctx: AuthContext = {"claims": {}, "token": token}
     if not settings.get("enabled"):
         tenant = _tenant_from_headers(request)
-        ctx.update({"tenant_id": tenant, "method": "disabled"})
+        ctx.update({"tenant_id": tenant, "method": "disabled", "scopes": []})
         return ctx
     if not token:
         _record_security_event("auth", "missing_token", tenant=None, detail=None, request=request)
@@ -497,16 +581,23 @@ def _authenticate_request(request: Request) -> AuthContext:
     try:
         if settings.get("jwks_url"):
             claims = _decode_jwt_token(token, settings)
+            scopes = _normalize_scopes(claims.get("scopes") or claims.get("scope"))
             tenant_id = _tenant_from_claims(claims, settings) or token_map.get(token) or settings.get("tenant_id") or ""
             if not tenant_id:
                 _record_security_event("auth", "tenant_claim_missing", tenant=None, detail=None, request=request)
                 raise HTTPException(status_code=401, detail="tenant_claim_missing")
-            ctx.update({"claims": claims, "tenant_id": tenant_id, "subject": str(claims.get("sub", "")), "method": "jwt"})
+            ctx.update({
+                "claims": claims,
+                "tenant_id": tenant_id,
+                "subject": str(claims.get("sub", "")),
+                "method": "jwt",
+                "scopes": scopes,
+            })
             _record_security_event("auth", "ok", tenant=tenant_id, detail="jwt", request=request)
             return ctx
         if token in token_map:
             tenant_id = token_map[token]
-            ctx.update({"tenant_id": tenant_id, "method": "token_map"})
+            ctx.update({"tenant_id": tenant_id, "method": "token_map", "scopes": []})
             _record_security_event("auth", "ok", tenant=tenant_id, detail="token_map", request=request)
             return ctx
         expected = settings.get("token") or ""
@@ -515,7 +606,7 @@ def _authenticate_request(request: Request) -> AuthContext:
             if not tenant_id:
                 _record_security_event("auth", "tenant_missing", tenant=None, detail="token_missing_tenant", request=request)
                 raise HTTPException(status_code=401, detail="tenant_not_configured")
-            ctx.update({"tenant_id": tenant_id, "method": "static_token"})
+            ctx.update({"tenant_id": tenant_id, "method": "static_token", "scopes": []})
             _record_security_event("auth", "ok", tenant=tenant_id, detail="static_token", request=request)
             return ctx
     except InvalidTokenError as exc:
@@ -572,6 +663,8 @@ async def _require_signature(request: Request, ctx: AuthContext) -> None:
 
 async def _enforce_security(request: Request, *, require_signature: bool = False) -> AuthContext:
     ctx = _authenticate_request(request)
+    required_scope = _required_scope_for_path(request.url.path)
+    _check_scope(ctx, required_scope)
     if require_signature:
         await _require_signature(request, ctx)
     return ctx
@@ -637,6 +730,23 @@ def _content_length(request: Request) -> int:
         return int(request.headers.get("content-length", "0"))
     except Exception:
         return 0
+
+
+def _ensure_request_id(request: Request) -> str:
+    rid = request.headers.get("X-Request-ID") or request.headers.get("x-request-id")
+    if rid:
+        rid = str(rid).strip()
+    if not rid:
+        rid = f"req_{uuid.uuid4().hex}"
+    request.state.request_id = rid
+    return rid
+
+
+def _request_id_from_request(request: Request) -> Optional[str]:
+    rid = request.headers.get("X-Request-ID") or request.headers.get("x-request-id")
+    if rid:
+        return str(rid).strip()
+    return getattr(request.state, "request_id", None)
 
 
 def _resolve_rate_limit_key(request: Request) -> str:
@@ -784,6 +894,26 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
 _ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
 ingest_store = IngestJobStore({"sqlite_path": _ingest_db_path})
 _ingest_tasks: Dict[str, asyncio.Task] = {}
+_usage_wal: Optional[UsageWAL] = None
+_usage_wal_stop: Optional[asyncio.Event] = None
+_usage_wal_task: Optional[asyncio.Task] = None
+
+
+def _init_usage_wal() -> Optional[UsageWAL]:
+    settings = UsageWALSettings.from_env()
+    if not settings.enabled:
+        return None
+    return UsageWAL(settings)
+
+
+def _emit_usage_event(payload: Dict[str, Any]) -> None:
+    if _usage_wal is None:
+        return
+    try:
+        _usage_wal.append(payload)
+    except Exception:
+        # Usage WAL is best-effort locally; upstream delivery is guaranteed by WAL flush.
+        return
 
 
 def _next_retry_delay_s(attempt: int) -> int:
@@ -937,6 +1067,23 @@ async def _run_ingest_job(
             error=None,
             next_retry_at=None,
         )
+        _emit_usage_event(
+            {
+                "event_type": "write",
+                "tenant_id": str(record.tenant_id),
+                "api_key_id": (str(record.api_key_id) if record.api_key_id else None),
+                "request_id": (str(record.request_id) if record.request_id else None),
+                "job_id": str(record.job_id),
+                "session_id": str(record.session_id),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "metrics": {
+                    "archived_turns": int(record.metrics.get("archived_turns") or 0),
+                    "kept_turns": int(kept_turns),
+                    "graph_nodes_written": int(graph_nodes_written),
+                    "vector_points_written": int(vector_written),
+                },
+            }
+        )
     except Exception as exc:
         err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
         ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
@@ -1053,8 +1200,22 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         pass
+    try:
+        global _usage_wal, _usage_wal_stop, _usage_wal_task
+        if _usage_wal is None:
+            _usage_wal = _init_usage_wal()
+        if _usage_wal is not None and _usage_wal_task is None:
+            _usage_wal_stop = asyncio.Event()
+            _usage_wal_task = asyncio.create_task(_usage_wal.run_flush_loop(_usage_wal_stop))
+    except Exception:
+        pass
     yield
-    # Shutdown: cleanup if needed (currently none)
+    if _usage_wal_stop is not None:
+        _usage_wal_stop.set()
+    if _usage_wal_task is not None:
+        _usage_wal_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _usage_wal_task
 
 
 app = FastAPI(title="MOYAN Memory Service", lifespan=lifespan)
@@ -1062,13 +1223,18 @@ app = FastAPI(title="MOYAN Memory Service", lifespan=lifespan)
 
 @app.middleware("http")
 async def enforce_api_limits(request: Request, call_next):
+    request_id = _ensure_request_id(request)
     size_resp = await _ensure_request_size(request)
     if size_resp is not None:
+        size_resp.headers["X-Request-ID"] = request_id
         return size_resp
     rate_resp = await _maybe_rate_limit(request)
     if rate_resp is not None:
+        rate_resp.headers["X-Request-ID"] = request_id
         return rate_resp
-    return await call_next(request)
+    resp = await call_next(request)
+    resp.headers["X-Request-ID"] = request_id
+    return resp
 
 
 class SearchBody(BaseModel):
@@ -1400,6 +1566,8 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
         session_id=str(body.session_id),
         commit_id=(str(body.commit_id).strip() if body.commit_id else None),
         tenant_id=str(tenant_id),
+        api_key_id=(str(ctx.get("subject")) if ctx.get("subject") else None),
+        request_id=_request_id_from_request(request),
         turns=turns,
         user_tokens=list(user_tokens),
         base_turn_id=base_turn_id,

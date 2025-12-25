@@ -3,7 +3,7 @@
 > **版本信息**  
 > - SDK 版本：v1.0.0+  
 > - API 稳定性：`/ingest/dialog/v1` 和 `/retrieval/dialog/v2` 为 **GA（稳定）** 接口  
-> - 最后更新：2025-12-24
+> - 最后更新：2025-12-25
 
 这份文档分两部分：
 1) **“我在写 Agent 时怎么接入 SDK”**（面向开发者日常使用）  
@@ -106,7 +106,7 @@ graph TD
 
 ```python
 from __future__ import annotations
-from omem import MemoryClient, OmemError
+from omem import MemoryClient, OmemClientError
 
 class MemoryHook:
     def __init__(self, *, base_url: str, tenant_id: str, user_id: str, session_id: str) -> None:
@@ -147,7 +147,7 @@ class MemoryHook:
             if handle.job_id:
                 # 可选：等待服务端处理完成（最长60秒）
                 handle.wait(timeout_s=60)
-        except OmemError as e:
+        except OmemClientError as e:
             print(f"Commit failed: {e}")
 
     def close(self) -> None:
@@ -183,13 +183,17 @@ SDK 返回原始 JSON。Agent 需要把 evidence 拼成 Prompt 字符串：
 SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你应该根据场景决定策略。
 
 ### 6.1 常见异常
-- `omem.exceptions.AuthenticationError`: Token 无效或过期。
-- `omem.exceptions.ServerOverloadedError`: 服务端繁忙 (HTTP 503)。
-- `omem.exceptions.ValidationError`: 输入数据格式错误 (如 turn 缺少 role)。
+- `OmemAuthError`: Token 无效或过期（HTTP 401）。
+- `OmemForbiddenError`: Scope 权限不足（HTTP 403）。
+- `OmemQuotaExceededError`: 配额超限（HTTP 402）。
+- `OmemRateLimitError`: 触发限流（HTTP 429，含 Retry-After）。
+- `OmemServerError`: 服务端繁忙/异常（HTTP 5xx）。
+- `OmemValidationError`: 输入数据格式错误（HTTP 400/422）。
 
 ### 6.2 建议策略
 - **检索失败 (Critical Path)**: `try...except` 捕获所有异常，**降级为"无记忆对话"**。不要因为记忆服务挂了导致 Agent 无法回复。
 - **Commit 失败 (Background Path)**: 记录 Error 日志，可选重试。但这不影响当前对话反馈。
+- **SDK 默认重试**：对 `429/503/504` 做有限重试（指数退避 + Retry-After）；需要自定义可传入 `RetryConfig`。
 
 ## 7. 常见坑
 1.  **重复写入**: 进程重启后 SDK 不知道上次写到哪了。**解决**: `client.session(..., sync_cursor=True)`。
@@ -204,8 +208,10 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 
 ## 8. 统一请求头 (Headers)
 每个请求都包含：
-- `X-Tenant-ID: <tenant_id>` (必填)
-- `X-API-Token: <api_token>` (可选，视服务端鉴权配置)
+- `X-Tenant-ID: <tenant_id>`（SDK 默认携带；SaaS 网关可能忽略）
+- `Authorization: Bearer <api_token>`（推荐，SaaS 标准）
+- `X-API-Token: <api_token>`（兼容旧服务端，可选）
+- `X-Request-ID: req_xxx`（SDK 自动生成，用于链路追踪）
 - `Content-Type: application/json`
 
 ## 9. 写入接口：POST /ingest/dialog/v1
@@ -240,7 +246,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
   "error": null
 }
 ```
-Status 枚举: `PENDING`, `STAGE2_RUNNING`, `STAGE3_RUNNING`, `COMPLETED`, `FAILED`.
+Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, `STAGE3_FAILED`, `PAUSED`, `COMPLETED`.
 
 ## 11. 检索接口：POST /retrieval/dialog/v2
 **URL**: `{base_url}/retrieval/dialog/v2`

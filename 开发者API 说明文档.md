@@ -195,17 +195,23 @@ graph TD
 | Header | 必需 | 说明 |
 | --- | --- | --- |
 | `Content-Type` | 是（POST/PUT/PATCH） | 固定 `application/json` |
-| `X-Tenant-ID` | 视配置 | `auth.enabled=false` 时 **必须**；`auth.enabled=true` 时 **建议**（租户以 token 解析为准） |
+| `Authorization` | 推荐 | `Bearer <token>`，SaaS 标准鉴权头 |
+| `X-API-Token` | 可选 | 兼容旧客户端/本地部署（与 Authorization 二选一） |
+| `X-Tenant-ID` | 视配置 | `auth.enabled=false` 时 **必须**；`auth.enabled=true` 时服务端以 token 解析为准（此 header 仅用于排障） |
+| `X-Request-ID` | 推荐 | 请求追踪 ID（若缺失服务端会生成并回传） |
 
 ### 2.2 Token / JWT 鉴权（可选）
 
 服务端配置由 `modules/memory/api/server.py` 读取运行时配置：
 
 - `auth.enabled=false`：不校验 token，但会强制要求 `X-Tenant-ID`，并以其作为租户边界。
-- `auth.enabled=true`：需要 `X-API-Token`（或配置的 header 名称），租户从以下路径解析：
+- `auth.enabled=true`：需要 `Authorization: Bearer <token>` 或 `X-API-Token`（或配置的 header 名称），租户从以下路径解析：
   - JWT：按 `jwks_url/audience/issuer/tenant_claim` 等校验并取 tenant；
   - token_map：静态 token → tenant 映射；
   - static_token：单一 token + tenant_id 配置。
+
+**JWT Scope（建议）**
+- `scopes` / `scope`：权限列表（如 `memory.read`, `memory.write`, `memory.admin`）
 
 > 你不需要猜：服务端会用 `401` 明确告诉你是 `missing_token / invalid_token / unauthorized / tenant_claim_missing`。
 
@@ -246,6 +252,8 @@ signature = hex(hmac_sha256(secret, payload))
 
 ### 3.1 基础：健康检查
 
+> SaaS 网关模式：请额外带 `Authorization: Bearer <token>`，并建议带 `X-Request-ID` 以便链路追踪。
+
 ```bash
 curl -sS "http://127.0.0.1:8000/health" -H "X-Tenant-ID: t1"
 ```
@@ -258,6 +266,7 @@ curl -sS "http://127.0.0.1:8000/health" -H "X-Tenant-ID: t1"
 curl -sS "http://127.0.0.1:8000/write" \
   -H "Content-Type: application/json" \
   -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
   -d '{
     "upsert": true,
     "entries": [
@@ -282,6 +291,7 @@ curl -sS "http://127.0.0.1:8000/write" \
 curl -sS "http://127.0.0.1:8000/search" \
   -H "Content-Type: application/json" \
   -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
   -d '{
     "query": "他喜欢吃什么？",
     "topk": 10,
@@ -308,6 +318,7 @@ curl -sS "http://127.0.0.1:8000/search" \
 curl -sS "http://127.0.0.1:8000/graph/v1/search" \
   -H "Content-Type: application/json" \
   -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
   -d '{
     "query": "Caroline 喜欢什么画",
     "topk": 10,
@@ -718,6 +729,8 @@ POST body（`ModalityWeightsBody`）：
 | --- | --- | --- |
 | 400 | 参数/缺 header | 修参数；开发环境缺 `X-Tenant-ID` 直接补上 |
 | 401 | 鉴权/签名失败 | 检查 token、tenant、签名 ts/secret、时钟偏移 |
+| 402 | 配额超限 | 降低请求频率/缩小 topk，或升级套餐 |
+| 403 | 权限不足 | 检查 JWT scopes 是否具备 `memory.read/write/admin` |
 | 404 | 资源不存在 | 检查 id 是否属于当前 tenant |
 | 409 | 安全策略冲突 | 需要 `confirm=true` 或调整操作（避免误删/误写） |
 | 413 | 请求体过大 | 减小 payload（对话建议按 turn 分批） |

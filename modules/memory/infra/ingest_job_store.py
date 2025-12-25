@@ -27,6 +27,8 @@ class IngestJobRecord:
     session_id: str
     commit_id: Optional[str]
     tenant_id: str
+    api_key_id: Optional[str]
+    request_id: Optional[str]
     user_tokens: List[str]
     memory_domain: str
     llm_policy: str
@@ -73,6 +75,8 @@ class IngestJobStore:
                 session_id TEXT NOT NULL,
                 commit_id TEXT,
                 tenant_id TEXT NOT NULL,
+                api_key_id TEXT,
+                request_id TEXT,
                 user_tokens TEXT NOT NULL,
                 memory_domain TEXT NOT NULL,
                 llm_policy TEXT NOT NULL,
@@ -117,6 +121,8 @@ class IngestJobStore:
             {
                 "stage2_marks": "TEXT",
                 "stage2_pin_intents": "TEXT",
+                "api_key_id": "TEXT",
+                "request_id": "TEXT",
             },
         )
 
@@ -136,6 +142,8 @@ class IngestJobStore:
         session_id: str,
         commit_id: Optional[str],
         tenant_id: str,
+        api_key_id: Optional[str],
+        request_id: Optional[str],
         user_tokens: List[str],
         memory_domain: str,
         llm_policy: str,
@@ -163,6 +171,8 @@ class IngestJobStore:
                 session_id=sid,
                 commit_id=cid,
                 tenant_id=str(tenant_id),
+                api_key_id=(str(api_key_id).strip() if api_key_id else None),
+                request_id=(str(request_id).strip() if request_id else None),
                 user_tokens=list(user_tokens),
                 memory_domain=str(memory_domain),
                 llm_policy=str(llm_policy),
@@ -300,16 +310,18 @@ class IngestJobStore:
         cur.execute(
             """
             INSERT OR REPLACE INTO ingest_jobs(
-                job_id, session_id, commit_id, tenant_id, user_tokens, memory_domain, llm_policy, status,
+                job_id, session_id, commit_id, tenant_id, api_key_id, request_id, user_tokens, memory_domain, llm_policy, status,
                 attempts, next_retry_at, last_error, metrics, created_at, updated_at, cursor_committed, turns, client_meta,
                 stage2_marks, stage2_pin_intents
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 record.job_id,
                 record.session_id,
                 record.commit_id,
                 record.tenant_id,
+                record.api_key_id,
+                record.request_id,
                 json.dumps(record.user_tokens, ensure_ascii=False),
                 record.memory_domain,
                 record.llm_policy,
@@ -335,19 +347,21 @@ class IngestJobStore:
             session_id=str(row[1]),
             commit_id=(str(row[2]) if row[2] is not None else None),
             tenant_id=str(row[3]),
-            user_tokens=list(json.loads(row[4] or "[]")),
-            memory_domain=str(row[5]),
-            llm_policy=str(row[6]),
-            status=str(row[7]),
-            attempts=dict(json.loads(row[8] or "{}")),
-            next_retry_at=(str(row[9]) if row[9] else None),
-            last_error=(dict(json.loads(row[10])) if row[10] else None),
-            metrics=dict(json.loads(row[11] or "{}")),
-            created_at=str(row[12]),
-            updated_at=str(row[13]),
-            cursor_committed=(str(row[14]) if row[14] else None),
-            turns=list(json.loads(row[15] or "[]")),
-            client_meta=(dict(json.loads(row[16])) if row[16] else {}),
-            stage2_marks=list(json.loads(row[17] or "[]")) if len(row) > 17 else [],
-            stage2_pin_intents=list(json.loads(row[18] or "[]")) if len(row) > 18 else [],
+            api_key_id=(str(row[4]) if len(row) > 4 and row[4] else None),
+            request_id=(str(row[5]) if len(row) > 5 and row[5] else None),
+            user_tokens=list(json.loads(row[6] or "[]")),
+            memory_domain=str(row[7]),
+            llm_policy=str(row[8]),
+            status=str(row[9]),
+            attempts=dict(json.loads(row[10] or "{}")),
+            next_retry_at=(str(row[11]) if row[11] else None),
+            last_error=(dict(json.loads(row[12])) if row[12] else None),
+            metrics=dict(json.loads(row[13] or "{}")),
+            created_at=str(row[14]),
+            updated_at=str(row[15]),
+            cursor_committed=(str(row[16]) if row[16] else None),
+            turns=list(json.loads(row[17] or "[]")),
+            client_meta=(dict(json.loads(row[18])) if row[18] else {}),
+            stage2_marks=list(json.loads(row[19] or "[]")) if len(row) > 19 else [],
+            stage2_pin_intents=list(json.loads(row[20] or "[]")) if len(row) > 20 else [],
         )
