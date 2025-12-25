@@ -115,7 +115,7 @@ memory:
 | :--- | :--- | :--- | :--- |
 | **SGLang** | `sglang` | `Qwen/Qwen3-VL-2B-Instruct` | `SGLANG_BASE_URL`, `SGLANG_MODEL` |
 | OpenAI | `openai` | `gpt-4o` | `OPENAI_API_KEY` |
-| OpenRouter | `openrouter` | `openai/gpt-4o` | `OPENROUTER_API_KEY` |
+| OpenRouter | `openrouter` | `qwen/qwen3-vl-8b-instruct` | `OPENROUTER_API_KEY` |
 | Gemini | `gemini` | `gemini-2.5-flash-lite` | `GOOGLE_API_KEY` |
 | Qwen | `qwen` | `qwen-omni` | `DASHSCOPE_API_KEY` |
 | GLM | `glm` | `glm-4v` | `ZHIPUAI_API_KEY` |

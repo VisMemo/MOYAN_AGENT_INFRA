@@ -744,6 +744,51 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
             sample_fps=sample_fps,
             source_id=source_id,
         )
+        # Enrich object detections with coarse color tags (best-effort).
+        color_map: Dict[str, str] = {}
+        try:
+            from modules.memorization_agent.application.services.color_utils import infer_color_from_bbox
+
+            color_frames = (ctx.get("slice") or {}).get("frames_clip") or frames or []
+            frame_cache: Dict[int, Any] = {}
+            for det in object_result.detections.get("object", []) or []:
+                bbox = det.get("bbox")
+                if not bbox:
+                    continue
+                try:
+                    frame_id = int(det.get("frame_id", -1))
+                except Exception:
+                    frame_id = -1
+                if frame_id < 0 or frame_id >= len(color_frames):
+                    continue
+                img = frame_cache.get(frame_id)
+                if img is None:
+                    try:
+                        img = _decode_b64_image(color_frames[frame_id])
+                    except Exception:
+                        img = None
+                    if img is None:
+                        continue
+                    frame_cache[frame_id] = img
+                color = infer_color_from_bbox(img, bbox)
+                if color:
+                    det["color"] = color
+                    det_id = det.get("id")
+                    if det_id:
+                        color_map[str(det_id)] = color
+        except Exception:
+            color_map = {}
+        if color_map:
+            try:
+                updated_evs = []
+                for ev in object_result.evidences:
+                    if str(getattr(ev, "subtype", "")).lower() == "object" and ev.id in color_map:
+                        updated_evs.append(ev.with_extras(color=color_map[ev.id]))
+                    else:
+                        updated_evs.append(ev)
+                object_result.evidences = updated_evs
+            except Exception:
+                pass
         object_detection_output = object_result.detections
         evidence_accum.extend(object_result.evidences)
         objects_result = {"detections": object_result.detections.get("object", [])}
@@ -760,6 +805,10 @@ def step_vision(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 "score": float(det.get("score", 0.0)),
                 "source": "objects",
             }
+            color = det.get("color")
+            if color:
+                meta["color"] = str(color)
+                meta["contents"] = [f"{color} {label}", str(label)]
             if clip_id is not None:
                 meta["clip_id"] = clip_id
             if timestamp is not None:
@@ -1205,7 +1254,9 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
         extractor = AudioExtractor(voice_processor=vp_override if callable(vp_override) else None)
 
         vg = _ensure_videograph(ctx)
-        cache_base = ctx.get("orchestrator_config", {}).get("cache_dir", ".cache/memorization")
+        orch_cfg = ctx.get("orchestrator_config", {}) or {}
+        cache_base = orch_cfg.get("cache_dir", ".cache/memorization")
+        artifacts_dir = orch_cfg.get("artifacts_dir", ".artifacts/memorization")
         tenant_key = _slugify(str(rctx.get("tenant_id") or "default"))
         run_key = _slugify(str(rctx.get("run_id") or (ctx.get("video_path") or "run")))
         cache_dir = os.path.join(str(cache_base), tenant_key, run_key)
@@ -1219,6 +1270,7 @@ def step_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 cache_path=save_path,
                 segments=_segments_from_ctx(ctx),
                 routing_ctx=rctx,
+                artifacts_dir=str(artifacts_dir) if artifacts_dir else None,
             )
             id2audios = audio_result.id2audios
             if audio_result.evidences:
@@ -1892,6 +1944,18 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                             from collections import Counter
                             clip_id = Counter(clips).most_common(1)[0][0]
                         obj = {"text": text, "time_source": "llm_inferred", "batch_index": bi}
+                        event_type = ev.get("event_type")
+                        action = ev.get("action")
+                        actor_tag = ev.get("actor_tag") or ev.get("actor_id")
+                        place = ev.get("place") or ev.get("location") or ev.get("scene")
+                        if event_type and str(event_type).lower() not in ("null", "none", ""):
+                            obj["event_type"] = str(event_type)
+                        if action and str(action).lower() not in ("null", "none", ""):
+                            obj["action"] = str(action)
+                        if actor_tag and str(actor_tag).lower() not in ("null", "none", ""):
+                            obj["actor_tag"] = str(actor_tag)
+                        if place and str(place).lower() not in ("null", "none", ""):
+                            obj["place"] = str(place).strip()
                         if start is not None and end is not None and end >= start:
                             obj["start"] = float(start); obj["end"] = float(end)
                         elif start is not None:
@@ -1929,6 +1993,18 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                         from collections import Counter
                         clip_id = Counter(clips).most_common(1)[0][0]
                     obj = {"text": text, "time_source": "llm_inferred"}
+                    event_type = ev.get("event_type")
+                    action = ev.get("action")
+                    actor_tag = ev.get("actor_tag") or ev.get("actor_id")
+                    place = ev.get("place") or ev.get("location") or ev.get("scene")
+                    if event_type and str(event_type).lower() not in ("null", "none", ""):
+                        obj["event_type"] = str(event_type)
+                    if action and str(action).lower() not in ("null", "none", ""):
+                        obj["action"] = str(action)
+                    if actor_tag and str(actor_tag).lower() not in ("null", "none", ""):
+                        obj["actor_tag"] = str(actor_tag)
+                    if place and str(place).lower() not in ("null", "none", ""):
+                        obj["place"] = str(place).strip()
                     if start is not None and end is not None and end >= start:
                         obj["start"] = float(start)
                         obj["end"] = float(end)
@@ -2330,6 +2406,46 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
         # These are GraphEvidence domain objects created by AudioExtractor and VisionExtractor
         ctx_evidences = ctx.get("evidences") or []
 
+        def _norm_voice_tag(val: object) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s:
+                return None
+            if s.startswith("voice_"):
+                return s
+            if s.isdigit():
+                return f"voice_{s}"
+            return f"voice_{s}"
+
+        def _voice_utterance_id(ev: Any) -> str | None:
+            try:
+                if str(getattr(ev, "subtype", "") or "").lower() != "voice":
+                    return None
+                extras = getattr(ev, "extras", None) or {}
+                speaker_tag = _norm_voice_tag(extras.get("voice_tag") or extras.get("speaker_id"))
+                if not speaker_tag:
+                    return None
+                text = str(getattr(ev, "text", "") or "").strip()
+                if not text:
+                    return None
+                start = extras.get("start_time")
+                if start is None:
+                    start = getattr(ev, "offset_in_segment", None)
+                end = extras.get("end_time")
+                from modules.memorization_agent.domain.stable_ids import stable_utterance_id
+
+                return stable_utterance_id(
+                    source_id=str(getattr(ev, "source_id", None) or slice_source),
+                    segment_id=str(getattr(ev, "segment_id", None) or "") or None,
+                    speaker_track_id=str(speaker_tag),
+                    t_start=float(start) if start is not None else None,
+                    t_end=float(end) if end is not None else None,
+                    raw_text=text,
+                )
+            except Exception:
+                return None
+
         # P0-1: Tenant-scoped global Person identity (face/voice embedding -> stable person_id).
         person_tag_to_person_id: Dict[str, str] = {}
         try:
@@ -2366,6 +2482,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 # Convert domain GraphEvidence to GEvidence contract model
                 ev_id = str(getattr(ev, "id", None) or f"evidence_{len(graph_evidences)}")
                 seg_id = getattr(ev, "segment_id", None)
+                voice_utt_id = _voice_utterance_id(ev)
                 graph_evidences.append(
                     GEvidence(
                         id=ev_id,
@@ -2377,6 +2494,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         bbox=str(getattr(ev, "bbox", None)) if getattr(ev, "bbox", None) is not None else None,
                         offset_in_segment=float(getattr(ev, "offset_in_segment", None)) if getattr(ev, "offset_in_segment", None) is not None else None,
                         text=str(getattr(ev, "text", None)) if getattr(ev, "text", None) is not None else None,
+                        utterance_id=str(voice_utt_id) if voice_utt_id else None,
                         subtype=str(getattr(ev, "subtype", None) or "unknown"),
                         extras=getattr(ev, "extras", None),
                     )
@@ -2394,6 +2512,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 try:
                     ev_id = str(getattr(ev, "id", None) or f"evidence_{len(graph_evidences)}")
                     seg_id = getattr(ev, "segment_id", None)
+                    voice_utt_id = _voice_utterance_id(ev)
                     graph_evidences.append(
                         GEvidence(
                             id=ev_id,
@@ -2405,6 +2524,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             bbox=str(getattr(ev, "bbox", None)) if getattr(ev, "bbox", None) is not None else None,
                             offset_in_segment=float(getattr(ev, "offset_in_segment", None)) if getattr(ev, "offset_in_segment", None) is not None else None,
                             text=str(getattr(ev, "text", None)) if getattr(ev, "text", None) is not None else None,
+                            utterance_id=str(voice_utt_id) if voice_utt_id else None,
                             subtype=str(getattr(ev, "subtype", None) or "unknown"),
                             extras=getattr(ev, "extras", None),
                         )
@@ -2414,6 +2534,14 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         evidence_to_segment[ev_id] = str(seg_id)
                 except Exception:
                     continue
+
+        def _fallback_person_id_for_voice(voice_tag: str) -> str:
+            pid = person_tag_to_person_id.get(voice_tag)
+            if pid:
+                return str(pid)
+            pid = f"person::{tenant_id}::{voice_tag}"
+            person_tag_to_person_id[voice_tag] = str(pid)
+            return str(pid)
 
         # Entities from clustering
         clusters = ctx.get("clusters") or []
@@ -2556,8 +2684,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
-        # Attach voice evidences to canonical person entities (voice -> PERSON).
-        if person_tag_to_person_id and ctx_evidences:
+        # Attach voice evidences to canonical (or fallback) person entities (voice -> PERSON).
+        if ctx_evidences:
             try:
                 existing_ent_ids = {str(getattr(e, "id")) for e in graph_entities if getattr(e, "id", None)}
                 for pid in set(person_tag_to_person_id.values()):
@@ -2573,18 +2701,6 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         )
                         existing_ent_ids.add(str(pid))
 
-                def _norm_voice_tag(val: object) -> str | None:
-                    if val is None:
-                        return None
-                    s = str(val).strip()
-                    if not s:
-                        return None
-                    if s.startswith("voice_"):
-                        return s
-                    if s.isdigit():
-                        return f"voice_{s}"
-                    return f"voice_{s}"
-
                 for ev in ctx_evidences:
                     try:
                         if str(getattr(ev, "subtype", "") or "").lower() != "voice":
@@ -2596,9 +2712,18 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         voice_tag = _norm_voice_tag(extras.get("voice_tag") or extras.get("speaker_id"))
                         if not voice_tag:
                             continue
-                        pid = person_tag_to_person_id.get(voice_tag)
-                        if not pid:
-                            continue
+                        pid = _fallback_person_id_for_voice(voice_tag)
+                        if pid not in existing_ent_ids:
+                            graph_entities.append(
+                                GEntity(
+                                    id=str(pid),
+                                    tenant_id=tenant_id,
+                                    type="PERSON",
+                                    cluster_label=str(voice_tag),
+                                    manual_name=None,
+                                )
+                            )
+                            existing_ent_ids.add(str(pid))
                         _add_graph_edge(ev_id, str(pid), "BELONGS_TO_ENTITY")
                         key_supported = (str(pid), ev_id, "SUPPORTED_BY")
                         if key_supported not in edge_keys:
@@ -2648,6 +2773,84 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             except Exception:
                 continue
 
+        # Places derived from VLM semantic timeline (fallback when scene labels are missing).
+        try:
+            semantic_objects = ctx.get("semantic_objects") or []
+            for obj in semantic_objects:
+                place_label = obj.get("place") or obj.get("location") or obj.get("scene")
+                if place_label is None:
+                    continue
+                label = str(place_label).strip()
+                if not label:
+                    continue
+                if label.lower() in ("unknown", "none", "null"):
+                    continue
+                clip_idx = None
+                clip_val = obj.get("clip_id")
+                if clip_val is not None:
+                    try:
+                        clip_idx = int(clip_val)
+                    except Exception:
+                        clip_idx = None
+                if clip_idx is None:
+                    seg_id = str(obj.get("segment_id") or "")
+                    if "#" in seg_id:
+                        try:
+                            clip_idx = int(seg_id.rsplit("#", 1)[-1])
+                        except Exception:
+                            clip_idx = None
+                if clip_idx is None or clip_idx in clip_to_place:
+                    continue
+                label = label[:64]
+                slug = _slugify(label)
+                if slug == "unknown":
+                    digest = hashlib.sha1(label.encode("utf-8")).hexdigest()[:8]
+                    slug = f"place-{digest}"
+                place_id = f"{tenant_id or 'tenant'}::{slug}"
+                if place_id not in place_seen:
+                    graph_places.append(
+                        GPlace(
+                            id=place_id,
+                            tenant_id=tenant_id,
+                            name=label,
+                            area_type="semantic",
+                        )
+                    )
+                    place_seen.add(place_id)
+                clip_to_place.setdefault(clip_idx, place_id)
+        except Exception:
+            pass
+
+        # Fallback: if scene labels missing, attach a single unknown place to all clips.
+        try:
+            if slices:
+                clip_indices = set()
+                for seg in slices:
+                    clip_val = seg.get("index")
+                    if clip_val is None:
+                        continue
+                    try:
+                        clip_indices.add(int(clip_val))
+                    except Exception:
+                        continue
+                missing = {c for c in clip_indices if c not in clip_to_place}
+                if missing:
+                    unknown_id = f"{tenant_id or 'tenant'}::unknown"
+                    if unknown_id not in place_seen:
+                        graph_places.append(
+                            GPlace(
+                                id=unknown_id,
+                                tenant_id=tenant_id,
+                                name="unknown",
+                                area_type="unknown",
+                            )
+                        )
+                        place_seen.add(unknown_id)
+                    for clip_idx in sorted(missing):
+                        clip_to_place[clip_idx] = unknown_id
+        except Exception:
+            pass
+
         # P0-1: Utterances from ASR memories (time-aligned, identity-aware).
         asr_memories = ctx.get("asr_memories") or []
         audio_data = ctx.get("audio", {}) or {}
@@ -2658,18 +2861,6 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             infer_speaker_track_id,
         )
         from modules.memorization_agent.domain.stable_ids import stable_utterance_id
-
-        def _norm_voice_tag(val: object) -> str | None:
-            if val is None:
-                return None
-            s = str(val).strip()
-            if not s:
-                return None
-            if s.startswith("voice_"):
-                return s
-            if s.isdigit():
-                return f"voice_{s}"
-            return f"voice_{s}"
 
         for asr_item in asr_memories:
             try:
@@ -2773,6 +2964,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
 
                     voice_tag = _norm_voice_tag(track)
                     pid = person_tag_to_person_id.get(str(voice_tag)) if voice_tag else None
+                    if not pid and voice_tag:
+                        pid = _fallback_person_id_for_voice(str(voice_tag))
                     if pid:
                         if pid not in existing_ent_ids:
                             graph_entities.append(
@@ -2780,7 +2973,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     id=str(pid),
                                     tenant_id=tenant_id,
                                     type="PERSON",
-                                    cluster_label=None,
+                                    cluster_label=str(voice_tag) if voice_tag else None,
                                     manual_name=None,
                                 )
                             )
@@ -2800,6 +2993,96 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         )
                 except Exception:
                     continue
+        except Exception:
+            pass
+
+        # UtteranceEvidence -> Evidence (voice): bind transcript to the actual audio snippet.
+        try:
+            voice_evidences = [ev for ev in graph_evidences if str(ev.subtype or "").lower() == "voice"]
+            if voice_evidences and graph_utterances:
+                voice_by_utt: Dict[str, List[GEvidence]] = {}
+                voice_candidates: list[tuple[GEvidence, str | None, float | None, float | None, str | None]] = []
+                for ev in voice_evidences:
+                    if getattr(ev, "utterance_id", None):
+                        voice_by_utt.setdefault(str(ev.utterance_id), []).append(ev)
+                    extras = getattr(ev, "extras", None) or {}
+                    start_raw = extras.get("start_time")
+                    end_raw = extras.get("end_time")
+                    if start_raw is None:
+                        start_raw = getattr(ev, "offset_in_segment", None)
+                    try:
+                        start_val = float(start_raw) if start_raw is not None else None
+                    except Exception:
+                        start_val = None
+                    try:
+                        end_val = float(end_raw) if end_raw is not None else None
+                    except Exception:
+                        end_val = None
+                    voice_tag = _norm_voice_tag(extras.get("voice_tag") or extras.get("speaker_id"))
+                    voice_candidates.append((ev, evidence_to_segment.get(ev.id), start_val, end_val, voice_tag))
+
+                for utt in graph_utterances:
+                    utt_id = str(getattr(utt, "id", "") or "")
+                    if not utt_id:
+                        continue
+                    matched = voice_by_utt.get(utt_id)
+                    if matched:
+                        for ev in matched:
+                            _add_graph_edge(
+                                GEdge(
+                                    src_id=utt_id,
+                                    dst_id=str(ev.id),
+                                    rel_type="SUPPORTED_BY",
+                                    tenant_id=tenant_id,
+                                    src_type="UtteranceEvidence",
+                                    dst_type="Evidence",
+                                    layer="audio",
+                                    role="voice_segment",
+                                    confidence=0.9,
+                                )
+                            )
+                        continue
+                    try:
+                        utt_start = float(getattr(utt, "t_media_start", None))
+                    except Exception:
+                        continue
+                    try:
+                        utt_end = float(getattr(utt, "t_media_end", None))
+                    except Exception:
+                        utt_end = utt_start
+                    utt_seg = getattr(utt, "segment_id", None)
+                    utt_tag = _norm_voice_tag(getattr(utt, "speaker_track_id", None))
+                    best_ev: GEvidence | None = None
+                    best_score: float | None = None
+                    for ev, seg_id, start_val, end_val, voice_tag in voice_candidates:
+                        if utt_seg and seg_id and utt_seg != seg_id:
+                            continue
+                        if utt_tag and voice_tag and utt_tag != voice_tag:
+                            continue
+                        if start_val is None:
+                            continue
+                        ev_end = end_val if end_val is not None else start_val
+                        overlap = min(utt_end, ev_end) - max(utt_start, start_val)
+                        if overlap < -0.25:
+                            continue
+                        score = overlap
+                        if best_score is None or score > best_score:
+                            best_score = score
+                            best_ev = ev
+                    if best_ev is not None:
+                        _add_graph_edge(
+                            GEdge(
+                                src_id=utt_id,
+                                dst_id=str(best_ev.id),
+                                rel_type="SUPPORTED_BY",
+                                tenant_id=tenant_id,
+                                src_type="UtteranceEvidence",
+                                dst_type="Evidence",
+                                layer="audio",
+                                role="voice_segment",
+                                confidence=0.6,
+                            )
+                        )
         except Exception:
             pass
 
@@ -3015,6 +3298,35 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             detection_events.append(sem_event)
                             _add_semantic_event_edges(sem_event.id, sem_event.segment_id, clip_idx)
 
+            # Map actor_tag (face_/voice_) to canonical person entity IDs when possible.
+            try:
+                from dataclasses import replace as _dc_replace
+
+                def _map_actor_tag(tag: object) -> str | None:
+                    if tag is None:
+                        return None
+                    s = str(tag).strip()
+                    if not s:
+                        return None
+                    if s.startswith("voice_"):
+                        vtag = _norm_voice_tag(s)
+                        if vtag:
+                            return _fallback_person_id_for_voice(vtag)
+                    pid = person_tag_to_person_id.get(s)
+                    return str(pid) if pid else None
+
+                updated_events: list[GraphEvent] = []
+                for ev in detection_events:
+                    actor_tag = getattr(ev, "actor_id", None)
+                    actor_id = _map_actor_tag(actor_tag)
+                    if actor_id and actor_id != actor_tag:
+                        updated_events.append(_dc_replace(ev, actor_id=actor_id))
+                    else:
+                        updated_events.append(ev)
+                detection_events = updated_events
+            except Exception:
+                pass
+
             # Sort events chronologically before building NEXT_EVENT chain to avoid reversed order
             def _event_sort_key(ev: GraphEvent) -> tuple[int, float, str]:
                 t = ev.t_media_start
@@ -3227,8 +3539,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     pending_equivs=graph_pending,
                 )
                 graph_edges_written = len(graph_edges)
+                graph_upsert_ok = False
                 try:
-                    persist_stage_artifact(ctx, "graph_upsert_request", req.model_dump())
+                    persist_stage_artifact(ctx, "graph_upsert_request", req.model_dump(mode="json"))
                 except Exception:
                     pass
                 mem_client = ctx.get("memory_client")
@@ -3236,6 +3549,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 if mem_client and hasattr(mem_client, "graph_upsert_v0"):
                     try:
                         await mem_client.graph_upsert_v0(req, tenant_id=tenant_id)
+                        graph_upsert_ok = True
                     except Exception as exc:
                         if graph_required:
                             raise AdapterError(f"graph_write_failed: {exc}") from exc
@@ -3264,7 +3578,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 raise AdapterError(f"graph_write_failed: {exc}") from exc
                             logging.warning(f"Graph upsert failed: {exc}")
                             resp = None
-                        if resp is not None and resp.status_code != 200:
+                        if resp is not None and resp.status_code == 200:
+                            graph_upsert_ok = True
+                        elif resp is not None and resp.status_code != 200:
                             msg = f"graph_write_failed: {resp.status_code} {resp.text}"
                             if graph_required:
                                 raise AdapterError(msg)
@@ -3273,6 +3589,37 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     if graph_required:
                         raise AdapterError("graph_write_missing_target")
                     logging.warning("Graph upsert skipped: missing memory_client and memory_api_url")
+                if graph_upsert_ok:
+                    try:
+                        def _as_bool(value: Any, default: bool = False) -> bool:
+                            if value is None:
+                                return default
+                            if isinstance(value, bool):
+                                return value
+                            return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+                        postprocess_flag = ctx.get("graph_postprocess")
+                        if postprocess_flag is None:
+                            postprocess_flag = os.getenv("MEMA_GRAPH_POSTPROCESS")
+                        if _as_bool(postprocess_flag, False):
+                            build_timeslices = _as_bool(os.getenv("MEMA_GRAPH_BUILD_TIMESLICES"), True)
+                            build_relations = _as_bool(os.getenv("MEMA_GRAPH_BUILD_EVENT_RELATIONS"), True)
+                            build_cooccurs = _as_bool(os.getenv("MEMA_GRAPH_BUILD_COOCCURS", "0"), False)
+                            if mem_client and hasattr(mem_client, "build_time_slices") and build_timeslices:
+                                await mem_client.build_time_slices(
+                                    tenant_id=tenant_id,
+                                    source_id=str(slice_source),
+                                    modality="video",
+                                )
+                            if mem_client and hasattr(mem_client, "build_event_relations") and build_relations:
+                                await mem_client.build_event_relations(
+                                    tenant_id=tenant_id,
+                                    source_id=str(slice_source),
+                                )
+                            if mem_client and hasattr(mem_client, "build_cooccurs") and build_cooccurs:
+                                await mem_client.build_cooccurs(tenant_id=tenant_id)
+                    except Exception as exc:
+                        logging.warning(f"Graph postprocess failed: {exc}")
             except AdapterError:
                 raise
             except Exception as e:

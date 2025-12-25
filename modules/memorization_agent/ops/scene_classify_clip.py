@@ -22,9 +22,17 @@ Output schema:
 """
 
 from typing import Any, Dict, List, Tuple
-import torch  # type: ignore
-import numpy as np  # type: ignore
 import os
+
+try:
+    import torch  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    torch = None  # type: ignore
+
+try:
+    import numpy as np  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    np = None  # type: ignore
 
 
 _CLIP = None
@@ -108,6 +116,9 @@ def clip_scene_operator(ctx: Dict[str, Any]) -> Dict[str, Any]:
     segments = (ctx.get("slice", {}) or {}).get("segments") or []
     if not isinstance(frames, list) or not frames or not isinstance(segments, list) or not segments:
         return {"scenes": []}
+    if torch is None or np is None:
+        ctx.setdefault("_diag", {})["scene_status"] = "missing_dependency"
+        return {"scenes": []}
 
     # normalize model name: open_clip expects 'ViT-B-32'
     model_name = str(scfg.get("clip_model") or 'ViT-B-32').replace('/', '-')
@@ -121,7 +132,16 @@ def clip_scene_operator(ctx: Dict[str, Any]) -> Dict[str, Any]:
             device = 'cuda'
     except Exception:
         device = 'cpu'
-    model, preprocess, tokenizer = _get_clip(model_name, pretrained)
+    try:
+        model, preprocess, tokenizer = _get_clip(model_name, pretrained)
+    except ModuleNotFoundError as exc:
+        ctx.setdefault("_diag", {})["scene_status"] = "open_clip_missing"
+        ctx.setdefault("_diag", {})["scene_error"] = str(exc)
+        return {"scenes": []}
+    except Exception as exc:
+        ctx.setdefault("_diag", {})["scene_status"] = "open_clip_failed"
+        ctx.setdefault("_diag", {})["scene_error"] = str(exc)
+        return {"scenes": []}
     try:
         model = model.to(device)
     except Exception:

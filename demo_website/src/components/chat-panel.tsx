@@ -5,11 +5,13 @@ import { GraphNode, QuestionTurn } from "../lib/types"
 export function ChatPanel({
   questions,
   onAsk,
-  selected
+  selected,
+  className
 }: {
   questions: QuestionTurn[]
   onAsk: ({ question }: { question: string }) => Promise<void>
   selected: GraphNode | null
+  className?: string
 }) {
   const [text, setText] = useState("")
   async function handleSubmit(e: FormEvent) {
@@ -20,7 +22,7 @@ export function ChatPanel({
   }
 
   return (
-    <Card className="bg-zinc-900/50 backdrop-blur-md border border-white/10 h-[720px] flex flex-col shadow-lg">
+    <Card className={`bg-zinc-900/50 backdrop-blur-md border border-white/10 flex flex-col shadow-lg ${className ?? ""}`.trim()}>
       <CardHeader className="text-sm font-semibold text-zinc-200">图谱问答（LLM）</CardHeader>
       <Divider className="border-white/10" />
       <CardBody className="flex flex-1 flex-col gap-3">

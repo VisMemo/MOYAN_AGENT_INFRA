@@ -20,6 +20,13 @@
 
 ## 1. 已完成里程碑
 
+### P0：多模态 LLM 模型对齐（2025-12-24）
+- **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
+- **决策（Why）**：统一 demo 与 pipeline 推荐模型，减少“跑出来不一致”的复现成本。
+- **实现（What/How）**：
+  - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
+- **验证（Test）**：未运行（配置变更）。
+
 ### P0：检索 API 与“Qdrant↔Neo4j 节点映射”文档化（2025-12-19）
 - **范围**：`modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`（新增，统一梳理 API 清单 + 存储形态 + 端到端流程）。
 - **决策（Why）**：工程推进的瓶颈不是“缺代码”，而是“缺可演绎的事实描述”。必须把 Qdrant 点、Neo4j 两张图、唯一 ID 映射、以及 `/search` 与 `/graph/v1/search` 的真实工作方式一次讲清楚，避免团队在口头共识里反复发明不同版本的系统。
@@ -1236,3 +1243,59 @@
 - 测试（Test）
   - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_graph_event_relations.py -q`
     - 结果：1 passed（`joblib` 权限警告，不影响结果）
+
+---
+
+## 34. Patch：事件证据补齐语音证据 + 按 source_id 清理（2025-12-25）
+
+- 动机（Why）
+  - 事件详情无法定位到具体语音片段，前端只能用 speaker 采样，导致音频错配。
+  - Demo 重复 /ingest 会累积图数据，需要按 `source_id` 清理。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_event_evidence` 增加 `UtteranceEvidence -> Evidence` 语音证据收集并去重合并。
+    - 新增 `purge_source`：删除指定 `source_id` 的 segments/events/utterances/evidences/timeslices/knowledge，可选清理孤儿实体/地点。
+  - `modules/memory/application/graph_service.py`
+    - 新增 `purge_source` 门面方法，清空 explain 缓存。
+  - `modules/memory/api/server.py`
+    - 新增 `/graph/v0/admin/purge_source`（签名保护）并加入 mutation 速率限制路径。
+  - `modules/memory/tests/unit/test_graph_api_endpoints.py`
+    - 新增 purge endpoint 单测入口（运行需依赖 FastAPI TestClient）。
+
+- 测试（Test）
+  - `MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA=false MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S=0 MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA_TIMEOUT_S=0 UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_api_endpoints.py -k purge --maxfail=1 -vv`
+    - 结果：本地运行卡在 TestClient（FastAPI lifespan），已中止；需后续排查或在 CI 环境验证。
+
+---
+
+## 35. Patch：事件列表补齐 action/type/relations（2025-12-26）
+
+- 动机（Why）
+  - L1/L2 查询与前端快速问题依赖 `Event.action/event_type` 与 `NEXT_EVENT` 链路，但 `/graph/v0/events` 未返回这些字段。
+  - 缺少 relations 会导致 UI 无法构建 `NEXT_EVENT` 边，L2 问题无法推断。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_events` 返回 `event_type/action/actor_id` 并携带 `relations`（NEXT_EVENT/CAUSES 目标事件）。
+  - `modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 新增单测验证 action/type/relations 的序列化。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 结果：1 passed。
+
+---
+
+## 36. Patch：修复 events 列表丢行回归（2025-12-26）
+
+- 动机（Why）
+  - `query_events` 追加 `relations` 后，`items.append` 错误缩进导致只返回最后一条事件。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - 将 `items.append(data)` 移回循环内，恢复多行返回。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 结果：1 passed。

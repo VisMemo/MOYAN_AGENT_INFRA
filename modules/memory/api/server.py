@@ -689,6 +689,7 @@ _MUTATION_PATHS = {
     "/graph/v0/admin/equiv/pending",
     "/graph/v0/admin/equiv/approve",
     "/graph/v0/admin/equiv/reject",
+    "/graph/v0/admin/purge_source",
 }
 
 
@@ -1854,6 +1855,32 @@ async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
         return {"result": res}
     except Exception:
         _record_graph_metrics("admin.cooccurs", started, "server_error")
+        raise
+
+
+class PurgeSourceBody(BaseModel):
+    source_id: str
+    delete_orphans: bool = False
+
+
+@app.post("/graph/v0/admin/purge_source")
+async def graph_purge_source(body: PurgeSourceBody, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.purge_source(
+            tenant_id=tenant_id,
+            source_id=body.source_id,
+            delete_orphans=body.delete_orphans,
+        )
+        _record_graph_metrics("admin.purge_source", started)
+        return {"result": res}
+    except GraphValidationError as exc:
+        _record_graph_metrics("admin.purge_source", started, "bad_request")
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        _record_graph_metrics("admin.purge_source", started, "server_error")
         raise
 
 

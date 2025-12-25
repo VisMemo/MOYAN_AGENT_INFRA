@@ -161,7 +161,6 @@ class TestSynthesizeDetectionEvents:
         # With 5 evidences at 0.9 confidence, importance should be higher
         assert events[0].importance > 0.05
 
-
 class TestMergeSemanticEvents:
     """Tests for L2 semantic event enhancement."""
 
@@ -191,6 +190,39 @@ class TestMergeSemanticEvents:
         assert len(enhanced) == 1
         assert enhanced[0].summary == "A man enters the room and sits on the couch"
         assert enhanced[0].source == "llm"
+
+    def test_propagates_structured_fields_from_semantic(self):
+        """Should propagate event_type/action/actor_tag from semantic objects."""
+        detection_events = [
+            GraphEvent(
+                id="event_seg0",
+                summary="detection",
+                segment_id="seg0",
+                t_media_start=0.0,
+                t_media_end=5.0,
+                source="detection",
+                event_type="activity",
+                action="use_phone",
+            ),
+        ]
+        semantic_objects = [
+            {
+                "text": "两人正在开会讨论",
+                "start": 0.0,
+                "end": 4.0,
+                "segment_id": "seg0",
+                "event_type": "meeting",
+                "action": "meeting",
+                "actor_tag": "face_1",
+            }
+        ]
+
+        enhanced = merge_semantic_events(detection_events, semantic_objects)
+
+        assert enhanced[0].summary == "两人正在开会讨论"
+        assert enhanced[0].event_type == "meeting"
+        assert enhanced[0].action == "meeting"
+        assert enhanced[0].actor_id == "face_1"
 
     def test_merges_semantic_with_zero_start_time(self):
         """Should match semantic objects starting at 0.0 seconds to first-clip events."""

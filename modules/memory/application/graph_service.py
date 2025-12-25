@@ -467,6 +467,24 @@ class GraphService:
     ) -> dict:
         return await self.store.build_cooccurs_from_timeslices(tenant_id=tenant_id, min_weight=min_weight)
 
+    async def purge_source(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        delete_orphans: bool = False,
+    ) -> dict:
+        src = str(source_id or "").strip()
+        if not src:
+            raise GraphValidationError("source_id_required")
+        with self._explain_cache_lock:
+            self._explain_cache.clear()
+        return await self.store.purge_source(
+            tenant_id=tenant_id,
+            source_id=src,
+            delete_orphan_entities=delete_orphans,
+        )
+
     # --- explain cache helpers ---
     def _explain_cache_key_first_meeting(self, tenant_id: str, me_id: str, other_id: str) -> str:
         return f"first_meeting|tenant={tenant_id}|me={me_id}|other={other_id}"
@@ -580,6 +598,7 @@ class GraphService:
                 "timeslices": [],
                 "evidences": [],
                 "utterances": [],
+                "utterance_speakers": [],
                 "knowledge": [],
             }
         else:
@@ -590,6 +609,7 @@ class GraphService:
                 "timeslices": list(res.get("timeslices") or []),
                 "evidences": list(res.get("evidences") or []),
                 "utterances": list(res.get("utterances") or []),
+                "utterance_speakers": list(res.get("utterance_speakers") or []),
                 "knowledge": list(res.get("knowledge") or []),
             }
         if self._explain_cache_enabled and cache_key is not None:

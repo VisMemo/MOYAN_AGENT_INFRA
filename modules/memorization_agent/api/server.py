@@ -15,6 +15,7 @@ import asyncio
 import os
 import re
 import time
+import subprocess
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -62,6 +63,7 @@ _TASKS: Dict[str, Dict[str, Any]] = {}
 _TASK_LOCK = asyncio.Lock()
 
 _SAFE_EVIDENCE_ID = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+_SAFE_SEGMENT_ID = re.compile(r"^[a-zA-Z0-9_.:#-]{1,160}$")
 
 
 def _ensure_runtime() -> Tuple[Orchestrator, Dict[str, Any], Dict[str, Any], Any, str | None]:
@@ -84,6 +86,46 @@ def _ensure_runtime() -> Tuple[Orchestrator, Dict[str, Any], Dict[str, Any], Any
     return orch, cfg, sampling_log, orch_cfg, memory_api_url
 
 
+def _demo_strict_enabled() -> bool:
+    val = os.getenv("MEMA_DEMO_STRICT", "")
+    if not val:
+        return False
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _require_demo_semantics(routing_ctx: Dict[str, Any]) -> None:
+    if not bool(routing_ctx.get("enable_llm_semantic", False)):
+        raise HTTPException(status_code=400, detail="llm_semantic_required")
+    if not bool(routing_ctx.get("enable_diarization", False)):
+        raise HTTPException(status_code=400, detail="diarization_required")
+
+    provider = ""
+    model = ""
+    try:
+        from modules.memory.application.config import load_memory_config, get_llm_selection
+
+        mem_cfg = load_memory_config()
+        sel = get_llm_selection(mem_cfg, "multimodal")
+        provider = str(sel.get("provider") or "").lower()
+        model = str(sel.get("model") or "")
+    except Exception:
+        provider = ""
+        model = ""
+
+    if provider == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
+        raise HTTPException(status_code=400, detail="openrouter_api_key_missing")
+
+    try:
+        from modules.memory.application.llm_adapter import build_llm_from_config
+
+        adapter = build_llm_from_config("multimodal")
+    except Exception:
+        adapter = None
+    if adapter is None:
+        suffix = f":{provider}:{model}" if provider or model else ""
+        raise HTTPException(status_code=400, detail=f"multimodal_llm_not_ready{suffix}")
+
+
 async def _run_pipeline(video_path: str, routing_ctx: Dict[str, Any]) -> Dict[str, Any]:
     orch, _, sampling_log, orch_cfg, memory_api_url = _ensure_runtime()
     extra_ctx: Dict[str, Any] = {
@@ -93,6 +135,13 @@ async def _run_pipeline(video_path: str, routing_ctx: Dict[str, Any]) -> Dict[st
     }
     if memory_api_url:
         extra_ctx["memory_api_url"] = memory_api_url
+        tenant_id = None
+        if isinstance(routing_ctx, dict):
+            tenant_id = routing_ctx.get("tenant_id")
+        if tenant_id:
+            from modules.memorization_agent.api.graph_client import GraphApiClient
+
+            extra_ctx["memory_client"] = GraphApiClient(memory_api_url, str(tenant_id))
     return await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx=extra_ctx)
 
 
@@ -266,6 +315,8 @@ async def ingest(req: IngestRequest):
         user_ids=req.user_ids,
         memory_domain=req.memory_domain,
     )
+    if _demo_strict_enabled():
+        _require_demo_semantics(routing_ctx)
 
     async with _TASK_LOCK:
         _TASKS[task_id] = {
@@ -354,6 +405,94 @@ async def get_face_image(evidence_id: str):
         str(path),
         media_type="image/jpeg",
         filename=path.name,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/media/voices/{evidence_id}.wav")
+async def get_voice_audio(evidence_id: str):
+    """Serve voice evidence audio stored under artifacts_dir/evidence_media/voices."""
+    ev_id = (evidence_id or "").strip()
+    if not _SAFE_EVIDENCE_ID.match(ev_id):
+        raise HTTPException(status_code=400, detail="invalid_evidence_id")
+
+    orch, _, _, _, _ = _ensure_runtime()
+    base = (Path(orch.cfg.artifacts_dir).resolve() / "evidence_media" / "voices").resolve()
+    path = (base / f"{ev_id}.wav").resolve()
+    if not str(path).startswith(str(base)):
+        raise HTTPException(status_code=400, detail="invalid_path")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="not_found")
+    return FileResponse(
+        str(path),
+        media_type="audio/wav",
+        filename=path.name,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/media/segments/{segment_id}.mp4")
+async def get_segment_clip(segment_id: str, start: float, end: float):
+    """Serve a video clip for a segment id, cached under artifacts_dir/segment_media."""
+    seg_id = (segment_id or "").strip()
+    if not seg_id or "/" in seg_id or not _SAFE_SEGMENT_ID.match(seg_id):
+        raise HTTPException(status_code=400, detail="invalid_segment_id")
+    if start < 0 or end <= start:
+        raise HTTPException(status_code=400, detail="invalid_time_range")
+    if (end - start) > 120.0:
+        raise HTTPException(status_code=400, detail="clip_too_long")
+
+    run_id = seg_id.split("#", 1)[0] if "#" in seg_id else seg_id
+    async with _TASK_LOCK:
+        task = _TASKS.get(run_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="task_not_found")
+    video_path = str(task.get("path") or "")
+    if not video_path or not os.path.exists(video_path):
+        raise HTTPException(status_code=404, detail="video_not_found")
+
+    orch, _, _, _, _ = _ensure_runtime()
+    base = (Path(orch.cfg.artifacts_dir).resolve() / "segment_media" / run_id).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    clip_name = f"{seg_id}_{start:.3f}_{end:.3f}.mp4"
+    out_path = (base / clip_name).resolve()
+    if not str(out_path).startswith(str(base)):
+        raise HTTPException(status_code=400, detail="invalid_path")
+    if not out_path.exists():
+        tmp_path = base / f".{clip_name}.tmp"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{start:.3f}",
+            "-to",
+            f"{end:.3f}",
+            "-i",
+            video_path,
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(tmp_path),
+        ]
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if tmp_path.exists():
+                tmp_path.replace(out_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            raise HTTPException(status_code=500, detail="clip_extract_failed")
+
+    return FileResponse(
+        str(out_path),
+        media_type="video/mp4",
+        filename=out_path.name,
         headers={"Cache-Control": "public, max-age=3600"},
     )
 

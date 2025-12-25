@@ -169,7 +169,6 @@ def synthesize_detection_events(
         summary_parts: list[str] = []
         modality_counts: dict[str, int] = {}
         texts: list[str] = []
-
         for ev in seg_evs:
             mod = ev.modality or "unknown"
             modality_counts[mod] = modality_counts.get(mod, 0) + 1
@@ -305,6 +304,7 @@ def merge_semantic_events(
 
     for event in detection_events:
         best_text: Optional[str] = None
+        best_obj: Optional[Dict[str, Any]] = None
         best_idx: Optional[int] = None
 
         # Try direct segment match first
@@ -316,6 +316,7 @@ def merge_semantic_events(
                 text = str(obj.get("text") or "").strip()
                 if text:
                     best_text = text
+                    best_obj = obj
                     best_idx = idx
                     break
 
@@ -330,6 +331,7 @@ def merge_semantic_events(
                     text = str(obj.get("text") or "").strip()
                     if text:
                         best_text = text
+                        best_obj = obj
                         best_idx = idx
                         break
 
@@ -376,12 +378,26 @@ def merge_semantic_events(
                     text = str(obj.get("text") or "").strip()
                     if text:
                         best_text = text
+                        best_obj = obj
                         best_idx = idx
 
         if best_text:
             if best_idx is not None:
                 used_indices.add(best_idx)
-            result.append(event.with_semantic(best_text))
+            event_type = None
+            action = None
+            actor_tag = None
+            if best_obj:
+                event_type = best_obj.get("event_type")
+                action = best_obj.get("action")
+                actor_tag = best_obj.get("actor_tag") or best_obj.get("actor_id")
+                if event_type and str(event_type).lower() in ("null", "none", ""):
+                    event_type = None
+                if action and str(action).lower() in ("null", "none", ""):
+                    action = None
+                if actor_tag and str(actor_tag).lower() in ("null", "none", ""):
+                    actor_tag = None
+            result.append(event.with_semantic(best_text, event_type=event_type, action=action, actor_id=actor_tag))
         else:
             result.append(event)
 

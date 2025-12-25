@@ -2,6 +2,61 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-24 P0 VLM 模型选择：OpenRouter qwen3-vl-8b-instruct
+
+- 目标
+  - 明确 demo 语义理解使用的 VLM 模型，避免“文档写一套、实际跑另一套”的不一致。
+  - 对齐 pipeline 计划与 RUNBOOK，确保团队按同一模型配置复现结果。
+- 实现
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/PLAN.md`
+    - Task 0.3 明确 VLM 使用 `qwen/qwen3-vl-8b-instruct`（OpenRouter）。
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/RUNBOOK.md`
+    - VLM 章节更新为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
+- 测试验证
+  - 未运行（文档变更）。
+- 评估
+  - 变更不影响运行逻辑，仅固定“官方推荐模型”，降低复现成本。
+
+## 2025-12-25 P0 语音兜底人物关联：SPOKEN_BY 与 voice evidence 不再丢
+
+- 目标
+  - 当 identity 解析未命中时，仍保证 `UtteranceEvidence -> Entity(PERSON)` 与 `Evidence(voice) -> Entity(PERSON)` 两条主链路写入。
+  - 让 UI 至少能展示“谁说了什么 + 语音样本”，不再出现“未知说话人/无语音样本”的假空。
+- 实现
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 增加 voice tag 归一化与 fallback person_id（`person::<tenant>::voice_<id>`）。
+    - voice evidence 直接挂到 fallback person，并写入 `BELONGS_TO_ENTITY` / `SUPPORTED_BY`。
+    - utterance 的 `SPOKEN_BY` 若无稳定映射则回落到 fallback person。
+  - `modules/memorization_agent/tests/unit/test_graph_v0_voice_fallback.py`
+    - 新增单测验证 fallback person + 两类边写入 GraphUpsertRequest。
+- 测试验证
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_graph_v0_voice_fallback.py`
+- 评估
+  - 保持现有稳定 ID 优先级不变，仅在映射缺失时补齐“voice-only person”，确保 demo 与 UI 可用性。
+
+## 2025-12-24 P0 Demo 强制语义链路 + 说话人-人脸映射注入
+
+- 目标
+  - Demo 模式必须保证 VLM + diarization 都开启，否则不允许跑（DoD 里“事件描述+对话理解”无法达成）。
+  - 把“说话人 → 人脸/人物”映射显式注入 VLM 文本输入，减少“台词与人物脱钩”的误解。
+- 实现
+  - `modules/memorization_agent/api/server.py`
+    - 新增 `MEMA_DEMO_STRICT` 入口：开启后要求 `enable_llm_semantic` + `enable_diarization`，且 OpenRouter 缺 key 时直接拒绝 ingest。
+  - `modules/memorization_agent/application/pipeline_runner.py`
+    - `semantic_enhance` 依赖 `fusion`，确保语义阶段拿到说话人-人脸聚合结果。
+  - `modules/memorization_agent/application/llm_provider.py`
+    - 生成 `speaker_face_map`（优先 `character_mappings`，fallback `voice_face_counts`）。
+    - VLM prompt 增加 `[Speaker Map]` 段落。
+  - `docs/时空知识记忆系统构建理论/3. Schema 层（What exactly in code）/memorization_agent_pipeline/RUNBOOK.md`
+    - 明确 `MEMA_DEMO_STRICT=1` 与 diarization/VLM 的硬依赖。
+- 测试验证
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_llm_provider_speaker_face_map.py -q`
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_api_ingest_validation.py -q`
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --extra dev pytest -p pytest_asyncio.plugin modules/memorization_agent/tests/unit/test_api_ingest.py -q`
+- 评估
+  - Demo 跑通的前置条件被硬化为“语义+说话人链路”，避免假成功。
+  - VLM 输入含 speaker→face 映射，可直接驱动“谁说了什么”的事件理解。
+
 ## 2025-12-17 P0 无 LLM 可控运行：env 覆盖生效 + real pipeline 脚本修正
 
 - 目标
@@ -1683,3 +1738,128 @@ if detection_events:
 - 测试
   - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_graph_write_http_failure.py -q`  
     结果：1 passed（`joblib` 权限警告，不影响结果）
+
+## 2025-12-25 Phase 0/1 基础能力补齐（Place 兜底 / 事件标签 / 颜色）
+
+- 代码实现
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 对象证据加入颜色标签（基于 bbox 的粗粒度颜色）。
+    - 语义对象透传 `event_type/action/actor_tag`，并将 actor_tag 映射到 person 实体（若可解析）。
+    - 场景识别缺失时为每段补 `Place=unknown` 兜底，保证 OCCURS_AT 可查。
+  - `modules/memorization_agent/application/services/events.py`
+    - L1 事件合成新增规则标签（arrive_home / use_phone / meeting）。
+    - L2 语义事件合并时透传 event_type/action/actor_tag。
+  - `modules/memorization_agent/application/services/color_utils.py`
+    - 新增 bbox 颜色粗分类工具（red/green/blue/black/white/gray）。
+  - `modules/memorization_agent/config/prompts/rich_context.txt`
+  - `modules/memorization_agent/application/prompt_loader.py`
+    - Prompt 增加 `event_type/action/actor_tag` 字段说明。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_event_synthesizer.py modules/memorization_agent/tests/unit/test_color_utils.py`
+  - 结果：18 passed，1 warning（`joblib` 权限警告，不影响结果）。
+
+## 2025-12-26 规则标签默认关闭（仅 VLM 提供事件标签）
+
+- 代码实现
+  - `modules/memorization_agent/application/services/events.py`
+    - L1 规则标签仅在 `enable_rule_tags=True` 时生成，默认关闭。
+  - `modules/memorization_agent/application/services/routing.py`
+    - 支持 `MEMA_EVENT_TAG_RULES` / `pipeline.semantic.event_tag_rules` 透传开关。
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 从 `routing_ctx.semantic.event_tag_rules` 控制规则标签开关。
+  - `modules/memorization_agent/application/config_validation.py`
+    - 允许 `pipeline.semantic.event_tag_rules` 并校验类型。
+  - `modules/memorization_agent/tests/unit/test_event_synthesizer.py`
+    - 规则标签测试显式开启 `enable_rule_tags`。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_event_synthesizer.py`
+  - 结果：14 passed，1 warning（`joblib` 权限警告不影响结果）。
+
+## 2025-12-26 规则标签完全移除（只保留 VLM 标签）
+
+- 代码实现
+  - `modules/memorization_agent/application/services/events.py`
+    - 移除 L1 规则标签推断与相关参数/逻辑。
+  - `modules/memorization_agent/application/services/routing.py`
+    - 移除 `MEMA_EVENT_TAG_RULES` / `pipeline.semantic.event_tag_rules` 透传。
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 移除规则标签开关与传参。
+  - `modules/memorization_agent/application/config_validation.py`
+    - 移除 `pipeline.semantic.event_tag_rules` 校验。
+  - `modules/memorization_agent/tests/unit/test_event_synthesizer.py`
+    - 删除规则标签相关测试。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_event_synthesizer.py`
+  - 结果：14 passed，1 warning（`joblib` 权限警告不影响结果）。
+
+## 2025-12-26 Phase 1：VLM Place 兜底 + ASR 驱动事件描述
+
+- 代码实现
+  - `modules/memorization_agent/config/prompts/rich_context.txt`
+  - `modules/memorization_agent/config/prompts/strict_json.txt`
+  - `modules/memorization_agent/application/prompt_loader.py`
+    - `semantic_timeline` 增加 `place` 字段说明。
+    - 明确要求结合 `[ASR transcripts]` / `[Speaker Map]` 写出对话要点。
+  - `modules/memorization_agent/application/llm_provider.py`
+    - ASR 文本改为 `[personX][mm:ss-mm:ss]: text`，并注入 `[Speaker Map]`（personX ↔ voice/face）。
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 语义对象解析增加 `place` 字段。
+    - scene 缺失时，用 VLM `place` 生成 Place 节点与 OCCURS_AT 关系。
+  - `modules/memorization_agent/tests/unit/test_semantic_only_events.py`
+    - 验证 semantic-only 场景下的 place 节点与 OCCURS_AT 边。
+
+- 测试
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.uv-cache uv run pytest -q modules/memorization_agent/tests/unit/test_llm_provider_speaker_face_map.py`
+    - 结果：1 passed，1 warning（`joblib` 权限警告不影响结果）。
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 UV_CACHE_DIR=.uv-cache uv run pytest -q modules/memorization_agent/tests/unit/test_semantic_only_events.py`
+    - 失败：缺少 async 插件（提示需要 pytest-asyncio/anyio）。
+  - `UV_CACHE_DIR=.uv-cache uv run pytest -q modules/memorization_agent/tests/unit/test_semantic_only_events.py`
+    - 失败：全量插件加载触发 ROS 依赖（缺 `lark`）。
+
+## 2025-12-24 Ops ingest 注入 GraphApiClient + graph_upsert artifact JSON 化
+
+- 代码实现
+  - `modules/memorization_agent/api/server.py`
+    - `_run_pipeline` 在有 `memory_api_url` + `tenant_id` 时注入 `GraphApiClient` 到 `extra_ctx`。
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - `graph_upsert_request` artifact 改用 `model_dump(mode="json")` 避免 datetime 序列化失败。
+  - `modules/memorization_agent/tests/unit/test_api_ingest.py`
+    - 新增 `_run_pipeline` 注入 GraphApiClient 的单测。
+  - `modules/memorization_agent/tests/integration/test_graph_upsert_payload.py`
+    - 断言 `graph_upsert_request` artifact 可 JSON 序列化。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_api_ingest.py`
+    - 失败：缺少 async 插件（pytest-asyncio 未安装/未启用）。
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q -p pytest_asyncio modules/memorization_agent/tests/unit/test_api_ingest.py`
+    - 失败：pytest-asyncio 未安装（Unknown mark asyncio）。
+
+## 2025-12-25 语音证据绑定到 UtteranceEvidence
+
+- 代码实现
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - 为 voice evidence 计算 `utterance_id`，并补充 `UtteranceEvidence -> Evidence` 的 `SUPPORTED_BY` 边。
+    - 当 `utterance_id` 缺失时，按 speaker + 时间重叠做兜底匹配。
+  - `modules/memorization_agent/tests/unit/test_graph_v0_utterance_voice_binding.py`
+    - 新增单测验证 `utterance_id` 写入与 `SUPPORTED_BY` 关系生成。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_graph_v0_utterance_voice_binding.py`
+    - 结果：1 passed，1 warning（`joblib` 权限警告不影响结果）。
+
+## 2025-12-26 Phase 1：场景稳态 + Graph 后处理触发
+
+- 代码实现
+  - `modules/memorization_agent/ops/scene_classify_clip.py`
+    - OpenCLIP 缺依赖时直接降级为无场景结果，并写入 `_diag.scene_status`，避免抛错中断。
+  - `modules/memorization_agent/api/graph_client.py`
+    - 新增 `/graph/v0/admin/build_event_relations`、`build_timeslices`、`build_cooccurs` 调用方法。
+  - `modules/memorization_agent/application/pipeline_steps.py`
+    - Graph upsert 成功后可选触发 admin 构建（`MEMA_GRAPH_POSTPROCESS=1`；可用 `MEMA_GRAPH_BUILD_TIMESLICES/BUILD_EVENT_RELATIONS/BUILD_COOCCURS` 控制）。
+
+- 测试
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_graph_client_admin_calls.py`
+    - 结果：1 passed。

@@ -49,10 +49,11 @@ export function GraphCanvas({
 function NodeMesh({ node, isActive, onSelect }: { node: PositionedNode; isActive: boolean; onSelect: (id: string) => void }) {
   const color = NODE_COLORS[node.kind] || "#9aa4ff"
   const radius = isActive ? 0.9 : 0.65
+  const label = isActive ? node.label || node.kind : node.kind
   return (
     <group position={node.position}>
       <mesh onPointerDown={() => onSelect(node.id)}>
-        <sphereGeometry args={[radius, 32, 32]} />
+        {renderGeometry(node.kind, radius)}
         <meshStandardMaterial 
           color={color} 
           emissive={isActive ? color : "#000000"} 
@@ -76,11 +77,30 @@ function NodeMesh({ node, isActive, onSelect }: { node: PositionedNode; isActive
             whiteSpace: "nowrap"
           }}
         >
-          {node.kind}
+          {label}
         </div>
       </Html>
     </group>
   )
+}
+
+function renderGeometry(kind: GraphNode["kind"], radius: number) {
+  switch (kind) {
+    case "segment":
+      return <boxGeometry args={[radius * 1.4, radius * 0.8, radius * 1.2]} />
+    case "event":
+      return <octahedronGeometry args={[radius, 0]} />
+    case "entity":
+      return <sphereGeometry args={[radius, 32, 32]} />
+    case "place":
+      return <torusGeometry args={[radius * 0.7, radius * 0.28, 16, 48]} />
+    case "utterance":
+      return <coneGeometry args={[radius * 0.8, radius * 1.6, 24]} />
+    case "evidence":
+      return <dodecahedronGeometry args={[radius * 0.85, 0]} />
+    default:
+      return <sphereGeometry args={[radius, 24, 24]} />
+  }
 }
 
 function positionNodes(nodes: GraphNode[]): PositionedNode[] {

@@ -568,7 +568,16 @@ OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
 OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
 WITH ev, seg, collect(DISTINCT ent.id) AS entity_ids, collect(DISTINCT pl.id) AS place_ids,
-     collect(DISTINCT rel) AS rels
+     collect(DISTINCT rel) AS rels,
+     collect(
+       DISTINCT {
+         type: type(rel),
+         target_event_id: ev2.id,
+         layer: rel.layer,
+         status: rel.status,
+         kind: rel.kind
+       }
+     ) AS relations
 WHERE ($segment_id IS NULL OR (seg IS NOT NULL AND seg.id = $segment_id))
   AND ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
   AND ($entity_id IS NULL OR ANY(x IN entity_ids WHERE x = $entity_id))
@@ -580,7 +589,8 @@ RETURN ev AS event,
        seg.id AS segment_id,
        seg.source_id AS source_id,
        entity_ids,
-       place_ids
+       place_ids,
+       relations
 ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
 LIMIT $limit
 """
@@ -624,8 +634,30 @@ LIMIT $limit
                                 "source": props.get("source"),
                                 "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
                                 "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                                "event_type": props.get("event_type"),
+                                "action": props.get("action"),
+                                "actor_id": props.get("actor_id"),
                             }
                         )
+                    relations = []
+                    for rel in row.get("relations") or []:
+                        if not isinstance(rel, dict):
+                            continue
+                        target_id = rel.get("target_event_id")
+                        rel_type = rel.get("type")
+                        if not target_id or not rel_type:
+                            continue
+                        relations.append(
+                            {
+                                "type": rel_type,
+                                "target_event_id": target_id,
+                                "layer": rel.get("layer"),
+                                "status": rel.get("status"),
+                                "kind": rel.get("kind"),
+                            }
+                        )
+                    if relations:
+                        data["relations"] = relations
                     items.append(data)
                 return items
         except Exception as e:
@@ -1112,6 +1144,9 @@ OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(evd:Evidence {tenant_id: $tenant})
   WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
 OPTIONAL MATCH (ev)-[:SUPPORTED_BY]->(utt:UtteranceEvidence {tenant_id: $tenant})
   WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
+OPTIONAL MATCH (utt)-[:SUPPORTED_BY]->(ve:Evidence {tenant_id: $tenant})
+  WHERE (ve.expires_at IS NULL OR ve.expires_at > datetime())
+OPTIONAL MATCH (utt)-[:SPOKEN_BY]->(utt_ent:Entity {tenant_id: $tenant})
 OPTIONAL MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev)
   WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
 OPTIONAL MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev)
@@ -1123,6 +1158,8 @@ RETURN ev AS event,
        collect(DISTINCT pl) AS places,
        collect(DISTINCT evd) AS evidences,
        collect(DISTINCT utt) AS utterances,
+       collect(DISTINCT {utterance_id: utt.id, entity_id: utt_ent.id}) AS utterance_speakers,
+       collect(DISTINCT ve) AS voice_evidences,
        collect(DISTINCT ts) AS timeslices,
        collect(DISTINCT k) AS knowledge,
        collect(DISTINCT kent) AS knowledge_entities,
@@ -1181,9 +1218,23 @@ RETURN ev AS event,
                 entities = _serialize_nodes(row.get("entities") or [])
                 places = _serialize_nodes(row.get("places") or [])
                 evidences = _serialize_nodes(row.get("evidences") or [])
+                voice_evidences = _serialize_nodes(row.get("voice_evidences") or [])
                 utterances = _serialize_nodes(row.get("utterances") or [])
                 timeslices = _serialize_nodes(row.get("timeslices") or [])
                 knowledge = _serialize_nodes(row.get("knowledge") or [])
+                utterance_speakers_raw = row.get("utterance_speakers") or []
+                utterance_speakers: List[Dict[str, str]] = []
+                for item in utterance_speakers_raw:
+                    try:
+                        if not isinstance(item, dict):
+                            continue
+                        utt_id = str(item.get("utterance_id") or "")
+                        ent_id = str(item.get("entity_id") or "")
+                        if not utt_id or not ent_id:
+                            continue
+                        utterance_speakers.append({"utterance_id": utt_id, "entity_id": ent_id})
+                    except Exception:
+                        continue
                 # merge stated-by entities and knowledge utterances into the same lists (dedup by id)
                 k_entities = _serialize_nodes(row.get("knowledge_entities") or [])
                 k_utts = _serialize_nodes(row.get("knowledge_utterances") or [])
@@ -1201,6 +1252,7 @@ RETURN ev AS event,
 
                 utterances = _dedup_by_id(list(utterances) + list(k_utts))
                 entities = _dedup_by_id(list(entities) + list(k_entities))
+                evidences = _dedup_by_id(list(evidences) + list(voice_evidences))
 
                 return {
                     "event": event_props,
@@ -1208,6 +1260,7 @@ RETURN ev AS event,
                     "places": places,
                     "evidences": evidences,
                     "utterances": utterances,
+                    "utterance_speakers": utterance_speakers,
                     "timeslices": timeslices,
                     "knowledge": knowledge,
                 }
@@ -1944,6 +1997,123 @@ RETURN count(*) AS updated
                 exc_info=True,
             )
             return {"nodes": 0, "edges": 0, "dry_run": dry_run}
+
+    async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> Dict[str, int]:
+        """Delete all graph nodes related to a specific source_id (demo/testing helper)."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
+        if not self._driver:
+            return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
+        src = str(source_id or "").strip()
+        if not src:
+            return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
+        seg_prefix = f"{src}#"
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                counts: Dict[str, int] = {}
+
+                knowledge_cypher = """
+MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT k) AS ks
+UNWIND ks AS k
+DETACH DELETE k
+RETURN count(k) AS deleted
+"""
+                ts_seg_cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT ts) AS tss
+UNWIND tss AS ts
+DETACH DELETE ts
+RETURN count(ts) AS deleted
+"""
+                ts_evt_cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant})-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT ts) AS tss
+UNWIND tss AS ts
+DETACH DELETE ts
+RETURN count(ts) AS deleted
+"""
+                event_cypher = """
+MATCH (ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT ev) AS evs
+UNWIND evs AS ev
+DETACH DELETE ev
+RETURN count(ev) AS deleted
+"""
+                utterance_cypher = """
+MATCH (utt:UtteranceEvidence {tenant_id: $tenant})
+WHERE utt.segment_id STARTS WITH $seg_prefix
+WITH collect(DISTINCT utt) AS utts
+UNWIND utts AS utt
+DETACH DELETE utt
+RETURN count(utt) AS deleted
+"""
+                evidence_cypher = """
+MATCH (evd:Evidence {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT evd) AS evds
+UNWIND evds AS evd
+DETACH DELETE evd
+RETURN count(evd) AS deleted
+"""
+                segment_cypher = """
+MATCH (seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WITH collect(DISTINCT seg) AS segs
+UNWIND segs AS seg
+DETACH DELETE seg
+RETURN count(seg) AS deleted
+"""
+                orphan_entity_cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE NOT (ent)--()
+WITH collect(ent) AS ents
+UNWIND ents AS ent
+DETACH DELETE ent
+RETURN count(ent) AS deleted
+"""
+                orphan_place_cypher = """
+MATCH (pl:Place {tenant_id: $tenant})
+WHERE NOT (pl)--()
+WITH collect(pl) AS pls
+UNWIND pls AS pl
+DETACH DELETE pl
+RETURN count(pl) AS deleted
+"""
+
+                knowledge_row = sess.run(knowledge_cypher, tenant=tenant_id, source=src).single()
+                counts["knowledge"] = int((knowledge_row or {}).get("deleted", 0) or 0)
+
+                ts_seg_row = sess.run(ts_seg_cypher, tenant=tenant_id, source=src).single()
+                ts_evt_row = sess.run(ts_evt_cypher, tenant=tenant_id, source=src).single()
+                counts["timeslices"] = int((ts_seg_row or {}).get("deleted", 0) or 0) + int((ts_evt_row or {}).get("deleted", 0) or 0)
+
+                event_row = sess.run(event_cypher, tenant=tenant_id, source=src).single()
+                counts["events"] = int((event_row or {}).get("deleted", 0) or 0)
+
+                utt_row = sess.run(utterance_cypher, tenant=tenant_id, seg_prefix=seg_prefix).single()
+                counts["utterances"] = int((utt_row or {}).get("deleted", 0) or 0)
+
+                evidence_row = sess.run(evidence_cypher, tenant=tenant_id, source=src).single()
+                counts["evidences"] = int((evidence_row or {}).get("deleted", 0) or 0)
+
+                seg_row = sess.run(segment_cypher, tenant=tenant_id, source=src).single()
+                counts["segments"] = int((seg_row or {}).get("deleted", 0) or 0)
+
+                if delete_orphan_entities:
+                    ent_row = sess.run(orphan_entity_cypher, tenant=tenant_id).single()
+                    pl_row = sess.run(orphan_place_cypher, tenant=tenant_id).single()
+                    counts["orphan_entities"] = int((ent_row or {}).get("deleted", 0) or 0)
+                    counts["orphan_places"] = int((pl_row or {}).get("deleted", 0) or 0)
+
+                return counts
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_source.error",
+                extra={"event": "neo4j.purge_source", "tenant_id": tenant_id, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
 
     async def export_srot(
         self,

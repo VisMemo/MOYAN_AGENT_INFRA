@@ -101,7 +101,7 @@ memory:
     # 多模态 LLM
     multimodal:
       provider: openrouter
-      model: google/gemini-2.5-flash
+      model: qwen/qwen3-vl-8b-instruct
       required: true
       mapping_strategy: generic_image_url
 
