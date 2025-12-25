@@ -152,7 +152,7 @@ def _merge_ttl_seconds(ttls: Sequence[Optional[float]]) -> Optional[int]:
 
 
 def _merge_forget_policy(policies: Sequence[Optional[str]]) -> Optional[str]:
-    vals = {str(x) for x in policies if str(x)}
+    vals = {str(x).strip() for x in policies if x is not None and str(x).strip()}
     if "until_changed" in vals:
         return "until_changed"
     if "permanent" in vals:
@@ -704,16 +704,16 @@ async def session_write(
                 pass
 
         # 6) Publish entries after successful vector write (graph already upserted if enabled)
-        try:
-            publish_fn = getattr(store, "publish_entries", None)
-            if callable(publish_fn):
-                entry_ids = [str(e.id) for e in entries_to_write if e.id]
-                graph_node_ids: List[str] = []
-                if tkg_build is not None and graph_status == "ok":
-                    try:
-                        graph_node_ids = _collect_graph_node_ids(tkg_build.request)
-                    except Exception:
-                        graph_node_ids = []
+        publish_fn = getattr(store, "publish_entries", None)
+        if callable(publish_fn):
+            entry_ids = [str(e.id) for e in entries_to_write if e.id]
+            graph_node_ids: List[str] = []
+            if tkg_build is not None and graph_status == "ok":
+                try:
+                    graph_node_ids = _collect_graph_node_ids(tkg_build.request)
+                except Exception:
+                    graph_node_ids = []
+            try:
                 pub_res = await publish_fn(
                     tenant_id=str(tenant_id),
                     entry_ids=entry_ids,
@@ -721,8 +721,10 @@ async def session_write(
                     published=True,
                 )
                 trace["publish_updates"] = pub_res
-        except Exception as e:
-            trace["publish_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+            except Exception as e:
+                trace["publish_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+                # Fail fast to avoid silently leaving data unpublished and invisible.
+                raise
 
         # Overwrite cleanup: delete old facts that are no longer present in the new extraction result.
         # IMPORTANT: do it only after we finish the new write path, otherwise a failed run could delete data.
