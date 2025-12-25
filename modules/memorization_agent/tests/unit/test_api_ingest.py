@@ -1,10 +1,13 @@
 import asyncio
 import os
 import uuid
+from dataclasses import dataclass
 
 import httpx
+import pytest
 
 from modules.memorization_agent.api import server
+from modules.memorization_agent.api.graph_client import GraphApiClient
 
 
 def _asgi_transport(app):
@@ -17,11 +20,13 @@ def _asgi_transport(app):
         return ASGITransport(app=app)
 
 
+@pytest.mark.asyncio
 async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
     async def _run():
         # prepare dummy video file
         video_path = tmp_path / "demo.mp4"
         video_path.write_text("data")
+        monkeypatch.setenv("MEMA_DEMO_STRICT", "0")
 
         # reset in-memory task store
         async with server._TASK_LOCK:  # type: ignore[attr-defined]
@@ -29,7 +34,7 @@ async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
 
         # stub runtime to avoid loading real configs/deps
         def fake_ensure_runtime():
-            return object(), {"routing": {}, "pipeline": {}}, {}
+            return object(), {"routing": {}, "pipeline": {}}, {}, object(), "http://memory.local"
 
         monkeypatch.setattr(server, "_ensure_runtime", fake_ensure_runtime)
 
@@ -78,10 +83,51 @@ async def test_ingest_runs_pipeline(monkeypatch, tmp_path):
     await _run()
 
 
+@pytest.mark.asyncio
+async def test_run_pipeline_injects_graph_client(monkeypatch, tmp_path):
+    class DummyOrch:
+        def __init__(self):
+            self.extra_ctx = None
+
+        async def process_video(self, video_path, routing_ctx, extra_ctx):
+            self.extra_ctx = extra_ctx
+            return {"ok": True}
+
+    @dataclass
+    class DummyOrchCfg:
+        artifacts_dir: str
+
+    dummy_orch = DummyOrch()
+    dummy_cfg = {"routing": {}, "pipeline": {}}
+    dummy_sampling_log = {}
+    dummy_orch_cfg = DummyOrchCfg(artifacts_dir=str(tmp_path))
+    memory_api_url = "http://memory.local"
+
+    def fake_ensure_runtime():
+        return dummy_orch, dummy_cfg, dummy_sampling_log, dummy_orch_cfg, memory_api_url
+
+    monkeypatch.setattr(server, "_ensure_runtime", fake_ensure_runtime)
+
+    await server._run_pipeline(str(tmp_path / "demo.mp4"), {"tenant_id": "t-test"})
+
+    extra_ctx = dummy_orch.extra_ctx or {}
+    assert extra_ctx.get("memory_api_url") == memory_api_url
+    assert extra_ctx.get("graph_write_required") is True
+    assert isinstance(extra_ctx.get("memory_client"), GraphApiClient)
+    assert extra_ctx["memory_client"].tenant_id == "t-test"
+
+
+@pytest.mark.asyncio
 async def test_ingest_missing_path(tmp_path):
     async def _run():
         async with httpx.AsyncClient(transport=_asgi_transport(server.app), base_url="http://test") as client:
-            resp = await client.post("/ingest", json={"path": os.path.join(tmp_path, "nope.mp4")})
+            resp = await client.post(
+                "/ingest",
+                json={
+                    "path": os.path.join(tmp_path, "nope.mp4"),
+                    "tenant_id": "t-test",
+                },
+            )
             assert resp.status_code == 400
             assert resp.json()["detail"] == "path_not_found"
 

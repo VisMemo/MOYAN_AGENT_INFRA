@@ -12,30 +12,16 @@ Behaviors:
 
 import argparse
 import asyncio
-import os
+from dataclasses import asdict
 from typing import Any, Dict
 
 from modules.memorization_agent.application.config import (
     load_memorization_config,
     build_routing_ctx,
 )
-from modules.memorization_agent.application.orchestrator import Orchestrator, OrchestratorConfig
+from modules.memorization_agent.application.memory_config import resolve_memory_api_url
+from modules.memorization_agent.application.pipeline_runner import build_orchestrator, extract_sampling_log
 from modules.memorization_agent.application.watcher import FileWatcher, WatchTask
-from modules.memorization_agent.application import pipeline_steps as steps
-
-
-def define_default_dag():
-    return [
-        ("probe", lambda ctx: steps.step_probe(ctx), []),
-        ("slice", lambda ctx: steps.step_slice(ctx), ["probe"]),
-        ("vision", lambda ctx: steps.step_vision(ctx), ["slice"]),
-        ("audio", lambda ctx: steps.step_audio(ctx), ["slice"]),
-        ("semantic_enhance", lambda ctx: steps.step_semantic_enhance(ctx), ["vision", "audio"]),
-        ("fusion", lambda ctx: steps.step_fusion(ctx), ["vision", "audio"]),
-        ("build_graph", lambda ctx: steps.step_build_graph(ctx), ["fusion", "semantic_enhance"]),
-        ("write_memory", lambda ctx: steps.step_write_memory(ctx), ["build_graph"]),
-        ("report", lambda ctx: steps.step_report(ctx), ["write_memory"]),
-    ]
 
 
 def main():
@@ -45,20 +31,9 @@ def main():
     args = ap.parse_args()
 
     cfg = load_memorization_config(args.config)
-    pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
-
-    orch_cfg = OrchestratorConfig(
-        concurrency=int(pipe_cfg.get("concurrency", 1)),
-        max_retries=int(pipe_cfg.get("max_retries", 2)),
-        backoff_base_ms=int(pipe_cfg.get("backoff_base_ms", 200)),
-        backoff_max_ms=int(pipe_cfg.get("backoff_max_ms", 1500)),
-        cache_dir=str(pipe_cfg.get("cache_dir", ".cache/memorization")),
-        artifacts_dir=str(pipe_cfg.get("artifacts_dir", ".artifacts/memorization")),
-        summary_enabled=True,
-        summary_sample=float(pipe_cfg.get("summary_sample", 1.0)),
-    )
-    orch = Orchestrator(orch_cfg)
-    orch.define_dag(define_default_dag())
+    orch, orch_cfg = build_orchestrator(cfg)
+    sampling_log = extract_sampling_log(cfg)
+    memory_api_url = resolve_memory_api_url(cfg)
 
     # watcher settings
     wcfg = cfg.get("watcher", {}) or {}
@@ -81,9 +56,13 @@ def main():
     async def handle(video_path: str) -> Dict[str, Any]:
         routing_ctx = build_routing_ctx(cfg, video_path)
         # pass sampling_log config to pipeline ctx
-        pipe_cfg = (cfg.get("pipeline") or {}) if isinstance(cfg.get("pipeline"), dict) else {}
-        sampling_log = (pipe_cfg.get("sampling_log") or {}) if isinstance(pipe_cfg.get("sampling_log"), dict) else {}
-        res = await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx={"sampling_log": sampling_log})
+        extra_ctx: Dict[str, Any] = {
+            "sampling_log": sampling_log,
+            "orchestrator_config": asdict(orch_cfg),
+        }
+        if memory_api_url:
+            extra_ctx["memory_api_url"] = memory_api_url
+        res = await orch.process_video(video_path, routing_ctx=routing_ctx, extra_ctx=extra_ctx)
         # res doesn't carry ctx; sampling_log is used inside pipeline via ctx; here just return result
         return res
 

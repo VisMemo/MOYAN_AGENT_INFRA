@@ -5,11 +5,12 @@
 set -euo pipefail
 
 ops_url="${MEMA_OPS_URL:-http://127.0.0.1:8081}"
-mem_url="${MEMORY_API_URL:-http://127.0.0.1:8000}"
-tenant="${TENANT_ID:-t1}"
+mem_url="${MEMA_MEMORY_API_URL:-${MEMA_MEMORY_BASE_URL:-${MEMA_MEMORY_API_BASE:-${MEMORY_API_URL:-http://127.0.0.1:8000}}}}"
+tenant="${TENANT_ID:-${MEMA_TENANT_ID:-t1}}"
 video="${MEMA_DEMO_VIDEO:?env MEMA_DEMO_VIDEO is required (path to small demo video)}"
-token="${MEMORY_API_TOKEN:?env MEMORY_API_TOKEN is required}"
+token="${MEMORY_API_TOKEN:-}"
 curl_timeout="${MEMA_CURL_TIMEOUT:-5}"
+skip_graph_check="${MEMA_SKIP_GRAPH_CHECK:-0}"
 
 run_id="ci-$(date +%s)-$$"
 
@@ -69,9 +70,19 @@ if [[ "$status" != "succeeded" ]]; then
   exit 1
 fi
 
+if [[ "$skip_graph_check" == "1" ]]; then
+  echo "[CI] MEMA_SKIP_GRAPH_CHECK=1 -> skip graph validation"
+  echo "[CI] smoke test OK (graph check skipped)"
+  exit 0
+fi
+
 echo "[CI] verifying Memory graph segments..."
+auth_header=()
+if [[ -n "$token" ]]; then
+  auth_header=(-H "Authorization: Bearer $token")
+fi
 curl -sS --fail --max-time "$curl_timeout" \
-  -H "Authorization: Bearer $token" \
+  "${auth_header[@]}" \
   -H "X-Tenant-ID: $tenant" \
   "$mem_url/graph/v0/segments?limit=1" >/dev/null
 echo "[CI] smoke test OK"

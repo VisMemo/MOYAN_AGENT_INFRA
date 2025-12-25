@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from modules.memory import GraphUpsertRequest
@@ -58,11 +60,24 @@ async def test_graph_upsert_payload_validates_against_contract(monkeypatch):
             return {"entries": entries, "edges": edges}
 
     monkeypatch.setattr("modules.memorization_agent.application.pipeline_steps.MemoryAdapter", DummyAdapter)
+    artifact_checks = {}
+
+    def _capture_artifact(ctx, name, payload):
+        if name == "graph_upsert_request":
+            try:
+                json.dumps(payload)
+                artifact_checks["graph_upsert_json"] = True
+            except TypeError:
+                artifact_checks["graph_upsert_json"] = False
+        return "dummy"
+
+    monkeypatch.setattr("modules.memorization_agent.application.pipeline_steps.persist_stage_artifact", _capture_artifact)
 
     await step_write_memory(ctx)
     req, tenant_id = ctx["memory_client"].captured
     assert tenant_id == "tenant-1"
     assert isinstance(req, GraphUpsertRequest)
     GraphUpsertRequest.model_validate(req.model_dump())
+    assert artifact_checks.get("graph_upsert_json") is True
     assert req.segments and req.evidences and req.entities
     assert captured_io["entries"]

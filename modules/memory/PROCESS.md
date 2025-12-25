@@ -20,6 +20,13 @@
 
 ## 1. 已完成里程碑
 
+### P0：多模态 LLM 模型对齐（2025-12-24）
+- **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
+- **决策（Why）**：统一 demo 与 pipeline 推荐模型，减少“跑出来不一致”的复现成本。
+- **实现（What/How）**：
+  - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
+- **验证（Test）**：未运行（配置变更）。
+
 ### P2：实验输出规范化与核心洞察文档化（2025-12-21）
 - **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
 - **决策（Why）**：
@@ -1244,7 +1251,93 @@
 
 ---
 
-## 32. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
+## 32. Patch：实体时间线落地（/graph/v0/entities/{id}/timeline）（2025-12-23）
+
+- 动机（Why）
+  - `/graph/v0/entities/{id}/timeline` 直接 500（store 方法空实现），前端/调试接口不可用。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_entity_timeline` 补全：按 `Evidence -> Entity` + `UtteranceEvidence -> Entity` 拉取时间线条目；
+    - 返回字段统一为 `{segment_id, source_id, t_media_start, t_media_end, evidence_id, ...}`，并标注 `kind`。
+  - 单测新增：
+    - `modules/memory/tests/unit/test_neo4j_entity_timeline.py`（Fake driver 合并 evidence + utterance）
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_neo4j_entity_timeline.py -q`
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）
+
+---
+
+## 33. Patch：清理 build_event_relations 死代码（2025-12-23）
+
+- 动机（Why）
+  - `build_event_relations` 尾部残留一段不可达的查询代码，且引用未定义 `entity_id`，潜在维护风险。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - 删除 `build_event_relations` 末尾的死代码块（Evidence/Entity 查询）。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_graph_event_relations.py -q`
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）
+
+---
+
+## 34. Patch：事件证据补齐语音证据 + 按 source_id 清理（2025-12-25）
+
+- 动机（Why）
+  - 事件详情无法定位到具体语音片段，前端只能用 speaker 采样，导致音频错配。
+  - Demo 重复 /ingest 会累积图数据，需要按 `source_id` 清理。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_event_evidence` 增加 `UtteranceEvidence -> Evidence` 语音证据收集并去重合并。
+    - 新增 `purge_source`：删除指定 `source_id` 的 segments/events/utterances/evidences/timeslices/knowledge，可选清理孤儿实体/地点。
+  - `modules/memory/application/graph_service.py`
+    - 新增 `purge_source` 门面方法，清空 explain 缓存。
+  - `modules/memory/api/server.py`
+    - 新增 `/graph/v0/admin/purge_source`（签名保护）并加入 mutation 速率限制路径。
+  - `modules/memory/tests/unit/test_graph_api_endpoints.py`
+    - 新增 purge endpoint 单测入口（运行需依赖 FastAPI TestClient）。
+
+- 测试（Test）
+  - `MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA=false MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S=0 MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA_TIMEOUT_S=0 UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_api_endpoints.py -k purge --maxfail=1 -vv`
+    - 结果：本地运行卡在 TestClient（FastAPI lifespan），已中止；需后续排查或在 CI 环境验证。
+
+---
+
+## 35. Patch：事件列表补齐 action/type/relations（2025-12-26）
+
+- 动机（Why）
+  - L1/L2 查询与前端快速问题依赖 `Event.action/event_type` 与 `NEXT_EVENT` 链路，但 `/graph/v0/events` 未返回这些字段。
+  - 缺少 relations 会导致 UI 无法构建 `NEXT_EVENT` 边，L2 问题无法推断。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_events` 返回 `event_type/action/actor_id` 并携带 `relations`（NEXT_EVENT/CAUSES 目标事件）。
+  - `modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 新增单测验证 action/type/relations 的序列化。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 结果：1 passed。
+
+---
+
+## 36. Patch：修复 events 列表丢行回归（2025-12-26）
+
+- 动机（Why）
+  - `query_events` 追加 `relations` 后，`items.append` 错误缩进导致只返回最后一条事件。
+
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py`
+    - 将 `items.append(data)` 移回循环内，恢复多行返回。
+
+- 测试（Test）
+  - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
+    - 结果：1 passed。
+## 37. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
 
 - 动机（Why）
   - dialog_v2 依赖图谱路由（E_graph/EN/T），但 quickstart 缺少对应端点说明；
@@ -1265,7 +1358,7 @@
 
 ---
 
-## 33. Patch：dialog_v2 融合策略修正（Graph Cap + RRF + Fact 路由）（2025-12-20）
+## 38. Patch：dialog_v2 融合策略修正（Graph Cap + RRF + Fact 路由）（2025-12-20）
 
 - 动机（Why）
   - Graph-first 倒排召回容易吞掉候选池，导致向量/知识路由被挤出；
@@ -1289,7 +1382,7 @@
 
 ---
 
-## 34. Patch：TKG 知识抽取提示词增强（Temporal Grounding 强约束 + One-shot）（2025-12-21）
+## 39. Patch：TKG 知识抽取提示词增强（Temporal Grounding 强约束 + One-shot）（2025-12-21）
 
 - 动机（Why）
   - 现有抽取经常漏填 `temporal_grounding`，导致 L2/L4 时间推理证据缺口；
@@ -1309,7 +1402,7 @@
 
 ---
 
-## 35. Patch：TKG Knowledge 写入保留 temporal_grounding/mentions（2025-12-21）
+## 40. Patch：TKG Knowledge 写入保留 temporal_grounding/mentions（2025-12-21）
 
 - 动机（Why）
   - 抽取层已生成 temporal_grounding/mentions，但图构建阶段丢弃，导致 L2/L4 时间推理证据缺口。
@@ -1326,7 +1419,7 @@
 
 ---
 
-## 36. Patch：E2E 时间戳修复 + QA Top30 + QA 模型切换（2025-12-20）
+## 41. Patch：E2E 时间戳修复 + QA Top30 + QA 模型切换（2025-12-20）
 
 - 动机（Why）
   - `dialog_v2` 的 L2/L1 分数被“写入时间戳错误 + QA 证据截断”系统性拖垮，导致实验结论不可用；
@@ -1355,7 +1448,7 @@
 
 ---
 
-## 37. Patch：QA 切换 OpenRouter grok + dialog_v2 候选事件 ID 合并与多路命中加分（2025-12-21）
+## 42. Patch：QA 切换 OpenRouter grok + dialog_v2 候选事件 ID 合并与多路命中加分（2025-12-21）
 
 - 动机（Why）
   - L1 错题里存在“gold 已在 top30 但 QA 答错”和“多路检索命中同一事件却无法在候选池内合并”的问题；
@@ -1380,7 +1473,7 @@
 
 ---
 
-## 38. Patch：E2E 并发跑批（2025-12-21）
+## 43. Patch：E2E 并发跑批（2025-12-21）
 
 - 动机（Why）
   - 端到端评测主要耗时在 QA / Judge 的远端 LLM 调用，串行执行会把 wall time 拉得非常长；
@@ -1402,7 +1495,7 @@
 
 ---
 
-## 39. Patch：`retrieval()` 默认策略切换为 `dialog_v2`（2025-12-21）
+## 44. Patch：`retrieval()` 默认策略切换为 `dialog_v2`（2025-12-21）
 
 - 动机（Why）
   - 当前工程主线已以 `dialog_v2` 作为默认检索策略（多路并行召回 + 候选池融合 + explain），继续默认 `dialog_v1` 会让调用方在“不传 strategy”时拿到过时基线。
@@ -1422,7 +1515,7 @@
 
 ---
 
-## 40. Patch：对外 Python SDK `omem`（会话 commit + 对话 retrieval，HTTP 客户端）（2025-12-22）
+## 45. Patch：对外 Python SDK `omem`（会话 commit + 对话 retrieval，HTTP 客户端）（2025-12-22）
 
 - 动机（Why）
   - 开发者需要一个稳定、低心智负担的 Python SDK，把“会话提交（commit）”与“对话召回（retrieval）”两条高阶链路直接对接到后端服务；
@@ -1455,7 +1548,7 @@
 
 ---
 
-## 41. Patch：新增 ingest/retrieval 高阶 HTTP 端点（SDK 对接面）（2025-12-22）
+## 46. Patch：新增 ingest/retrieval 高阶 HTTP 端点（SDK 对接面）（2025-12-22）
 
 - 动机（Why）
   - SDK 已确定以 `omem` 对外提供，并默认对接 `POST /ingest/dialog/v1` 与 `POST /retrieval/dialog/v2`；
@@ -1487,7 +1580,7 @@
 
 ---
 
-## 42. Patch：ingest job 持久化（SQLite）与启动重试恢复（2025-12-22）
+## 47. Patch：ingest job 持久化（SQLite）与启动重试恢复（2025-12-22）
 
 - 动机（Why）
   - 之前的 ingest job 仅为进程内存结构，服务重启会丢失状态，无法满足“重试直到成功”的语义；
@@ -1512,7 +1605,7 @@
 
 ---
 
-## 43. Patch：Stage2 价值标注（TurnMark + PinIntent）接入 ingest 管线（2025-12-22）
+## 48. Patch：Stage2 价值标注（TurnMark + PinIntent）接入 ingest 管线（2025-12-22）
 
 - 动机（Why）
   - Stage2 是重型写入的关键治理环节：在进入抽取/建图前对 turns 做价值标注与过滤；
@@ -1543,7 +1636,7 @@
 
 ---
 
-## 44. Patch：Stage3 发布门控（published）与检索过滤（2025-12-22）
+## 49. Patch：Stage3 发布门控（published）与检索过滤（2025-12-22）
 
 - 动机（Why）
   - Stage3 若写入中断（图/向量部分成功），必须保证“对外不可见”，避免不完整数据污染检索；
@@ -1576,7 +1669,7 @@
 
 ---
 
-## 45. Patch：Stage2 TTL/importance 回写到事实与图节点（2025-12-22）
+## 50. Patch：Stage2 TTL/importance 回写到事实与图节点（2025-12-22）
 
 - 动机（Why）
   - Stage2 输出了 TTL/importance，但未落入实体节点，导致治理信息“只停留在 job 记录里”；
@@ -1604,7 +1697,7 @@
 
 ---
 
-## 46. Patch：Stage2 标注容错 + TTL=0 修复 + 最小 e2e 验证（2025-12-22）
+## 51. Patch：Stage2 标注容错 + TTL=0 修复 + 最小 e2e 验证（2025-12-22）
 
 - 动机（Why）
   - Stage2 LLM 输出偶发非法类别导致整条管线失败（`category_invalid`）；
@@ -1630,7 +1723,7 @@
 
 ---
 
-## 47. Patch：Stage2 默认 best‑effort + 两条管线实测补齐（2025-12-23）
+## 52. Patch：Stage2 默认 best‑effort + 两条管线实测补齐（2025-12-23）
 
 - 动机（Why）
   - 线上环境不允许因 LLM 小幅格式噪声导致整条 ingest 失败；
@@ -1656,7 +1749,7 @@
 
 ---
 
-## 47. Patch：LongMemEval（oracle 子集）E2E 脚本（2025-12-22）
+## 53. Patch：LongMemEval（oracle 子集）E2E 脚本（2025-12-22）
 
 - 动机（Why）
   - LongMemEval `m_cleaned` 体量巨大（对话干扰库暴涨），不适合一上来全量做 LLM 抽取与写入；
@@ -1680,7 +1773,7 @@
 
 ---
 
-## 48. Patch：LongMemEval 专用 QA Prompt（2025-12-23）
+## 54. Patch：LongMemEval 专用 QA Prompt（2025-12-23）
 
 - 动机（Why）
   - LongMemEval 的 `temporal-reasoning` 依赖题目自带的 `question_date` 作为 “Current Date” 锚点；
@@ -1705,7 +1798,7 @@
 
 ---
 
-## 49. Patch：LongMemEval 默认使用 LLM Judge 语义打分（2025-12-23）
+## 55. Patch：LongMemEval 默认使用 LLM Judge 语义打分（2025-12-23）
 
 - 动机（Why）
   - LongMemEval 的 gold answer 里有大量自由文本（尤其 `single-session-preference`），用字符串包含/等值的“便宜打分”会制造大量假阴性，误导调参方向。
@@ -1722,7 +1815,7 @@
 
 ---
 
-## 50. Patch：LongMemEval benchmark 实时打印运行中准确率（2025-12-23）
+## 56. Patch：LongMemEval benchmark 实时打印运行中准确率（2025-12-23）
 
 - 动机（Why）
   - 并发跑 200 题时，缺少“运行中准确率/分类型准确率”会让调参变成盲飞（尤其是限流/错误导致 verdict 缺失时）。
@@ -1737,7 +1830,7 @@
 
 ---
 
-## 51. Patch：统一 LongMemEval QA 模型为 GPT-4o-mini（2025-12-23）
+## 57. Patch：统一 LongMemEval QA 模型为 GPT-4o-mini（2025-12-23）
 
 - 动机（Why）
   - 多 profile 文件会增加维护成本与误用风险；QA 模型统一后更利于对比实验与复现实验结果。

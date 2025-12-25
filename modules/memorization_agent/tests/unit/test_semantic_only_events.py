@@ -55,12 +55,14 @@ async def test_semantic_only_creates_events_without_detections(mock_memory_adapt
                 "start": 1.0,
                 "end": 5.0,
                 "clip_id": 0,
+                "place": "office",
             },
             {
                 "text": "The person sits down at the desk",
                 "start": 12.0,
                 "end": 18.0,
                 "clip_id": 1,
+                "place": "office",
             },
         ],
         "memory_adapter": mock_memory_adapter,
@@ -98,6 +100,12 @@ async def test_semantic_only_creates_events_without_detections(mock_memory_adapt
     rels = {(edge.rel_type, edge.src_id, edge.dst_id) for edge in req.edges}  # type: ignore[attr-defined]
     summarizes = [rel for rel in rels if rel[0] == "SUMMARIZES"]
     assert len(summarizes) >= 2, f"Expected at least 2 SUMMARIZES edges, got {len(summarizes)}"
+
+    # Verify place nodes and OCCURS_AT edges from semantic places
+    place_ids = {p.id for p in req.places}  # type: ignore[attr-defined]
+    assert "semantic-only-tenant::office" in place_ids
+    occurs_at = [rel for rel in rels if rel[0] == "OCCURS_AT" and rel[2] == "semantic-only-tenant::office"]
+    assert occurs_at, "Expected OCCURS_AT edges pointing to semantic place"
 
 
 async def test_zero_second_start_time_preserved(mock_memory_adapter) -> None:

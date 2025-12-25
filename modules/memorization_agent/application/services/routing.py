@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping
 
+from modules.memorization_agent.application.memory_config import resolve_memory_api_url
 _logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -126,7 +127,8 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
     )
 
     mem_mode = os.getenv("MEMA_MEMORY_MODE") or memory.get("mode", "local")
-    mem_base_url = os.getenv("MEMA_MEMORY_BASE_URL") or memory.get("base_url")
+    mem_api_url = resolve_memory_api_url(cfg)
+    mem_base_url = os.getenv("MEMA_MEMORY_BASE_URL") or memory.get("base_url") or mem_api_url
 
     payload: Dict[str, Any] = {
         "user_id": _normalize_user_ids(user_ids),
@@ -143,6 +145,8 @@ def _derive_base_payload(cfg: Dict[str, Any], video_path: str) -> Dict[str, Any]
             "max_segment_s": asr_seg_s,
         },
     }
+    if mem_api_url:
+        payload["memory_api_url"] = mem_api_url
 
     if memory.get("dedup_enabled") is not None:
         try:

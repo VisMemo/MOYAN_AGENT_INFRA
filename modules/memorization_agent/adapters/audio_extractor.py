@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import base64
 from typing import Any, Dict, List, Mapping, Sequence
 
 from modules.memorization_agent.domain.models import GraphEvidence
@@ -57,6 +58,7 @@ class AudioExtractor:
         cache_path: str,
         segments: Sequence[Mapping[str, Any]],
         routing_ctx: Mapping[str, Any] | None = None,
+        artifacts_dir: str | None = None,
     ) -> AudioExtractionResult:
         source_id = "unknown"
         try:
@@ -75,6 +77,15 @@ class AudioExtractor:
         )
 
         evidences: list[GraphEvidence] = []
+        media_dir = None
+        if artifacts_dir:
+            try:
+                from pathlib import Path
+
+                media_dir = (Path(artifacts_dir) / "evidence_media" / "voices").resolve()
+                media_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                media_dir = None
         for voice_id, entries in (id2audios or {}).items():
             for idx, item in enumerate(entries or []):
                 start_sec = _parse_timecode(item.get("start_time"))
@@ -112,6 +123,18 @@ class AudioExtractor:
                     t_end=end_sec,
                     text=item.get("asr"),
                 )
+                if media_dir is not None:
+                    try:
+                        seg_b64 = item.get("audio_segment")
+                        if seg_b64:
+                            if isinstance(seg_b64, (bytes, bytearray)):
+                                seg_b64 = seg_b64.decode("utf-8", errors="ignore")
+                            raw = base64.b64decode(str(seg_b64))
+                            out_path = media_dir / f"{ev_id}.wav"
+                            if not out_path.exists():
+                                out_path.write_bytes(raw)
+                    except Exception:
+                        pass
                 evidences.append(
                     GraphEvidence(
                         id=ev_id,

@@ -18,6 +18,7 @@ class _GraphStub:
         self.last_build_event_rel_args = None
         self.last_build_timeslices_args = None
         self.last_build_cooccurs_args = None
+        self.last_purge_args = None
         self.last_event_detail_args = None
         self.last_place_detail_args = None
         self.last_first_meeting_args = None
@@ -44,8 +45,10 @@ class _GraphStub:
             "timeslices": [],
             "evidences": [],
             "utterances": [],
+            "utterance_speakers": [],
         }
         self.search_response: dict = {"query": "", "items": [{"event_id": "event-1"}]}
+        self.purge_response: dict = {"segments": 1}
 
     async def upsert(self, req):
         self.upsert_payload = req
@@ -85,6 +88,10 @@ class _GraphStub:
     async def build_cooccurs_from_timeslices(self, **kwargs):
         self.last_build_cooccurs_args = kwargs
         return {"co_occurs": 5}
+
+    async def purge_source(self, **kwargs):
+        self.last_purge_args = kwargs
+        return dict(self.purge_response)
 
     async def event_detail(self, **kwargs):
         self.last_event_detail_args = kwargs
@@ -194,6 +201,23 @@ def test_graph_search_v1_endpoint(monkeypatch):
         "topk": 5,
         "source_id": "demo.mp4",
         "include_evidence": True,
+    }
+
+
+def test_graph_admin_purge_source_endpoint(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    stub.purge_response = {"segments": 2, "events": 1}
+    resp = client.post(
+        "/graph/v0/admin/purge_source",
+        headers={"X-Tenant-ID": "tenant-x"},
+        json={"source_id": "demo.mp4", "delete_orphans": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["result"] == stub.purge_response
+    assert stub.last_purge_args == {
+        "tenant_id": "tenant-x",
+        "source_id": "demo.mp4",
+        "delete_orphans": True,
     }
 
 
@@ -432,6 +456,7 @@ def test_graph_explain_event_evidence_endpoint(monkeypatch):
         "timeslices": [{"id": "ts-1"}],
         "evidences": [{"id": "e1"}],
         "utterances": [{"id": "utt-1"}],
+        "utterance_speakers": [{"utterance_id": "utt-1", "entity_id": "ent-1"}],
         "knowledge": [{"id": "k1"}],
     }
     resp = client.get(

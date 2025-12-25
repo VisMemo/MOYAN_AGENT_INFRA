@@ -6,15 +6,19 @@ import { UploadResult } from "../lib/types"
 export function UploadPanel({
   onUpload,
   onStartJob,
+  onPurge,
   upload,
   isUploading,
-  isJobRunning
+  isJobRunning,
+  isPurging
 }: {
   onUpload: ({ path, runId }: { path: string; runId?: string }) => Promise<void>
   onStartJob: () => Promise<void>
+  onPurge: ({ sourceId }: { sourceId: string }) => Promise<void>
   upload: UploadResult | null
   isUploading: boolean
   isJobRunning: boolean
+  isPurging: boolean
 }) {
   const cfg = getDemoConfig()
   const [path, setPath] = useState(cfg.defaultVideoPath)
@@ -74,6 +78,20 @@ export function UploadPanel({
           </Button>
           <Button size="sm" color="success" isDisabled={!upload || isJobRunning} onClick={onStartJob}>
             开始构建图谱
+          </Button>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            color="warning"
+            variant="bordered"
+            isLoading={isPurging}
+            isDisabled={!sourceId || isJobRunning}
+            onClick={async () => {
+              await onPurge({ sourceId })
+            }}
+          >
+            清理当前 source_id
           </Button>
         </div>
         {upload ? (

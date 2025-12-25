@@ -218,5 +218,73 @@ class GraphApiClient:
                 raise RuntimeError(f"equiv_reject failed: {resp.status_code} {resp.text}")
             return resp.json()
 
+    async def build_event_relations(
+        self,
+        *,
+        tenant_id: str | None = None,
+        source_id: str | None = None,
+        place_id: str | None = None,
+        limit: int = 1000,
+        create_causes: bool = True,
+    ):
+        tid = tenant_id or self.tenant_id
+        url = f"{self.api_base}/graph/v0/admin/build_event_relations"
+        headers = {"X-Tenant-ID": tid, "Content-Type": "application/json"}
+        token = self.admin_token or self.token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = {
+            "source_id": source_id,
+            "place_id": place_id,
+            "limit": int(limit),
+            "create_causes": bool(create_causes),
+        }
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(f"build_event_relations failed: {resp.status_code} {resp.text}")
+            return resp.json()
+
+    async def build_time_slices(
+        self,
+        *,
+        tenant_id: str | None = None,
+        window_seconds: float = 3600.0,
+        source_id: str | None = None,
+        modality: str | None = None,
+        modes: list[str] | None = None,
+    ):
+        tid = tenant_id or self.tenant_id
+        url = f"{self.api_base}/graph/v0/admin/build_timeslices"
+        headers = {"X-Tenant-ID": tid, "Content-Type": "application/json"}
+        token = self.admin_token or self.token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = {
+            "window_seconds": float(window_seconds),
+            "source_id": source_id,
+            "modality": modality,
+            "modes": modes,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(f"build_time_slices failed: {resp.status_code} {resp.text}")
+            return resp.json()
+
+    async def build_cooccurs(self, *, tenant_id: str | None = None, min_weight: float = 1.0):
+        tid = tenant_id or self.tenant_id
+        url = f"{self.api_base}/graph/v0/admin/build_cooccurs"
+        headers = {"X-Tenant-ID": tid, "Content-Type": "application/json"}
+        token = self.admin_token or self.token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = {"min_weight": float(min_weight)}
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(f"build_cooccurs failed: {resp.status_code} {resp.text}")
+            return resp.json()
+
 
 __all__ = ["GraphApiClient"]

@@ -798,19 +798,154 @@ class M3StyleLLMProvider:
         prompt_loader = PromptLoader()
         prompt = prompt_loader.load_prompt(profile)
         # 附加 ASR 文本 + 说话人/ID 信息，帮助 VLM 对齐语音-人脸
+        def _norm_voice_tag(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s:
+                return None
+            if s.startswith("voice_"):
+                return s
+            if s.isdigit():
+                return f"voice_{s}"
+            return s
+
+        voice_to_faces: Dict[str, List[str]] = {}
+        voice_to_char: Dict[str, str] = {}
+        voice_tags: set[str] = set()
+        try:
+            char_map = getattr(vg, "character_mappings", None)
+            if isinstance(char_map, dict):
+                for char_id, tags in char_map.items():
+                    if not isinstance(tags, (list, tuple)):
+                        continue
+                    faces = [str(t) for t in tags if str(t).startswith("face_")]
+                    voices_raw = [t for t in tags if str(t).startswith("voice_") or str(t).isdigit()]
+                    voices = [_norm_voice_tag(v) for v in voices_raw]
+                    voices = [v for v in voices if v]
+                    if not voices:
+                        continue
+                    faces = sorted(set(faces))
+                    for v in voices:
+                        voice_tags.add(v)
+                        if faces:
+                            voice_to_faces.setdefault(v, []).extend(faces)
+                        if char_id and v not in voice_to_char:
+                            voice_to_char[v] = str(char_id)
+        except Exception:
+            pass
+        counts = ctx.get("voice_face_counts")
+        if isinstance(counts, dict):
+            for vid, row in counts.items():
+                try:
+                    vtag = _norm_voice_tag(vid)
+                    if not vtag:
+                        continue
+                    best_face = None
+                    best_cnt = -1
+                    for fid, cnt in (row or {}).items():
+                        c = int(cnt)
+                        if c > best_cnt:
+                            best_cnt = c
+                            best_face = int(fid)
+                    if best_face is None or best_cnt <= 0:
+                        continue
+                    face_tag = f"face_{int(best_face)}"
+                    voice_tags.add(vtag)
+                    voice_to_faces.setdefault(vtag, [])
+                    if face_tag not in voice_to_faces[vtag]:
+                        voice_to_faces[vtag].append(face_tag)
+                except Exception:
+                    continue
+        for vtag, faces in list(voice_to_faces.items()):
+            voice_to_faces[vtag] = sorted(set(faces))
+
+        try:
+            from modules.memorization_agent.application.services.speaker_tracks import infer_speaker_track_id
+        except Exception:
+            infer_speaker_track_id = None  # type: ignore
+
+        if asr_memories:
+            for a in asr_memories:
+                try:
+                    spk = infer_speaker_track_id(a) if infer_speaker_track_id is not None else (
+                        a.get("speaker") or a.get("speaker_id") or a.get("voice_id")
+                    )
+                    vtag = _norm_voice_tag(spk)
+                    if vtag:
+                        voice_tags.add(vtag)
+                except Exception:
+                    continue
+
+        def _voice_sort_key(tag: str) -> Tuple[int, int | str]:
+            m = re.match(r"voice_(\d+)", tag)
+            if m:
+                return (0, int(m.group(1)))
+            return (1, tag)
+
+        alias_map: Dict[str, str] = {}
+        sorted_voice_tags = sorted(voice_tags, key=_voice_sort_key)
+        for idx, tag in enumerate(sorted_voice_tags, start=1):
+            alias_map[tag] = f"person{idx}"
+
+        speaker_map_lines: List[str] = []
+        for tag in sorted_voice_tags:
+            alias = alias_map[tag]
+            details: List[str] = []
+            faces = voice_to_faces.get(tag)
+            if faces:
+                details.append(", ".join(faces))
+            char_id = voice_to_char.get(tag)
+            if char_id:
+                details.append(f"character={char_id}")
+            if details:
+                speaker_map_lines.append(f"{alias} = {tag} ({'; '.join(details)})")
+            else:
+                speaker_map_lines.append(f"{alias} = {tag}")
+        if speaker_map_lines:
+            ctx["speaker_face_map"] = list(speaker_map_lines)
+            prompt = prompt + "\n\n[Speaker Map]\n" + "\n".join(speaker_map_lines[:12])
+
+        def _fmt_ts(sec: Optional[float]) -> str:
+            if sec is None:
+                return "??:??"
+            try:
+                s = int(round(float(sec)))
+            except Exception:
+                return "??:??"
+            if s < 0:
+                s = 0
+            return f"{s // 60:02d}:{s % 60:02d}"
+
+        def _fmt_range(start: Optional[float], end: Optional[float]) -> str:
+            if start is None and end is None:
+                return "??:??-??:??"
+            if start is None:
+                start = end
+            if end is None:
+                end = start
+            return f"{_fmt_ts(start)}-{_fmt_ts(end)}"
+
         if asr_memories:
             lines = []
             for a in asr_memories:
                 try:
-                    spk = a.get("speaker") or a.get("speaker_id") or a.get("voice_id")
-                    ts = a.get("timestamp")
+                    spk = infer_speaker_track_id(a) if infer_speaker_track_id is not None else (
+                        a.get("speaker") or a.get("speaker_id") or a.get("voice_id")
+                    )
+                    vtag = _norm_voice_tag(spk)
+                    alias = alias_map.get(vtag) if vtag else None
+                    alias = alias or (vtag if vtag else "person_unknown")
                     txt = a.get("text")
                     if not txt:
                         continue
-                    if ts is not None:
-                        lines.append(f"[t={ts:.1f}s] speaker {spk or 'unknown'}: {txt}")
-                    else:
-                        lines.append(f"speaker {spk or 'unknown'}: {txt}")
+                    start = a.get("start")
+                    end = a.get("end")
+                    if start is None:
+                        start = a.get("timestamp")
+                    if end is None:
+                        end = start
+                    lines.append(f"[{alias}][{_fmt_range(start, end)}]: {txt}")
                 except Exception:
                     continue
             if lines:

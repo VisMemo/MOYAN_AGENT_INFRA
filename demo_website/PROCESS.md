@@ -4,6 +4,112 @@
 
 ---
 
+## 2025-12-25：事件详情对齐语音证据 + Demo 清理入口
+
+### Why
+- 点击事件时“对话转写”音频错位，UI 只用 speaker 样本导致错配。
+- Demo 多次 /ingest 会累积图数据，需要一键清理。
+
+### What/How
+- 事件详情优先使用 `UtteranceEvidence -> Evidence(voice)` 语音片段，避免错配到 speaker 样本。
+  - `demo_website/src/App.tsx`
+- 新增 source_id 清理入口，调用 `/graph/v0/admin/purge_source` 并清空前端缓存。
+  - `demo_website/src/components/upload-panel.tsx`
+  - `demo_website/src/hooks/use-demo-controller.ts`
+  - `demo_website/src/lib/api.ts`
+
+### Test
+- 未运行（前端交互变更）。
+
+---
+
+## 2025-12-26：事件关系边入图 + L1/L2 烟测脚本
+
+### Why
+- `/graph/v0/events` 现在返回 `relations`，但前端未转成 `NEXT_EVENT` 边，导致 L2 “回家后第一件事”无法推断。
+- Phase 1 需要有可执行的 L1/L2 烟测脚本，快速验证查询链路是否可用。
+
+### What/How
+- 事件列表解析 `relations` 并生成图边（NEXT_EVENT/CAUSES），补齐 L2 推理链路。
+  - `demo_website/src/lib/api.ts`
+- 新增 L1/L2 Graph API 烟测脚本（events/voice/object 三条路径）。
+  - `demo_website/scripts/l1_l2_smoke.py`
+
+### Test
+- 未运行（需 Memory API 可达后再执行）：
+  - `UV_CACHE_DIR=.uv-cache uv run demo_website/scripts/l1_l2_smoke.py`
+
+---
+
+## 2025-12-25：L1/L2 快速问题面板（可执行检索路径）
+
+### Why
+- Phase 0/1 需要“可执行问题 → 可视结果”，不能只靠自由搜索。
+- 终端用户需要一键触发 L1/L2 的固定查询模板，验证图谱能力。
+
+### What/How
+- 新增“快速问题”面板，内置 4 个 L1/L2 问题并调用对应 API/图谱推理：
+  - `/speech_search`：定位“人工智能”语音片段。
+  - `/object_search`：查询“红色杯子”视觉结果。
+  - 图谱内推理：`arrive_home` → `NEXT_EVENT`。
+  - 图谱内统计：`use_phone` 事件时长汇总。
+  - `demo_website/src/components/quick-question-panel.tsx`
+  - `demo_website/src/hooks/use-demo-controller.ts`
+  - `demo_website/src/lib/api.ts`
+  - `demo_website/src/lib/types.ts`
+- 右侧栏布局调整，为快速问题面板留出固定区域。
+  - `demo_website/src/App.tsx`
+
+### Test
+- 未运行（本次为前端逻辑与 UI 调整）。
+
+---
+
+## 2025-12-24：检索面板 + 事件对话转写可见
+
+### Why
+- `/search` 已可用但前端没有入口，用户无法验证“检索可用”。
+- 事件节点只展示摘要，缺少 ASR 转写，终端用户看不出“谁说了什么”。
+
+### What/How
+- 新增检索面板：输入查询 → 调用 `/search` → 展示命中内容/分数/时间，并提供节点定位（若能匹配）。
+  - `demo_website/src/components/search-panel.tsx`
+  - `demo_website/src/lib/api.ts`
+  - `demo_website/src/hooks/use-demo-controller.ts`
+  - `demo_website/src/App.tsx`
+- 事件详情补充“对话转写”列表：展示 utterance 文本 + speaker/time，满足 DoD 中“事件描述 + 音频转写可见”。
+  - `demo_website/src/App.tsx`
+
+### Test
+- `npm --prefix demo_website run build`
+
+---
+
+## 2025-12-25：人物音频 + 事件“谁说了什么” + 分段视频片段
+
+### Why
+- 终端用户无法从“文字列表”理解事件，需要“人脸 + 声音 + 对话”直觉化展示。
+- 需要在 UI 中看到“具体说话人”与“对话音频片段”，并能预览视频分段。
+
+### What/How
+- **人物详情**新增语音样本卡片：播放 voice evidence、显示文本与时间范围。
+  - `demo_website/src/components/entity-voice-samples.tsx`
+  - `demo_website/src/App.tsx`
+- **事件详情**升级为“谁说了什么”列表：每条 utterance 显示说话人脸 + 音频。
+  - `demo_website/src/hooks/use-demo-controller.ts`（`utterance_speakers` → `SPOKEN_BY`）
+  - `demo_website/src/App.tsx`
+- **分段节点**增加视频片段预览：使用 `/media/segments/:segment_id.mp4?start&end`。
+  - `demo_website/src/App.tsx`
+- **图谱节点直觉化**：不同类型节点使用不同几何形状 + 选中时显示标签。
+  - `demo_website/src/components/graph/graph-canvas.tsx`
+- **媒体预取**：选中 event 时自动预取说话人 face/voice 样本（带缓存）。
+  - `demo_website/src/hooks/use-demo-controller.ts`
+
+### Test
+- `npm --prefix demo_website run build`
+
+---
+
 ## 2025-12-18：实体节点展示人脸样本（Face Samples）
 
 - **目标**：用户点击图谱中的“人物/人脸实体”节点后，能立刻看到若干张人脸样本缩略图（可放大查看），用于快速建立“这个实体是谁/长什么样”的直觉。
