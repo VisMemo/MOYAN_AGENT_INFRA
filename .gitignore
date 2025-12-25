@@ -133,6 +133,9 @@ Experiment/sigma-js-project/js/neighborhood-graph.js
 Experiment/sigma-js-project/js/template-manager.js
 Experiment/sigma-js-project/js/timeline-graph.js
 
+# Allow demo website sources under demo_website/src/lib
+!demo_website/src/lib/
+
 qdrant_storage/
 
 # Local-only scratch/context
