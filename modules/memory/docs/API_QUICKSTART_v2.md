@@ -141,6 +141,50 @@ curl -sS http://127.0.0.1:8000/search \
 - `filters.tenant_id` 必填（否则你在多租户数据里会乱套）。
 - 单对话隔离：把 `run_id` 也放进去，并且 `scope="session"`（或交给服务端默认回退链路）。
 
+### 2.3 图谱检索与路由（dialog_v2 会用到）
+
+这些端点用于 `dialog_v2` 的三路并行检索（E_graph / EN / T）。  
+开发模式仍需 `X-Tenant-ID`。
+
+#### 2.3.1 事件候选（POST `/graph/v1/search`）
+
+用途：用图侧的 fulltext/CONTAINS 召回 Event 作为 E_graph seeds。
+
+```bash
+curl -sS http://127.0.0.1:8000/graph/v1/search \
+  -H 'Content-Type: application/json' \
+  -H 'X-Tenant-ID: demo' \
+  -d '{
+    "query": "Caroline went to the museum",
+    "topk": 10,
+    "include_evidence": false
+  }'
+```
+
+返回：`items=[{event_id, summary, score, t_abs_start, ...}]`
+
+#### 2.3.2 实体解析（GET `/graph/v0/entities/resolve`）
+
+用途：把人名/face id 映射为 Entity 节点（EN route）。
+
+```bash
+curl -sS "http://127.0.0.1:8000/graph/v0/entities/resolve?name=Caroline&type=PERSON&limit=5" \
+  -H 'X-Tenant-ID: demo'
+```
+
+返回：`items=[{entity_id, name, score, ...}]`
+
+#### 2.3.3 时间片范围检索（GET `/graph/v0/timeslices/range`）
+
+用途：用时间范围召回 TimeSlice + 关联 Event（T route）。
+
+```bash
+curl -sS "http://127.0.0.1:8000/graph/v0/timeslices/range?start_iso=2024-01-01T00:00:00%2B00:00&end_iso=2024-01-01T23:59:59%2B00:00&kind=dialog_session&limit=50" \
+  -H 'X-Tenant-ID: demo'
+```
+
+返回：`items=[{id, kind, t_abs_start, t_abs_end, event_ids, ...}]`
+
 ---
 
 ## 3. Python：高层编排 API（推荐给上层用）
@@ -187,7 +231,7 @@ def retrieval(
     *,
     base_url: str,
     tenant_id: str,
-    strategy: str = "dialog_v1",       # "dialog_v1" / "video_v1" 等
+    strategy: str = "dialog_v2",       # "dialog_v1" / "dialog_v2" / "video_v1" 等
     query: str,
     user_tokens: list[str],
     user_match: str = "all",

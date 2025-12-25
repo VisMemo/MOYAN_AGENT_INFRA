@@ -321,6 +321,73 @@ class MemoryService:
             event_id=str(event_id),
         )
 
+    async def graph_search_v1(
+        self,
+        *,
+        tenant_id: str,
+        query: str,
+        topk: int = 10,
+        source_id: Optional[str] = None,
+        include_evidence: bool = True,
+    ) -> dict:
+        if not callable(getattr(self.graph, "search_event_candidates", None)):
+            raise NotImplementedError("graph_search_v1 requires a graph store with search_event_candidates()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).search_events_v1(
+            tenant_id=str(tenant_id),
+            query=str(query),
+            topk=int(topk),
+            source_id=source_id,
+            include_evidence=bool(include_evidence),
+        )
+
+    async def graph_resolve_entities(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        entity_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[dict]:
+        if not callable(getattr(self.graph, "query_entities_by_name", None)):
+            raise NotImplementedError("graph_resolve_entities requires a graph store with query_entities_by_name()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).resolve_entities(
+            tenant_id=str(tenant_id),
+            name=str(name),
+            entity_type=(str(entity_type) if entity_type is not None else None),
+            limit=int(limit),
+        )
+
+    async def graph_list_timeslices_range(
+        self,
+        *,
+        tenant_id: str,
+        start_iso: Optional[str],
+        end_iso: Optional[str],
+        kind: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[dict]:
+        if not callable(getattr(self.graph, "query_time_slices_by_range", None)):
+            raise NotImplementedError("graph_list_timeslices_range requires a graph store with query_time_slices_by_range()")
+        from modules.memory.application.graph_service import GraphService
+
+        cfg = load_memory_config()
+        gating = get_graph_settings(cfg)
+        return await GraphService(self.graph, gating=gating).list_time_slices_by_range(
+            tenant_id=str(tenant_id),
+            start_iso=start_iso,
+            end_iso=end_iso,
+            kind=kind,
+            limit=int(limit),
+        )
+
     # ---- Lifecycle management ----
     def close(self) -> None:
         """Close underlying stores if they expose close(); idempotent."""
@@ -709,6 +776,8 @@ class MemoryService:
 
         # Build scoping attempts and fallback (session -> domain -> user by default)
         base_filters: Dict[str, Any] = filters.model_dump(exclude_none=True) if isinstance(filters, SearchFilters) else {}
+        if "published" not in base_filters:
+            base_filters["published"] = True
         # P2: character expansion from query → filters.character_id; widen modalities and strip markers
         q = str(query or "")
         try:
@@ -2043,6 +2112,8 @@ class MemoryService:
             md = dict(existing.metadata)
             md.update(patch["metadata"])
             existing.metadata = md
+        if "published" in patch:
+            existing.published = patch.get("published")
         # re-enrich governance minimal
         md = dict(existing.metadata)
         # update metadata.updated_at and hash
@@ -2062,6 +2133,48 @@ class MemoryService:
         # include previous snapshot for potential rollback
         v = await self.audit.add_one("UPDATE", memory_id, {"patch": patch, "prev": prev_snapshot}, reason=reason)
         return Version(value=v)
+
+    async def publish_entries(
+        self,
+        *,
+        tenant_id: str,
+        entry_ids: List[str],
+        graph_node_ids: List[str],
+        published: bool = True,
+    ) -> Dict[str, int]:
+        vec_updated = 0
+        graph_updated = 0
+        if entry_ids:
+            set_pub = getattr(self.vectors, "set_published", None)
+            if callable(set_pub):
+                try:
+                    vec_updated = int(await set_pub(list(entry_ids), bool(published)))
+                except Exception:
+                    vec_updated = 0
+            else:
+                # Fallback: per-entry update (may re-embed)
+                for eid in entry_ids:
+                    try:
+                        await self.update(str(eid), {"published": published}, reason="publish_entries")
+                        vec_updated += 1
+                    except Exception:
+                        continue
+            for eid in entry_ids:
+                cached = self._cache.get(str(eid))
+                if cached is not None:
+                    try:
+                        cached.published = published
+                        self._cache[str(eid)] = cached
+                    except Exception:
+                        continue
+        if graph_node_ids:
+            set_nodes = getattr(self.graph, "set_nodes_published", None)
+            if callable(set_nodes):
+                try:
+                    graph_updated = int(await set_nodes(tenant_id=str(tenant_id), node_ids=list(graph_node_ids), published=bool(published)))
+                except Exception:
+                    graph_updated = 0
+        return {"vectors": vec_updated, "graph": graph_updated}
 
     async def get(self, memory_id: str) -> MemoryEntry | None:
         """Fetch a MemoryEntry by id (vector side), best-effort.

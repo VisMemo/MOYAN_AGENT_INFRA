@@ -85,11 +85,11 @@ memory:
     # 知识抽取 LLM（用于 TKG 知识抽取）
     extract:
       provider: openrouter
-      model: google/gemini-3-flash-preview  # gemini-3-flash-preview via OpenRouter
+      model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
     # QA 回答生成 LLM
     qa:
       provider: openrouter
-      model: google/gemini-3-flash-preview  # gemini-3-flash-preview via OpenRouter
+      model: x-ai/grok-4.1-fast  # via OpenRouter (requires OPENROUTER_API_KEY)
     # Judge 评测 LLM
     judge:
       provider: openrouter

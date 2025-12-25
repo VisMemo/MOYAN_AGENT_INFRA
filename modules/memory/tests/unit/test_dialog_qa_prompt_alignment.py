@@ -45,3 +45,11 @@ def test_build_qa_user_prompt_matches_benchmark_format() -> None:
         "Based on the evidence above, provide the best answer. Focus on facts and details mentioned."
     )
     assert prompt == expected
+
+
+def test_build_qa_user_prompt_caps_evidence_to_30() -> None:
+    evidence = [{"event_id": f"e{i}", "text": f"t{i}", "source": "event_search", "timestamp": None} for i in range(1, 40)]
+    prompt = build_qa_user_prompt(query="Q", task="GENERAL", evidence=evidence)
+    assert "[30]" in prompt
+    assert "id=e30" in prompt
+    assert "[31]" not in prompt

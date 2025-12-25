@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from modules.memory.contracts.memory_models import MemoryEntry, SearchFilters
+from modules.memory.contracts.graph_models import GraphUpsertRequest
 from modules.memory.ports.memory_port import MemoryPort
 from modules.memory.domain.dialog_text_pipeline_v1 import (
     generate_uuid,
@@ -31,6 +32,182 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _set_entries_published(entries: Sequence[MemoryEntry], published: bool) -> None:
+    for e in entries or []:
+        try:
+            e.published = bool(published)
+        except Exception:
+            continue
+
+
+def _set_graph_published(req: GraphUpsertRequest, published: bool) -> None:
+    for seq in (
+        req.segments,
+        req.evidences,
+        getattr(req, "utterances", []),
+        req.entities,
+        req.events,
+        req.places,
+        req.time_slices,
+        getattr(req, "regions", []),
+        getattr(req, "states", []),
+        getattr(req, "knowledge", []),
+    ):
+        for node in seq or []:
+            try:
+                node.published = bool(published)
+            except Exception:
+                continue
+    for edge in req.edges or []:
+        try:
+            edge.published = bool(published)
+        except Exception:
+            continue
+
+
+def _collect_graph_node_ids(req: GraphUpsertRequest) -> List[str]:
+    ids: List[str] = []
+    for seq in (
+        req.segments,
+        req.evidences,
+        getattr(req, "utterances", []),
+        req.entities,
+        req.events,
+        req.places,
+        req.time_slices,
+        getattr(req, "regions", []),
+        getattr(req, "states", []),
+        getattr(req, "knowledge", []),
+    ):
+        for node in seq or []:
+            nid = getattr(node, "id", None)
+            if nid:
+                ids.append(str(nid))
+    return ids
+
+
+def _build_turn_mark_maps(
+    turns: Sequence[Dict[str, Any]],
+    turn_marks: Optional[Sequence[Dict[str, Any]]],
+) -> tuple[Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    marks_by_id: Dict[str, Dict[str, Any]] = {}
+    if turn_marks:
+        for m in turn_marks:
+            if not isinstance(m, dict):
+                continue
+            tid = str(m.get("turn_id") or "").strip()
+            if tid:
+                marks_by_id[tid] = dict(m)
+    marks_by_index: Dict[int, Dict[str, Any]] = {}
+    for idx, t in enumerate(turns or [], start=1):
+        tid = str(t.get("turn_id") or t.get("dia_id") or "").strip()
+        if tid and tid in marks_by_id:
+            marks_by_index[idx] = marks_by_id[tid]
+    return marks_by_index, marks_by_id
+
+
+def _parse_turn_index_from_source_id(value: object) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return int(value) if value > 0 else None
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.startswith("t") and s[1:].isdigit():
+        try:
+            n = int(s[1:])
+            return n if n > 0 else None
+        except Exception:
+            return None
+    if ":" in s:
+        try:
+            tail = s.split(":")[-1]
+            n = int(tail)
+            return n if n > 0 else None
+        except Exception:
+            return None
+    if "_" in s:
+        try:
+            tail = s.split("_")[-1]
+            n = int(tail)
+            return n if n > 0 else None
+        except Exception:
+            return None
+    try:
+        n = int(s)
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+
+def _merge_ttl_seconds(ttls: Sequence[Optional[float]]) -> Optional[int]:
+    vals = [float(x) for x in ttls if isinstance(x, (int, float))]
+    if not vals:
+        return None
+    positives = [v for v in vals if v > 0]
+    if positives:
+        return int(min(positives))
+    return 0
+
+
+def _merge_forget_policy(policies: Sequence[Optional[str]]) -> Optional[str]:
+    vals = {str(x) for x in policies if str(x)}
+    if "until_changed" in vals:
+        return "until_changed"
+    if "permanent" in vals:
+        return "permanent"
+    if vals:
+        return "temporary"
+    return None
+
+
+def _apply_marks_to_facts(
+    facts_raw: Sequence[Dict[str, Any]],
+    marks_by_index: Dict[int, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for fact in facts_raw or []:
+        if not isinstance(fact, dict):
+            continue
+        f = dict(fact)
+        source_turn_ids = list(f.get("source_turn_ids") or [])
+        marks: List[Dict[str, Any]] = []
+        for stid in source_turn_ids:
+            idx = _parse_turn_index_from_source_id(stid)
+            if idx is None:
+                continue
+            mark = marks_by_index.get(idx)
+            if mark:
+                marks.append(mark)
+        if marks:
+            ttl_vals = [m.get("ttl_seconds") for m in marks]
+            ttl_seconds = _merge_ttl_seconds(ttl_vals)
+            policies = [m.get("forget_policy") for m in marks]
+            forget_policy = _merge_forget_policy(policies)
+            # importance: keep explicit fact importance if larger
+            try:
+                cur_imp = float(f.get("importance")) if f.get("importance") is not None else None
+            except Exception:
+                cur_imp = None
+            mark_imp_vals = []
+            for m in marks:
+                try:
+                    mark_imp_vals.append(float(m.get("importance")))
+                except Exception:
+                    continue
+            if mark_imp_vals:
+                max_mark_imp = max(mark_imp_vals)
+                if cur_imp is None or max_mark_imp > cur_imp:
+                    f["importance"] = max_mark_imp
+            if ttl_seconds is not None:
+                f["ttl_seconds"] = ttl_seconds
+            if forget_policy:
+                f["forget_policy"] = forget_policy
+        out.append(f)
+    return out
+
+
 def _normalize_user_tokens(user_tokens: Sequence[str]) -> List[str]:
     out = [str(x).strip() for x in (user_tokens or []) if str(x).strip()]
     if not out:
@@ -54,6 +231,9 @@ def _normalize_turns(turns: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 # Keep compatibility with benchmark step1_convert_events.py formatting.
                 text = f"{text} [Image: {cap}]"
         dia_id = t.get("dia_id")
+        turn_id = t.get("turn_id")
+        if not dia_id and turn_id:
+            dia_id = turn_id
         speaker = t.get("speaker")
         role = t.get("role")
         if not speaker and role:
@@ -67,6 +247,7 @@ def _normalize_turns(turns: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out.append(
             {
                 "dia_id": (str(dia_id).strip() if dia_id else None),
+                "turn_id": (str(turn_id).strip() if turn_id else None),
                 "speaker": (str(speaker).strip() if speaker else "Unknown"),
                 "text": text,
                 "timestamp_iso": t.get("timestamp_iso"),
@@ -171,6 +352,8 @@ async def session_write(
     fact_extractor: Optional[FactExtractor] = None,
     reference_time_iso: Optional[str] = None,
     turn_interval_seconds: int = 60,
+    extra_facts: Optional[Sequence[Dict[str, Any]]] = None,
+    turn_marks: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Dialogue session ingestion (TKG-first): turns -> Knowledge (LLM) -> TKG graph + vector indexes.
 
@@ -186,6 +369,7 @@ async def session_write(
         raise ValueError("session_id is required")
     user_tokens_norm = _normalize_user_tokens(user_tokens)
     turns_norm = _normalize_turns(turns)
+    marks_by_index, marks_by_id = _build_turn_mark_maps(turns_norm, turn_marks)
 
     marker_id = _make_marker_id(
         tenant_id=str(tenant_id),
@@ -205,6 +389,10 @@ async def session_write(
         "graph_upsert": bool(graph_upsert),
         "graph_policy": str(graph_policy),
     }
+    if marks_by_id:
+        trace["turn_marks"] = len(marks_by_id)
+    publish_supported = callable(getattr(store, "publish_entries", None))
+    trace["publish_supported"] = publish_supported
 
     # 1) Idempotency check via marker
     marker_filters = _marker_search_filters(
@@ -335,6 +523,11 @@ async def session_write(
         if facts_skipped_reason:
             trace["facts_skipped_reason"] = facts_skipped_reason
 
+        if extra_facts:
+            facts_raw.extend([dict(x) for x in extra_facts if isinstance(x, dict)])
+        if marks_by_index:
+            facts_raw = _apply_marks_to_facts(facts_raw, marks_by_index)
+
         # 4.5) Prepare TKG graph build + utterance vector index entries (pure; no I/O).
         # Note: we upsert the graph BEFORE vector writes to avoid leaving a "vector-only" partial state
         # when graph_policy="require" and the graph write fails.
@@ -353,9 +546,12 @@ async def session_write(
                     turns=list(turns_norm),
                     memory_domain=str(memory_domain),
                     facts_raw=list(facts_raw),
+                    turn_marks_by_index=marks_by_index if marks_by_index else None,
                     reference_time_iso=reference_time_iso,
                     turn_interval_seconds=int(turn_interval_seconds),
                 )
+                if publish_supported:
+                    _set_graph_published(tkg_build.request, False)
                 tkg_index = build_dialog_tkg_utterance_index_entries_v1(
                     tenant_id=str(tenant_id),
                     session_id=str(session_id),
@@ -366,6 +562,27 @@ async def session_write(
                 )
                 tkg_index_entries = list(tkg_index.entries)
                 tkg_index_ids = list(tkg_index.index_ids)
+                if marks_by_index:
+                    for ent in tkg_index_entries:
+                        try:
+                            idx = ent.metadata.get("turn_index")
+                            mark = marks_by_index.get(int(idx)) if idx is not None else None
+                        except Exception:
+                            mark = None
+                        if not mark:
+                            continue
+                        md = dict(ent.metadata or {})
+                        try:
+                            md["importance"] = float(mark.get("importance"))
+                        except Exception:
+                            pass
+                        ttl_val = mark.get("ttl_seconds")
+                        if isinstance(ttl_val, (int, float)):
+                            md["ttl"] = int(ttl_val)
+                        forget_policy = mark.get("forget_policy")
+                        if forget_policy:
+                            md["forgetting_policy"] = str(forget_policy)
+                        ent.metadata = md
                 trace["tkg_vector_index_entries"] = len(tkg_index_entries)
             except Exception as e:
                 trace["tkg_vector_index_error"] = f"{type(e).__name__}: {str(e)[:240]}"
@@ -389,9 +606,12 @@ async def session_write(
                             turns=list(turns_norm),
                             memory_domain=str(memory_domain),
                             facts_raw=list(facts_raw),
+                            turn_marks_by_index=marks_by_index if marks_by_index else None,
                             reference_time_iso=reference_time_iso,
                             turn_interval_seconds=int(turn_interval_seconds),
                         )
+                        if publish_supported:
+                            _set_graph_published(tkg_build.request, False)
                     await graph_fn(tkg_build.request)
                     graph_status = "ok"
                     trace["graph_ids"] = tkg_build.graph_ids
@@ -445,6 +665,17 @@ async def session_write(
                 md["run_id"] = str(session_id)
                 md["node_type"] = "fact"
                 md["dedup_skip"] = True
+                if fact_for_entry.get("importance") is not None:
+                    try:
+                        md["importance"] = float(fact_for_entry.get("importance"))
+                    except Exception:
+                        pass
+                ttl_val = fact_for_entry.get("ttl_seconds")
+                if isinstance(ttl_val, (int, float)):
+                    md["ttl"] = int(ttl_val)
+                forget_policy = fact_for_entry.get("forget_policy") or fact_for_entry.get("forgetting_policy")
+                if forget_policy:
+                    md["forgetting_policy"] = str(forget_policy)
                 ent.metadata = md
                 entries_to_write.append(ent)
                 fact_ids_built.append(fid)
@@ -453,6 +684,8 @@ async def session_write(
         if tkg_index_entries:
             entries_to_write.extend(list(tkg_index_entries))
 
+        if publish_supported:
+            _set_entries_published(entries_to_write, False)
         ver = await store.write(entries_to_write, links=None, upsert=True)
         version_value = ver.value if hasattr(ver, "value") else str(ver)
         completed_at = _now_iso()
@@ -469,6 +702,27 @@ async def session_write(
                     timeslice_ids = [ts_id]
             except Exception:
                 pass
+
+        # 6) Publish entries after successful vector write (graph already upserted if enabled)
+        try:
+            publish_fn = getattr(store, "publish_entries", None)
+            if callable(publish_fn):
+                entry_ids = [str(e.id) for e in entries_to_write if e.id]
+                graph_node_ids: List[str] = []
+                if tkg_build is not None and graph_status == "ok":
+                    try:
+                        graph_node_ids = _collect_graph_node_ids(tkg_build.request)
+                    except Exception:
+                        graph_node_ids = []
+                pub_res = await publish_fn(
+                    tenant_id=str(tenant_id),
+                    entry_ids=entry_ids,
+                    graph_node_ids=graph_node_ids,
+                    published=True,
+                )
+                trace["publish_updates"] = pub_res
+        except Exception as e:
+            trace["publish_error"] = f"{type(e).__name__}: {str(e)[:200]}"
 
         # Overwrite cleanup: delete old facts that are no longer present in the new extraction result.
         # IMPORTANT: do it only after we finish the new write path, otherwise a failed run could delete data.

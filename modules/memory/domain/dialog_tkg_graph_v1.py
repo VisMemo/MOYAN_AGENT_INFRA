@@ -49,6 +49,7 @@ def build_dialog_graph_upsert_v1(
     turns: Sequence[Dict[str, Any]],
     memory_domain: str = "dialog",
     facts_raw: Optional[Sequence[Dict[str, Any]]] = None,
+    turn_marks_by_index: Optional[Dict[int, Dict[str, Any]]] = None,
     reference_time_iso: Optional[str] = None,
     turn_interval_seconds: int = 60,
     source_id: Optional[str] = None,
@@ -124,6 +125,7 @@ def build_dialog_graph_upsert_v1(
             id=ent_id,
             tenant_id=str(tenant_id),
             type="PERSON",
+            name=str(speaker),
             cluster_label=str(speaker),
             manual_name=str(speaker),
             time_origin=time_origin,
@@ -136,6 +138,33 @@ def build_dialog_graph_upsert_v1(
     prev_event_id: Optional[str] = None
     event_ids: List[str] = []
     utterance_ids: List[str] = []
+    marks_by_index = dict(turn_marks_by_index or {})
+
+    def _mark_for(idx: int) -> Optional[Dict[str, Any]]:
+        return marks_by_index.get(int(idx))
+
+    def _mark_importance(mark: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not mark:
+            return None
+        try:
+            return float(mark.get("importance"))
+        except Exception:
+            return None
+
+    def _mark_ttl(mark: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not mark:
+            return None
+        ttl_val = mark.get("ttl_seconds")
+        if isinstance(ttl_val, (int, float)):
+            return float(ttl_val)
+        return None
+
+    def _mark_forget_policy(mark: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not mark:
+            return None
+        fp = mark.get("forget_policy")
+        return str(fp) if fp else None
+
     for idx, t in enumerate(turns, start=1):
         raw_text = str(t.get("text") or t.get("content") or "").strip()
         if not raw_text:
@@ -147,6 +176,7 @@ def build_dialog_graph_upsert_v1(
         utt_id = generate_uuid("tkg.dialog.utterance", f"{tenant_id}|{session_id}|{idx}")
         utterance_ids.append(utt_id)
 
+        mark = _mark_for(idx)
         utterances.append(
             UtteranceEvidence(
                 id=utt_id,
@@ -160,6 +190,9 @@ def build_dialog_graph_upsert_v1(
                 asr_model_version=None,
                 time_origin=time_origin,
                 provenance={"source": source},
+                importance=_mark_importance(mark),
+                ttl=_mark_ttl(mark),
+                forgetting_policy=_mark_forget_policy(mark),
             )
         )
 
@@ -185,6 +218,9 @@ def build_dialog_graph_upsert_v1(
                 source=source,
                 time_origin=time_origin,
                 provenance={"source": source},
+                importance=_mark_importance(mark),
+                ttl=_mark_ttl(mark),
+                forgetting_policy=_mark_forget_policy(mark),
             )
         )
 
@@ -328,6 +364,12 @@ def build_dialog_graph_upsert_v1(
             s = str(v).strip()
             if not s:
                 return None
+            if s.startswith("t") and s[1:].isdigit():
+                try:
+                    n = int(s[1:])
+                    return n if n > 0 else None
+                except Exception:
+                    return None
             # D1:3 -> 3
             if ":" in s:
                 try:
@@ -362,6 +404,15 @@ def build_dialog_graph_upsert_v1(
             sample_id = str((fact or {}).get("source_sample_id") or (fact or {}).get("sample_id") or "").strip() or str(session_id)
             logical_id = f"fact:{sample_id}:{int(fact_idx)}"
             fact_id = generate_uuid("locomo.facts", logical_id)
+            try:
+                fact_importance = float((fact or {}).get("importance")) if (fact or {}).get("importance") is not None else None
+            except Exception:
+                fact_importance = None
+            ttl_val = (fact or {}).get("ttl_seconds")
+            if ttl_val is None:
+                ttl_val = (fact or {}).get("ttl")
+            ttl_val = float(ttl_val) if isinstance(ttl_val, (int, float)) else None
+            forget_policy = (fact or {}).get("forget_policy") or (fact or {}).get("forgetting_policy")
 
             knowledge.append(
                 Knowledge(
@@ -379,10 +430,15 @@ def build_dialog_graph_upsert_v1(
                         "source_session_id": str(session_id),
                         "source_sample_id": sample_id,
                         "source_turn_ids": list((fact or {}).get("source_turn_ids") or []),
+                        "mentions": list((fact or {}).get("mentions") or []),
+                        "temporal_grounding": list((fact or {}).get("temporal_grounding") or []),
                         "rationale": (fact or {}).get("rationale"),
                     },
                     time_origin=time_origin,
                     provenance={"source": "dialog_fact_extractor_v1"},
+                    importance=fact_importance,
+                    ttl=ttl_val,
+                    forgetting_policy=(str(forget_policy) if forget_policy else None),
                 )
             )
 
@@ -467,6 +523,7 @@ def build_dialog_graph_upsert_v1(
                             id=ent_id,
                             tenant_id=str(tenant_id),
                             type="PERSON",
+                            name=str(speaker),
                             cluster_label=speaker,
                             manual_name=speaker,
                             time_origin=time_origin,

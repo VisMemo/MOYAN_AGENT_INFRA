@@ -27,6 +27,44 @@
   - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
 - **验证（Test）**：未运行（配置变更）。
 
+### P2：实验输出规范化与核心洞察文档化（2025-12-21）
+- **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
+- **决策（Why）**：
+  - 实验输出不仅是“分数的堆砌”，更是“决策的底座”。随手记录的笔记难以被新加入的开发者（或 AI Agent）高效演绎；
+  - 必须明确“QA 模型”与“Top-K”这两大核心变量的 Trade-off，将其沉淀为工程共识，而非隐藏在代码注释或个人头脑中。
+- **实现（What/How）**：
+  - **权衡体系化**：将 QA 模型（qwen-flash vs grok-fast）的质量与延时权衡，以及 Top-K（30 vs 15）的精度与 Token 效率权衡正式文档化；
+  - **规范落地**：定义了 `e2e_[dataset]_[model]_[config]_[version]` 的目录命名规范，防止输出目录沦为混乱的垃圾场；
+  - **产出标准化**：明确了每个实验必须包含 `results_*.jsonl`（Trace）、`aggregate_*.json`（Metrics）和 `report_*.md`（Analysis）。
+- **验证（Test）**：
+  - 检查 `modules/memory/outputs/` 下现有文件夹的命名契合度；
+  - 确保 README 内容准确反映了近期 `conv26` 数据集的实验结论。
+
+---
+
+### P0：dialog_v2 并行召回与图侧能力扩展（2025-12-20）
+- **范围**：
+  - `modules/memory/retrieval.py`：新增 `dialog_v2`（Event-first + 三路并行 + 动态补位 + 有界 explain）。
+  - `modules/memory/contracts/graph_models.py`：`Entity.name` 字段补齐。
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`：Entity 写入补齐 `name`（与 speaker label 对齐）。
+  - `modules/memory/infra/neo4j_store.py`：新增 Entity name fulltext 索引与 `query_entities_by_name` / `query_time_slices_by_range`。
+  - `modules/memory/application/graph_service.py` / `modules/memory/application/service.py`：新增实体解析、时间片范围与 graph-first 查询入口。
+  - `modules/memory/api/server.py`：新增 `/graph/v0/entities/resolve` 与 `/graph/v0/timeslices/range`。
+  - `modules/memory/adapters/http_memory_port.py` / `modules/memory/ports/memory_port.py`：扩展对话检索所需图 API。
+  - 测试：`modules/memory/tests/unit/test_retrieval_dialog_v2.py`。
+- **决策（Why）**：
+  - 仅靠向量“单路漏斗”无法表达 Event/Entity/TimeSlice 的结构偏好；必须并行召回并在 Event 维度统一候选池；
+  - Neo4j graph-first 依赖 fulltext（字面锚点强）而非向量语义，因此需要与 utterance 向量索引并行互补；
+  - TimeSlice 绝对时间在对话数据中可能缺失，必须允许 Route_T 自适应降级，避免扫库与误匹配。
+- **实现（What/How）**：
+  - `dialog_v2`：E_graph（/graph/v1/search）硬保留 + E_vec（utterance index）动态补位，三路并行汇聚 Event 候选池（K=50），去重后 topN seeds 做 explain；
+  - Entity 路：优先走 `entities/resolve` fulltext；无结果时用 deterministic ID 兜底；
+  - Time 路：仅当有可靠绝对时间窗口才触发 `/graph/v0/timeslices/range`，否则直接降级为空；
+  - 输出保持 benchmark 兼容结构（evidence/evidence_details/debug），不破坏 dialog_v1。
+- **验证（Test）**：
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+  - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+
 ### P0：检索 API 与“Qdrant↔Neo4j 节点映射”文档化（2025-12-19）
 - **范围**：`modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`（新增，统一梳理 API 清单 + 存储形态 + 端到端流程）。
 - **决策（Why）**：工程推进的瓶颈不是“缺代码”，而是“缺可演绎的事实描述”。必须把 Qdrant 点、Neo4j 两张图、唯一 ID 映射、以及 `/search` 与 `/graph/v1/search` 的真实工作方式一次讲清楚，避免团队在口头共识里反复发明不同版本的系统。
@@ -1299,3 +1337,503 @@
 - 测试（Test）
   - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
     - 结果：1 passed。
+## 37. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
+
+- 动机（Why）
+  - dialog_v2 依赖图谱路由（E_graph/EN/T），但 quickstart 缺少对应端点说明；
+  - 需要一个集成层测试验证“图谱先召回 + 向量补位”的并行路径在 MemoryService 上可跑通。
+
+- 实现（What）
+  - `modules/memory/docs/API_QUICKSTART_v2.md`
+    - 增加 `/graph/v1/search`、`/graph/v0/entities/resolve`、`/graph/v0/timeslices/range` 的最小调用示例与返回说明。
+  - `modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py`
+    - 新增 dialog_v2 集成测试：Stub graph store + InMemVectorStore，验证 E_graph 保留与 E_vec 补位。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
+
+- 结论（Done）
+  - dialog_v2 的图谱端点在 quickstart 中有了最小用法；
+  - 通过集成测试锁定“图谱候选保留 + 向量补位”的关键行为。
+
+---
+
+## 38. Patch：dialog_v2 融合策略修正（Graph Cap + RRF + Fact 路由）（2025-12-20）
+
+- 动机（Why）
+  - Graph-first 倒排召回容易吞掉候选池，导致向量/知识路由被挤出；
+  - L2/L4 任务缺显式时间锚时，必须依赖 Knowledge/Fact 作为时间与关系表述入口；
+  - 原始分数加权尺度不一致，RRF 更稳定。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - dialog_v2 增加 `fact_search`（Knowledge/Fact 路由）并映射到 event_id；
+    - 引入 `graph_cap` 与 RRF 融合（`rrf_k`），降低倒排噪声占比；
+    - L2/L4 QA evidence 设定默认上限（降低噪声干扰）。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+    - 新增 fact 路由单测，确保 event_id 映射可用。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
+
+- 结论（Done）
+  - dialog_v2 候选池不会被 E_graph 全量吞掉；
+  - fact 路由进入候选池，为 L2/L4/L5 提供语义时间锚点。
+
+---
+
+## 39. Patch：TKG 知识抽取提示词增强（Temporal Grounding 强约束 + One-shot）（2025-12-21）
+
+- 动机（Why）
+  - 现有抽取经常漏填 `temporal_grounding`，导致 L2/L4 时间推理证据缺口；
+  - 需要通过强约束 + one-shot 明确“时间表达必须落地”的行为。
+
+- 实现（What）
+  - `modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 增加 temporal grounding 强约束规则与 one-shot 示例。
+  - `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 与生产 prompt 同步，保证 benchmark 对齐。
+
+- 测试（Test）
+  - 未运行（仅文案更新，后续可运行 `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`）。
+
+- 结论（Done）
+  - temporal grounding 输出门槛提高，降低“有时间表达却空数组”的失败率。
+
+---
+
+## 40. Patch：TKG Knowledge 写入保留 temporal_grounding/mentions（2025-12-21）
+
+- 动机（Why）
+  - 抽取层已生成 temporal_grounding/mentions，但图构建阶段丢弃，导致 L2/L4 时间推理证据缺口。
+
+- 实现（What）
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - Knowledge.data 写入 `temporal_grounding` 与 `mentions`，保持抽取输出完整性。
+
+- 测试（Test）
+  - 未运行（逻辑字段透传，后续配合抽取输出手动核查）。
+
+- 结论（Done）
+  - Knowledge 节点保留时间锚信息，为检索与 QA 时间约束提供基础。
+
+---
+
+## 41. Patch：E2E 时间戳修复 + QA Top30 + QA 模型切换（2025-12-20）
+
+- 动机（Why）
+  - `dialog_v2` 的 L2/L1 分数被“写入时间戳错误 + QA 证据截断”系统性拖垮，导致实验结论不可用；
+  - 需要提供一个“跳过写入”的 rerun 模式，用同一份 DB 数据快速对比 QA/Prompt 改动的影响。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 复用 `modules/memory/domain/dialog_text_pipeline_v1.parse_datetime()`，避免脚本内错误正则导致的时间戳回退；
+    - 增加 `--skip-session-write`，允许跳过抽取与写入，直接复用现有 DB 做 retrieval+QA+judge 对比。
+  - `modules/memory/scripts/e2e_dialog_conv30_session_write_and_retrieval.py`
+    - 同步修复时间解析并增加 `--skip-session-write`（保持脚本一致性）。
+  - `modules/memory/application/qa_dialog_v1.py`
+    - QA prompt 证据条数上限从 15 提升到 30（用于恢复 baseline，降低“gold 在 top30 但不在 top15”的系统性失败）。
+  - `modules/memory/config/memory.config.yaml`
+    - QA 模型切换为 `dashscope/qwen-flash`（需要 `DASHSCOPE_API_KEY` 或 `QWEN_API_KEY`）。
+
+- 测试（Test）
+  - `python -m py_compile`（见本次改动文件）→ 预期通过
+  - `pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py` → 覆盖 QA Top30 截断
+  - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` → 覆盖 LoCoMo datetime 解析
+
+- 结论（Done）
+  - E2E 写入时间戳不再被错误回退到默认时间；
+  - QA 端能看到 top30 证据，baseline 更可信；
+  - rerun 可以选择跳过写入，便于做“只变 QA/Prompt”的可比实验。
+
+---
+
+## 42. Patch：QA 切换 OpenRouter grok + dialog_v2 候选事件 ID 合并与多路命中加分（2025-12-21）
+
+- 动机（Why）
+  - L1 错题里存在“gold 已在 top30 但 QA 答错”和“多路检索命中同一事件却无法在候选池内合并”的问题；
+  - 先做最小变动：不改 prompt、不改 topK/候选池大小，只验证更强 QA 模型与事件 ID 合并能否带来稳定增益。
+
+- 实现（What）
+  - `modules/memory/config/memory.config.yaml`
+    - QA 模型切换为 `openrouter/x-ai/grok-4.1-fast`（需要 `OPENROUTER_API_KEY`）。
+  - `modules/memory/retrieval.py`
+    - `dialog_v2`：对逻辑事件 ID（`conv-xx_Dy_z`）与 TKG event id（UUID）做 canonicalization 合并，避免多路命中时候选分裂；
+    - `dialog_v2`：新增“多路命中加分” `_multi_bonus`（默认权重 `multi=0.03`），让多路命中的事件排序更靠前；
+    - explain 阶段始终使用 `tkg_event_id` 调用图接口，避免逻辑 ID 误入 explain。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+    - 新增单测：验证逻辑 ID 与 TKG ID 能在 dialog_v2 内合并，且 explain 使用 TKG id。
+
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
+
+- 结论（Done）
+  - QA 模型已切换为 OpenRouter grok fast；
+  - dialog_v2 候选池内的“同事件多路命中”能合并并获得小幅排序提升，为后续 L1 召回/排序诊断提供更干净的对比基线。
+
+---
+
+## 43. Patch：E2E 并发跑批（2025-12-21）
+
+- 动机（Why）
+  - 端到端评测主要耗时在 QA / Judge 的远端 LLM 调用，串行执行会把 wall time 拉得非常长；
+  - 需要一个简单、可控的并发开关来探测限流与提升吞吐（先用 concurrency=20 试探）。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
+    - 新增参数 `--concurrency`：用 asyncio semaphore 并发执行每条 query 的 retrieval+QA，并将 judge 放入 `asyncio.to_thread` 避免阻塞 event loop；
+    - 保持统计与落盘在单锁内，避免并发写文件与计数错乱。
+  - `modules/memory/tests/unit/test_e2e_locomo_helpers.py`
+    - 新增轻量单测：覆盖 `_resolve_queries_path` / `_discover_sample_ids`，确保 `--sample-id 0` 的“全量样本发现”逻辑稳定。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_e2e_locomo_helpers.py` → **passed**
+
+- 使用（Run）
+  - 跳过写入、并发 20（探测限流）：
+    - `python -m modules.memory.scripts.e2e_dialog_conv26_session_write_and_retrieval --sample-id conv-26 --skip-session-write --concurrency 20 ...`
+
+---
+
+## 44. Patch：`retrieval()` 默认策略切换为 `dialog_v2`（2025-12-21）
+
+- 动机（Why）
+  - 当前工程主线已以 `dialog_v2` 作为默认检索策略（多路并行召回 + 候选池融合 + explain），继续默认 `dialog_v1` 会让调用方在“不传 strategy”时拿到过时基线。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - `retrieval(..., strategy: str = "dialog_v2")`（默认策略改为 v2）
+  - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+    - 对所有 v1 测试显式传 `strategy="dialog_v1"`，避免测试依赖默认值。
+  - `modules/memory/docs/API_QUICKSTART_v2.md`
+    - 更新签名示例默认 strategy 为 `dialog_v2`。
+  - `modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`
+    - 更新文档：默认策略为 `dialog_v2`，`dialog_v1` 作为 benchmark/回归基线。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
+
+---
+
+## 45. Patch：对外 Python SDK `omem`（会话 commit + 对话 retrieval，HTTP 客户端）（2025-12-22）
+
+- 动机（Why）
+  - 开发者需要一个稳定、低心智负担的 Python SDK，把“会话提交（commit）”与“对话召回（retrieval）”两条高阶链路直接对接到后端服务；
+  - SDK 必须以 HTTP 方式工作（面向远程 Memory 服务），避免 in-proc 依赖与部署耦合；
+  - 对外 import name 固定为 `omem`（全小写），作为长期稳定的用户空间入口。
+
+- 实现（What）
+  - `omem/__init__.py`
+    - 固定对外导出：`MemoryClient` / `SessionBuffer` / `CommitHandle` 与类型模型。
+  - `omem/types.py`
+    - 定义 SDK 侧稳定输入/状态模型：`CanonicalTurnV1`、`JobStatusV1`、`SessionStatusV1`。
+  - `omem/client.py`
+    - `MemoryClient`：封装 HTTP 调用与默认 headers（`X-Tenant-ID`、可选 `X-API-Token`）：
+      - `POST /ingest/dialog/v1`（commit）
+      - `GET /ingest/jobs/{job_id}`（status）
+      - `GET /ingest/sessions/{session_id}`（cursor/status）
+      - `POST /retrieval/dialog/v2`（dialog_v2 retrieval）
+    - `SessionBuffer`：本地 `append_turn` 累积 turns，`commit()` 仅发送增量 turns（基于 cursor），支持 `sync_cursor_from_server()`。
+  - `pyproject.toml`
+    - `tool.setuptools.packages.find.include` 增加 `omem*`，确保对外包可被打包发布。
+
+- 测试（Test）
+  - `modules/memory/tests/unit/test_omem_sdk_http.py`
+    - 用 `httpx.MockTransport` 覆盖：
+      - commit 调用 `/ingest/dialog/v1` + headers 注入；
+      - commit 增量发送（cursor 生效）；
+      - retrieval 调用 `/retrieval/dialog/v2`；
+      - session cursor sync 后 turn_id 递增正确。
+  - `pytest -q modules/memory/tests/unit/test_omem_sdk_http.py` → **passed**
+
+---
+
+## 46. Patch：新增 ingest/retrieval 高阶 HTTP 端点（SDK 对接面）（2025-12-22）
+
+- 动机（Why）
+  - SDK 已确定以 `omem` 对外提供，并默认对接 `POST /ingest/dialog/v1` 与 `POST /retrieval/dialog/v2`；
+  - 当前 `server.py` 只有底层 `/search` `/write` 等端口，缺少高阶链路的 HTTP 入口；
+  - 需要把 in-proc 的 `session_write(...)` 与 `retrieval(...)` 显式暴露为版本化端点。
+
+- 实现（What）
+  - `modules/memory/application/ingest_jobs.py`
+    - 新增内存型 `IngestJobStore`：记录 job 状态、session cursor、commit 幂等索引。
+  - `modules/memory/api/server.py`
+    - 新增端点：
+      - `POST /ingest/dialog/v1`
+      - `GET /ingest/jobs/{job_id}`
+      - `GET /ingest/sessions/{session_id}`
+      - `POST /retrieval/dialog/v2`
+    - `POST /ingest/dialog/v1`：
+      - 接受 `turns`，写入 job store 后异步触发 `session_write(...)`；
+      - 默认 `llm_policy=require`，失败进入 `STAGE3_FAILED` 并按退避重试。
+    - `POST /retrieval/dialog/v2`：
+      - 直接调用 `retrieval(..., strategy="dialog_v2")`，并受高成本熔断/超时保护。
+    - 新增熔断器 key：`retrieval`
+    - 将 `/ingest/dialog/v1` 纳入 mutation 路径（限流/写签名策略一致）
+
+- 测试（Test）
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 通过 monkeypatch 关闭 auth、禁用后台任务，验证端点可用与 job/session 状态正确；
+    - 验证 `/retrieval/dialog/v2` 透传参数并调用高阶检索函数。
+  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` → **passed**
+
+---
+
+## 47. Patch：ingest job 持久化（SQLite）与启动重试恢复（2025-12-22）
+
+- 动机（Why）
+  - 之前的 ingest job 仅为进程内存结构，服务重启会丢失状态，无法满足“重试直到成功”的语义；
+  - 需要把 job/commit/session 状态持久化，并在服务启动时自动恢复待重试任务。
+
+- 实现（What）
+  - `modules/memory/infra/ingest_job_store.py`
+    - 新增 SQLite 持久化存储：
+      - `ingest_jobs`（job 详情 + turns + 状态）
+      - `ingest_session_state`（session 最新状态与 cursor）
+      - `ingest_commit_index`（session+commit_id 幂等索引）
+    - `sqlite_path` 默认：`modules/memory/outputs/ingest_jobs.db`（可由 `MEMORY_INGEST_JOB_DB_PATH` 覆盖）。
+  - `modules/memory/application/ingest_jobs.py`
+    - 应用层 re-export，隔离调用路径，避免上层直连 infra。
+  - `modules/memory/api/server.py`
+    - ingest_store 改为 SQLite 版本（支持落盘）；
+    - 启动时扫描 `RECEIVED/STAGE2_FAILED/STAGE3_FAILED/STAGE2_RUNNING/STAGE3_RUNNING`，自动重启任务；
+    - `create_job` 记录 tenant/user_tokens/memory_domain/llm_policy，确保重启可调度。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` → **passed**
+
+---
+
+## 48. Patch：Stage2 价值标注（TurnMark + PinIntent）接入 ingest 管线（2025-12-22）
+
+- 动机（Why）
+  - Stage2 是重型写入的关键治理环节：在进入抽取/建图前对 turns 做价值标注与过滤；
+  - 必须落地 TurnMark/PinIntent 的数据契约与校验逻辑，避免 LLM 抄写/污染。
+
+- 实现（What）
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
+    - 新增 Stage2 抽取器（LLM）：TurnMark 输出解析 + 严格校验；
+    - 程序化生成 PinIntent（用户主动保存）与 kept turns；
+    - 默认 TTL/forget_policy 使用硬编码策略（不信任 LLM 输出）。
+  - `modules/memory/application/prompts/dialog_turn_mark_system_prompt_v1.txt`
+    - Stage2 TurnMark 系统提示（严格 JSON 输出、无 text_exact）。
+  - `modules/memory/infra/ingest_job_store.py`
+    - job 持久化新增 `stage2_marks`、`stage2_pin_intents` 字段；
+    - 增加 `update_stage2(...)` 以持久化 Stage2 产物。
+  - `modules/memory/api/server.py`
+    - ingest 任务中插入 Stage2：
+      - `llm_policy=require` → Stage2 失败则进入重试；
+      - `llm_policy=best_effort` → 无 LLM 时使用“keep all”回退；
+    - PinIntent 生成后追加为 note 事实写入（`extra_facts`）。
+  - `modules/memory/session_write.py`
+    - 新增 `extra_facts` 参数：用于注入 PinIntent note。
+
+- 测试（Test）
+  - `modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py`
+    - 覆盖 TurnMark 校验、span 裁剪、PinIntent 与 note 生成。
+- `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
+
+---
+
+## 49. Patch：Stage3 发布门控（published）与检索过滤（2025-12-22）
+
+- 动机（Why）
+  - Stage3 若写入中断（图/向量部分成功），必须保证“对外不可见”，避免不完整数据污染检索；
+  - 需要一个最小的发布门控（published）来实现幂等重试与可见性隔离。
+
+- 实现（What）
+  - `modules/memory/contracts/memory_models.py`
+    - `MemoryEntry.published` + `SearchFilters.published`；
+  - `modules/memory/contracts/graph_models.py`
+    - `Provenanced.published`，让 TKG 节点/边可持久化发布状态；
+  - `modules/memory/application/service.py`
+    - 搜索默认加 `published=True`（排除显式 unpublished）；
+    - 新增 `publish_entries(...)`，发布向量/图节点；
+  - `modules/memory/infra/qdrant_store.py`
+    - `published` 过滤 + `set_published(...)` 批量标记；
+  - `modules/memory/infra/inmem_vector_store.py`
+    - `published` 过滤 + `set_published(...)`；
+  - `modules/memory/infra/neo4j_store.py`
+    - 查询与 expand_neighbors 增加 published 过滤；
+    - 新增 `set_nodes_published(...)`；
+  - `modules/memory/infra/inmem_graph_store.py`
+    - expand_neighbors 跳过 unpublished 节点；
+  - `modules/memory/session_write.py`
+    - 仅当 store 支持发布时，先写入 `published=False`；
+    - Stage3 成功后调用 `publish_entries(...)` 统一发布。
+
+- 测试（Test）
+  - `modules/memory/tests/unit/test_filters_published.py`
+  - `pytest -q modules/memory/tests/unit/test_filters_published.py modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` → **passed**
+
+---
+
+## 50. Patch：Stage2 TTL/importance 回写到事实与图节点（2025-12-22）
+
+- 动机（Why）
+  - Stage2 输出了 TTL/importance，但未落入实体节点，导致治理信息“只停留在 job 记录里”；
+  - 需要把生命周期信息写入 Event/Utterance/Knowledge/Facts，支撑后续衰减与清理。
+
+- 实现（What）
+  - `modules/memory/session_write.py`
+    - 支持 `turn_marks` 入参；
+    - turn_id → index 映射，按标注回写：
+      - TKG utterance 向量条目（metadata.importance/ttl/forgetting_policy）；
+      - fact 向量条目（metadata.importance/ttl/forgetting_policy）；
+    - fact 聚合策略：
+      - importance = max(fact_importance, max(mark_importance))
+      - ttl = min(所有正数 TTL)，若无正数则 0（永久）
+      - forget_policy：优先 until_changed → permanent → temporary
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 支持 `turn_marks_by_index`；
+    - Event/Utterance 节点回写 importance/ttl/forgetting_policy；
+    - Knowledge 节点回写 importance/ttl/forgetting_policy（来自 fact 聚合结果）。
+  - `modules/memory/api/server.py`
+    - Stage2 输出 `marks` 透传到 `session_write(turn_marks=...)`。
+
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` → **passed**
+
+---
+
+## 51. Patch：Stage2 标注容错 + TTL=0 修复 + 最小 e2e 验证（2025-12-22）
+
+- 动机（Why）
+  - Stage2 LLM 输出偶发非法类别导致整条管线失败（`category_invalid`）；
+  - TTL=0（永久）在 Knowledge 节点被错误吞掉；
+  - 需要一条最小真实 LLM 的端到端验证，确认 Stage2→Stage3→发布闭环。
+
+- 实现（What）
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
+    - `validate_and_normalize_marks(..., strict: bool = True)`；
+    - `strict=False` 时容错：非法 category/subtype/evidence 纠偏为默认值，非法 span/importance 纠偏或忽略，避免整批失败；
+  - `modules/memory/api/server.py`
+    - Stage2 使用 `strict=False`，防止 LLM 细节噪声导致 job 失败；
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 修复 TTL=0 被 `or` 吞掉的问题（显式判空后再取 `ttl` 兜底）。
+
+- 测试与验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
+  - 最小 e2e（真实 LLM）：
+    - Stage2 marks: `user_triggered_save=true`, `importance=0.9`, `ttl=0`, `permanent`
+    - Stage3: `graph_upsert_status=ok`, `publish_updates={vectors:10, graph:6}`
+    - Qdrant：fact entries `importance=0.9`, `ttl=0`, `published=true`
+    - Neo4j：Event/Knowledge/Utterance `importance=0.9`, `ttl=0`, `published=true`
+
+---
+
+## 52. Patch：Stage2 默认 best‑effort + 两条管线实测补齐（2025-12-23）
+
+- 动机（Why）
+  - 线上环境不允许因 LLM 小幅格式噪声导致整条 ingest 失败；
+  - 补齐两条关键验收：**部分写入不可见** 与 **增量续写只提交新增 turns**。
+
+- 实现（What）
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
+    - Stage2 校验支持 `strict` 参数，默认由调用方控制；
+  - `modules/memory/api/server.py`
+    - Stage2 使用 `stage2_strict=false` 作为默认（best‑effort）；
+  - `modules/memory/scripts/e2e_ingest_contracts.py`
+    - 新增两条 e2e contract 探针：
+      - failure_path（图成功/向量失败 → 对外不可见）
+      - incremental_commit（两次 commit 仅提交新增 turns）
+    - `base-url=local` 支持在无 HTTP/代理环境下验证 ingest cursor 逻辑。
+
+- 测试与验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
+  - `modules/memory/scripts/e2e_ingest_contracts.py --base-url local`：
+    - failure_path：`neo4j_event_published=false`，`graph_explain_filtered_out=true`
+    - failure_path：`vector_count=0`（run_id 维度无向量可见）
+    - incremental_commit：`cursor_after_commit_1=t0003`，`cursor_after_commit_2=t0005`
+
+---
+
+## 53. Patch：LongMemEval（oracle 子集）E2E 脚本（2025-12-22）
+
+- 动机（Why）
+  - LongMemEval `m_cleaned` 体量巨大（对话干扰库暴涨），不适合一上来全量做 LLM 抽取与写入；
+  - 需要一条可复现、可隔离、可断点的 E2E 路径：先对子集做抽取建图，人工确认后再跑检索与汇总。
+
+- 实现（What）
+  - 新增 `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`：
+    - 读取子集文件（`meta+items`），按 `question_id` 作为 `session_id/run_id` 写入；
+    - 强隔离：`--tenant` + `--memory-domain` + `--user-prefix`（每题一个 user token）；
+    - 支持两阶段运行：`--mode ingest|benchmark|all`；
+    - Benchmark 支持并发检索：`--benchmark-concurrency N`（注意：开启 `with_answer` 时会并发调用 QA LLM，容易触发限流，建议小步调参）；
+    - 抽取分块：通过 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 控制（避免上下文溢出）；
+    - benchmark 默认使用低成本字符串匹配打分；可选启用 LLM judge（若配置存在）。
+    - 抽取/建图产物持久化：
+      - `<out-dir>/artifacts/<question_id>.json`：保存 LLM 抽取 trace（含 raw 响应）、最终 facts、以及纯函数构建的 graph_upsert_request 快照；
+      - `<out-dir>/audit.db`：索引 artifacts 路径与 sha256（大对象不写入 sqlite）。
+      - 可选：`LONGMEMEVAL_TRACE_INCLUDE_CONTEXT=1` 将每个 chunk 的 context 一并落盘（默认关闭，避免重复存储对话原文）。
+
+- 验证（Test）
+  - 该脚本为外部依赖型（Qdrant/Neo4j/LLM），不在单元测试中强制执行；子集抽样的确定性与分布由 `benchmark/tests/test_longmemeval_subset.py` 覆盖。
+
+---
+
+## 54. Patch：LongMemEval 专用 QA Prompt（2025-12-23）
+
+- 动机（Why）
+  - LongMemEval 的 `temporal-reasoning` 依赖题目自带的 `question_date` 作为 “Current Date” 锚点；
+  - 通用 QA prompt 缺少该锚点，导致模型把 evidence 中的 “today” 误解释为同一天，产生系统性偏差。
+
+- 实现（What）
+  - 新增 `modules/memory/application/qa_longmemeval.py`：
+    - LongMemEval 专用 system prompt：
+      - `LME_SYSTEM_PROMPT`：强制“只输出答案/不足则固定文本”，并避免输出 Evidence/推理；
+      - `LME_PREFERENCE_SYSTEM_PROMPT`：针对 `single-session-preference` 强制输出 “The user would prefer ... They might not prefer ...” 画像格式；
+      - `LME_TEMPORAL_SYSTEM_PROMPT`：针对 `temporal-reasoning` 强化 “Current Date 是唯一时间锚点”，减少 today 歧义；
+      - `LME_ASSISTANT_SYSTEM_PROMPT`：针对 `single-session-assistant` 强制短答案输出，减少冗余与截断风险；
+    - `should_use_longmemeval_prompt(...)`：按 `memory_domain`/`task` 自动启用；
+    - `extract_question_date_from_time_hints(...)`：从 `time_hints` 获取题目日期。
+  - `modules/memory/retrieval.py`
+    - 在 `with_answer=True` 时，如果命中 LongMemEval 且 `time_hints` 提供了 `question_date`，使用 LongMemEval 专用 system prompt + user prompt（包含 `Current Date`）。
+  - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
+    - benchmark 调用 retrieval 时传入 `time_hints={"question_date": <raw question_date>}`。
+
+- 测试（Test）
+  - 新增 `modules/memory/tests/unit/test_qa_longmemeval_prompt.py`：覆盖 prompt 选择与 user prompt 生成。
+
+---
+
+## 55. Patch：LongMemEval 默认使用 LLM Judge 语义打分（2025-12-23）
+
+- 动机（Why）
+  - LongMemEval 的 gold answer 里有大量自由文本（尤其 `single-session-preference`），用字符串包含/等值的“便宜打分”会制造大量假阴性，误导调参方向。
+  - “不配置 judge 时自动降级到规则打分”是危险行为：它会在日志里看起来像“准确率很低”，但本质是在测格式噪声而不是语义。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
+    - 默认启用 judge（与 `e2e_dialog_conv26_session_write_and_retrieval.py` 一致），并提供 `--no-judge` 显式关闭。
+    - judge 不可用时不再静默降级到规则打分：默认跳过 accuracy（`verdict=None`），除非显式 `--no-judge`。
+    - verdict 解析兼容多种 judge 输出形态（`score/binary_correct/label/binary_label`）。
+
+- 验证（Test）
+  - 通过 `python -m compileall` 验证脚本语法正确；实际评测需依赖外部 LLM/存储服务环境。
+
+---
+
+## 56. Patch：LongMemEval benchmark 实时打印运行中准确率（2025-12-23）
+
+- 动机（Why）
+  - 并发跑 200 题时，缺少“运行中准确率/分类型准确率”会让调参变成盲飞（尤其是限流/错误导致 verdict 缺失时）。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
+    - benchmark 阶段每 `--log-every N` 题打印一次：总耗时、累计准确率、按 `question_type` 的运行中准确率（仿照 conv26 脚本风格）。
+    - 仅统计 `verdict != None` 的题（即真正完成 judge/打分的题）；缺失 verdict 的直接跳过统计，避免误导。
+
+- 验证（Test）
+  - 通过 `python -m compileall` 验证脚本语法正确；运行中输出可直接在终端观察。
+
+---
+
+## 57. Patch：统一 LongMemEval QA 模型为 GPT-4o-mini（2025-12-23）
+
+- 动机（Why）
+  - 多 profile 文件会增加维护成本与误用风险；QA 模型统一后更利于对比实验与复现实验结果。
+
+- 实现（What）
+  - `modules/memory/config/memory.config.yaml`：将 `memory.llm.qa.model` 统一设置为 `openai/gpt-4o-mini`（OpenRouter）。

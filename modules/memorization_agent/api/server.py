@@ -460,23 +460,7 @@ async def get_segment_clip(segment_id: str, start: float, end: float):
         raise HTTPException(status_code=400, detail="invalid_path")
     if not out_path.exists():
         tmp_path = base / f".{clip_name}.tmp"
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{start:.3f}",
-            "-to",
-            f"{end:.3f}",
-            "-i",
-            video_path,
-            "-c:v",
-            "libx264",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            str(tmp_path),
-        ]
+        cmd = _build_ffmpeg_clip_cmd(start, end, video_path, tmp_path)
         try:
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if tmp_path.exists():
@@ -495,6 +479,27 @@ async def get_segment_clip(segment_id: str, start: float, end: float):
         filename=out_path.name,
         headers={"Cache-Control": "public, max-age=3600"},
     )
+
+
+def _build_ffmpeg_clip_cmd(start: float, end: float, video_path: str, tmp_path: Path) -> list[str]:
+    duration = end - start
+    return [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-t",
+        f"{duration:.3f}",
+        "-i",
+        video_path,
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        str(tmp_path),
+    ]
 
 
 def main():

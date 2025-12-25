@@ -246,12 +246,20 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
         except Exception:
             mapped_msgs = messages
 
+        try:
+            max_tokens = int(os.getenv("OPENROUTER_MAX_TOKENS", "30000") or "30000")
+        except Exception:
+            max_tokens = 30000
+        if max_tokens <= 0:
+            max_tokens = 30000
+        max_tokens = min(max_tokens, 65536)
+
         payload: Dict[str, Any] = {
             "model": model,
             "messages": mapped_msgs,
             "stream": False,
             # Many OpenRouter upstream providers expect these to be present.
-            "max_tokens": 800,
+            "max_tokens": max_tokens,
             "temperature": 0.2,
         }
         if response_format is not None:

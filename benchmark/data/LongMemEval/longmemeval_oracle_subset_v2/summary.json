@@ -1,0 +1,47 @@
+{
+  "summary": {
+    "knowledge-update": {
+      "correct": 22,
+      "count": 31,
+      "accuracy": 0.7096774193548387,
+      "skipped": 0
+    },
+    "multi-session": {
+      "correct": 32,
+      "count": 54,
+      "accuracy": 0.5925925925925926,
+      "skipped": 0
+    },
+    "single-session-assistant": {
+      "correct": 17,
+      "count": 22,
+      "accuracy": 0.7727272727272727,
+      "skipped": 0
+    },
+    "single-session-preference": {
+      "correct": 0,
+      "count": 12,
+      "accuracy": 0.0,
+      "skipped": 0
+    },
+    "single-session-user": {
+      "correct": 19,
+      "count": 28,
+      "accuracy": 0.6785714285714286,
+      "skipped": 0
+    },
+    "temporal-reasoning": {
+      "correct": 19,
+      "count": 53,
+      "accuracy": 0.3584905660377358,
+      "skipped": 0
+    },
+    "overall": {
+      "correct": 109,
+      "count": 200,
+      "accuracy": 0.545
+    }
+  },
+  "rows": 200,
+  "judge_used": false
+}

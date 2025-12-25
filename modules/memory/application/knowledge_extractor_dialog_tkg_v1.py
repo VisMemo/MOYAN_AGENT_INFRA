@@ -180,6 +180,8 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
     *,
     session_id: str,
     reference_time_iso: Optional[str] = None,
+    trace_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+    trace_include_context: bool = False,
 ) -> Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]]:
     """Build a TKG knowledge extractor using the project LLM adapter (returns None if LLM is not configured)."""
     # Try config-based extract LLM first (preferred)
@@ -213,6 +215,20 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
                 turns=chunk_turns,
                 reference_time_iso=reference_time_iso,
             )
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "build_context",
+                            "session_id": str(session_id),
+                            "chunk_indices": list(chunk_indices),
+                            "turns": len(chunk_turns),
+                            "context": ctx if bool(trace_include_context) else None,
+                            "context_chars": len(ctx),
+                        }
+                    )
+                except Exception:
+                    pass
             raw = adapter.generate(
                 [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -220,7 +236,31 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
                 ],
                 response_format={"type": "json_object"},
             )
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "llm_raw",
+                            "session_id": str(session_id),
+                            "chunk_indices": list(chunk_indices),
+                            "raw": raw,
+                        }
+                    )
+                except Exception:
+                    pass
             items = parse_knowledge_json(raw)
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "parsed_items",
+                            "session_id": str(session_id),
+                            "chunk_indices": list(chunk_indices),
+                            "items": list(items),
+                        }
+                    )
+                except Exception:
+                    pass
             for it in items:
                 stmt = str(it.get("statement") or "").strip()
                 stids = tuple(str(x).strip() for x in (it.get("source_turn_ids") or []) if str(x).strip())
@@ -232,6 +272,17 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
                 seen.add(key)
                 all_items.append(dict(it))
 
+        if trace_hook is not None:
+            try:
+                trace_hook(
+                    {
+                        "stage": "dedup_done",
+                        "session_id": str(session_id),
+                        "facts": len(all_items),
+                    }
+                )
+            except Exception:
+                pass
         return all_items
 
     return _extract

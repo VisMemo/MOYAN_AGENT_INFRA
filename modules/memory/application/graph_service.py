@@ -384,6 +384,21 @@ class GraphService:
         )
         return self._apply_decay(res, key="id")
 
+    async def resolve_entities(
+        self,
+        *,
+        tenant_id: str,
+        name: str,
+        entity_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> list[dict]:
+        return await self.store.query_entities_by_name(
+            tenant_id=tenant_id,
+            name=name,
+            entity_type=entity_type,
+            limit=limit,
+        )
+
     async def event_detail(
         self,
         *,
@@ -422,6 +437,23 @@ class GraphService:
             kind=kind,
             covers_segment=covers_segment,
             covers_event=covers_event,
+            limit=limit,
+        )
+
+    async def list_time_slices_by_range(
+        self,
+        *,
+        tenant_id: str,
+        start_iso: Optional[str],
+        end_iso: Optional[str],
+        kind: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self.store.query_time_slices_by_range(
+            tenant_id=tenant_id,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            kind=kind,
             limit=limit,
         )
 

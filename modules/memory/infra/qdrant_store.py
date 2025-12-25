@@ -186,6 +186,13 @@ class QdrantStore:
         mscope = filters.get("memory_scope")
         if mscope is not None:
             must.append({"key": "metadata.memory_scope", "match": {"value": mscope}})
+        # published (top-level)
+        pub = filters.get("published")
+        if pub is True:
+            # include published or missing; exclude explicit false
+            must_not.append({"key": "published", "match": {"value": False}})
+        elif pub is False:
+            must.append({"key": "published", "match": {"value": False}})
         # character_id (OR across provided ids)
         chars = filters.get("character_id")
         if isinstance(chars, list) and chars:
@@ -786,6 +793,34 @@ class QdrantStore:
             except Exception:
                 pass
             return []
+
+    async def set_published(self, ids: List[str], published: bool) -> int:
+        if not ids:
+            return 0
+        updated = 0
+        payload = {"published": bool(published)}
+        cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+        if not cols:
+            cols = ["memory_text", "memory_image", "memory_audio"]
+
+        def _chunks(lst: List[str], size: int = 128) -> List[List[str]]:
+            return [lst[i:i + size] for i in range(0, len(lst), size)]
+
+        for col in cols:
+            url = f"{self.base}/collections/{col}/points/payload"
+            for chunk in _chunks([str(x) for x in ids if str(x).strip()], 128):
+                if not chunk:
+                    continue
+                body = {"payload": payload, "points": chunk}
+                try:
+                    resp = self.session.post(url, json=body, timeout=10)
+                    if resp.ok:
+                        updated += len(chunk)
+                    else:
+                        self._logger.warning("qdrant.set_published failed: %s %s", resp.status_code, resp.text[:200])
+                except Exception as e:
+                    self._logger.warning("qdrant.set_published error: %s", str(e)[:200])
+        return updated
 
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import os
 import threading
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 import logging
@@ -12,7 +13,7 @@ import hashlib
 import httpx
 import jwt
 from jwt import InvalidTokenError, PyJWKClient
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import PlainTextResponse
 try:
     from dotenv import load_dotenv  # type: ignore
@@ -38,12 +39,23 @@ from modules.memory.application.metrics import (
     inc,
 )
 from modules.memory.application import runtime_config as rtconf
+from modules.memory.application.ingest_jobs import IngestJobStore
+from modules.memory.application.turn_mark_extractor_dialog_v1 import (
+    apply_turn_marks,
+    build_turn_mark_extractor_v1_from_env,
+    default_marks_keep_all,
+    generate_pin_intents,
+    pin_intents_to_facts,
+    validate_and_normalize_marks,
+)
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
+from modules.memory.retrieval import retrieval
+from modules.memory.session_write import session_write
 from urllib.parse import urlparse, urlunparse
 
 MAX_REQUEST_BYTES_FALLBACK = 10 * 1024 * 1024  # 10 MiB
@@ -53,6 +65,8 @@ HIGH_COST_TIMEOUT_FALLBACK = 15.0
 HIGH_COST_FAILURE_THRESHOLD = 4
 HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
+INGEST_RETRY_DELAYS_S = [60, 300, 1800, 7200]
+INGEST_MAX_RETRY_ATTEMPTS = int(os.getenv("MEMORY_INGEST_MAX_RETRY_ATTEMPTS", "0") or 0)
 
 
 class AuthContext(TypedDict, total=False):
@@ -674,6 +688,7 @@ HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "graph_expand": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "graph_search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "retrieval": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
 }
 
 _LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
@@ -690,6 +705,7 @@ _MUTATION_PATHS = {
     "/graph/v0/admin/equiv/approve",
     "/graph/v0/admin/equiv/reject",
     "/graph/v0/admin/purge_source",
+    "/ingest/dialog/v1",
 }
 
 
@@ -765,6 +781,213 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
     breaker.record_failure()
 
 
+_ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
+ingest_store = IngestJobStore({"sqlite_path": _ingest_db_path})
+_ingest_tasks: Dict[str, asyncio.Task] = {}
+
+
+def _next_retry_delay_s(attempt: int) -> int:
+    if attempt <= 0:
+        return int(INGEST_RETRY_DELAYS_S[0])
+    if attempt <= len(INGEST_RETRY_DELAYS_S):
+        return int(INGEST_RETRY_DELAYS_S[attempt - 1])
+    return int(INGEST_RETRY_DELAYS_S[-1])
+
+
+def _track_ingest_task(job_id: str, task: asyncio.Task) -> None:
+    _ingest_tasks[job_id] = task
+
+    def _cleanup(_task: asyncio.Task) -> None:
+        _ingest_tasks.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
+
+
+async def _run_ingest_job(
+    *,
+    job_id: str,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    llm_policy: str,
+) -> None:
+    record = ingest_store.get_job(job_id)
+    if record is None:
+        return
+    if record.status == "COMPLETED":
+        return
+
+    ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
+    marks = list(record.stage2_marks or [])
+    pin_intents = list(record.stage2_pin_intents or [])
+    client_meta = dict(record.client_meta or {})
+    stage2_strict = bool(client_meta.get("stage2_strict")) if client_meta.get("stage2_strict") is not None else False
+    stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
+    stage3_extract = bool(client_meta.get("stage3_extract")) if client_meta.get("stage3_extract") is not None else True
+    if not marks:
+        extractor = None if stage2_skip_llm else build_turn_mark_extractor_v1_from_env()
+        if extractor is None:
+            if str(llm_policy or "best_effort").lower() == "require":
+                err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
+                ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = ingest_store.get_job(job_id)
+                if record is None:
+                    return
+                attempt = int(record.attempts.get("stage2", 0))
+                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+                    ingest_store.update_status(job_id, status="PAUSED")
+                    return
+                delay = _next_retry_delay_s(attempt)
+                next_retry = datetime.now(timezone.utc).timestamp() + delay
+                ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+                async def _retry() -> None:
+                    await asyncio.sleep(float(delay))
+                    await _run_ingest_job(
+                        job_id=job_id,
+                        tenant_id=str(tenant_id),
+                        user_tokens=list(user_tokens),
+                        memory_domain=str(memory_domain),
+                        llm_policy=str(llm_policy),
+                    )
+                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
+                return
+            marks = default_marks_keep_all(record.turns)
+        else:
+            try:
+                raw_marks = extractor(list(record.turns))
+                marks = validate_and_normalize_marks(turns=record.turns, marks=raw_marks, strict=stage2_strict)
+            except Exception as exc:
+                err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = ingest_store.get_job(job_id)
+                if record is None:
+                    return
+                attempt = int(record.attempts.get("stage2", 0))
+                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+                    ingest_store.update_status(job_id, status="PAUSED")
+                    return
+                delay = _next_retry_delay_s(attempt)
+                next_retry = datetime.now(timezone.utc).timestamp() + delay
+                ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+                async def _retry() -> None:
+                    await asyncio.sleep(float(delay))
+                    await _run_ingest_job(
+                        job_id=job_id,
+                        tenant_id=str(tenant_id),
+                        user_tokens=list(user_tokens),
+                        memory_domain=str(memory_domain),
+                        llm_policy=str(llm_policy),
+                    )
+                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
+                return
+        pin_intents = generate_pin_intents(record.turns, marks, window=4)
+        ingest_store.update_stage2(
+            job_id,
+            marks=marks,
+            pin_intents=pin_intents,
+        )
+    elif marks and not pin_intents:
+        pin_intents = generate_pin_intents(record.turns, marks, window=4)
+        if pin_intents:
+            ingest_store.update_stage2(
+                job_id,
+                marks=marks,
+                pin_intents=pin_intents,
+            )
+
+    kept_turns_list = apply_turn_marks(record.turns, marks) if marks else list(record.turns)
+    kept_turns = len(kept_turns_list)
+    ingest_store.update_status(
+        job_id,
+        status="STAGE3_RUNNING",
+        stage="stage3",
+        attempt_inc=True,
+        metrics_patch={"kept_turns": kept_turns},
+    )
+    try:
+        extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
+        res = await session_write(
+            svc,
+            tenant_id=str(tenant_id),
+            user_tokens=list(user_tokens),
+            session_id=str(record.session_id),
+            turns=list(kept_turns_list),
+            memory_domain=str(memory_domain),
+            llm_policy=str(llm_policy),
+            extra_facts=list(extra_facts),
+            turn_marks=list(marks),
+            extract=bool(stage3_extract),
+            write_facts=bool(stage3_extract),
+        )
+        trace = res.get("trace") if isinstance(res, dict) else {}
+        graph_ids = trace.get("graph_ids", {}) if isinstance(trace, dict) else {}
+        event_ids = list(graph_ids.get("event_ids") or []) if isinstance(graph_ids, dict) else []
+        timeslice_id = graph_ids.get("timeslice_id") if isinstance(graph_ids, dict) else None
+        graph_nodes_written = len(event_ids) + (1 if timeslice_id else 0)
+        vector_written = int(res.get("written_entries") or 0) if isinstance(res, dict) else 0
+        ingest_store.update_status(
+            job_id,
+            status="COMPLETED",
+            metrics_patch={
+                "graph_nodes_written": graph_nodes_written,
+                "vector_points_written": vector_written,
+            },
+            error=None,
+            next_retry_at=None,
+        )
+    except Exception as exc:
+        err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
+
+        record = ingest_store.get_job(job_id)
+        if record is None:
+            return
+        attempt = int(record.attempts.get("stage3", 0))
+        if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+            ingest_store.update_status(job_id, status="PAUSED")
+            return
+        delay = _next_retry_delay_s(attempt)
+        next_retry = datetime.now(timezone.utc).timestamp() + delay
+        ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+
+        async def _retry() -> None:
+            await asyncio.sleep(float(delay))
+            await _run_ingest_job(
+                job_id=job_id,
+                tenant_id=str(tenant_id),
+                user_tokens=list(user_tokens),
+                memory_domain=str(memory_domain),
+                llm_policy=str(llm_policy),
+            )
+
+        if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+            _track_ingest_task(job_id, asyncio.create_task(_retry()))
+
+
+def _schedule_ingest_job(
+    *,
+    job_id: str,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    llm_policy: str,
+) -> None:
+    if job_id in _ingest_tasks and not _ingest_tasks[job_id].done():
+        return
+    task = asyncio.create_task(
+        _run_ingest_job(
+            job_id=job_id,
+            tenant_id=str(tenant_id),
+            user_tokens=list(user_tokens),
+            memory_domain=str(memory_domain),
+            llm_policy=str(llm_policy),
+        )
+    )
+    _track_ingest_task(job_id, task)
+
+
 # Lazy services (avoid import-time side effects)
 svc = _LazyProxy(_get_svc, "svc", lambda: _svc is not None)
 graph_svc = _LazyProxy(_get_graph_svc, "graph_svc", lambda: _graph_svc is not None)
@@ -816,6 +1039,18 @@ async def lifespan(app: FastAPI):
                         return
 
                 asyncio.create_task(_ensure_graph_schema())
+    except Exception:
+        pass
+    try:
+        pending_statuses = ["RECEIVED", "STAGE2_FAILED", "STAGE3_FAILED", "STAGE2_RUNNING", "STAGE3_RUNNING"]
+        for job in ingest_store.list_jobs_by_status(pending_statuses):
+            _schedule_ingest_job(
+                job_id=job.job_id,
+                tenant_id=str(job.tenant_id),
+                user_tokens=list(job.user_tokens),
+                memory_domain=str(job.memory_domain),
+                llm_policy=str(job.llm_policy),
+            )
     except Exception:
         pass
     yield
@@ -884,6 +1119,38 @@ class EntityAnchorBody(BaseModel):
     filters: Optional[Dict[str, Any]] = None
     graph_params: Optional[Dict[str, Any]] = None
     topk: int = 20
+
+
+class IngestCursorBody(BaseModel):
+    base_turn_id: Optional[str] = None
+
+
+class IngestDialogBody(BaseModel):
+    session_id: str
+    user_tokens: List[str]
+    memory_domain: str = "dialog"
+    turns: List[Dict[str, Any]]
+    commit_id: Optional[str] = None
+    cursor: Optional[IngestCursorBody] = None
+    client_meta: Optional[Dict[str, Any]] = None
+    llm_policy: str = "require"
+
+
+class RetrievalDialogBody(BaseModel):
+    query: str
+    user_tokens: List[str]
+    memory_domain: str = "dialog"
+    run_id: Optional[str] = None
+    strategy: str = "dialog_v2"
+    topk: int = 30
+    debug: bool = False
+    with_answer: bool = False
+    task: str = "GENERAL"
+    llm_policy: str = "best_effort"
+    backend: str = "tkg"
+    tkg_explain: bool = True
+    entity_hints: Optional[List[str]] = None
+    time_hints: Optional[Dict[str, Any]] = None
 
 
 class WriteBody(BaseModel):
@@ -1062,6 +1329,132 @@ async def object_search(body: ObjectSearchBody, request: Request):
         topk=body.topk,
     )
     return res
+
+
+@app.post("/retrieval/dialog/v2")
+async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("retrieval")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        res = await asyncio.wait_for(
+            retrieval(
+                svc,
+                tenant_id=str(tenant_id),
+                user_tokens=list(body.user_tokens or []),
+                query=str(body.query or ""),
+                strategy=str(body.strategy or "dialog_v2"),
+                topk=int(body.topk),
+                memory_domain=str(body.memory_domain or "dialog"),
+                user_match="all",
+                run_id=(str(body.run_id) if body.run_id else None),
+                debug=bool(body.debug),
+                with_answer=bool(body.with_answer),
+                task=str(body.task or "GENERAL"),
+                llm_policy=str(body.llm_policy or "best_effort"),
+                backend=str(body.backend or "tkg"),
+                tkg_explain=bool(body.tkg_explain),
+                entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
+                time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("retrieval", None)
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("retrieval", exc)
+        raise HTTPException(status_code=504, detail="retrieval_timeout") from None
+    except ValueError as exc:
+        _record_breaker_outcome("retrieval", None)
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            _record_breaker_outcome("retrieval", exc)
+        else:
+            _record_breaker_outcome("retrieval", None)
+        raise
+    except Exception as exc:
+        _record_breaker_outcome("retrieval", exc)
+        raise
+    return res
+
+
+@app.post("/ingest/dialog/v1")
+async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens:
+        raise HTTPException(status_code=400, detail="user_tokens_required")
+    turns = list(body.turns or [])
+    base_turn_id = None
+    if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
+        base_turn_id = str(body.cursor.base_turn_id or "").strip()
+
+    record, created = ingest_store.create_job(
+        session_id=str(body.session_id),
+        commit_id=(str(body.commit_id).strip() if body.commit_id else None),
+        tenant_id=str(tenant_id),
+        turns=turns,
+        user_tokens=list(user_tokens),
+        base_turn_id=base_turn_id,
+        client_meta=(dict(body.client_meta) if isinstance(body.client_meta, dict) else None),
+        memory_domain=str(body.memory_domain or "dialog"),
+        llm_policy=str(body.llm_policy or "require"),
+    )
+    if created:
+        _schedule_ingest_job(
+            job_id=record.job_id,
+            tenant_id=str(record.tenant_id),
+            user_tokens=list(record.user_tokens),
+            memory_domain=str(record.memory_domain),
+            llm_policy=str(record.llm_policy),
+        )
+
+    accepted = len(turns) if created else 0
+    deduped = 0 if created else len(turns)
+    return {
+        "ok": True,
+        "session_id": record.session_id,
+        "job_id": record.job_id,
+        "accepted_turns": accepted,
+        "deduped_turns": deduped,
+        "status": record.status,
+    }
+
+
+@app.get("/ingest/jobs/{job_id}")
+async def ingest_job_status(job_id: str, request: Request):
+    await _enforce_security(request)
+    record = ingest_store.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    return {
+        "job_id": record.job_id,
+        "session_id": record.session_id,
+        "status": record.status,
+        "attempts": dict(record.attempts or {}),
+        "next_retry_at": record.next_retry_at,
+        "last_error": record.last_error,
+        "metrics": record.metrics,
+    }
+
+
+@app.get("/ingest/sessions/{session_id}")
+async def ingest_session_status(session_id: str, request: Request):
+    await _enforce_security(request)
+    data = ingest_store.get_session(session_id)
+    return {
+        "session_id": str(session_id),
+        "latest_job_id": data.get("latest_job_id"),
+        "latest_status": data.get("latest_status"),
+        "cursor_committed": data.get("cursor_committed"),
+    }
 
 
 @app.post("/write")
@@ -1605,6 +1998,34 @@ async def graph_entity_evidences(
         raise
 
 
+@app.get("/graph/v0/entities/resolve")
+async def graph_entities_resolve(
+    request: Request,
+    name: str,
+    entity_type: Optional[str] = Query(None, alias="type"),
+    limit: int = 20,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 200))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.resolve_entities(
+            tenant_id=tenant_id,
+            name=name,
+            entity_type=entity_type,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("entities.resolve", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("entities.resolve", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("entities.resolve", started, "server_error")
+        raise
+
+
 @app.get("/graph/v0/events")
 async def graph_list_events(
     request: Request,
@@ -1911,6 +2332,36 @@ async def graph_list_timeslices(
         raise
     except Exception:
         _record_graph_metrics("timeslices.list", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/timeslices/range")
+async def graph_list_timeslices_range(
+    request: Request,
+    start_iso: Optional[str] = None,
+    end_iso: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 200,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_time_slices_by_range(
+            tenant_id=tenant_id,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            kind=kind,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.range", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.range", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.range", started, "server_error")
         raise
 
 

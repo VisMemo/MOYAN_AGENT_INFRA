@@ -28,6 +28,11 @@ class InMemVectorStore:
     def _passes_filters(self, e: MemoryEntry, filters: Dict[str, Any]) -> bool:
         if not filters:
             return True
+        pub = filters.get("published")
+        if pub is True and e.published is False:
+            return False
+        if pub is False and e.published is not False:
+            return False
         # tenant_id exact match (hard boundary when provided)
         tenant = filters.get("tenant_id")
         if tenant is not None and str(e.metadata.get("tenant_id")) != str(tenant):
@@ -212,3 +217,14 @@ class InMemVectorStore:
     async def delete_ids(self, ids: List[str]) -> None:
         for i in ids:
             self._entries.pop(i, None)
+
+    async def set_published(self, ids: List[str], published: bool) -> int:
+        updated = 0
+        for i in ids or []:
+            e = self._entries.get(str(i))
+            if e is None:
+                continue
+            e.published = bool(published)
+            self._entries[str(i)] = e
+            updated += 1
+        return updated

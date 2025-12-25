@@ -2,6 +2,21 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-25 修复：segment clip 时长计算偏差（-to → -t）
+
+- 目标
+  - 修复 `-ss` 前置输入寻址时，`-to` 误用为绝对结束时间导致片段时长过长的问题。
+- 实现
+  - `modules/memorization_agent/api/server.py`
+    - 抽出 `_build_ffmpeg_clip_cmd`，用 `-t (end - start)` 作为输出时长。
+  - `modules/memorization_agent/tests/unit/test_segment_clip_command.py`
+    - 新增单测，断言使用 `-t` 且时长为 `end - start`。
+- 测试验证
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest modules/memorization_agent/tests/unit/test_segment_clip_command.py -q`
+  - 结果：1 passed
+- 评估
+  - 行为与用户预期一致（start=10,end=15 输出 5 秒），不影响其他 FFmpeg 参数与现有输出格式。
+
 ## 2025-12-24 P0 VLM 模型选择：OpenRouter qwen3-vl-8b-instruct
 
 - 目标

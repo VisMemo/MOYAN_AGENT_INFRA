@@ -402,7 +402,8 @@ Typed TKG Graph 的每个节点也有 `id`，但它不是 MemoryEntry.id 的必�
 实现：`modules/memory/retrieval.py::retrieval`
 
 关键点：
-- `strategy="dialog_v1"`：固定三段式（fact_search + event_search + 融合）
+- 默认策略：`strategy="dialog_v2"`（Event-first 多路并行召回 + RRF 融合 + 可选 explain）
+- `strategy="dialog_v1"`：固定三段式（fact_search + event_search + 融合），主要用于 benchmark 对齐与回归基线
 - `backend="tkg"|"memory"`：
   - `tkg`：用 Qdrant 先召回“utterance index（source=tkg_dialog_utterance_index_v1）”，拿到 `tkg_event_id`，再走 TKG explain（可选）
   - `memory`：走传统 `/search`（episodic）并允许图扩展
@@ -455,4 +456,3 @@ sequenceDiagram
 
 3) **跨用户/跨域/跨 scope 扩展是灾难**  
    代码里已经把 restrict_to_user/domain/scope 作为默认姿态；你如果为了“召回更多”把 allow_cross_* 打开，实际效果通常是把噪声和幻觉放大。
-
