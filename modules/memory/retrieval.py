@@ -103,7 +103,7 @@ def _parse_time_window(
     import re
     from datetime import datetime, timedelta
 
-    dates = re.findall(r"(\\d{4})[/-](\\d{1,2})[/-](\\d{1,2})", q)
+    dates = re.findall(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", q)
     if dates:
         def _to_dt(parts: tuple[str, str, str]) -> datetime:
             y, m, d = (int(parts[0]), int(parts[1]), int(parts[2]))
