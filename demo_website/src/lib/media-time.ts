@@ -27,9 +27,7 @@ export function resolveEvidenceMediaTime({
     return off
   }
 
-  if (typeof start === "number" && start > 0) {
-    if (off >= 0 && off <= start) return start + off
-  }
+  if (typeof start === "number" && off >= 0) return start + off
 
   return off
 }

@@ -663,11 +663,10 @@ function buildSegmentDetail({ seg }: { seg: any }) {
 
 function inferEventTime({ ev, segId, segmentStartById }: { ev: any; segId: string; segmentStartById: Map<string, number> }) {
   if (segId && segmentStartById.has(segId)) return segmentStartById.get(segId) ?? null
-  const iso = safeString(ev.t_abs_start)
-  if (!iso) return null
-  const ms = Date.parse(iso)
-  if (Number.isNaN(ms)) return null
-  return ms / 1000
+  const mediaStart = safeNumber(ev.t_media_start)
+  if (mediaStart !== null) return mediaStart
+  // Avoid mixing absolute epoch seconds with media-relative timeline; fall back to unset.
+  return null
 }
 
 function formatEntityLabel({ entityId }: { entityId: string }) {
