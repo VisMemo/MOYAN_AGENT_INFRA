@@ -37,6 +37,7 @@ def test_graph_client_admin_calls(monkeypatch):
     asyncio.run(client.build_event_relations(source_id="demo.mp4", limit=50))
     asyncio.run(client.build_time_slices(source_id="demo.mp4", modality="video", modes=["media_window"]))
     asyncio.run(client.build_cooccurs(min_weight=2.0))
+    asyncio.run(client.build_first_meetings(limit=123))
 
     assert calls[0]["url"].endswith("/graph/v0/admin/build_event_relations")
     assert calls[0]["headers"]["Authorization"] == "Bearer admin-token"
@@ -51,3 +52,7 @@ def test_graph_client_admin_calls(monkeypatch):
     assert calls[2]["url"].endswith("/graph/v0/admin/build_cooccurs")
     assert calls[2]["headers"]["Authorization"] == "Bearer admin-token"
     assert calls[2]["json"]["min_weight"] == 2.0
+
+    assert calls[3]["url"].endswith("/graph/v0/admin/build_first_meetings")
+    assert calls[3]["headers"]["Authorization"] == "Bearer admin-token"
+    assert calls[3]["json"]["limit"] == 123
