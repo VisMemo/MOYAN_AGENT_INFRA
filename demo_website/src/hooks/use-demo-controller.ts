@@ -6,6 +6,8 @@ import {
   fetchEntityVoiceSamples,
   fetchEventEvidence,
   fetchGraphSnapshot,
+  fetchPendingEquivalences,
+  fetchSemanticSummary,
   objectSearch,
   pollJob,
   purgeGraphBySource,
@@ -16,6 +18,7 @@ import {
 import { getDemoConfig } from "../lib/config"
 import { coerceNumber, resolveEvidenceMediaTime } from "../lib/media-time"
 import {
+  EntityEquivalence,
   FaceSample,
   GraphNode,
   GraphPayload,
@@ -25,6 +28,7 @@ import {
   QuickAnswerState,
   SearchMode,
   SearchHit,
+  SemanticSummary,
   UploadResult,
   VectorPoint,
   VoiceSample
@@ -61,6 +65,10 @@ export function useDemoController() {
   const [searchHints, setSearchHints] = useState<string>("")
   const [vectorPoints, setVectorPoints] = useState<VectorPoint[]>([])
   const [jobProgress, setJobProgress] = useState<JobProgress | null>(null)
+  // Semantic data state
+  const [equivalences, setEquivalences] = useState<EntityEquivalence[]>([])
+  const [semanticSummary, setSemanticSummary] = useState<SemanticSummary>({ episodic: [], semantic: [], equivalence: [] })
+  const [isLoadingSemantic, setIsLoadingSemantic] = useState(false)
   const pollTimer = useRef<number | null>(null)
   const expandedEventIds = useRef<Set<string>>(new Set())
   const faceSampleCache = useRef<Map<string, FaceSample[]>>(new Map())
@@ -122,6 +130,8 @@ export function useDemoController() {
     faceSampleCache.current.clear()
     voiceSampleCache.current.clear()
     setEntityMedia({})
+    setEquivalences([])
+    setSemanticSummary({ episodic: [], semantic: [], equivalence: [] })
   }, [sourceId])
 
   useEffect(() => {
@@ -193,10 +203,35 @@ export function useDemoController() {
     try {
       const g = await fetchGraphSnapshot(requestedSourceId || sourceId)
       setGraph(g)
+      // Load semantic data after graph is loaded
+      void loadSemanticData(requestedSourceId || sourceId)
     } catch (e) {
       setError(parseError(e))
     } finally {
       setIsFetchingGraph(false)
+    }
+  }
+
+  async function loadSemanticData(src?: string) {
+    setIsLoadingSemantic(true)
+    try {
+      const [eqPending, eqApproved, summary] = await Promise.all([
+        fetchPendingEquivalences({ status: "pending", limit: 50 }),
+        fetchPendingEquivalences({ status: "approved", limit: 50 }),
+        fetchSemanticSummary({ sourceId: src || sourceId })
+      ])
+      // Merge pending and approved equivalences
+      const allEquivs = [...eqApproved, ...eqPending]
+      // Also include equivalences from semantic summary
+      const summaryEquivs = summary.equivalence.filter(
+        eq => !allEquivs.some(e => e.id === eq.id)
+      )
+      setEquivalences([...allEquivs, ...summaryEquivs])
+      setSemanticSummary(summary)
+    } catch {
+      // Silent fail - semantic data is optional enhancement
+    } finally {
+      setIsLoadingSemantic(false)
     }
   }
 
@@ -238,6 +273,9 @@ export function useDemoController() {
       setSearchError("")
       setQuestions([])
       setQuickAnswer(null)
+      // Clear semantic data
+      setEquivalences([])
+      setSemanticSummary({ episodic: [], semantic: [], equivalence: [] })
     } catch (e) {
       setError(parseError(e))
     } finally {
@@ -581,6 +619,10 @@ export function useDemoController() {
     vectorPoints,
     jobProgress,
     quickAnswer,
+    // Semantic data
+    equivalences,
+    semanticSummary,
+    isLoadingSemantic,
     selectedNodeId,
     selectedNode,
     error,
@@ -598,7 +640,8 @@ export function useDemoController() {
     ask,
     search,
     runQuickQuestion,
-    selectNode
+    selectNode,
+    loadSemanticData
   }
 }
 

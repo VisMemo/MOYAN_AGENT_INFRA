@@ -5,6 +5,10 @@ export interface GraphNode {
   time: number | null
   detail?: string
   metadata?: Record<string, unknown>
+  // VLM semantic output fields (P0-2)
+  eventType?: string | null  // e.g., "meeting", "call", "walk", "eat"
+  action?: string | null     // e.g., "lock", "unlock", "use_phone", "talk"
+  actorId?: string | null    // Entity ID of the actor
 }
 
 export interface GraphEdge {
@@ -187,4 +191,37 @@ export interface JobProgress {
     mapped_entries?: number
     mapped_edges?: number
   }
+}
+
+// VLM Semantic Output Types
+export interface SemanticTimelineItem {
+  id: string
+  text: string
+  eventType?: string | null
+  action?: string | null
+  actorTag?: string | null
+  timestamp?: number | null
+  start?: number | null
+  end?: number | null
+  clipId?: number | null
+  segmentId?: string | null
+  importance?: number | null
+  images?: string[]
+}
+
+export interface EntityEquivalence {
+  id: string
+  sourceId: string        // e.g., "face_1"
+  targetName: string      // e.g., "John"
+  confidence: number
+  status: "pending" | "approved" | "rejected"
+  sourceType: "face" | "voice"
+  reviewer?: string
+  updatedAt?: string
+}
+
+export interface SemanticSummary {
+  episodic: string[]      // Time-bound facts
+  semantic: string[]      // General knowledge
+  equivalence: EntityEquivalence[]
 }

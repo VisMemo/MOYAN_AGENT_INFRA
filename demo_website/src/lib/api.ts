@@ -2,6 +2,7 @@ import { buildMockGraph, buildMockQA, buildMockSearch } from "./mock-data"
 import { getDemoConfig } from "./config"
 import { resolveEvidenceMediaTime } from "./media-time"
 import {
+  EntityEquivalence,
   FaceSample,
   GraphPayload,
   JobInfo,
@@ -9,6 +10,8 @@ import {
   ObjectSearchResult,
   QuestionTurn,
   SearchResult,
+  SemanticSummary,
+  SemanticTimelineItem,
   SpeechSearchResult,
   UploadResult,
   VoiceSample
@@ -442,6 +445,92 @@ export async function fetchEntityVoiceSamples({
   }).filter((sample: VoiceSample) => !!sample.evidenceId)
 }
 
+// Fetch pending entity equivalences (face/voice → character mappings)
+export async function fetchPendingEquivalences({
+  status = "pending",
+  limit = 100
+}: {
+  status?: "pending" | "approved" | "rejected"
+  limit?: number
+} = {}): Promise<EntityEquivalence[]> {
+  const cfg = getDemoConfig()
+  const headers: Record<string, string> = { "X-Tenant-ID": cfg.tenantId }
+  if (cfg.apiKey) headers["x-api-key"] = cfg.apiKey
+  const qs = new URLSearchParams({ status, limit: String(limit) })
+  try {
+    const res = await fetchJson(`${cfg.apiBase}/graph/v0/admin/equiv/pending?${qs.toString()}`, headers)
+    const items = Array.isArray(res.items) ? res.items : Array.isArray(res) ? res : []
+    return items.map((it: any) => ({
+      id: safeString(it.id),
+      sourceId: safeString(it.source_id || it.sourceId || it.entity_id),
+      targetName: safeString(it.target_name || it.targetName || it.character_name || it.name),
+      confidence: safeNumber(it.confidence) ?? 0.5,
+      status: safeString(it.status) as EntityEquivalence["status"] || "pending",
+      sourceType: safeString(it.source_type || it.sourceType).toLowerCase().includes("voice") ? "voice" : "face",
+      reviewer: safeString(it.reviewer),
+      updatedAt: safeString(it.updated_at || it.updatedAt)
+    })).filter((eq: EntityEquivalence) => eq.id && eq.sourceId)
+  } catch {
+    return []
+  }
+}
+
+// Fetch semantic summary from VLM output
+export async function fetchSemanticSummary({
+  sourceId
+}: {
+  sourceId: string
+}): Promise<SemanticSummary> {
+  const cfg = getDemoConfig()
+  const headers: Record<string, string> = { "X-Tenant-ID": cfg.tenantId }
+  if (cfg.apiKey) headers["x-api-key"] = cfg.apiKey
+  const src = sourceId?.trim() || cfg.defaultRunId
+  const qs = src ? `?source_id=${encodeURIComponent(src)}` : ""
+  try {
+    const res = await fetchJson(`${cfg.apiBase}/graph/v0/semantic_summary${qs}`, headers)
+    return {
+      episodic: Array.isArray(res.episodic) ? res.episodic.map(String) : [],
+      semantic: Array.isArray(res.semantic) ? res.semantic.map(String) : [],
+      equivalence: Array.isArray(res.equivalence) ? res.equivalence.map((eq: any) => ({
+        id: safeString(eq.id),
+        sourceId: safeString(eq.source_id || eq.sourceId),
+        targetName: safeString(eq.target_name || eq.targetName),
+        confidence: safeNumber(eq.confidence) ?? 0.5,
+        status: safeString(eq.status) as EntityEquivalence["status"] || "approved",
+        sourceType: safeString(eq.source_type).toLowerCase().includes("voice") ? "voice" : "face"
+      })) : []
+    }
+  } catch {
+    return { episodic: [], semantic: [], equivalence: [] }
+  }
+}
+
+// Build semantic timeline from graph events (extract VLM output)
+export function buildSemanticTimeline(graph: GraphPayload | null): SemanticTimelineItem[] {
+  if (!graph) return []
+  const events = graph.nodes.filter(n => n.kind === "event")
+  return events
+    .filter(ev => ev.detail || ev.label)
+    .map(ev => {
+      const meta = (ev.metadata || {}) as Record<string, any>
+      return {
+        id: ev.id,
+        text: ev.detail || ev.label,
+        eventType: ev.eventType || safeString(meta.event_type) || null,
+        action: ev.action || safeString(meta.action) || null,
+        actorTag: safeString(meta.actor_tag || meta.actor_id) || null,
+        timestamp: ev.time,
+        start: safeNumber(meta.t_media_start),
+        end: safeNumber(meta.t_media_end),
+        clipId: safeNumber(meta.clip_id) !== null ? Math.floor(safeNumber(meta.clip_id)!) : null,
+        segmentId: safeString(meta.segment_id) || null,
+        importance: safeNumber(meta.importance),
+        images: Array.isArray(meta.images) ? meta.images.map(String) : undefined
+      }
+    })
+    .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
+}
+
 function normalizeGraph(raw: any): GraphPayload {
   if (!raw) {
     return buildMockGraph()
@@ -509,6 +598,12 @@ function normalizeGraph(raw: any): GraphPayload {
       eventIds.add(id)
       const segId = safeString(ev.segment_id)
       const evTime = inferEventTime({ ev, segId, segmentStartById })
+      // Extract VLM structured output fields (P0-2)
+      // Try top-level first, then fall back to metadata (Neo4j may store them differently)
+      const evMeta = (ev.metadata && typeof ev.metadata === "object") ? ev.metadata : {}
+      const eventType = safeString(ev.event_type) || safeString(evMeta.event_type) || null
+      const action = safeString(ev.action) || safeString(evMeta.action) || null
+      const actorId = safeString(ev.actor_id || ev.actor_tag) || safeString(evMeta.actor_id || evMeta.actor_tag) || null
       upsertNode({
         nodesById,
         node: {
@@ -517,7 +612,10 @@ function normalizeGraph(raw: any): GraphPayload {
           kind: "event",
           time: evTime,
           detail: safeString(ev.summary) || "",
-          metadata: ev
+          metadata: ev,
+          eventType,
+          action,
+          actorId
         }
       })
       if (segId && segmentIds.has(segId)) {

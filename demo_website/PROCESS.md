@@ -4,6 +4,209 @@
 
 ---
 
+## 2025-12-26：VLM 数据流修复（VLM Data Flow Fix）
+
+### Why
+- 事件节点的 `summary` 显示 ASR 文本而非 VLM 语义描述
+- `event_type` 和 `action` 字段在 Neo4j 中大多为 null
+- VLM semantic_objects 未正确标记来源
+- 多处代码路径未传播 VLM 字段
+
+### What/How
+
+**1. 诊断日志增强**
+- `modules/memorization_agent/application/pipeline_steps.py`
+  - 在 VLM 解析后添加 `[VLM TRACE]` 日志：统计 VLM vs ASR 对象数量
+  - 在 `merge_semantic_events()` 前后添加 `[MERGE TRACE]` 日志
+  - 在 GEvent 构建后添加 `[CONTRACT TRACE]` 日志
+
+**2. VLM 来源标记**
+- VLM semantic_objects 现显式设置 `source: "llm"`（之前只有 `time_source: "llm_inferred"`）
+- ASR 对象设置 `source: "asr"`
+- `merge_semantic_events()` 使用 `_is_llm_source()` 函数优先匹配 VLM 对象
+
+**3. VLM 字段传播修复**
+- 修复 fallback GEvent 创建路径（异常处理分支）：
+  - 提取并传播 `event_type`, `action`, `actor_id` 字段
+  - 正确设置 `source` 字段（优先使用 `source` 而非 `time_source`）
+
+**4. 根因分析**
+- Neo4j 查询显示：大多数事件 `event_type=null`，但有 VLM 来源的事件（如中文描述）确实有 `event_type`
+- 问题确认：VLM 输出正确时字段能传播；问题出在：
+  1. VLM 可能未启用或未产生输出
+  2. ASR 对象在匹配时可能覆盖 VLM
+  3. 部分代码路径未传播 VLM 字段
+
+### Test
+- 单元测试验证：`merge_semantic_events()` 正确优先 VLM 并传播 event_type/action
+- 需重新运行 ingest pipeline 验证端到端数据流
+
+### 文件变更
+| 文件 | 变更 |
+|------|------|
+| `pipeline_steps.py:2027-2050` | 添加 VLM TRACE 日志 |
+| `pipeline_steps.py:3301-3330` | 添加 MERGE TRACE 日志 |
+| `pipeline_steps.py:3470-3480` | 添加 CONTRACT TRACE 日志 |
+| `pipeline_steps.py:1946` | VLM 对象添加 `source: "llm"` |
+| `pipeline_steps.py:1995` | VLM 对象添加 `source: "llm"` |
+| `pipeline_steps.py:3519-3530` | 修复 fallback 路径 VLM 字段传播 |
+
+---
+
+## 2025-12-26：全新 UI/UX 重新设计（Graph-Centric Layout Redesign）
+
+### Why
+- 原有三栏布局（320px | 1fr | 360px）限制了 3D 图谱画布空间
+- 7+ 个面板垂直堆叠造成视觉混乱和信息过载
+- VLM 语义输出未能突出展示
+- 用户体验缺乏现代感和沉浸感
+
+### What/How
+
+**1. 全新布局架构**
+- 采用图谱为中心的全屏布局：
+  - 紧凑头部栏（52px）：状态显示 + 抽屉开关
+  - 全屏 3D 图谱画布（主体区域）
+  - 左侧滑动抽屉：输入与控制
+  - 右侧滑动抽屉：语义输出展示
+  - 底部时间轴栏（64px）：时间线 + 快速操作
+
+**2. 新增组件**
+- `demo_website/src/components/compact-header.tsx`
+  - 紧凑头部，包含 Logo、状态指示器、抽屉开关按钮
+  - 支持键盘快捷键（⌘1 左抽屉、⌘2 右抽屉、Esc 关闭全部）
+
+- `demo_website/src/components/left-drawer.tsx`
+  - 整合原 UploadPanel、JobStatus、LatencyPanel
+  - 滑动式抽屉，可折叠延迟详情
+  - 毛玻璃（glassmorphism）视觉效果
+
+- `demo_website/src/components/right-drawer.tsx`
+  - 四标签式语义输出展示：
+    - 节点（Node Inspector）：选中节点详情 + VLM 标签
+    - 时间线（Timeline）：事件语义时间线 + eventType/action 标签
+    - 实体（Entities）：身份等价映射（face → character）
+    - 事实（Facts）：情节/语义事实摘要
+
+- `demo_website/src/components/timeline-bar.tsx`
+  - 底部时间轴条，包含：
+    - 节点类型过滤开关（事件/实体/片段/地点）
+    - 时间轴滑块（事件标记可点击）
+    - 快速问题按钮（L1/L2 查询）
+    - 搜索入口
+
+**3. 主布局重写**
+- `demo_website/src/App.tsx`
+  - 全新全屏布局结构
+  - 抽屉状态管理（leftDrawerOpen, rightDrawerOpen）
+  - 节点类型过滤（visibleKinds）
+  - 键盘快捷键支持
+  - 空状态/加载状态/错误状态覆盖层
+
+**4. 图谱画布增强**
+- `demo_website/src/components/graph/graph-canvas.tsx`
+  - 深空主题背景 + 雾效
+  - 节点悬停状态（放大 + 发光环）
+  - 活跃节点显示时间戳
+  - VLM 语义标签（eventType/action）增强显示
+  - 右下角迷你地图（点击可选中节点）
+  - 更好的相机控制
+
+**5. 全新设计系统**
+- `demo_website/src/index.css`
+  - 自定义 CSS 变量（颜色、间距、字体）
+  - Outfit 字体（标题）+ JetBrains Mono（代码/数据）
+  - 毛玻璃面板样式（.glass-panel, .glass-panel-glow）
+  - 抽屉滑动动画（.drawer-left, .drawer-right）
+  - 时间轴渐变条（.timeline-scrubber）
+  - 节点类型徽章（.badge-event, .badge-entity 等）
+  - 淡入动画（.animate-fade-in-up）
+  - 按钮样式（.btn-glass, .btn-accent）
+
+### Test
+- TypeScript 类型检查：`npx tsc --noEmit` ✅ 通过
+- 生产构建：`npm run build` ✅ 成功
+- 注意：需要 Node.js >= 16（使用 `nvm use --lts` 切换）
+
+### 架构图
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ [Logo] Memorization Agent    [Status] [Left] [Right] [?] │ <- CompactHeader
+├──────────────────────────────────────────────────────────┤
+│                                                          │
+│  ┌────────┐                              ┌──────────┐    │
+│  │        │                              │          │    │
+│  │  LEFT  │       3D GRAPH CANVAS        │  RIGHT   │    │
+│  │ DRAWER │       (Full Viewport)        │  DRAWER  │    │
+│  │        │                              │          │    │
+│  └────────┘                              └──────────┘    │
+│                                                          │
+├──────────────────────────────────────────────────────────┤
+│ [Filters] [Timeline Scrubber] [Q1][Q2][Q3][Q4] [Search]  │ <- TimelineBar
+└──────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2025-12-26：VLM 语义输出可视化（Semantic Output Visualization）
+
+### Why
+- Demo 网站缺少 VLM 语义推理输出的可视化：
+  - 缺少 VLM 生成的语义描述（semantic_timeline）
+  - 缺少实体等价映射展示（face_1 → "John"）
+  - 缺少情节/语义事实摘要
+  - 事件节点未显示 action/event_type 标签
+
+### What/How
+
+**1. 类型系统扩展**
+- `demo_website/src/lib/types.ts`
+  - `GraphNode` 新增 VLM 字段：`eventType`, `action`, `actorId`
+  - 新增类型：`SemanticTimelineItem`, `EntityEquivalence`, `SemanticSummary`
+
+**2. API 层增强**
+- `demo_website/src/lib/api.ts`
+  - 新增 `fetchPendingEquivalences()`: 获取待审核/已通过的身份等价映射
+  - 新增 `fetchSemanticSummary()`: 获取 VLM 语义摘要（episodic/semantic facts）
+  - 新增 `buildSemanticTimeline()`: 从图谱事件构建语义时间线
+  - `normalizeGraph()` 增强：提取事件的 `event_type`, `action`, `actor_id` 字段
+
+**3. SemanticPanel 组件**
+- `demo_website/src/components/semantic-panel.tsx`（新增）
+  - 展示身份映射（face/voice → character）
+  - 展示语义时间线（带 eventType/action/actorTag 标签）
+  - 展示情节记忆（episodic facts）
+  - 展示语义知识（semantic facts）
+  - 点击项可定位到图谱节点
+
+**4. InfoPanel 增强**
+- `demo_website/src/App.tsx`
+  - 事件节点显示 VLM 语义标签（eventType/action/actor）
+  - 实体节点显示已识别身份名称
+  - 使用 `resolveEntityName()` 解析 face_x → 人物名
+
+**5. GraphCanvas 增强**
+- `demo_website/src/components/graph/graph-canvas.tsx`
+  - 事件节点标签下方显示 eventType/action 标签
+  - 选中时显示完整语义信息
+
+**6. Controller Hook 扩展**
+- `demo_website/src/hooks/use-demo-controller.ts`
+  - 新增状态：`equivalences`, `semanticSummary`, `isLoadingSemantic`
+  - 新增 `loadSemanticData()`: 图谱刷新后自动加载语义数据
+  - 清理/切换 source 时重置语义数据
+
+### Test
+- Lint 检查通过（无 TypeScript 错误）
+- 构建需 Node.js >= 16（当前环境为 v12，需升级后验证）
+
+### 后续
+- 后端需实现 `/graph/v0/semantic_summary` 端点（当前 fallback 返回空数组）
+- 可考虑在 3D 图谱中用颜色/大小编码事件重要性
+
+---
+
 ## 2025-12-25：事件详情对齐语音证据 + Demo 清理入口
 
 ### Why
