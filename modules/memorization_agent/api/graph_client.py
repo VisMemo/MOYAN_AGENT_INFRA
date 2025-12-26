@@ -286,5 +286,19 @@ class GraphApiClient:
                 raise RuntimeError(f"build_cooccurs failed: {resp.status_code} {resp.text}")
             return resp.json()
 
+    async def build_first_meetings(self, *, tenant_id: str | None = None, limit: int = 5000):
+        tid = tenant_id or self.tenant_id
+        url = f"{self.api_base}/graph/v0/admin/build_first_meetings"
+        headers = {"X-Tenant-ID": tid, "Content-Type": "application/json"}
+        token = self.admin_token or self.token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = {"limit": int(limit)}
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(f"build_first_meetings failed: {resp.status_code} {resp.text}")
+            return resp.json()
+
 
 __all__ = ["GraphApiClient"]

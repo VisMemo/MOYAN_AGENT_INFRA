@@ -1854,6 +1854,69 @@ async def graph_equiv_reject(body: RejectEquivBody, request: Request):
     return {"ok": True, "updated": res.get("updated", 0)}
 
 
+@app.get("/graph/v0/semantic_summary")
+async def graph_semantic_summary(request: Request, source_id: Optional[str] = None, limit: int = 100):
+    """Get VLM semantic summary: episodic facts, semantic facts, and equivalences.
+    
+    This endpoint aggregates VLM-generated semantic outputs for display in the demo UI.
+    """
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        # 1. Get episodic facts from events with VLM descriptions
+        events = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            limit=limit,
+        )
+        episodic: list[str] = []
+        semantic: list[str] = []
+        
+        for ev in events:
+            summary = ev.get("summary") or ""
+            source = ev.get("source") or ""
+            event_type = ev.get("event_type")
+            
+            # VLM-generated events (source=llm) with Chinese/rich descriptions
+            if source == "llm" and summary:
+                # Check if this looks like a VLM semantic description (not just detection summary)
+                if not summary.startswith(("object(s)", "face(s)", "voice segment")):
+                    episodic.append(summary)
+            
+            # Events with event_type are semantic facts
+            if event_type and summary:
+                semantic.append(f"[{event_type}] {summary}")
+        
+        # 2. Get equivalences
+        pending_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="pending", limit=50)
+        approved_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="approved", limit=50)
+        
+        equivalence: list[dict] = []
+        for eq in pending_equivs + approved_equivs:
+            if isinstance(eq, dict):
+                equivalence.append({
+                    "id": eq.get("id") or eq.get("pending_id"),
+                    "sourceId": eq.get("source_id") or eq.get("tag"),
+                    "targetName": eq.get("target_name") or eq.get("character"),
+                    "confidence": eq.get("confidence", 1.0),
+                    "status": eq.get("status", "pending"),
+                    "sourceType": eq.get("source_type", "face"),
+                    "reviewer": eq.get("reviewer"),
+                    "updatedAt": eq.get("updated_at"),
+                })
+        
+        _record_graph_metrics("semantic_summary", started)
+        return {
+            "episodic": episodic[:50],  # Limit to 50 items
+            "semantic": semantic[:50],
+            "equivalence": equivalence,
+        }
+    except Exception as exc:
+        _record_graph_metrics("semantic_summary", started, "server_error")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 class CleanupTTLBody(BaseModel):
     buffer_hours: float = 24.0
     limit: int = 500

@@ -499,6 +499,15 @@ class GraphService:
     ) -> dict:
         return await self.store.build_cooccurs_from_timeslices(tenant_id=tenant_id, min_weight=min_weight)
 
+    async def build_first_meetings(
+        self,
+        *,
+        tenant_id: str,
+        limit: int = 5000,
+    ) -> dict:
+        """Generate FIRST_MEET edges from earliest co-involved events per entity pair."""
+        return await self.store.build_first_meetings(tenant_id=tenant_id, limit=limit)
+
     async def purge_source(
         self,
         *,
