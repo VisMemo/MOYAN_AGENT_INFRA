@@ -5,6 +5,8 @@ import { EntityVoiceSamples } from "./components/entity-voice-samples"
 import { GraphCanvas } from "./components/graph/graph-canvas"
 import { TimelineLegend } from "./components/graph/timeline-legend"
 import { JobStatus } from "./components/job-status"
+import { LatencyPanel } from "./components/latency-panel"
+import { QdrantVizPanel } from "./components/qdrant-viz"
 import { QuickQuestionPanel } from "./components/quick-question-panel"
 import { SearchPanel } from "./components/search-panel"
 import { UploadPanel } from "./components/upload-panel"
@@ -23,6 +25,9 @@ function App() {
     entityMedia,
     searchResults,
     searchError,
+    searchHints,
+    vectorPoints,
+    jobProgress,
     quickAnswer,
     selectedNode,
     selectedNodeId,
@@ -70,6 +75,10 @@ function App() {
               isFetchingGraph={isFetchingGraph}
               isExpanding={isExpanding}
             />
+            <LatencyPanel
+              progress={jobProgress}
+              isRunning={job.status === "running"}
+            />
             <InfoPanel
               graph={graph}
               selected={nodeDetail}
@@ -105,13 +114,15 @@ function App() {
               hits={searchResults}
               isSearching={isSearching}
               error={searchError}
+              hints={searchHints}
               graph={graph}
               onSearch={search}
               onSelectNode={selectNode}
               selectedNodeId={selectedNodeId}
-              className="h-[260px]"
+              className="h-[280px]"
             />
-            <ChatPanel questions={questions} onAsk={ask} selected={nodeDetail} className="h-[240px]" />
+            <QdrantVizPanel points={vectorPoints} selectedNodeId={selectedNodeId} onSelect={selectNode} className="h-[260px]" />
+            <ChatPanel questions={questions} onAsk={ask} selected={nodeDetail} className="h-[220px]" />
           </div>
         </div>
       </div>

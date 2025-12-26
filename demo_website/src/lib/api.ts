@@ -5,6 +5,7 @@ import {
   FaceSample,
   GraphPayload,
   JobInfo,
+  JobProgress,
   ObjectSearchResult,
   QuestionTurn,
   SearchResult,
@@ -49,7 +50,7 @@ export async function createJob({ videoPath, runId }: { videoPath: string; runId
   return { jobId: String(body.task_id || rid), status: body.status === "succeeded" ? "succeeded" : "running" }
 }
 
-export async function pollJob({ jobId }: { jobId: string }): Promise<{ job: JobInfo }> {
+export async function pollJob({ jobId }: { jobId: string }): Promise<{ job: JobInfo; progress: JobProgress | null }> {
   const cfg = getDemoConfig()
   if (!jobId) {
     throw new Error("缺少 jobId")
@@ -66,7 +67,24 @@ export async function pollJob({ jobId }: { jobId: string }): Promise<{ job: JobI
     status,
     error: body.error
   }
-  return { job }
+
+  // Extract progress data
+  const rawProgress = body.progress
+  let progress: JobProgress | null = null
+  if (rawProgress && typeof rawProgress === "object") {
+    progress = {
+      steps: Array.isArray(rawProgress.steps) ? rawProgress.steps : [],
+      steps_total: typeof rawProgress.steps_total === "number" ? rawProgress.steps_total : 9,
+      run_latency_ms: typeof rawProgress.run_latency_ms === "number" ? rawProgress.run_latency_ms : null,
+      trace_id: typeof rawProgress.trace_id === "string" ? rawProgress.trace_id : null,
+      routing_ctx: rawProgress.routing_ctx,
+      build_graph: rawProgress.build_graph,
+      fusion: rawProgress.fusion,
+      write_memory: rawProgress.write_memory
+    }
+  }
+
+  return { job, progress }
 }
 
 export async function fetchGraphSnapshot(sourceId?: string): Promise<GraphPayload> {

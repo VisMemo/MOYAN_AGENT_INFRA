@@ -87,6 +87,8 @@ export interface SearchResult {
   trace?: Record<string, unknown>
 }
 
+export type SearchMode = "semantic" | "speech" | "object"
+
 export interface SpeechSearchUtterance {
   entryId: string
   text: string
@@ -134,4 +136,55 @@ export interface QuickAnswerState {
   summary?: string
   items: QuickAnswerItem[]
   error?: string
+}
+
+export interface VectorPoint {
+  id: string
+  label: string
+  targetId?: string
+  kind?: string
+  score?: number
+  time?: number | null
+  x: number
+  y: number
+  z?: number
+}
+
+// Pipeline latency tracking
+export interface StepLatency {
+  name: string
+  status: string
+  latency_ms: number | null
+  attempt: number | null
+  attempts: number | null
+}
+
+export interface JobProgress {
+  steps: StepLatency[]
+  steps_total: number
+  run_latency_ms: number | null
+  trace_id: string | null
+  routing_ctx?: {
+    tenant_id?: string
+    run_id?: string
+    user_id?: string[]
+    memory_domain?: string
+  }
+  build_graph?: {
+    vg_nodes?: number
+    vg_edges?: number
+    node_types?: Record<string, number>
+    edge_types?: Record<string, number>
+  }
+  fusion?: {
+    face_links?: number
+    voice_links?: number
+    semantic_links?: number
+    episodes?: number
+  }
+  write_memory?: {
+    written?: number
+    mapped_entries?: number
+    mapped_edges?: number
+  }
 }
