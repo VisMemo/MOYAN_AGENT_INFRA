@@ -289,7 +289,7 @@ def create_service() -> MemoryService:
         import logging
         # Silence verbose neo4j driver logs
         logging.getLogger("neo4j").setLevel(logging.WARNING)
-        logging.getLogger("neo4j.notifications").setLevel(logging.WARNING)
+        logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
         # Optional debug line, controlled by env MEMORY_GRAPH_DEBUG
         if str(os.getenv("MEMORY_GRAPH_DEBUG", "")).lower() in ("1", "true", "yes"):  # pragma: no cover
             logging.getLogger(__name__).warning(
@@ -2262,6 +2262,10 @@ class BuildCooccursBody(BaseModel):
     min_weight: float = 1.0
 
 
+class BuildFirstMeetingsBody(BaseModel):
+    limit: int = 5000
+
+
 @app.post("/graph/v0/admin/build_cooccurs")
 async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
     ctx = await _enforce_security(request, require_signature=True)
@@ -2276,6 +2280,23 @@ async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
         return {"result": res}
     except Exception:
         _record_graph_metrics("admin.cooccurs", started, "server_error")
+        raise
+
+
+@app.post("/graph/v0/admin/build_first_meetings")
+async def graph_build_first_meetings(body: BuildFirstMeetingsBody, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.build_first_meetings(
+            tenant_id=tenant_id,
+            limit=body.limit,
+        )
+        _record_graph_metrics("admin.first_meetings", started)
+        return {"result": res}
+    except Exception:
+        _record_graph_metrics("admin.first_meetings", started, "server_error")
         raise
 
 
