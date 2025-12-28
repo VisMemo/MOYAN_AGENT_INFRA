@@ -43,6 +43,7 @@ dependencies = [
   "python-multipart>=0.0.20",
   "faster-whisper>=1.2.1",
   "socksio>=1.0.0",
+  "starlette>=0.50.0",
 ]
 
 [project.optional-dependencies]

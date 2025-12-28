@@ -81,7 +81,7 @@ def test_jwt_auth_allows_search(monkeypatch):
             }
         ]
     }
-    server = _start_jwks_server(jwks)
+    # Avoid binding local HTTP server in sandbox; JWKS fetch is bypassed via monkeypatch.
     token = jwt.encode(
         {"sub": "user1", "aud": "aud1", "iss": "issuer1", "tenant_id": "tenantA"},
         secret,
@@ -92,7 +92,7 @@ def test_jwt_auth_allows_search(monkeypatch):
         monkeypatch,
         {
             "MEMORY_API_AUTH_ENABLED": "true",
-            "MEMORY_API_JWKS_URL": f"http://127.0.0.1:{server.server_port}/jwks.json",
+            "MEMORY_API_JWKS_URL": "http://jwks.local/jwks.json",
             "MEMORY_API_JWT_AUD": "aud1",
             "MEMORY_API_JWT_ISS": "issuer1",
             "MEMORY_API_SIGNING_REQUIRED": "false",
@@ -108,7 +108,6 @@ def test_jwt_auth_allows_search(monkeypatch):
     monkeypatch.setattr(srv.svc, "search", _search_stub)
     client = TestClient(srv.app)
     res = client.post("/search", headers={"X-API-Token": token}, json={"query": "hi", "topk": 1})
-    server.shutdown()
 
     assert res.status_code == 200
     assert res.json()["ok"] is True
@@ -178,3 +177,88 @@ def test_circuit_breaker_short_circuits_after_timeout(monkeypatch):
 
     assert first.status_code == 504
     assert second.status_code == 503
+
+
+def test_scope_enforced_for_jwt(monkeypatch):
+    srv = _reload_server(
+        monkeypatch,
+        {
+            "MEMORY_API_AUTH_ENABLED": "true",
+            "MEMORY_API_JWKS_URL": "http://jwks.local",
+            "MEMORY_API_SIGNING_REQUIRED": "false",
+        },
+    )
+
+    monkeypatch.setattr(
+        srv,
+        "_decode_jwt_token",
+        lambda tok, settings: {"sub": "user1", "tenant_id": "tenantA", "scopes": ["memory.read"]},
+    )
+
+    async def _search_stub(*args, **kwargs):
+        return await _stub_model({"ok": True})
+
+    async def _write_stub(*args, **kwargs):
+        return await _stub_model({"version": "v-scope"})
+
+    monkeypatch.setattr(srv.svc, "search", _search_stub)
+    monkeypatch.setattr(srv.svc, "write", _write_stub)
+
+    client = TestClient(srv.app)
+    token = "jwt-token"
+
+    res_read = client.post("/search", headers={"X-API-Token": token}, json={"query": "hi", "topk": 1})
+    res_write = client.post("/write", headers={"X-API-Token": token}, json={"entries": [], "links": [], "upsert": True})
+
+    assert res_read.status_code == 200
+    assert res_write.status_code == 403
+
+
+def test_jwt_without_scopes_allows_legacy_access(monkeypatch):
+    srv = _reload_server(
+        monkeypatch,
+        {
+            "MEMORY_API_AUTH_ENABLED": "true",
+            "MEMORY_API_JWKS_URL": "http://jwks.local",
+            "MEMORY_API_SIGNING_REQUIRED": "false",
+        },
+    )
+
+    monkeypatch.setattr(
+        srv,
+        "_decode_jwt_token",
+        lambda tok, settings: {"sub": "user1", "tenant_id": "tenantA"},
+    )
+
+    async def _write_stub(*args, **kwargs):
+        return await _stub_model({"version": "v-legacy"})
+
+    monkeypatch.setattr(srv.svc, "write", _write_stub)
+
+    client = TestClient(srv.app)
+    res = client.post("/write", headers={"X-API-Token": "jwt-token"}, json={"entries": [], "links": [], "upsert": True})
+
+    assert res.status_code == 200
+
+
+def test_authorization_header_fallback(monkeypatch):
+    srv = _reload_server(
+        monkeypatch,
+        {
+            "MEMORY_API_AUTH_ENABLED": "true",
+            "MEMORY_API_TOKEN": "static-token",
+            "MEMORY_API_TENANT_ID": "tenant-sign",
+            "MEMORY_API_SIGNING_REQUIRED": "false",
+        },
+    )
+
+    async def _search_stub(*args, **kwargs):
+        return await _stub_model({"ok": True})
+
+    monkeypatch.setattr(srv.svc, "search", _search_stub)
+    client = TestClient(srv.app)
+
+    res = client.post("/search", headers={"Authorization": "Bearer static-token"}, json={"query": "hi", "topk": 1})
+
+    assert res.status_code == 200
+    assert res.headers.get("x-request-id")

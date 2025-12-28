@@ -4,8 +4,18 @@ import json
 from typing import Any, Dict, List, Optional
 
 import httpx
+import pytest
 
 from omem import MemoryClient
+from omem.client import (
+    RetryConfig,
+    OmemAuthError,
+    OmemForbiddenError,
+    OmemPayloadTooLargeError,
+    OmemQuotaExceededError,
+    OmemServerError,
+    OmemValidationError,
+)
 
 
 def _json_response(payload: Dict[str, Any], *, status_code: int = 200) -> httpx.Response:
@@ -41,6 +51,8 @@ def test_omem_commit_posts_ingest_dialog_v1_with_delta_turns() -> None:
     assert seen["path"] == "/ingest/dialog/v1"
     assert seen["headers"].get("x-tenant-id") == "t1"
     assert seen["headers"].get("x-api-token") == "tok"
+    assert seen["headers"].get("authorization") == "Bearer tok"
+    assert seen["headers"].get("x-request-id")
 
     body = seen["json"]
     assert body["session_id"] == "sess_1"
@@ -116,3 +128,91 @@ def test_omem_session_sync_cursor_updates_next_turn_index() -> None:
     t = s.append_turn(role="user", text="next")
     assert t.turn_id == "t0013"
 
+
+def test_omem_retries_on_rate_limit() -> None:
+    calls = {"count": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                status_code=429,
+                headers={"Retry-After": "0", "Content-Type": "application/json"},
+                text=json.dumps({"error": "rate_limit_exceeded"}),
+            )
+        return _json_response({"ok": True, "evidence": []})
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, timeout=5.0)
+
+    c = MemoryClient(
+        base_url="http://mem:8000",
+        tenant_id="t1",
+        user_tokens=["u:1"],
+        http=http,
+        retry_config=RetryConfig(max_retries=1, base_backoff_seconds=0.0, max_wait_seconds=0.0),
+    )
+    res = c.retrieve_dialog_v2(query="retry me")
+    assert res.get("ok") is True
+    assert calls["count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "exc_type"),
+    [
+        (400, OmemValidationError),
+        (401, OmemAuthError),
+        (402, OmemQuotaExceededError),
+        (403, OmemForbiddenError),
+        (413, OmemPayloadTooLargeError),
+        (500, OmemServerError),
+    ],
+)
+def test_omem_error_classification(status_code: int, exc_type: type[Exception]) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=status_code,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps({"error": f"err_{status_code}"}),
+        )
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, timeout=5.0)
+    c = MemoryClient(
+        base_url="http://mem:8000",
+        tenant_id="t1",
+        user_tokens=["u:1"],
+        http=http,
+        retry_config=RetryConfig(max_retries=0),
+    )
+
+    with pytest.raises(exc_type):
+        c.retrieve_dialog_v2(query="boom")
+
+
+def test_omem_retries_on_503_then_succeeds() -> None:
+    calls = {"count": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                status_code=503,
+                headers={"Content-Type": "application/json", "Retry-After": "0"},
+                text=json.dumps({"error": "service_unavailable"}),
+            )
+        return _json_response({"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, timeout=5.0)
+    c = MemoryClient(
+        base_url="http://mem:8000",
+        tenant_id="t1",
+        user_tokens=["u:1"],
+        http=http,
+        retry_config=RetryConfig(max_retries=1, base_backoff_seconds=0.0, max_wait_seconds=0.0),
+    )
+
+    res = c.retrieve_dialog_v2(query="retry 503")
+    assert res.get("ok") is True
+    assert calls["count"] == 2

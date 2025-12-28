@@ -146,6 +146,9 @@ memory:
       burst: 30
       high_cost_timeout_seconds: 15
       max_request_bytes: 10485760
+    retrieval:
+      with_answer_enabled: true
+      with_answer_scope: ""
 
   write:
     batch:
