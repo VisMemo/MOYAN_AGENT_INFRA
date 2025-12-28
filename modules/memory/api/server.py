@@ -39,6 +39,13 @@ from modules.memory.application.metrics import (
     record_ttl_cleanup,
     inc,
 )
+from modules.memory.application.llm_adapter import (
+    LLMUsageContext,
+    reset_llm_usage_context,
+    reset_llm_usage_hook,
+    set_llm_usage_context,
+    set_llm_usage_hook,
+)
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.application.ingest_jobs import IngestJobStore
 from modules.memory.application.turn_mark_extractor_dialog_v1 import (
@@ -452,6 +459,24 @@ def _api_limits() -> dict:
     }
 
 
+def _with_answer_settings() -> dict:
+    cfg = load_memory_config()
+    api = ((cfg.get("memory", {}) or {}).get("api", {}) or {})
+    retrieval = api.get("retrieval") or {}
+    enabled = bool(retrieval.get("with_answer_enabled", True))
+    scope = str(retrieval.get("with_answer_scope") or "").strip()
+    enabled_env = os.getenv("MEMORY_API_WITH_ANSWER_ENABLED")
+    scope_env = os.getenv("MEMORY_API_WITH_ANSWER_SCOPE")
+    if enabled_env not in (None, "", "${MEMORY_API_WITH_ANSWER_ENABLED}"):
+        enabled = str(enabled_env).lower() in {"1", "true", "yes", "on"}
+    if scope_env not in (None, "", "${MEMORY_API_WITH_ANSWER_SCOPE}"):
+        scope = str(scope_env).strip()
+    return {
+        "enabled": enabled,
+        "required_scope": scope,
+    }
+
+
 _JWK_CLIENTS: Dict[str, Tuple[PyJWKClient, float]] = {}
 
 
@@ -661,6 +686,21 @@ async def _require_signature(request: Request, ctx: AuthContext) -> None:
     _record_security_event("signature", "ok", tenant=tenant_id, detail=None, request=request)
 
 
+def _enforce_with_answer(ctx: AuthContext) -> None:
+    if not WITH_ANSWER_SETTINGS.get("enabled", True):
+        raise HTTPException(status_code=403, detail="with_answer_disabled")
+    required_scope = str(WITH_ANSWER_SETTINGS.get("required_scope") or "").strip()
+    if not required_scope:
+        return
+    scopes = list(ctx.get("scopes") or [])
+    if not scopes:
+        return
+    if "memory.admin" in scopes:
+        return
+    if required_scope not in scopes:
+        raise HTTPException(status_code=403, detail="with_answer_forbidden")
+
+
 async def _enforce_security(request: Request, *, require_signature: bool = False) -> AuthContext:
     ctx = _authenticate_request(request)
     required_scope = _required_scope_for_path(request.url.path)
@@ -768,6 +808,7 @@ def _resolve_rate_limit_key(request: Request) -> str:
 
 
 API_LIMITS = _api_limits()
+WITH_ANSWER_SETTINGS = _with_answer_settings()
 MAX_REQUEST_BYTES = API_LIMITS.get("max_request_bytes", MAX_REQUEST_BYTES_FALLBACK)
 RATE_LIMITER: Optional[TenantRateLimiter] = None
 if API_LIMITS.get("rate_limit_enabled"):
@@ -897,6 +938,7 @@ _ingest_tasks: Dict[str, asyncio.Task] = {}
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
 _usage_wal_task: Optional[asyncio.Task] = None
+_llm_usage_hook_token: Optional[object] = None
 
 
 def _init_usage_wal() -> Optional[UsageWAL]:
@@ -914,6 +956,55 @@ def _emit_usage_event(payload: Dict[str, Any]) -> None:
     except Exception:
         # Usage WAL is best-effort locally; upstream delivery is guaranteed by WAL flush.
         return
+
+
+def _hash_usage_event_id(prefix: str, seed: str) -> str:
+    digest = hashlib.sha256(seed.encode()).hexdigest()[:32]
+    return f"{prefix}_{digest}"
+
+
+def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    stage = str(payload.get("stage") or "").strip()
+    if not tenant_id or not stage:
+        return
+    api_key_id = str(payload.get("api_key_id") or "").strip() or None
+    request_id = str(payload.get("request_id") or "").strip() or None
+    job_id = str(payload.get("job_id") or "").strip() or None
+    session_id = str(payload.get("session_id") or "").strip() or None
+    call_index = payload.get("call_index")
+    try:
+        call_index_int = int(call_index) if call_index is not None else 0
+    except Exception:
+        call_index_int = 0
+    anchor = job_id or request_id or ""
+    if not anchor:
+        return
+    seed = f"{tenant_id}|{api_key_id or ''}|{anchor}|{stage}|{call_index_int}"
+    event_id = _hash_usage_event_id("llm", seed)
+    _emit_usage_event(
+        {
+            "event_id": event_id,
+            "event_type": "llm",
+            "tenant_id": tenant_id,
+            "api_key_id": api_key_id,
+            "request_id": request_id,
+            "job_id": job_id,
+            "session_id": session_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "metrics": {
+                "stage": stage,
+                "provider": payload.get("provider"),
+                "model": payload.get("model"),
+                "prompt_tokens": payload.get("prompt_tokens"),
+                "completion_tokens": payload.get("completion_tokens"),
+                "total_tokens": payload.get("total_tokens"),
+                "tokens_missing": bool(payload.get("tokens_missing")),
+                "call_index": call_index_int,
+                "source": payload.get("source"),
+            },
+        }
+    )
 
 
 def _next_retry_delay_s(attempt: int) -> int:
@@ -985,7 +1076,22 @@ async def _run_ingest_job(
             marks = default_marks_keep_all(record.turns)
         else:
             try:
-                raw_marks = extractor(list(record.turns))
+                ctx_token = set_llm_usage_context(
+                    LLMUsageContext(
+                        tenant_id=str(record.tenant_id),
+                        api_key_id=(str(record.api_key_id) if record.api_key_id else None),
+                        request_id=(str(record.request_id) if record.request_id else None),
+                        stage="stage2",
+                        job_id=str(record.job_id),
+                        session_id=str(record.session_id),
+                        call_index=None,
+                        source="turn_mark_extractor",
+                    )
+                )
+                try:
+                    raw_marks = extractor(list(record.turns))
+                finally:
+                    reset_llm_usage_context(ctx_token)
                 marks = validate_and_normalize_marks(turns=record.turns, marks=raw_marks, strict=stage2_strict)
             except Exception as exc:
                 err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
@@ -1038,19 +1144,34 @@ async def _run_ingest_job(
     )
     try:
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
-        res = await session_write(
-            svc,
-            tenant_id=str(tenant_id),
-            user_tokens=list(user_tokens),
-            session_id=str(record.session_id),
-            turns=list(kept_turns_list),
-            memory_domain=str(memory_domain),
-            llm_policy=str(llm_policy),
-            extra_facts=list(extra_facts),
-            turn_marks=list(marks),
-            extract=bool(stage3_extract),
-            write_facts=bool(stage3_extract),
+        ctx_token = set_llm_usage_context(
+            LLMUsageContext(
+                tenant_id=str(record.tenant_id),
+                api_key_id=(str(record.api_key_id) if record.api_key_id else None),
+                request_id=(str(record.request_id) if record.request_id else None),
+                stage="stage3",
+                job_id=str(record.job_id),
+                session_id=str(record.session_id),
+                call_index=None,
+                source="session_write",
+            )
         )
+        try:
+            res = await session_write(
+                svc,
+                tenant_id=str(tenant_id),
+                user_tokens=list(user_tokens),
+                session_id=str(record.session_id),
+                turns=list(kept_turns_list),
+                memory_domain=str(memory_domain),
+                llm_policy=str(llm_policy),
+                extra_facts=list(extra_facts),
+                turn_marks=list(marks),
+                extract=bool(stage3_extract),
+                write_facts=bool(stage3_extract),
+            )
+        finally:
+            reset_llm_usage_context(ctx_token)
         trace = res.get("trace") if isinstance(res, dict) else {}
         graph_ids = trace.get("graph_ids", {}) if isinstance(trace, dict) else {}
         event_ids = list(graph_ids.get("event_ids") or []) if isinstance(graph_ids, dict) else []
@@ -1201,15 +1322,20 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     try:
-        global _usage_wal, _usage_wal_stop, _usage_wal_task
+        global _usage_wal, _usage_wal_stop, _usage_wal_task, _llm_usage_hook_token
         if _usage_wal is None:
             _usage_wal = _init_usage_wal()
         if _usage_wal is not None and _usage_wal_task is None:
             _usage_wal_stop = asyncio.Event()
             _usage_wal_task = asyncio.create_task(_usage_wal.run_flush_loop(_usage_wal_stop))
+        if _usage_wal is not None and _llm_usage_hook_token is None:
+            _llm_usage_hook_token = set_llm_usage_hook(_handle_llm_usage_event)
     except Exception:
         pass
     yield
+    if _llm_usage_hook_token is not None:
+        reset_llm_usage_hook(_llm_usage_hook_token)
+        _llm_usage_hook_token = None
     if _usage_wal_stop is not None:
         _usage_wal_stop.set()
     if _usage_wal_task is not None:
@@ -1506,6 +1632,21 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
+    llm_ctx_token: Optional[object] = None
+    if bool(body.with_answer):
+        _enforce_with_answer(ctx)
+        llm_ctx_token = set_llm_usage_context(
+            LLMUsageContext(
+                tenant_id=str(tenant_id),
+                api_key_id=(str(ctx.get("subject")) if ctx.get("subject") else None),
+                request_id=_request_id_from_request(request),
+                stage="retrieval_qa",
+                job_id=None,
+                session_id=(str(body.run_id) if body.run_id else None),
+                call_index=None,
+                source="retrieval_qa",
+            )
+        )
     try:
         res = await asyncio.wait_for(
             retrieval(
@@ -1545,6 +1686,9 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     except Exception as exc:
         _record_breaker_outcome("retrieval", exc)
         raise
+    finally:
+        if llm_ctx_token is not None:
+            reset_llm_usage_context(llm_ctx_token)
     return res
 
 

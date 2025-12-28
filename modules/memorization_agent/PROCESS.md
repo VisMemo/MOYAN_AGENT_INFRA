@@ -2,6 +2,18 @@
 
 本模块遵循"代码实现 → 测试验证 → 文档记录"的循环迭代，记录每次修改的目标、实现与验证结果。
 
+## 2025-12-26 P0 SaaS Usage Sink：/internal/usage/events 落地
+
+- 目标
+  - 控制面提供接收用量事件的最小入口，支持批量写入与幂等去重。
+  - 支持 `metrics` 与 `payload` 两种字段来源，避免数据面字段差异导致丢账。
+- 实现
+  - `adapters/usage_event_store.py`：新增 `InMemoryUsageEventStore/SqliteUsageEventStore`，`event_id` 唯一约束、SQLite 去重（INSERT OR IGNORE）。
+  - `api/saas_server.py`：新增 `POST /internal/usage/events`，可选 `MEMA_INTERNAL_KEY` 保护。
+- 测试验证
+  - `python -m pytest modules/memorization_agent/tests/unit/test_saas_usage_sink.py -q`
+  - **结果**：2 passed（pytest.mark.unit 未注册，产生 warnings）
+
 ## 2025-12-25 修复：segment clip 时长计算偏差（-to → -t）
 
 - 目标
@@ -1878,3 +1890,26 @@ if detection_events:
 - 测试
   - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memorization_agent/tests/unit/test_graph_client_admin_calls.py`
     - 结果：1 passed。
+## 2025-12-27 — usage_daily 聚合落地（控制面）
+
+- 范围
+  - `modules/memorization_agent/adapters/usage_event_store.py`：新增 `usage_daily` 表与聚合逻辑（SQLite/InMemory）。
+  - `modules/memorization_agent/api/saas_server.py`：新增 `POST /internal/usage/aggregate/daily`。
+  - `modules/memorization_agent/tests/unit/test_usage_daily_aggregate.py`：新增聚合单测与 API 测试。
+- 决策
+  - `usage_daily` 是控制台与账单的主数据源，必须作为 Phase1 完成项。
+- 测试
+  - `.venv/bin/python -m pytest modules/memorization_agent/tests/unit/test_usage_daily_aggregate.py -q`
+
+---
+
+## 2025-12-27 — usage_daily 聚合调度（可选后台任务）
+
+- 范围
+  - `modules/memorization_agent/application/usage_aggregator.py`：新增聚合调度器（按天或自定义日期范围）。
+  - `modules/memorization_agent/api/saas_server.py`：支持 `MEMA_USAGE_AGGREGATE_ENABLED` 后台聚合任务。
+  - `modules/memorization_agent/tests/unit/test_usage_aggregator.py`：新增调度器单测。
+- 决策
+  - 聚合任务需要可被 cron/worker 驱动；默认关闭，避免影响轻量部署。
+- 测试
+  - `.venv/bin/python -m pytest modules/memorization_agent/tests/unit/test_usage_aggregator.py -q`

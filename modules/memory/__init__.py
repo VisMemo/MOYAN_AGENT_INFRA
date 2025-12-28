@@ -38,6 +38,16 @@ from modules.memory.application.service import MemoryService
 from modules.memory.session_write import session_write
 from modules.memory.retrieval import retrieval
 from modules.memory.adapters.http_memory_port import HttpMemoryPort
+from modules.memory.application.llm_adapter import (
+    LLMAdapter,
+    LLMUsageContext,
+    build_llm_from_config,
+    build_llm_from_env,
+    reset_llm_usage_context,
+    reset_llm_usage_hook,
+    set_llm_usage_context,
+    set_llm_usage_hook,
+)
 
 # NOTE: GraphService and create_service have heavy optional deps (neo4j / fastapi).
 # Keep `modules.memory` importable in minimal environments by lazy-loading them.
@@ -68,6 +78,14 @@ __all__ = [
     "session_write",
     "retrieval",
     "HttpMemoryPort",
+    "LLMAdapter",
+    "LLMUsageContext",
+    "build_llm_from_env",
+    "build_llm_from_config",
+    "set_llm_usage_context",
+    "reset_llm_usage_context",
+    "set_llm_usage_hook",
+    "reset_llm_usage_hook",
     "GraphService",
     "create_service",
 ]
