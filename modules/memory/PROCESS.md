@@ -1964,3 +1964,47 @@
 - 验证（Test）
   - `.venv/bin/python -m pytest modules/memory -q`
   - `.venv/bin/python -m pytest modules/saas_gateway -q`
+
+---
+
+## 58. Patch：Ingest commit 级时间锚定与质量汇总（2025-12-28）
+
+- 动机（Why）
+  - 增量提交需要独立的时间可信度判定；不能用 session 创建时的单次 skew 代表后续 commits。
+  - 为检索与诊断提供可追溯的时间锚（server_received_at_utc + clock_skew_s + time_quality）。
+
+- 实现（What）
+  - `modules/memory/infra/ingest_job_store.py`
+    - `ingest_jobs` 增加 `server_received_at_utc/clock_skew_s/time_quality`；
+    - `ingest_session_state` 增加 `time_quality_summary`，按最差值汇总（`trusted < suspect < logical_only`，纯 imported 例外）。
+  - `modules/memory/api/server.py`
+    - `/ingest/dialog/v1` 计算 commit 级 `clock_skew_s/time_quality` 并写入 job；
+    - `/ingest/jobs/{job_id}` 与 `/ingest/sessions/{session_id}` 回传时间字段。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 断言无 `timestamp_iso` 时 `time_quality=logical_only` 且 session 汇总一致。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
+
+---
+
+## 59. Patch：BYOK 数据面解析与 LLM 路由（2025-12-29）
+
+- 动机（Why）
+  - BYOK 已在控制面具备 Registry/密钥托管，数据面需要解析绑定并统一接入 Stage2/Stage3/QA。
+
+- 实现（What）
+  - `modules/memory/application/byok_resolver.py`
+    - 新增 `ByokResolver`（binding/profile/credential 解析 + TTL 缓存）；
+    - 解析结果不缓存明文 key，仅缓存 `secret_cipher`（满足“明文只存单次调用”）。
+  - `modules/memory/application/llm_adapter.py`
+    - 新增 `build_llm_from_byok`，按 provider 生成 LLMAdapter（OpenRouter/Qwen/GLM/Gemini 等）。
+    - `LLMUsageContext` 增补 BYOK 元信息字段，usage 事件包含 `byok_route/credential_fingerprint/resolver_status`。
+  - `modules/memory/api/server.py`
+    - Stage2/Stage3/QA 使用 BYOK adapter 优先；解析失败时回落平台路径；
+    - LLM usage 事件携带 BYOK 解析状态。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_byok_resolver.py -q`
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py -q`
+  - `.venv/bin/python -m pytest modules/memory/byok_control/tests/unit/test_registry.py -q`

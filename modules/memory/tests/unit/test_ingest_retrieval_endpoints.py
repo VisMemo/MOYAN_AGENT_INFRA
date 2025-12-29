@@ -50,11 +50,15 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch) -> None:
     payload = job.json()
     assert payload["status"] == "RECEIVED"
     assert payload["session_id"] == "sess-1"
+    assert payload["time_quality"] == "logical_only"
+    assert payload["clock_skew_s"] is None
+    assert payload["server_received_at_utc"]
 
     sess = client.get("/ingest/sessions/sess-1", headers={"X-Tenant-ID": "t1"})
     assert sess.status_code == 200
     sdata = sess.json()
     assert sdata["cursor_committed"] == "t0002"
+    assert sdata["time_quality_summary"] == "logical_only"
 
 
 def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:

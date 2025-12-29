@@ -66,6 +66,9 @@ class LLMUsageContext:
         session_id: Optional[str],
         call_index: Optional[int],
         source: Optional[str],
+        byok_route: Optional[str] = None,
+        credential_fingerprint: Optional[str] = None,
+        resolver_status: Optional[str] = None,
     ) -> None:
         self.tenant_id = tenant_id
         self.api_key_id = api_key_id
@@ -75,6 +78,9 @@ class LLMUsageContext:
         self.session_id = session_id
         self.call_index = call_index
         self.source = source
+        self.byok_route = byok_route
+        self.credential_fingerprint = credential_fingerprint
+        self.resolver_status = resolver_status
 
 
 _LLM_USAGE_CTX: contextvars.ContextVar[Optional[LLMUsageContext]] = contextvars.ContextVar(
@@ -209,6 +215,9 @@ def _emit_llm_usage(
         "stage": getattr(ctx, "stage", None) if ctx else None,
         "call_index": call_index if call_index is not None else (getattr(ctx, "call_index", None) if ctx else None),
         "source": getattr(ctx, "source", None) if ctx else None,
+        "byok_route": getattr(ctx, "byok_route", None) if ctx else None,
+        "credential_fingerprint": getattr(ctx, "credential_fingerprint", None) if ctx else None,
+        "resolver_status": getattr(ctx, "resolver_status", None) if ctx else None,
         "provider": provider,
         "model": model,
         "prompt_tokens": usage.get("prompt_tokens"),
@@ -871,3 +880,60 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
 
             return LLMAdapter(_fn, kind=getattr(inner, "kind", "unknown"))
     return adapter
+
+
+def build_llm_from_byok(
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: Optional[str] = None,
+) -> Optional[LLMAdapter]:
+    prov = str(provider or "").strip().lower()
+    mdl = str(model or "").strip()
+    key = str(api_key or "").strip()
+    if not prov or not mdl or not key:
+        return None
+
+    if prov in {"openrouter"}:
+        adapter = _openrouter_http_adapter(model=mdl, api_key=key, api_base=base_url)
+        if adapter is not None:
+            return adapter
+        m_final = mdl if mdl.startswith("openrouter/") else f"openrouter/{mdl}"
+        return _litellm_adapter(model=m_final, api_key=key, api_base=base_url)
+
+    if prov in {"qwen", "dashscope", "aliyun"}:
+        return _dashscope_http_adapter(model=mdl, api_key=key, api_base=base_url)
+
+    if prov in {"glm", "zhipuai"}:
+        adapter = _glm_http_adapter(model=mdl, api_key=key, api_base=base_url)
+        if adapter is not None:
+            return adapter
+        return _litellm_adapter(model=mdl, api_key=key, api_base=base_url)
+
+    if prov in {"gemini", "google", "google_genai"}:
+        adapter = _gemini_genai_adapter(model=mdl, api_key=key)
+        if adapter is not None:
+            return adapter
+        m_final = mdl if mdl.startswith("gemini/") else f"gemini/{mdl}"
+        return _litellm_adapter(model=m_final, api_key=key, api_base=base_url)
+
+    if prov in {"deepseek"}:
+        return _litellm_adapter(
+            model=mdl,
+            api_base=base_url or "https://api.deepseek.com",
+            api_key=key,
+        )
+
+    if prov in {"moonshot", "kimi"}:
+        return _litellm_adapter(
+            model=mdl,
+            api_base=base_url or "https://api.moonshot.cn/v1",
+            api_key=key,
+        )
+
+    if prov in {"openai", "openai_compat", "openai-compatible", "openai_compatible"}:
+        return _litellm_adapter(model=mdl, api_base=base_url, api_key=key)
+
+    # Default: let LiteLLM infer provider from model.
+    return _litellm_adapter(model=mdl, api_base=base_url, api_key=key)

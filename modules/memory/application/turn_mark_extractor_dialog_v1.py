@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from modules.memory.application.llm_adapter import build_llm_from_config, build_llm_from_env
+from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
 from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "dialog_turn_mark_system_prompt_v1.txt"
@@ -55,8 +55,12 @@ def parse_turn_mark_json(raw: str) -> List[Dict[str, Any]]:
     return out
 
 
-def build_turn_mark_extractor_v1_from_env() -> Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]]:
-    adapter = build_llm_from_config("extract")
+def build_turn_mark_extractor_v1_from_env(
+    *,
+    adapter: Optional[LLMAdapter] = None,
+) -> Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]]:
+    if adapter is None:
+        adapter = build_llm_from_config("extract")
     if adapter is None:
         adapter = build_llm_from_env()
     if adapter is None:

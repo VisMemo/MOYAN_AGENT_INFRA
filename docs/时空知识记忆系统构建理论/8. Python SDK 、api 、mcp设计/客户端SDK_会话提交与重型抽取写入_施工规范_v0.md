@@ -30,7 +30,7 @@
 
 - 不尝试从“任意 agent trace / host context dump”自动识别输入格式。  
 - 不把 LLM 当作“入口路由器”来决定写入策略。  
-- 不在客户端保存/传递模型 key（模型调用发生在服务端）。  
+- 不在客户端保存/传递模型 key（BYOK key 由控制面托管；模型调用发生在服务端）。  
 
 ---
 
@@ -149,7 +149,7 @@ SDK 必须做到：
   "turn_id": "t0001",
   "role": "user|assistant|tool|system",
   "name": "可选：参与者名/工具名",
-  "timestamp_iso": "可选：ISO8601",
+  "timestamp_iso": "必填：RFC3339（含时区 offset）",
   "text": "原文文本（UTF-8）",
   "attachments": [
     {
@@ -175,7 +175,19 @@ SDK 必须做到：
    - 必须可排序（推荐固定宽度递增 `t0001`）  
 2) `role`：仅允许枚举值 `user/assistant/tool/system`  
 3) `text`：必须是原文，不允许客户端改写/总结  
-4) `timestamp_iso`：可选；缺失不会报错，但会削弱时序能力  
+4) `timestamp_iso`：SDK 必须填；服务端为兼容旧客户端可接受缺失，但会标记为 `logical_only` 并削弱 TimeSlice/时间检索能力  
+
+### 4.3 时间锚定口径（施工依据）
+
+> 结论：时间不是装饰字段。每条 turn 的绝对时间是 TimeSlice 的物理锚。
+
+- SDK 行为（写死）：
+  - 调用方未显式提供时，SDK 必须自动填充 `timestamp_iso`（RFC3339+offset）。
+  - SDK 建议在 `client_meta` 中携带 `client_tz`（IANA 时区）与 `client_clock_source`（device/manual/server_synced）。
+- 服务端行为（写死）：
+  - 在接收 ingest 时记录 `server_received_at_utc`，并计算 `clock_skew_s` 与 `time_quality`（trusted/suspect/logical_only）。
+
+更完整的 BYOK 与时间锚定方案见：`BYOK入Service与时间锚定_施工方案_v1.md`。
 
 ---
 

@@ -106,6 +106,35 @@
 - Stage3 未成功完成前：对外视为“未写入”（仅归档存在）
 - 失败：保留归档与中间产物，后台重试直到成功
 
+请求体要点（写死）：
+- `turns[].timestamp_iso`：SDK 必须提供 RFC3339（含时区 offset）的绝对时间，用于 TimeSlice 物理锚定；服务端可兼容缺失，但会降级为 `logical_only`。
+- `client_meta.import_mode`：历史导入/回放场景设为 `true`，服务端跳过 skew 判定并标记 `time_quality=imported`。
+
+最小请求体示例（摘要）：
+
+```json
+{
+  "session_id": "sess_001",
+  "user_tokens": ["u:1001"],
+  "memory_domain": "dialog",
+  "commit_id": "0f2a2e0b-5e4d-4f5b-9e4e-2b3d7c7d3a11",
+  "cursor": { "base_turn_id": "t0003" },
+  "turns": [
+    {
+      "turn_id": "t0004",
+      "role": "user",
+      "timestamp_iso": "2025-12-29T09:12:00+08:00",
+      "text": "…"
+    }
+  ],
+  "client_meta": {
+    "client_tz": "Asia/Shanghai",
+    "client_clock_source": "device",
+    "import_mode": false
+  }
+}
+```
+
 ### 4.2 对话检索：`POST /retrieval/dialog/v2`
 
 用途：
@@ -115,6 +144,16 @@
 关键原则：
 - SDK 不在本地复刻五路检索/融合/图扩散策略；策略属于服务端（可演进、可配置、可版本化）。
 - 端口内部可以调用底层 `/search` 的等价逻辑（in-proc 或内部方法），但这属于实现细节，不对 SDK 暴露。
+
+### 4.3 状态端口字段（SDK 必须理解）
+
+`GET /ingest/jobs/{job_id}` 返回应包含：
+- `server_received_at_utc`：服务端接收时间（UTC）
+- `clock_skew_s`：`server_received_at_utc - first_turn.timestamp_utc`
+- `time_quality`：`trusted | suspect | logical_only | imported`
+
+`GET /ingest/sessions/{session_id}` 返回应包含：
+- `time_quality_summary`：session 级汇总（取 commits 中最差值）
 
 ---
 
@@ -178,6 +217,21 @@ SDK（本地）：
 - ✅ 全部保留，作为低层接入/诊断/兼容面
 - ✅ 高阶端口内部也可复用这些能力（但对 SDK 透明）
 
+### 6.3 SDK 暴露范围与“内部/隐藏端口”清单（写死）
+
+**SDK 公开稳定面（允许调用）**
+- `POST /ingest/dialog/v1`
+- `GET /ingest/jobs/{job_id}`
+- `GET /ingest/sessions/{session_id}`
+- `POST /retrieval/dialog/v2`
+- `GET /health` / `GET /metrics` / `GET /metrics_prom`（只读）
+
+**内部/诊断端口（SDK 不得调用）**
+- `/search` `/write` `/update` `/delete` `/link` `/rollback` `/batch_*`
+- `/graph/v0/*` `/graph/v1/search` `/graph/v0/admin/*`
+- `/config/*` `/equiv/*`
+- `/timeline_summary` `/speech_search` `/entity_event_anchor` `/object_search`
+
 ---
 
 ## 7. 约束（写死，避免后续返工）
@@ -186,3 +240,21 @@ SDK（本地）：
 2) **Never break userspace**：现有 `/search` `/write` 语义不改，只新增端点。  
 3) **策略在服务端**：dialog_v2 的多路召回/融合/扩散/解释属于服务端实现；SDK 只传参，不复制策略。  
 4) **可观测性**：job 状态必须可查询，包含阶段、错误、重试时间与粗粒度指标。  
+
+---
+
+## 8. BYOK 与 LLM 路由（补充约束，写死）
+
+> 结论：BYOK 必须入 service。SDK 不得持有/透传用户密钥，否则服务端无法做 Stage2/Stage3 的抽取与建图。
+
+- **SDK 不做的事（写死）**
+  - 不在请求体里携带 provider key；
+  - 不在本地执行记忆建图所需的 LLM 抽取。
+
+- **服务端必须做的事（写死）**
+  - Stage2/Stage3/（可选）retrieval_qa 的 LLM 调用都由 service 执行；
+  - service 通过 `tenant_id + api_key_id` 在控制面解析用户的 provider 配置（BYOK 优先；平台代付兜底）；
+  - 密钥只允许在控制面托管与解密（或通过 secret_ref 受控加载），禁止明文出现在日志/响应。
+  - SDK 请求体**不得**包含 `provider/api_key/model` 等字段（仅凭 token 解析 `api_key_id`）。
+
+完整施工方案见：`BYOK入Service与时间锚定_施工方案_v1.md`。

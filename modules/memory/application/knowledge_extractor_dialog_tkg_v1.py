@@ -16,7 +16,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import os
 
-from modules.memory.application.llm_adapter import build_llm_from_env, build_llm_from_config
+from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_env, build_llm_from_config
 
 
 
@@ -182,10 +182,12 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
     reference_time_iso: Optional[str] = None,
     trace_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
     trace_include_context: bool = False,
+    adapter: Optional[LLMAdapter] = None,
 ) -> Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]]:
     """Build a TKG knowledge extractor using the project LLM adapter (returns None if LLM is not configured)."""
     # Try config-based extract LLM first (preferred)
-    adapter = build_llm_from_config('extract')
+    if adapter is None:
+        adapter = build_llm_from_config("extract")
     # Fallback to env-based if config doesn't provide one
     if adapter is None:
         adapter = build_llm_from_env()

@@ -7,6 +7,14 @@
 
 本文件面向“要接入 MOYAN Memory 的开发者”。目标不是讲架构故事，而是给你一份**可跑通、可对齐、可排障**的接口契约与使用规范。
 
+适用范围说明：
+- **SDK 集成**请优先查看 `SDK使用说明.md`（SDK 的调用时机/错误处理/最佳实践都在那里）。
+- 本文只覆盖**对外 HTTP 契约**；内部施工/过程文档不对外暴露。
+- 本文会明确**公开端点**与**内部/诊断端点**边界，避免误用。
+
+内部资料（非必读，仅用于工程维护/回溯设计）：
+- `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/HTTP端口现状与SDK对接规划_v0.md`
+
 ---
 
 ## 目录
@@ -41,21 +49,24 @@ MOYAN Memory 是一个“**可检索的记忆服务**”，核心能力分两层
 你不需要一上来就用全套接口。最小可用集成是：
 
 1. 写入（推荐：会话结束时一次性写入）  
-   - **高层接入（推荐）**：使用 `session_write`（SDK/Client API；不是 HTTP 端点），把 `turns` 写进去，服务端完成切分/抽取/写图/向量索引。  
+   - **高层接入（推荐）**：`POST /ingest/dialog/v1`（SDK 的 `commit()` 走此端点；也可直调 HTTP）。  
    - **低层接入（兜底）**：直接 `POST /write` 写 `MemoryEntry`（你需要自己决定写什么、怎么切分）。
 2. 检索（Agent 运行时）  
-   - `POST /search` 返回 `hits`（证据候选）+ `neighbors`（可选图扩展）+ `trace`（调试）。
+   - **高层接入（推荐）**：`POST /retrieval/dialog/v2`（服务端负责多路召回/融合/可选 QA）。  
+   - **低层接入（兜底）**：`POST /search` 返回 `hits`（证据候选）+ `neighbors`（可选图扩展）+ `trace`（调试）。
 
-### 1.3 两套检索入口的差异（必须说清）
+### 1.3 三套检索入口的差异（必须说清）
 
 这里是一个常见误解来源，直接写死：
 
+- `POST /retrieval/dialog/v2`：**对话检索高阶编排**（多路召回 + 融合 + 可选图解释 + 可选 QA），这是默认推荐入口。
 - `POST /search`：**向量召回（Qdrant ANN）为主**，可选叠加 BM25、图扩展（Neo4j）与时间衰减重排。适合自然语言“隐式”查询。
 - `POST /graph/v1/search`：**图谱侧全文索引/结构化事件搜索**（Neo4j 侧），更偏“关键词/明确实体/明确短语”。它不是向量近似召回的替代品。
 
 所以：如果你的 query 大多是“隐式语义”（用户自然语言问题），**不要指望 Graph-first 直接召回**；正确路线通常是：
 
-1) `/search` 先召回 seeds → 2)（可选）图扩展/解释 → 3) 再做融合/重排/裁剪。
+1) `/retrieval/dialog/v2` 直接走高阶编排（推荐）。  
+2) 如果你要自定义融合：`/search` 先召回 seeds →（可选）图扩展/解释 → 再做融合/重排/裁剪。
 
 ### 1.4 API 全景图（架构师视图）
 
@@ -243,6 +254,15 @@ signature = hex(hmac_sha256(secret, payload))
 - **高成本接口熔断**：`/search`、`/timeline_summary`、`/graph/v1/search` 等属于高成本端点：
   - 连续失败会短暂熔断，返回 `503 temporarily unavailable` + `Retry-After`；
   - 单次执行有超时上限（默认 15s，超时为 `504`）。
+
+### 2.5 BYOK（服务端托管）
+
+结论写死：**BYOK 密钥不在客户端/SDK 传递**，只在服务端解析与调用。
+
+- 请求体/请求头不得携带 `provider/api_key/model` 等 BYOK 字段。
+- 服务端通过 `api_token -> api_key_id` 解析控制面绑定，确定 provider/model。
+- `with_answer=true`：若绑定存在则用 BYOK；否则回落平台托管模型。
+- 密钥不会出现在日志/响应；对外只返回统计字段（如 `byok_route`/`credential_fingerprint` 等）。
 
 ---
 
@@ -448,6 +468,10 @@ graph LR
 
 > 规则：每个端点都写清楚 Purpose / Auth / Request / Response / Errors。  
 > 说明：下文“需要签名”仅在 `auth.signing.required=true` 时生效。
+>
+> 公开范围提示（写死，防误用）：
+> - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
+> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`（仅限内部或白名单场景）。
 
 ### 5.1 健康与指标
 
@@ -465,7 +489,135 @@ graph LR
   - `/metrics` 返回 JSON
   - `/metrics_prom` 返回 Prometheus 文本
 
-### 5.2 检索（POST `/search`）
+### 5.2 会话提交（POST `/ingest/dialog/v1`）
+
+- Purpose：提交“会话增量 turns”，触发 Stage2/Stage3 异步管线
+- Auth：需要；写入类端点，可能被限流；签名策略取决于部署（`auth.enabled=false` 时必须带 `X-Tenant-ID`）
+- Request（body）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `session_id` | `string` | 是 | - | 会话 ID（幂等边界） |
+| `user_tokens` | `string[]` | 是 | - | 用户身份 tokens |
+| `memory_domain` | `string` | 否 | `dialog` | 业务域 |
+| `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn 契约） |
+| `commit_id` | `string \| null` | 否 | `null` | 幂等 key；重复提交返回同一 job |
+| `cursor.base_turn_id` | `string \| null` | 否 | `null` | 客户端已提交到的 turn 位置 |
+| `client_meta` | `object \| null` | 否 | `null` | `client_tz/client_clock_source/import_mode` |
+| `llm_policy` | `string` | 否 | `require` | `require \| best_effort` |
+
+Turn 契约（推荐）：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `turn_id` | `string` | 建议 | 同 session 内唯一、可排序 |
+| `role` | `string` | 建议 | `user/assistant/tool/system` |
+| `text` | `string` | 是 | 原文，不要改写 |
+| `timestamp_iso` | `string` | 强烈建议 | RFC3339（含时区 offset） |
+| `name` | `string` | 否 | 参与者/工具名 |
+| `attachments` | `object[]` | 否 | 多模态引用（ref/sha256 等） |
+| `meta` | `object` | 否 | 上游 message/tool 关联信息 |
+
+- Response：
+
+```json
+{
+  "ok": true,
+  "session_id": "sess_001",
+  "job_id": "job_abc123",
+  "accepted_turns": 12,
+  "deduped_turns": 0,
+  "status": "RECEIVED"
+}
+```
+
+注意事项：
+- `timestamp_iso` 缺失会导致 `time_quality=logical_only`，时序能力退化。
+- `client_meta.import_mode=true` 表示历史导入/回放，服务端会标记 `time_quality=imported` 并跳过 skew 判定。
+- `commit_id` 重复提交会直接返回旧 job（`accepted_turns=0`）。
+
+### 5.3 写入任务状态（GET `/ingest/jobs/{job_id}`）
+
+- Purpose：查询异步管线状态
+- Auth：需要
+- Response：
+
+```json
+{
+  "job_id": "job_abc123",
+  "session_id": "sess_001",
+  "status": "COMPLETED",
+  "attempts": { "stage2": 1, "stage3": 1 },
+  "next_retry_at": null,
+  "last_error": null,
+  "metrics": { "archived_turns": 12, "kept_turns": 8 },
+  "server_received_at_utc": "2025-01-01T02:00:05+00:00",
+  "clock_skew_s": 5.0,
+  "time_quality": "trusted"
+}
+```
+
+`time_quality` 枚举：`trusted | suspect | logical_only | imported`
+
+### 5.4 会话状态（GET `/ingest/sessions/{session_id}`）
+
+- Purpose：查询会话级聚合状态（含时间可信度汇总）
+- Auth：需要
+- Response：
+
+```json
+{
+  "session_id": "sess_001",
+  "latest_job_id": "job_abc123",
+  "latest_status": "COMPLETED",
+  "cursor_committed": "t0012",
+  "time_quality_summary": "trusted"
+}
+```
+
+### 5.5 会话检索（POST `/retrieval/dialog/v2`）
+
+- Purpose：对话检索高阶编排（多路召回 + 融合 + 可选 QA）
+- Auth：需要（`auth.enabled=false` 时必须带 `X-Tenant-ID`）；`with_answer=true` 可能需要额外 scope（配置项 `with_answer.required_scope`）
+- Request（body）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `query` | `string` | 是 | - | 用户问题 |
+| `user_tokens` | `string[]` | 是 | - | 用户身份 tokens |
+| `memory_domain` | `string` | 否 | `dialog` | 业务域 |
+| `run_id` | `string \| null` | 否 | `null` | 会话/任务 ID |
+| `strategy` | `string` | 否 | `dialog_v2` | 策略名 |
+| `topk` | `number` | 否 | `30` | 证据条数 |
+| `debug` | `boolean` | 否 | `false` | 调试信息 |
+| `with_answer` | `boolean` | 否 | `false` | 让服务端生成答案 |
+| `task` | `string` | 否 | `GENERAL` | 任务类型 |
+| `llm_policy` | `string` | 否 | `best_effort` | `require \| best_effort` |
+| `backend` | `string` | 否 | `tkg` | `tkg \| memory` |
+| `tkg_explain` | `boolean` | 否 | `true` | 是否返回图解释 |
+| `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示 |
+| `time_hints` | `object \| null` | 否 | `null` | 时间提示 |
+
+- Response（摘要）：
+
+```json
+{
+  "strategy": "dialog_v2",
+  "query": "我什么时候开会？",
+  "evidence": ["conv-001_t0001"],
+  "evidence_details": [
+    { "text": "用户提到明天上午10点有会议", "score": 0.88, "source": "E_vec" }
+  ],
+  "answer": null,
+  "debug": {}
+}
+```
+
+BYOK 行为（写死）：
+- 请求体不携带 `provider/api_key/model`；服务端按 `api_token -> api_key_id` 解析绑定。
+- `with_answer=true`：有 BYOK 绑定则用 BYOK；否则回落平台托管模型。
+
+### 5.6 检索（POST `/search`）
 
 - Purpose：混合检索（向量召回 + 可选图扩展 + 重排）
 - Auth：需要（高成本端点，可能 `503/504`）
@@ -490,29 +642,29 @@ graph LR
 | `hints` | `string` | 面向 LLM 的压缩提示（可为空） |
 | `trace` | `object` | 调试信息（字段不保证稳定） |
 
-### 5.3 时间线摘要（POST `/timeline_summary`）
+### 5.7 时间线摘要（POST `/timeline_summary`）
 
 - Purpose：按时间粒度聚合检索结果，生成 timeline-friendly 的候选集合
 - Auth：需要（高成本端点）
 - Request（body）：`query/filters/start_time/end_time/max_segments/granularity/include_semantic/topk_per_segment/topk_search/graph_params`
 - Response：结构化的 timeline 结果（实验接口，字段可能随版本演进）
 
-### 5.4 语音搜索（POST `/speech_search`）
+### 5.8 语音搜索（POST `/speech_search`）
 
 - Purpose：对语音/对话类证据做关键词检索（更偏精确）
 - Request：`keywords[]` + 可选 `speaker/time_range/filters/topk`
 
-### 5.5 实体-事件锚点（POST `/entity_event_anchor`）
+### 5.9 实体-事件锚点（POST `/entity_event_anchor`）
 
 - Purpose：根据实体 + 动作/时间提示，定位最相关的 Event（用于“什么时候发生了 X”一类问题）
 - Request：`entity`（必填）+ 可选 `action/time_hint/filters/topk/graph_params`
 
-### 5.6 目标/物体搜索（POST `/object_search`）
+### 5.10 目标/物体搜索（POST `/object_search`）
 
 - Purpose：面向视觉/多模态对象检索的统一入口（实验接口）
 - Request：`objects[]`（必填）+ 可选 `scene/query/modalities/filters/topk/graph_params`
 
-### 5.7 写入（POST `/write`）
+### 5.11 写入（POST `/write`）
 
 - Purpose：批量写入 `MemoryEntry`（向量存储 + 版本化）
 - Auth：需要；**可能需要签名**
@@ -527,44 +679,44 @@ graph LR
 
 - Response：版本信息（`Version`），若 `return_id_map=true` 则额外包含 `id_map`。
 
-### 5.8 更新（POST `/update`）
+### 5.12 更新（POST `/update`）
 
 - Purpose：更新记忆条目（deep-merge patch）
 - Auth：需要；**可能需要签名**
 - Request：`id`（必填）+ `patch`（必填）+ 可选 `reason/confirm`
 - Errors：安全策略冲突返回 `409`（`SafetyError`）
 
-### 5.9 删除（POST `/delete`）
+### 5.13 删除（POST `/delete`）
 
 - Purpose：软删/硬删
 - Auth：需要；**可能需要签名**
 - Request：`id`（必填）+ 可选 `soft=true/reason/confirm`
 
-### 5.10 建边（POST `/link`）
+### 5.14 建边（POST `/link`）
 
 - Purpose：在 Memory 图中创建显式关系边
 - Auth：需要；**可能需要签名**
 - Request：`src_id/dst_id/rel_type`（必填）+ 可选 `weight/confirm`
 
-### 5.11 回滚（POST `/rollback`）
+### 5.15 回滚（POST `/rollback`）
 
 - Purpose：回滚到指定版本（实验/危险）
 - Auth：需要；**可能需要签名**
 - Request：`version`（必填）
 
-### 5.12 批量删除（POST `/batch_delete`）
+### 5.16 批量删除（POST `/batch_delete`）
 
 - Purpose：批量删除（逐条 best-effort；有冲突时返回 `409`）
 - Auth：需要；**可能需要签名**
 - Request：`ids[]`（必填）+ 可选 `soft/reason/confirm`
 
-### 5.13 批量建边（POST `/batch_link`）
+### 5.17 批量建边（POST `/batch_link`）
 
 - Purpose：批量建边（逐条 best-effort；有冲突时返回 `409`）
 - Auth：需要；**可能需要签名**
 - Request：`links[]`（必填；每项同 `/link` 的 body）+ 可选 `confirm`
 
-### 5.14 等价待审（/equiv/pending*）
+### 5.18 等价待审（/equiv/pending*）
 
 > 目的：身份等价关系（EQUIV）走“待审 → 确认/拒绝”的流程，避免直接合并破坏数据。
 
@@ -591,7 +743,7 @@ curl -sS "http://127.0.0.1:8000/equiv/pending/add" \
   }'
 ```
 
-### 5.15 运行时热配置（/config/*）
+### 5.19 运行时热配置（/config/*）
 
 > 目的：实验/调参，不建议在生产上“随意开放”。写操作可能需要签名。
 
@@ -601,7 +753,7 @@ curl -sS "http://127.0.0.1:8000/equiv/pending/add" \
 - `/config/search/ann`：默认 ANN 模态（GET/POST）
 - `/config/search/modality_weights`：不同模态权重（GET/POST）
 
-#### 5.15.1 重排权重（GET/POST `/config/search/rerank`）
+#### 5.19.1 重排权重（GET/POST `/config/search/rerank`）
 
 POST body（`RerankWeightsBody`，全字段可选，仅传你要覆盖的）：
 
@@ -615,7 +767,7 @@ POST body（`RerankWeightsBody`，全字段可选，仅传你要覆盖的）：
 | `domain_boost` | `number` | domain 维度 boost |
 | `session_boost` | `number` | session/run 维度 boost |
 
-#### 5.15.2 图扩展参数（GET/POST `/config/graph`）
+#### 5.19.2 图扩展参数（GET/POST `/config/graph`）
 
 POST body（`GraphParamsBody`，全字段可选）：
 
@@ -629,7 +781,7 @@ POST body（`GraphParamsBody`，全字段可选）：
 | `allow_cross_user` | `boolean` | 是否允许跨 user |
 | `allow_cross_domain` | `boolean` | 是否允许跨 domain |
 
-#### 5.15.3 Scoping（GET/POST `/config/search/scoping`）
+#### 5.19.3 Scoping（GET/POST `/config/search/scoping`）
 
 POST body（`ScopingParamsBody`，全字段可选）：
 
@@ -640,7 +792,7 @@ POST body（`ScopingParamsBody`，全字段可选）：
 | `fallback_order` | `string[]` | scope 降级顺序（例如 `["session","domain","user"]`） |
 | `require_user` | `boolean` | 是否强制要求传 user |
 
-#### 5.15.4 ANN 默认模态（GET/POST `/config/search/ann`）
+#### 5.19.4 ANN 默认模态（GET/POST `/config/search/ann`）
 
 POST body（`AnnParamsBody`）：
 
@@ -649,7 +801,7 @@ POST body（`AnnParamsBody`）：
 | `default_modalities` | `string[]` | 默认 ANN 模态（例如 `["text","image"]`） |
 | `default_all_modalities` | `boolean` | 省略列表时是否使用所有模态 |
 
-#### 5.15.5 模态权重（GET/POST `/config/search/modality_weights`）
+#### 5.19.5 模态权重（GET/POST `/config/search/modality_weights`）
 
 POST body（`ModalityWeightsBody`）：
 
@@ -657,7 +809,7 @@ POST body（`ModalityWeightsBody`）：
 | --- | --- | --- |
 | `weights` | `{[modality: string]: number}` | 模态权重映射（例如 `{"text":1.0,"image":0.5}`） |
 
-### 5.16 管理接口（/admin/*）
+### 5.20 管理接口（/admin/*）
 
 > 这些接口用于运维与实验，不保证稳定；严禁对公网暴露。
 
@@ -665,9 +817,9 @@ POST body（`ModalityWeightsBody`）：
 - `POST /admin/run_ttl`：立即跑一次 TTL 清理（**可能需要签名**）
 - `POST /admin/decay_edges`：衰减图边权重（注意：当前实现未做 auth 强制；应只在可信网络调用）
 
-### 5.17 Graph-first（Typed TKG Graph）
+### 5.21 Graph-first（Typed TKG Graph）
 
-#### 5.17.1 结构化事件搜索（POST `/graph/v1/search`）
+#### 5.21.1 结构化事件搜索（POST `/graph/v1/search`）
 
 - Purpose：图谱侧事件候选（更偏关键词/明确短语；非向量 ANN）
 - Auth：需要（高成本端点）
@@ -682,7 +834,7 @@ POST body（`ModalityWeightsBody`）：
   - `items[]` 每项至少包含 `event_id/summary/score`（具体字段取决于底层 store 命中结构）；
   - 当 `include_evidence=true` 时，会把 `explain_event_evidence` 的 bundle 合并进 item（典型键：`event/entities/places/timeslices/evidences/utterances/knowledge`）。
 
-#### 5.17.2 图写入（POST `/graph/v0/upsert`）
+#### 5.21.2 图写入（POST `/graph/v0/upsert`）
 
 - Purpose：写入强类型 TKG 节点/边（segments/events/entities/knowledge/time_slices…）
 - Auth：需要；**可能需要签名**
@@ -697,7 +849,7 @@ POST body（`ModalityWeightsBody`）：
 - `time_slices[]`：`TimeSlice`
 - `edges[]`：`GraphEdge`
 
-#### 5.17.3 Graph v0 只读查询
+#### 5.21.3 Graph v0 只读查询
 
 - `GET /graph/v0/segments`：按 `source_id/start/end/modality/limit` 过滤列出 segments  
 - `GET /graph/v0/entities/resolve?name=...&type=PERSON&limit=...`：实体解析（name 模糊匹配）  
@@ -712,7 +864,7 @@ POST body（`ModalityWeightsBody`）：
 - `GET /graph/v0/explain/event/{event_id}`：事件证据链解释（结构化返回 event/entities/places/timeslices/evidences/utterances/knowledge）  
 - `GET /graph/v0/explain/first_meeting?me_id=...&other_id=...`：两实体首次相遇解释
 
-#### 5.17.4 Graph v0 管理接口（危险）
+#### 5.21.4 Graph v0 管理接口（危险）
 
 - `POST /graph/v0/admin/ttl/cleanup`：TTL 清理（**可能需要签名**）
 - `GET /graph/v0/admin/export_srot`：导出 SROT 视图（**可能需要签名**）
@@ -900,7 +1052,8 @@ curl -sS "http://127.0.0.1:8000/retrieval/dialog/v2" \
 
 ## 9. 最佳实践：对话接入（Session Write）
 
-> 重要：`session_write` 不是独立 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + `/graph/v0/upsert` +（可选）LLM 抽取。
+> 重要：对外接入优先使用 **`POST /ingest/dialog/v1`**（SDK 的 `commit()` 就是调用该端点）。  
+> `session_write` 不是独立 HTTP 端点；它是 Memory 模块提供的**高层编排 API（SDK/Client API）**，内部会调用 `/write` + `/graph/v0/upsert` +（可选）LLM 抽取。
 
 #### 服务端异步处理管线
 ```mermaid

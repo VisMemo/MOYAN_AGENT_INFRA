@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -59,9 +60,16 @@ def test_omem_commit_posts_ingest_dialog_v1_with_delta_turns() -> None:
     assert body["user_tokens"] == ["u:1"]
     assert body["memory_domain"] == "dialog"
     assert body["cursor"]["base_turn_id"] is None
+    client_meta = body.get("client_meta") or {}
+    assert client_meta.get("client_tz")
+    assert client_meta.get("client_clock_source") == "device"
     turns = body["turns"]
     assert [t["turn_id"] for t in turns] == ["t0001", "t0002"]
     assert [t["role"] for t in turns] == ["user", "assistant"]
+    for t in turns:
+        ts = t.get("timestamp_iso")
+        assert ts
+        assert re.search(r"(Z|[+-]\d{2}:\d{2})$", ts)
 
 
 def test_omem_commit_only_sends_new_turns_after_cursor() -> None:

@@ -121,6 +121,9 @@ prompt_block = result.to_prompt(max_items=5)
 1) **"我在写 Agent 时怎么接入 SDK"**（面向开发者日常使用）  
 2) **"SDK 背后到底发了什么 HTTP"**（面向排查/自研客户端/网关对接）
 
+相关文档（交叉阅读）：
+- 如果你不使用 SDK、需要直接对接 HTTP，请看 `开发者API 说明文档.md`。
+
 ## 架构概览
 
 以下是 Agent、SDK 与服务端交互的数据流转图：
@@ -291,95 +294,36 @@ SDK 返回原始 JSON。Agent 需要把 evidence 拼成 Prompt 字符串：
 2) [Score:0.79] 用户偏好使用 Python...
 ```
 
-### 5.3 BYOK（用户自带模型）怎么用？（推荐做法）
+### 5.3 BYOK（用户自带模型）怎么用？（服务端托管）
 
-先把边界说死：**BYOK 的模型 key 不进 Memory Server**。SDK 的职责是拿证据；“用什么模型生成最终回答”发生在你的 Agent 进程里。
+先把边界说死：**SDK 不携带 BYOK 明文 key，也不在请求里指定 provider**。  
+BYOK 的 provider/model 由「控制面绑定」决定，服务端在 Stage2/Stage3/with_answer 时按绑定使用。
 
-推荐流程：
-1) `retrieve_dialog_v2(..., with_answer=False)`：只取证据，不让服务端生成答案；  
-2) 你用 BYOK 模型（OpenAI/OpenRouter/自建 OpenAI-compatible 等）在本地生成最终回答；  
-3) （SaaS 模式）把 BYOK 的 `prompt_tokens/completion_tokens` 上报给控制面（已提供 SDK 侧 `LLMUsageReporter`）。
+#### 5.3.1 SDK 侧要带什么？（答案：只带 API Token）
+你只需要像平时一样调用 SDK，保证请求头里有：
+- `Authorization: Bearer <api_token>`（或 `X-API-Token` 兼容头）
+- `X-Tenant-ID: <tenant_id>`
 
-#### 5.3.1 Python 里复用我们现成的 LLMAdapter（LiteLLM）
+SDK **不会**也**不允许**传 `provider` / `api_key` / `model` 等 BYOK 字段。  
+服务端通过 `api_token -> api_key_id` 解析绑定关系后决定走哪个 provider。
 
-本仓库提供了统一适配层（SDK 可直接复用）：
-- `omem.build_llm_from_env()` / `omem.build_llm_from_config()`  
-- `omem.LLMAdapter.generate(messages, response_format=None)`
+#### 5.3.2 如何指定 provider？（控制面绑定，不在 SDK）
+控制面需要完成三件事（一次性配置）：
+1) 创建 Credential：`provider + secret`（如 openai/qwen/deepseek 等）
+2) 创建 Profile：`provider + model + params`
+3) 绑定 `tenant_id + api_key_id` → `active_profile_id + active_credential_id`（状态 active）
 
-- 它提供 `LLMAdapter.generate(messages, response_format=None)` 统一调用面；
-- 内部用 LiteLLM 路由不同 provider；
-- 支持自建 OpenAI-compatible：`LLM_BASE_URL + LLM_API_KEY + LLM_MODEL`。
+**SDK 只负责携带 api_token**；切换 provider 只需要在控制面改绑定，无需改 SDK。
 
-最小示例（伪代码，重点是链路而不是 UI 细节）：
+#### 5.3.3 `with_answer=true` 与 BYOK 的关系
+- `with_answer=true`：服务端会调用 LLM 生成答案；**若存在 BYOK 绑定则用 BYOK，否则回落平台托管模型**。
+- `with_answer=false`：服务端只返回证据；你可以在本地用任意模型生成答案（这是“自管 BYOK”的模式，不影响服务端 BYOK）。
 
-```python
-from __future__ import annotations
-
-from omem import LLMUsageReporter, MemoryClient, build_llm_from_env
-
-client = MemoryClient(
-    base_url="http://127.0.0.1:8000",
-    tenant_id="demo_tenant",
-    user_tokens=["user:42"],
-    memory_domain="dialog",
-    api_token="YOUR_APIK_TOKEN",  # 注意：这是产品 APIK，不是 BYOK key
-)
-
-res = client.retrieve_dialog_v2(
-    query="我什么时候开会？",
-    session_id="conv-001",
-    topk=10,
-    debug=True,
-    with_answer=False,  # 关键：BYOK 不走服务端生成答案
-)
-
-evidence_lines = []
-for it in (res.get("evidence_details") or []):
-    txt = (it.get("text") or "").strip()
-    if txt:
-        evidence_lines.append(f"- {txt}")
-
-evidence_block = "\\n".join(evidence_lines) or "- (no evidence)"
-
-adapter = build_llm_from_env()
-if adapter is None:
-    raise RuntimeError("BYOK LLM not configured: set LLM_MODEL/LLM_API_KEY (and optional LLM_BASE_URL)")
-
-messages = [
-    {"role": "system", "content": "Answer the user's question using ONLY the provided evidence."},
-    {"role": "user", "content": f"Question: 我什么时候开会？\\n\\nEvidence:\\n{evidence_block}"},
-]
-reporter = LLMUsageReporter(
-    base_url="http://control-plane:9000",  # SaaS 控制面
-    tenant_id="demo_tenant",
-    api_key_id="api_key_id_optional",
-    internal_key="YOUR_INTERNAL_KEY",  # 若未启用内部校验可省略
-)
-
-with reporter.context(request_id="req_byok_001", session_id="conv-001", stage="byok"):
-    answer = adapter.generate(messages)
-print(answer)
-```
-
-> 说明：如果你当前没有 SaaS 控制面，用量上报可以暂时跳过，BYOK 仍可正常使用。
-
-#### 5.3.2 BYOK 环境变量最小配置（建议）
-
-最小三件套（自建 OpenAI-compatible）：
-- `LLM_BASE_URL`: 例如 `https://api.openai.com/v1` 或你的网关 `https://xxx/v1`
-- `LLM_API_KEY`: 你的 BYOK key
-- `LLM_MODEL`: 例如 `gpt-4o-mini`
-
-如果你用特定 provider（让 LiteLLM 自动识别），也可以按 provider 的 env key 配：
-- OpenAI：`OPENAI_API_KEY` + `OPENAI_MODEL`
-- OpenRouter：`OPENROUTER_API_KEY` + `OPENROUTER_MODEL`
-- DashScope/Qwen：`DASHSCOPE_API_KEY` + `QWEN_MODEL`
-（完整支持列表见 `modules/memory/application/llm_adapter.py` 顶部注释）
-
-#### 5.3.3 `with_answer=true` 与 BYOK 的关系（不要搞混）
-
-- `with_answer=true`：让服务端在 `/retrieval/dialog/v2` 内部调用 LLM 生成答案；这属于“平台托管模型/服务端环境模型”，**不是 BYOK**。
-- BYOK：服务端只返回证据；答案由你的 Agent 在本地用用户 key 生成。
+#### 5.3.4 本地开发 / 无控制面怎么跑（可选）
+没有 SaaS 控制面时，可以用服务端内置的 BYOK Registry（sqlite）模拟绑定：
+- 环境变量：`BYOK_MASTER_KEY`（或 `BYOK_FERNET_KEYS`）、`MEMORY_BYOK_REGISTRY_DB_PATH`
+- 通过 `modules/memory/byok_control` 初始化 Credential/Profile/Binding
+这一步是服务端侧初始化，**仍然不在 SDK 中传密钥**。
 
 ## 6. 异常与错误处理 (New)
 SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你应该根据场景决定策略。
@@ -433,6 +377,11 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
       "timestamp_iso": "2025-01-01T10:00:00Z"
     }
   ],
+  "client_meta": {
+    "client_tz": "Asia/Shanghai",
+    "client_clock_source": "device",
+    "import_mode": false
+  },
   "commit_id": "uuid-idempotency-key",
   "cursor": { "base_turn_id": "t0007" } 
 }
@@ -443,12 +392,29 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ```json
 {
   "job_id": "job-123",
-  "status": "COMPLETED", 
-  "created_at": "...",
-  "error": null
+  "session_id": "conv-001",
+  "status": "COMPLETED",
+  "attempts": { "stage2": 1, "stage3": 1 },
+  "next_retry_at": null,
+  "last_error": null,
+  "metrics": { "stage2_ms": 120, "stage3_ms": 450 },
+  "server_received_at_utc": "2025-01-01T02:00:05+00:00",
+  "clock_skew_s": 5.0,
+  "time_quality": "trusted"
 }
 ```
 Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, `STAGE3_FAILED`, `PAUSED`, `COMPLETED`.
+
+**GET /ingest/sessions/{session_id}**
+```json
+{
+  "session_id": "conv-001",
+  "latest_job_id": "job-123",
+  "latest_status": "COMPLETED",
+  "cursor_committed": "t0007",
+  "time_quality_summary": "trusted"
+}
+```
 
 ## 11. 检索接口：POST /retrieval/dialog/v2
 **URL**: `{base_url}/retrieval/dialog/v2`
