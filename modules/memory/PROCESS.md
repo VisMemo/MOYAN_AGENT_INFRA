@@ -82,6 +82,23 @@
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_http.py modules/memory/tests/unit/test_api_auth_security.py modules/memory/tests/unit/test_api_scope_coverage.py -q`
   - **结果**：通过（19 passed）。
 
+### P0：Usage WAL 上报鉴权头补齐（2025-12-29）
+- **范围**：
+  - `modules/memory/infra/usage_wal.py`：flush 请求支持 `X-Internal-Key`/`Authorization`（避免控制面开启鉴权后 WAL 永久 403 堆积）。
+  - `modules/memory/tests/unit/test_usage_wal_sink_auth.py`：新增单测覆盖 internal key 与 authorization 两种路径。
+- **决策（Why）**：
+  - SaaS 计费数据“丢失”是不可接受的 Bug；控制面启用 internal key 后，数据面必须能带鉴权头完成 at-least-once 投递；
+  - 不能把这种风险交给运维“靠配置碰运气”，必须在代码里写死可用路径。
+- **实现（What/How）**：
+  - `UsageWALSettings` 增加 sink 鉴权配置：
+    - `MEMORY_USAGE_SINK_INTERNAL_KEY`（优先）/`MEMORY_INTERNAL_KEY`/`MEMA_INTERNAL_KEY`（fallback）
+    - `MEMORY_USAGE_SINK_INTERNAL_HEADER`（默认 `X-Internal-Key`）
+    - `MEMORY_USAGE_SINK_AUTHORIZATION`（可选，直接透传到 `Authorization`）
+  - flush 时统一携带 `Content-Type: application/json`，并按配置注入鉴权头。
+- **验证（Test）**：
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_usage_wal_sink_auth.py -q`
+  - **结果**：通过（2 passed）。
+
 ### P0：多模态 LLM 模型对齐（2025-12-24）
 - **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
 - **决策（Why）**：统一 demo 与 pipeline 推荐模型，减少“跑出来不一致”的复现成本。
