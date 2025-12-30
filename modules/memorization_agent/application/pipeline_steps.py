@@ -2651,6 +2651,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         type="OBJECT",
                         cluster_label=str(label),
                         manual_name=str(label),
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
             # Link Evidence(object) -> Entity(OBJECT) with audit edge.
@@ -2703,6 +2706,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         manual_name=str(c.get("name")) if c.get("name") else None,
                         face_embedding=_face_emb,
                         voice_embedding=_voice_emb,
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
                 entity_clips: set[int] = set()
@@ -2777,6 +2783,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 manual_name=None,
                                 face_embedding=_face_emb,
                                 voice_embedding=_voice_emb,
+                                # Scoping metadata for vector search (from routing_ctx)
+                                user_id=defaults.get("user_id"),
+                                memory_domain=defaults.get("memory_domain"),
                             )
                         )
                         existing_ent_ids.add(str(pid))
@@ -2801,6 +2810,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label=str(voice_tag),
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(str(pid))
@@ -3024,6 +3036,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label="UnknownSpeaker",
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(unknown_pid)
@@ -3055,6 +3070,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label=str(voice_tag) if voice_tag else None,
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(str(pid))
@@ -3514,6 +3532,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         event_type=getattr(ev, "event_type", None),
                         action=getattr(ev, "action", None),
                         actor_id=getattr(ev, "actor_id", None),
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
             
@@ -3597,6 +3618,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             event_type=str(fb_event_type) if fb_event_type else None,
                             action=str(fb_action) if fb_action else None,
                             actor_id=str(fb_actor_id) if fb_actor_id else None,
+                            # Scoping metadata for vector search (from routing_ctx)
+                            user_id=defaults.get("user_id"),
+                            memory_domain=defaults.get("memory_domain"),
                         )
                     )
                     if clip_idx is not None:

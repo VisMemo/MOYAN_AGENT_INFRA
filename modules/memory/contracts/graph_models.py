@@ -48,6 +48,9 @@ class Provenanced(BaseModel):
     forgetting_policy: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    # Scoping metadata for vector search filtering (used by _upsert_tkg_vectors)
+    user_id: Optional[List[str]] = None  # List of user IDs that own this node
+    memory_domain: Optional[str] = None  # Domain/namespace for memory isolation
 
 
 class MediaSegment(Provenanced):

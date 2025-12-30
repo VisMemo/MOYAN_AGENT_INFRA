@@ -325,6 +325,9 @@ class GraphService:
                     "actor_id": ev.actor_id,
                     "t_start": ev.t_abs_start.isoformat() if ev.t_abs_start else None,
                     "t_end": ev.t_abs_end.isoformat() if ev.t_abs_end else None,
+                    # Scoping metadata for search filtering
+                    "user_id": ev.user_id or [],
+                    "memory_domain": ev.memory_domain,
                 },
                 published=ev.published if ev.published is not None else True,
             )
@@ -351,6 +354,9 @@ class GraphService:
                             "node_id": ent.id,
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
                         },
                         published=ent.published if ent.published is not None else True,
                     )
@@ -373,6 +379,9 @@ class GraphService:
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
                             "cluster_label": ent.cluster_label,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
                         },
                         published=ent.published if ent.published is not None else True,
                     )
@@ -395,6 +404,9 @@ class GraphService:
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
                             "cluster_label": ent.cluster_label,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
                         },
                         published=ent.published if ent.published is not None else True,
                     )
