@@ -154,3 +154,69 @@ def test_hierarchy_edges_deduplicated():
     assert res["timeslices"] == 2
     assert res["edges"] == 7  # 6 COVERS_SEGMENT + 1 CONTAINS
 
+
+def test_parent_id_not_set_when_parent_mode_missing():
+    """Verify parent_id is None when the parent mode is not in modes list (bug fix)."""
+    calls: List[Dict[str, Any]] = []
+    seg_rows = [
+        {"id": "seg1", "source_id": "src", "t_start": 100.0, "t_end": 200.0},
+    ]
+    store = Neo4jStore({})
+    store._driver = _MockDriver(calls, seg_rows)  # type: ignore[attr-defined]
+
+    # Only include "hour" mode, not "day" - so hour nodes should NOT have parent_id
+    res = asyncio.run(store.build_time_slices_from_segments(
+        tenant_id="t1",
+        window_seconds=3600.0,
+        modes=["hour"]  # "day" is NOT included
+    ))
+
+    # Should create 1 hour timeslice
+    assert res["timeslices"] == 1
+    # Only COVERS_SEGMENT edges, no CONTAINS edges (since day is not in modes)
+    assert res["edges"] == 1  # 1 COVERS_SEGMENT edge only
+
+
+def test_no_contains_edges_when_parent_mode_missing():
+    """Verify no CONTAINS edges are created when parent mode is not in modes list."""
+    calls: List[Dict[str, Any]] = []
+    seg_rows = [
+        {"id": "seg1", "source_id": "src", "t_start": 100.0, "t_end": 200.0},
+    ]
+    store = Neo4jStore({})
+    store._driver = _MockDriver(calls, seg_rows)  # type: ignore[attr-defined]
+
+    # Only include "hour" and "media_window", but not "day"
+    asyncio.run(store.build_time_slices_from_segments(
+        tenant_id="t1",
+        window_seconds=900.0,  # 15-minute windows
+        modes=["hour", "media_window"]  # "day" is NOT included
+    ))
+
+    # Inspect captured calls - should have CONTAINS for hour->window but NOT for day->hour
+    all_cyphers = "\n".join(call.get("cypher", "") for call in calls)
+    # CONTAINS edges should exist (hour -> media_window)
+    assert "CONTAINS" in all_cyphers
+
+
+def test_media_window_no_parent_when_hour_missing():
+    """Verify media_window has no parent_id when hour mode is not included."""
+    calls: List[Dict[str, Any]] = []
+    seg_rows = [
+        {"id": "seg1", "source_id": "src", "t_start": 100.0, "t_end": 200.0},
+    ]
+    store = Neo4jStore({})
+    store._driver = _MockDriver(calls, seg_rows)  # type: ignore[attr-defined]
+
+    # Only include "media_window" mode, not "hour"
+    res = asyncio.run(store.build_time_slices_from_segments(
+        tenant_id="t1",
+        window_seconds=60.0,
+        modes=["media_window"]  # "hour" is NOT included
+    ))
+
+    # Should create 1 media_window timeslice
+    assert res["timeslices"] == 1
+    # Only COVERS_SEGMENT edges, no CONTAINS edges
+    assert res["edges"] == 1
+

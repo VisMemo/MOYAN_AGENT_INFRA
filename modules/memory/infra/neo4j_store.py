@@ -2035,9 +2035,11 @@ LIMIT $limit
                             bucket_end = bucket_start + window_seconds
                             key = (mode, src, idx)
                             if key not in buckets:
-                                # Compute parent_id: media_window -> hour
-                                hour_idx = int(math.floor(t_start / 3600.0))
-                                parent_id = f"{src}#ts_hour_{hour_idx}"
+                                # Only set parent_id if "hour" mode is also enabled
+                                parent_id: Optional[str] = None
+                                if "hour" in modes:
+                                    hour_idx = int(math.floor(t_start / 3600.0))
+                                    parent_id = f"{src}#ts_hour_{hour_idx}"
                                 buckets[key] = {
                                     "id": f"{src}#ts_media_{idx}",
                                     "tenant_id": tenant_id,
@@ -2055,9 +2057,11 @@ LIMIT $limit
                             bucket_end = bucket_start + 3600.0
                             key = (mode, src, hour_idx)
                             if key not in buckets:
-                                # Compute parent_id: hour -> day
-                                day_idx = int(math.floor(t_start / 86400.0))
-                                parent_id = f"{src}#ts_day_{day_idx}"
+                                # Only set parent_id if "day" mode is also enabled
+                                parent_id = None
+                                if "day" in modes:
+                                    day_idx = int(math.floor(t_start / 86400.0))
+                                    parent_id = f"{src}#ts_day_{day_idx}"
                                 buckets[key] = {
                                     "id": f"{src}#ts_hour_{hour_idx}",
                                     "tenant_id": tenant_id,
