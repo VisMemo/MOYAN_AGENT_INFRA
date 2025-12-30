@@ -3286,6 +3286,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     # actor_tag is a tag like "face_1" or "voice_2", not an entity_id yet
                     # We'll map it to entity_id later if needed
                     
+                    # Preserve original source (asr, llm, etc.) instead of hardcoding to "llm"
+                    # This prevents ASR transcripts from being incorrectly labeled as LLM semantic events
+                    obj_source = obj.get("source", "llm")
                     return GraphEvent(
                         id=event_id,
                         summary=text,
@@ -3293,7 +3296,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         t_media_start=float(start_sec) if start_sec is not None else None,
                         t_media_end=float(end_sec) if end_sec is not None else None,
                         importance=importance_val,
-                        source="llm",
+                        source=str(obj_source) if obj_source else "llm",
                         event_type=str(event_type) if event_type else None,
                         action=str(action) if action else None,
                         actor_id=str(actor_tag) if actor_tag else None,  # Store actor_tag in actor_id for now

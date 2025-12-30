@@ -2207,10 +2207,14 @@ async def graph_semantic_summary(request: Request, source_id: Optional[str] = No
         equivalence: list[dict] = []
         for eq in pending_equivs + approved_equivs:
             if isinstance(eq, dict):
+                # Frontend expects targetName for display; use candidate_id as fallback name
+                candidate_id = eq.get("candidate_id") or ""
+                target_name = eq.get("target_name") or eq.get("name") or candidate_id
                 equivalence.append({
                     "id": eq.get("id") or eq.get("pending_id"),
                     "sourceId": eq.get("entity_id"),  # PendingEquiv.entity_id
-                    "targetId": eq.get("candidate_id"),  # PendingEquiv.candidate_id
+                    "targetId": candidate_id,  # PendingEquiv.candidate_id
+                    "targetName": target_name,  # For frontend display (fallback to candidate_id)
                     "confidence": eq.get("confidence", 1.0),
                     "status": eq.get("status", "pending"),
                     "evidenceId": eq.get("evidence_id"),
