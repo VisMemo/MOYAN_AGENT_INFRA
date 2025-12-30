@@ -3,7 +3,7 @@
 > **版本信息**  
 > - SDK 版本：v1.0.0+  
 > - API 稳定性：`/ingest/dialog/v1` 和 `/retrieval/dialog/v2` 为 **GA（稳定）** 接口  
-> - 最后更新：2025-12-24
+> - 最后更新：2025-12-25
 
 这份文档分两部分：
 1) **“我在写 Agent 时怎么接入 SDK”**（面向开发者日常使用）  
@@ -106,7 +106,7 @@ graph TD
 
 ```python
 from __future__ import annotations
-from omem import MemoryClient, OmemError
+from omem import MemoryClient, OmemClientError
 
 class MemoryHook:
     def __init__(self, *, base_url: str, tenant_id: str, user_id: str, session_id: str) -> None:
@@ -135,7 +135,7 @@ class MemoryHook:
                 backend="tkg"
             )
             # 简单处理：只返回文本列表
-            return [e['text'] for e in resp.get('evidences', [])]
+            return [str(e.get("text") or "") for e in (resp.get("evidence_details") or []) if str(e.get("text") or "").strip()]
         except Exception as e:
             # 检索失败不应阻断对话，记录日志并返回空
             print(f"Retrieval warning: {e}")
@@ -147,7 +147,7 @@ class MemoryHook:
             if handle.job_id:
                 # 可选：等待服务端处理完成（最长60秒）
                 handle.wait(timeout_s=60)
-        except OmemError as e:
+        except OmemClientError as e:
             print(f"Commit failed: {e}")
 
     def close(self) -> None:
@@ -179,17 +179,111 @@ SDK 返回原始 JSON。Agent 需要把 evidence 拼成 Prompt 字符串：
 2) [Score:0.79] 用户偏好使用 Python...
 ```
 
+### 5.3 BYOK（用户自带模型）怎么用？（推荐做法）
+
+先把边界说死：**BYOK 的模型 key 不进 Memory Server**。SDK 的职责是拿证据；“用什么模型生成最终回答”发生在你的 Agent 进程里。
+
+推荐流程：
+1) `retrieve_dialog_v2(..., with_answer=False)`：只取证据，不让服务端生成答案；  
+2) 你用 BYOK 模型（OpenAI/OpenRouter/自建 OpenAI-compatible 等）在本地生成最终回答；  
+3) （SaaS 模式）把 BYOK 的 `prompt_tokens/completion_tokens` 上报给控制面（已提供 SDK 侧 `LLMUsageReporter`）。
+
+#### 5.3.1 Python 里复用我们现成的 LLMAdapter（LiteLLM）
+
+本仓库提供了统一适配层（SDK 可直接复用）：
+- `omem.build_llm_from_env()` / `omem.build_llm_from_config()`  
+- `omem.LLMAdapter.generate(messages, response_format=None)`
+
+- 它提供 `LLMAdapter.generate(messages, response_format=None)` 统一调用面；
+- 内部用 LiteLLM 路由不同 provider；
+- 支持自建 OpenAI-compatible：`LLM_BASE_URL + LLM_API_KEY + LLM_MODEL`。
+
+最小示例（伪代码，重点是链路而不是 UI 细节）：
+
+```python
+from __future__ import annotations
+
+from omem import LLMUsageReporter, MemoryClient, build_llm_from_env
+
+client = MemoryClient(
+    base_url="http://127.0.0.1:8000",
+    tenant_id="demo_tenant",
+    user_tokens=["user:42"],
+    memory_domain="dialog",
+    api_token="YOUR_APIK_TOKEN",  # 注意：这是产品 APIK，不是 BYOK key
+)
+
+res = client.retrieve_dialog_v2(
+    query="我什么时候开会？",
+    session_id="conv-001",
+    topk=10,
+    debug=True,
+    with_answer=False,  # 关键：BYOK 不走服务端生成答案
+)
+
+evidence_lines = []
+for it in (res.get("evidence_details") or []):
+    txt = (it.get("text") or "").strip()
+    if txt:
+        evidence_lines.append(f"- {txt}")
+
+evidence_block = "\\n".join(evidence_lines) or "- (no evidence)"
+
+adapter = build_llm_from_env()
+if adapter is None:
+    raise RuntimeError("BYOK LLM not configured: set LLM_MODEL/LLM_API_KEY (and optional LLM_BASE_URL)")
+
+messages = [
+    {"role": "system", "content": "Answer the user's question using ONLY the provided evidence."},
+    {"role": "user", "content": f"Question: 我什么时候开会？\\n\\nEvidence:\\n{evidence_block}"},
+]
+reporter = LLMUsageReporter(
+    base_url="http://control-plane:9000",  # SaaS 控制面
+    tenant_id="demo_tenant",
+    api_key_id="api_key_id_optional",
+    internal_key="YOUR_INTERNAL_KEY",  # 若未启用内部校验可省略
+)
+
+with reporter.context(request_id="req_byok_001", session_id="conv-001", stage="byok"):
+    answer = adapter.generate(messages)
+print(answer)
+```
+
+> 说明：如果你当前没有 SaaS 控制面，用量上报可以暂时跳过，BYOK 仍可正常使用。
+
+#### 5.3.2 BYOK 环境变量最小配置（建议）
+
+最小三件套（自建 OpenAI-compatible）：
+- `LLM_BASE_URL`: 例如 `https://api.openai.com/v1` 或你的网关 `https://xxx/v1`
+- `LLM_API_KEY`: 你的 BYOK key
+- `LLM_MODEL`: 例如 `gpt-4o-mini`
+
+如果你用特定 provider（让 LiteLLM 自动识别），也可以按 provider 的 env key 配：
+- OpenAI：`OPENAI_API_KEY` + `OPENAI_MODEL`
+- OpenRouter：`OPENROUTER_API_KEY` + `OPENROUTER_MODEL`
+- DashScope/Qwen：`DASHSCOPE_API_KEY` + `QWEN_MODEL`
+（完整支持列表见 `modules/memory/application/llm_adapter.py` 顶部注释）
+
+#### 5.3.3 `with_answer=true` 与 BYOK 的关系（不要搞混）
+
+- `with_answer=true`：让服务端在 `/retrieval/dialog/v2` 内部调用 LLM 生成答案；这属于“平台托管模型/服务端环境模型”，**不是 BYOK**。
+- BYOK：服务端只返回证据；答案由你的 Agent 在本地用用户 key 生成。
+
 ## 6. 异常与错误处理 (New)
 SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你应该根据场景决定策略。
 
 ### 6.1 常见异常
-- `omem.exceptions.AuthenticationError`: Token 无效或过期。
-- `omem.exceptions.ServerOverloadedError`: 服务端繁忙 (HTTP 503)。
-- `omem.exceptions.ValidationError`: 输入数据格式错误 (如 turn 缺少 role)。
+- `OmemAuthError`: Token 无效或过期（HTTP 401）。
+- `OmemForbiddenError`: Scope 权限不足（HTTP 403）。
+- `OmemQuotaExceededError`: 配额超限（HTTP 402）。
+- `OmemRateLimitError`: 触发限流（HTTP 429，含 Retry-After）。
+- `OmemServerError`: 服务端繁忙/异常（HTTP 5xx）。
+- `OmemValidationError`: 输入数据格式错误（HTTP 400/422）。
 
 ### 6.2 建议策略
 - **检索失败 (Critical Path)**: `try...except` 捕获所有异常，**降级为"无记忆对话"**。不要因为记忆服务挂了导致 Agent 无法回复。
 - **Commit 失败 (Background Path)**: 记录 Error 日志，可选重试。但这不影响当前对话反馈。
+- **SDK 默认重试**：对 `429/503/504` 做有限重试（指数退避 + Retry-After）；需要自定义可传入 `RetryConfig`。
 
 ## 7. 常见坑
 1.  **重复写入**: 进程重启后 SDK 不知道上次写到哪了。**解决**: `client.session(..., sync_cursor=True)`。
@@ -204,8 +298,10 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 
 ## 8. 统一请求头 (Headers)
 每个请求都包含：
-- `X-Tenant-ID: <tenant_id>` (必填)
-- `X-API-Token: <api_token>` (可选，视服务端鉴权配置)
+- `X-Tenant-ID: <tenant_id>`（SDK 默认携带；SaaS 网关可能忽略）
+- `Authorization: Bearer <api_token>`（推荐，SaaS 标准）
+- `X-API-Token: <api_token>`（兼容旧服务端，可选）
+- `X-Request-ID: req_xxx`（SDK 自动生成，用于链路追踪）
 - `Content-Type: application/json`
 
 ## 9. 写入接口：POST /ingest/dialog/v1
@@ -240,7 +336,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
   "error": null
 }
 ```
-Status 枚举: `PENDING`, `STAGE2_RUNNING`, `STAGE3_RUNNING`, `COMPLETED`, `FAILED`.
+Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, `STAGE3_FAILED`, `PAUSED`, `COMPLETED`.
 
 ## 11. 检索接口：POST /retrieval/dialog/v2
 **URL**: `{base_url}/retrieval/dialog/v2`
@@ -260,17 +356,19 @@ Status 枚举: `PENDING`, `STAGE2_RUNNING`, `STAGE3_RUNNING`, `COMPLETED`, `FAIL
 **Response (完整 Schema)**:
 ```json
 {
-  "evidences": [
+  "strategy": "dialog_v2",
+  "query": "我什么时候开会？",
+  "evidence": ["conv-001_t0001"],
+  "evidence_details": [
     {
       "text": "用户提到明天上午10点有会议",
       "score": 0.88,
-      "source_turn_id": "t0001",
-      "explain": "Keywords match: 明天, 开会",
-      "distance": 0.12
+      "source": "E_vec",
+      "timestamp": "2025-01-01T10:00:00Z"
     }
   ],
   "answer": null,  // 如果 with_answer=true，这里会有 AI 总结
-  "debug_info": { ... }
+  "debug": { ... }
 }
 ```
 

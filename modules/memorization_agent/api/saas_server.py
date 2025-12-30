@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone, date
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -14,9 +16,15 @@ from modules.memorization_agent.adapters.sqlite_api_key_store import SqliteApiKe
 from modules.memorization_agent.adapters.sqlite_identity_registry import SqliteIdentityRegistry
 from modules.memorization_agent.adapters.sqlite_job_store import SqliteJobStore
 from modules.memorization_agent.adapters.sqlite_person_registry import SqlitePersonRegistry
+from modules.memorization_agent.adapters.usage_event_store import (
+    InMemoryUsageEventStore,
+    SqliteUsageEventStore,
+    UsageEventStore,
+)
 from modules.memorization_agent.application.config import build_routing_context, load_memorization_config
 from modules.memorization_agent.application.memory_config import resolve_memory_api_url
 from modules.memorization_agent.application.pipeline_runner import PipelineRunner, build_pipeline_runner
+from modules.memorization_agent.application.usage_aggregator import UsageAggregator, UsageAggregatorConfig
 from modules.memorization_agent.application.services.routing import build_routing_headers
 from modules.memorization_agent.api.graph_client import GraphApiClient
 
@@ -75,13 +83,44 @@ def _admin_guard(req: Request) -> None:
         raise HTTPException(status_code=403, detail="forbidden")
 
 
+def _internal_guard(req: Request) -> None:
+    want = os.getenv("MEMA_INTERNAL_KEY", "").strip()
+    if not want:
+        return
+    got = (req.headers.get("x-internal-key") or "").strip()
+    if got != want:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+
+def _parse_date_str(raw: Optional[str]) -> Optional[date]:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    try:
+        return datetime.fromisoformat(txt).date()
+    except Exception:
+        return None
+
+
 class IngestJobRequest(BaseModel):
     video_path: Optional[str] = Field(None, description="Server-local path (legacy; prefer upload_id).")
     upload_id: Optional[str] = Field(None, description="Upload id returned by /v1/uploads/video.")
     user_ids: Optional[List[str]] = None
     memory_domain: Optional[str] = None
+
+
+class UsageEventsBody(BaseModel):
+    events: List[Dict[str, Any]]
     run_id: Optional[str] = None
     trace_id: Optional[str] = None
+
+
+class UsageDailyAggregateBody(BaseModel):
+    days: Optional[int] = 1
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
 
 
 class IngestJobResponse(BaseModel):
@@ -130,6 +169,7 @@ def create_app(
     blob_store: Optional[BlobStore] = None,
     person_registry: Optional[SqlitePersonRegistry] = None,
     identity_registry: Optional[SqliteIdentityRegistry] = None,
+    usage_store: Optional[UsageEventStore] = None,
     pipeline_runner: Optional[PipelineRunner] = None,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
@@ -144,6 +184,7 @@ def create_app(
     blob_store = blob_store or LocalBlobStore(os.getenv("MEMA_UPLOAD_DIR", ".cache/memorization/uploads"))
     person_registry = person_registry or (SqlitePersonRegistry(db_path) if db_path else None)
     identity_registry = identity_registry or (SqliteIdentityRegistry(db_path) if db_path else None)
+    usage_store = usage_store or (SqliteUsageEventStore(db_path) if db_path else InMemoryUsageEventStore())
 
     use_default_pipeline = pipeline_runner is None
     if cfg is None:
@@ -162,6 +203,12 @@ def create_app(
         pipeline_runner = build_pipeline_runner(cfg, extra_ctx_provider=_extra_ctx_provider)
 
     app = FastAPI(title="Memorization Agent SaaS API", version="v0")
+    usage_agg_cfg = UsageAggregatorConfig.from_env()
+    usage_agg: Optional[UsageAggregator] = None
+    usage_agg_stop: Optional[asyncio.Event] = None
+    usage_agg_task: Optional[asyncio.Task] = None
+    if usage_agg_cfg.enabled:
+        usage_agg = UsageAggregator(usage_store, usage_agg_cfg)
 
     def _tenant_id(request: Request) -> str:
         # Wrap callable auth objects to avoid FastAPI dependency edge-cases with callable instances.
@@ -170,6 +217,49 @@ def create_app(
     @app.get("/health")
     async def health() -> Dict[str, Any]:
         return {"status": "ok", "service": "memorization_agent", "api": "saas", "version": "v0"}
+
+    @app.on_event("startup")
+    async def _start_usage_aggregator() -> None:
+        nonlocal usage_agg_task, usage_agg_stop
+        if usage_agg is None:
+            return
+        usage_agg_stop = asyncio.Event()
+        usage_agg_task = asyncio.create_task(usage_agg.run_loop(usage_agg_stop))
+
+    @app.on_event("shutdown")
+    async def _stop_usage_aggregator() -> None:
+        nonlocal usage_agg_task, usage_agg_stop
+        if usage_agg_stop is not None:
+            usage_agg_stop.set()
+        if usage_agg_task is not None:
+            try:
+                await usage_agg_task
+            except Exception:
+                pass
+
+    @app.post("/internal/usage/events")
+    async def ingest_usage_events(body: UsageEventsBody, request: Request) -> Dict[str, Any]:
+        _internal_guard(request)
+        accepted, deduped = usage_store.append_events(body.events)
+        return {"accepted": accepted, "deduped": deduped}
+
+    @app.post("/internal/usage/aggregate/daily")
+    async def aggregate_usage_daily(body: UsageDailyAggregateBody, request: Request) -> Dict[str, Any]:
+        _internal_guard(request)
+        start_date = _parse_date_str(body.start_date)
+        end_date = _parse_date_str(body.end_date)
+        days = int(body.days) if body.days is not None else None
+        if days is not None and days > 0:
+            today = datetime.now(timezone.utc).date()
+            end_date = end_date or today
+            start_date = start_date or (end_date - timedelta(days=days - 1))
+        records = usage_store.aggregate_daily(start_date=start_date, end_date=end_date)
+        return {
+            "count": len(records),
+            "start_date": (start_date.isoformat() if start_date else None),
+            "end_date": (end_date.isoformat() if end_date else None),
+            "records": [asdict(r) for r in records],
+        }
 
     def _memory_client(tenant_id: str) -> GraphApiClient:
         if not memory_api_url:

@@ -29,6 +29,40 @@
 - **验证（Test）**：
   - 手动验证：使用包含 17 个 pending jobs 的数据库启动服务，验证修复前 hang 住，修复后正常启动且 jobs 被从后台调度执行。
 
+### P0：LLM 用量计量落地（Stage2/Stage3/retrieval_qa）（2025-12-26）
+- **范围**：
+  - `modules/memory/application/llm_adapter.py`：新增 LLM usage hook/context，抽取 usage 并上报（含 tokens_missing）。
+  - `modules/memory/api/server.py`：注入 usage hook，Stage2/Stage3/retrieval_qa 设置上下文并写入 WAL。
+  - `modules/memory/tests/unit/test_llm_usage_hook.py`：新增 usage hook 与事件落库单测。
+- **决策（Why）**：
+  - SaaS 计费闭环必须精确记录 LLM tokens，且 tokens 缺失不能导致漏账；
+  - request 用量由网关负责，数据面只记录 llm/write，避免双计。
+- **实现（What/How）**：
+  - LLMAdapter 在成功响应后提取 `usage/usage_metadata` 并触发 hook；
+  - Server 侧以 `tenant_id + api_key_id + job_id/request_id + stage + call_index` 生成幂等 `event_id`，写入 Usage WAL；
+  - `with_answer=true` 时统一记为 `retrieval_qa`，仅在 QA 触发时计量。
+- **验证（Test）**：
+  - `python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
+  - **结果**：1 passed, 2 skipped（fastapi 未安装导致 HTTP 端点相关用例跳过）
+
+### P0：SaaS Phase2 适配（Scope/X-Request-ID/Usage WAL）（2025-12-25）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 scope 解析/校验、X-Request-ID 透传、usage WAL 启停与写入事件落地。
+  - `modules/memory/infra/usage_wal.py`：新增 SQLite WAL 与异步 flush。
+  - `modules/memory/infra/ingest_job_store.py`：新增 `api_key_id`/`request_id` 字段与 schema 扩展。
+  - `modules/memory/scripts/e2e_ingest_contracts.py`：适配新的 create_job 入参。
+  - `modules/memory/tests/unit/test_api_auth_security.py`：新增 JWT scope 约束用例。
+- **决策（Why）**：
+  - SaaS 控制面需要可靠用量计量（at-least-once），不能 best-effort；
+  - 作用域必须由服务端统一裁决，避免 SDK 伪造权限；
+  - X-Request-ID 贯穿网关与数据面，便于链路追踪。
+- **实现（What/How）**：
+  - JWT claims 中解析 `scopes`/`scope` 并在路由级做最小权限校验（legacy token 兼容）；
+  - 中间件生成/透传 `X-Request-ID`；
+  - Stage3 完成时写入 usage WAL，后台批量 flush 至控制面。
+- **验证（Test）**：
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_http.py modules/memory/tests/unit/test_api_auth_security.py modules/memory/tests/unit/test_api_scope_coverage.py -q`
+  - **结果**：通过（19 passed）。
 
 ### P0：多模态 LLM 模型对齐（2025-12-24）
 - **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
@@ -1860,3 +1894,55 @@
 
 - 实现（What）
   - `modules/memory/config/memory.config.yaml`：将 `memory.llm.qa.model` 统一设置为 `openai/gpt-4o-mini`（OpenRouter）。
+
+---
+
+## 52. Patch：SDK BYOK 用量上报入口补齐（2025-12-27）
+
+- 动机（Why）
+  - SDK 需要稳定的 LLMAdapter 入口与用量 hook，避免 BYOK 调用各自散落；
+  - 统一 `LLMUsageContext`/hook 的导出，便于 SDK 侧上报 `llm` usage 事件。
+
+- 实现（What）
+  - `modules/memory/__init__.py`：导出 `LLMAdapter`、`LLMUsageContext`、`build_llm_from_env/config` 以及 usage hook API。
+  - `modules/memory/tests/unit/test_omem_sdk_byok_usage.py`：新增 SDK BYOK 用量上报的单测（事件构造 + 请求发送）。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_byok_usage.py -q`
+
+---
+
+## 53. Patch：with_answer 公网开关与 scope 约束（2025-12-27）
+
+- 动机（Why）
+  - SaaS 公网默认 BYOK，服务端 QA 必须可被强制禁用或受控开放；
+  - 避免 `with_answer=true` 被误用导致成本与合规风险。
+
+- 实现（What）
+  - `modules/memory/api/server.py`：
+    - 新增 `MEMORY_API_WITH_ANSWER_ENABLED` / `MEMORY_API_WITH_ANSWER_SCOPE` 开关；
+    - `retrieval/dialog/v2` 在 `with_answer=true` 时触发 `_enforce_with_answer`。
+  - `modules/memory/config/memory.config.yaml` / `config/hydra/memory.yaml`：
+    - 增补 `memory.api.retrieval.with_answer_enabled/with_answer_scope` 配置。
+  - 单测：`modules/memory/tests/unit/test_with_answer_gate.py` 覆盖禁用与 scope 拒绝。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_with_answer_gate.py -q`
+
+---
+
+## 54. Patch：Turn 标记规则补强（噪声过滤/情绪保留）（2025-12-27）
+
+- 动机（Why）
+  - 降噪优先于抽取，先确保无意义内容不进入 Stage3；
+  - 明确情绪与长期偏好不被默认丢弃。
+
+- 实现（What）
+  - `modules/memory/application/prompts/dialog_turn_mark_system_prompt_v1.txt`：
+    - 明确仅做 keep/drop，不输出 span；
+    - 补充噪声类型（base64/长哈希/URL 列表/代码块）与丢弃规则；
+    - 强化身份/偏好/情绪保留与助手回复默认丢弃规则。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory -q`
+  - `.venv/bin/python -m pytest modules/saas_gateway -q`

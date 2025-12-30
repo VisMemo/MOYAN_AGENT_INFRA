@@ -213,6 +213,9 @@ memory:
       burst: 30                          # 允许的突发额度（令牌桶上限）
       high_cost_timeout_seconds: 15      # 搜索/时间线等高开销路径的超时（秒）
       max_request_bytes: 10485760        # 请求体大小上限（10MB），保护边界
+    retrieval:
+      with_answer_enabled: true          # SaaS 公网建议 false（由网关/计划控制）
+      with_answer_scope: ""              # 可选：限制需额外 scope 才允许 with_answer
 
   # ---- Write batching ----
   # 说明：写入批处理，累积到阈值后一次落库，削峰填谷。

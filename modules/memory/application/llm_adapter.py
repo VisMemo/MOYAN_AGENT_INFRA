@@ -20,6 +20,7 @@ If not configured, returns None and callers should fallback to heuristics.
 """
 
 from typing import Any, Callable, Dict, List, Optional
+import contextvars
 import os
 import json
 
@@ -51,6 +52,174 @@ class LLMAdapter:
 
     def generate(self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
         return self._fn(messages, response_format)
+
+
+class LLMUsageContext:
+    def __init__(
+        self,
+        *,
+        tenant_id: Optional[str],
+        api_key_id: Optional[str],
+        request_id: Optional[str],
+        stage: Optional[str],
+        job_id: Optional[str],
+        session_id: Optional[str],
+        call_index: Optional[int],
+        source: Optional[str],
+    ) -> None:
+        self.tenant_id = tenant_id
+        self.api_key_id = api_key_id
+        self.request_id = request_id
+        self.stage = stage
+        self.job_id = job_id
+        self.session_id = session_id
+        self.call_index = call_index
+        self.source = source
+
+
+_LLM_USAGE_CTX: contextvars.ContextVar[Optional[LLMUsageContext]] = contextvars.ContextVar(
+    "llm_usage_ctx", default=None
+)
+_LLM_USAGE_HOOK: contextvars.ContextVar[Optional[Callable[[Dict[str, Any]], None]]] = contextvars.ContextVar(
+    "llm_usage_hook", default=None
+)
+
+
+def set_llm_usage_context(ctx: Optional[LLMUsageContext]) -> contextvars.Token[Optional[LLMUsageContext]]:
+    return _LLM_USAGE_CTX.set(ctx)
+
+
+def reset_llm_usage_context(token: contextvars.Token[Optional[LLMUsageContext]]) -> None:
+    _LLM_USAGE_CTX.reset(token)
+
+
+def set_llm_usage_hook(
+    hook: Optional[Callable[[Dict[str, Any]], None]]
+) -> contextvars.Token[Optional[Callable[[Dict[str, Any]], None]]]:
+    return _LLM_USAGE_HOOK.set(hook)
+
+
+def reset_llm_usage_hook(token: contextvars.Token[Optional[Callable[[Dict[str, Any]], None]]]) -> None:
+    _LLM_USAGE_HOOK.reset(token)
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        n = int(value)
+        if n < 0:
+            return None
+        return n
+    except Exception:
+        return None
+
+
+def _extract_usage_from_response(resp: Any) -> Dict[str, Optional[int]]:
+    usage: Dict[str, Optional[int]] = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    if resp is None:
+        return usage
+    try:
+        meta = getattr(resp, "usage_metadata", None)
+    except Exception:
+        meta = None
+    if meta is None:
+        try:
+            meta = resp.get("usage_metadata") if isinstance(resp, dict) else None
+        except Exception:
+            meta = None
+    if meta:
+        if isinstance(meta, dict):
+            usage["prompt_tokens"] = _safe_int(
+                meta.get("prompt_token_count") or meta.get("input_token_count") or meta.get("prompt_tokens")
+            )
+            usage["completion_tokens"] = _safe_int(
+                meta.get("candidates_token_count") or meta.get("output_token_count") or meta.get("completion_tokens")
+            )
+            usage["total_tokens"] = _safe_int(meta.get("total_token_count") or meta.get("total_tokens"))
+            return usage
+        usage["prompt_tokens"] = _safe_int(
+            getattr(meta, "prompt_token_count", None)
+            or getattr(meta, "input_token_count", None)
+            or getattr(meta, "prompt_tokens", None)
+        )
+        usage["completion_tokens"] = _safe_int(
+            getattr(meta, "candidates_token_count", None)
+            or getattr(meta, "output_token_count", None)
+            or getattr(meta, "completion_tokens", None)
+        )
+        usage["total_tokens"] = _safe_int(
+            getattr(meta, "total_token_count", None) or getattr(meta, "total_tokens", None)
+        )
+        return usage
+    data = getattr(resp, "usage", None)
+    if data is None:
+        try:
+            data = resp.get("usage") if isinstance(resp, dict) else None
+        except Exception:
+            data = None
+    if not data:
+        return usage
+    if isinstance(data, dict):
+        usage["prompt_tokens"] = _safe_int(data.get("prompt_tokens") or data.get("input_tokens"))
+        usage["completion_tokens"] = _safe_int(data.get("completion_tokens") or data.get("output_tokens"))
+        usage["total_tokens"] = _safe_int(data.get("total_tokens"))
+        return usage
+    for key in ("prompt_tokens", "input_tokens"):
+        val = getattr(data, key, None)
+        if val is not None:
+            usage["prompt_tokens"] = _safe_int(val)
+            break
+    for key in ("completion_tokens", "output_tokens"):
+        val = getattr(data, key, None)
+        if val is not None:
+            usage["completion_tokens"] = _safe_int(val)
+            break
+    usage["total_tokens"] = _safe_int(getattr(data, "total_tokens", None))
+    return usage
+
+
+def _emit_llm_usage(
+    *,
+    provider: str,
+    model: str,
+    usage: Dict[str, Optional[int]],
+) -> None:
+    hook = _LLM_USAGE_HOOK.get()
+    if hook is None:
+        return
+    ctx = _LLM_USAGE_CTX.get()
+    call_index: Optional[int] = None
+    if ctx is not None:
+        try:
+            if ctx.call_index is None:
+                ctx.call_index = 0
+            else:
+                ctx.call_index = int(ctx.call_index) + 1
+            call_index = int(ctx.call_index)
+        except Exception:
+            call_index = ctx.call_index
+    payload: Dict[str, Any] = {
+        "event_type": "llm",
+        "tenant_id": getattr(ctx, "tenant_id", None) if ctx else None,
+        "api_key_id": getattr(ctx, "api_key_id", None) if ctx else None,
+        "request_id": getattr(ctx, "request_id", None) if ctx else None,
+        "job_id": getattr(ctx, "job_id", None) if ctx else None,
+        "session_id": getattr(ctx, "session_id", None) if ctx else None,
+        "stage": getattr(ctx, "stage", None) if ctx else None,
+        "call_index": call_index if call_index is not None else (getattr(ctx, "call_index", None) if ctx else None),
+        "source": getattr(ctx, "source", None) if ctx else None,
+        "provider": provider,
+        "model": model,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+        "tokens_missing": bool(usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None),
+    }
+    try:
+        hook(payload)
+    except Exception:
+        return
 
 
 def _map_messages_for_multimodal(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -128,6 +297,8 @@ def _litellm_adapter(
             if response_format is not None:
                 params["response_format"] = response_format
             resp = litellm.completion(**params)
+            usage = _extract_usage_from_response(resp)
+            _emit_llm_usage(provider="litellm", model=str(model), usage=usage)
             try:
                 # chat style response
                 content = resp.choices[0].message["content"]  # type: ignore
@@ -187,6 +358,8 @@ def _glm_http_adapter(model: str, api_key: str, api_base: Optional[str] = None) 
             r = requests.post(url, headers=headers, json=payload, timeout=60)
             r.raise_for_status()
             data = r.json()
+            usage = _extract_usage_from_response(data)
+            _emit_llm_usage(provider="glm_http", model=str(mdl), usage=usage)
             # 兼容多种承载位置：message.content / message.reasoning_content / choices[].content / 顶层 output_text
             content = ""
             try:
@@ -276,6 +449,8 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
                     body = ""
                 raise RuntimeError(f"openrouter_http_{resp.status_code}: {body[:800]}")
             data = resp.json()
+            usage = _extract_usage_from_response(data)
+            _emit_llm_usage(provider="openrouter_http", model=str(model), usage=usage)
             # Follow OpenAI-compatible structure
             choice = (data.get("choices") or [{}])[0]
             message = choice.get("message") or {}
@@ -330,6 +505,8 @@ def _dashscope_http_adapter(model: str, api_key: str, api_base: Optional[str] = 
             resp = requests.post(url, headers=headers, json=payload, timeout=60)
             resp.raise_for_status()
             data = resp.json()
+            usage = _extract_usage_from_response(data)
+            _emit_llm_usage(provider="dashscope_http", model=str(model), usage=usage)
             # Follow OpenAI-compatible structure
             choice = (data.get("choices") or [{}])[0]
             message = choice.get("message") or {}
@@ -392,6 +569,8 @@ def _sglang_http_adapter(
             resp = requests.post(url, headers=headers, json=payload, timeout=120)
             resp.raise_for_status()
             data = resp.json()
+            usage = _extract_usage_from_response(data)
+            _emit_llm_usage(provider="sglang_http", model=str(model), usage=usage)
             # OpenAI-compatible response structure
             choice = (data.get("choices") or [{}])[0]
             message = choice.get("message") or {}
@@ -492,6 +671,8 @@ def _gemini_genai_adapter(model: str, api_key: str) -> Optional[LLMAdapter]:
             mdl = os.getenv("GEMINI_MODEL", model) or model
             contents = _messages_to_contents(messages)
             resp = client.models.generate_content(model=mdl, contents=contents)
+            usage = _extract_usage_from_response(resp)
+            _emit_llm_usage(provider="google_genai", model=str(mdl), usage=usage)
             # google genai SDK: resp.text contains concatenated text
             out = getattr(resp, "text", None)
             if isinstance(out, str) and out.strip():
