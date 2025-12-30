@@ -293,9 +293,22 @@ class GraphService:
         - Entity(PERSON) with face embedding -> memory_face collection
         - Entity(PERSON) with voice embedding -> memory_audio collection
         """
-        def _make_vector_id(prefix: str, node_id: str) -> str:
-            """Generate a prefixed vector ID for TKG nodes."""
-            return f"{prefix}_{node_id}"
+        import hashlib
+        import uuid as _uuid
+        
+        def _make_vector_id(prefix: str, node_id: str) -> tuple[str, str]:
+            """Generate a UUID vector ID for TKG nodes.
+            
+            Uses the same deterministic MD5-to-UUID conversion as qdrant_store.py
+            to ensure the IDs stored in Neo4j match the actual Qdrant point IDs.
+            
+            Returns:
+                (uuid_id, readable_id) - UUID for Qdrant/Neo4j, readable for debugging
+            """
+            readable_id = f"{prefix}_{node_id}"
+            # Same logic as qdrant_store.py line 345
+            uuid_id = str(_uuid.UUID(hashlib.md5(readable_id.encode("utf-8")).hexdigest()))
+            return uuid_id, readable_id
         
         entries: List[MemoryEntry] = []
         tenant_id = None
@@ -315,7 +328,7 @@ class GraphService:
         for ev in req.events:
             if not ev.summary or not ev.summary.strip():
                 continue
-            vector_id = _make_vector_id("tkg_event", ev.id)
+            vector_id, readable_id = _make_vector_id("tkg_event", ev.id)
             entry = MemoryEntry(
                 id=vector_id,
                 kind="semantic",
@@ -324,6 +337,7 @@ class GraphService:
                 metadata={
                     "node_type": "Event",
                     "node_id": ev.id,
+                    "vector_id_readable": readable_id,  # For debugging
                     "tenant_id": ev.tenant_id or tenant_id,
                     "source": ev.source or "tkg",
                     "event_type": ev.event_type,
@@ -347,7 +361,7 @@ class GraphService:
                 
                 # Text vector from name
                 if ent.name and ent.name.strip():
-                    vector_id = _make_vector_id("tkg_entity_text", ent.id)
+                    vector_id, readable_id = _make_vector_id("tkg_entity_text", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
@@ -356,6 +370,7 @@ class GraphService:
                         metadata={
                             "node_type": "Entity",
                             "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
                             # Scoping metadata for search filtering
@@ -370,7 +385,7 @@ class GraphService:
                 # Face vector from embedding (for PERSON entities)
                 _has_face = getattr(ent, 'face_embedding', None) is not None and len(ent.face_embedding) > 0
                 if _has_face:
-                    vector_id = _make_vector_id("tkg_entity_face", ent.id)
+                    vector_id, readable_id = _make_vector_id("tkg_entity_face", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
@@ -380,6 +395,7 @@ class GraphService:
                         metadata={
                             "node_type": "Entity",
                             "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
                             "cluster_label": ent.cluster_label,
@@ -395,7 +411,7 @@ class GraphService:
                 # Voice vector from embedding (for PERSON entities)
                 _has_voice = getattr(ent, 'voice_embedding', None) is not None and len(ent.voice_embedding) > 0
                 if _has_voice:
-                    vector_id = _make_vector_id("tkg_entity_voice", ent.id)
+                    vector_id, readable_id = _make_vector_id("tkg_entity_voice", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
@@ -405,6 +421,7 @@ class GraphService:
                         metadata={
                             "node_type": "Entity",
                             "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
                             "tenant_id": ent_tenant,
                             "entity_type": ent.type,
                             "cluster_label": ent.cluster_label,

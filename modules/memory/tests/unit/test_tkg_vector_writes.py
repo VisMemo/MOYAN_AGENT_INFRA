@@ -1,5 +1,7 @@
 """Test TKG vector writes to Qdrant on GraphUpsert."""
 import asyncio
+import hashlib
+import uuid
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, AsyncMock
 
@@ -12,6 +14,12 @@ from modules.memory.contracts.graph_models import (
     GraphUpsertRequest,
 )
 from modules.memory.infra.neo4j_store import Neo4jStore
+
+
+def _expected_uuid(prefix: str, node_id: str) -> str:
+    """Generate expected UUID using same logic as graph_service._make_vector_id."""
+    readable_id = f"{prefix}_{node_id}"
+    return str(uuid.UUID(hashlib.md5(readable_id.encode("utf-8")).hexdigest()))
 
 
 class MockVectorStore:
@@ -58,15 +66,17 @@ def test_tkg_vector_writes_event_summary():
     assert len(entries) == 1
 
     entry = entries[0]
-    assert entry.id == "tkg_event_evt_001"
+    expected_uuid = _expected_uuid("tkg_event", "evt_001")
+    assert entry.id == expected_uuid
     assert entry.modality == "text"
     assert entry.contents == ["Richard is cooking in the kitchen"]
     assert entry.metadata["node_type"] == "Event"
     assert entry.metadata["node_id"] == "evt_001"
+    assert entry.metadata["vector_id_readable"] == "tkg_event_evt_001"  # Readable ID in metadata
     assert entry.metadata["tenant_id"] == "test_tenant"
 
-    # Event should have text_vector_id set
-    assert req.events[0].text_vector_id == "tkg_event_evt_001"
+    # Event should have text_vector_id set (UUID format, matches Qdrant point ID)
+    assert req.events[0].text_vector_id == expected_uuid
 
 
 def test_tkg_vector_writes_entity_name():
@@ -95,14 +105,16 @@ def test_tkg_vector_writes_entity_name():
     assert len(entries) == 1
 
     entry = entries[0]
-    assert entry.id == "tkg_entity_text_person::test::richard"
+    expected_uuid = _expected_uuid("tkg_entity_text", "person::test::richard")
+    assert entry.id == expected_uuid
     assert entry.modality == "text"
     assert entry.contents == ["Richard"]
     assert entry.metadata["node_type"] == "Entity"
     assert entry.metadata["entity_type"] == "PERSON"
+    assert entry.metadata["vector_id_readable"] == "tkg_entity_text_person::test::richard"
 
-    # Entity should have text_vector_id set
-    assert req.entities[0].text_vector_id == "tkg_entity_text_person::test::richard"
+    # Entity should have text_vector_id set (UUID format, matches Qdrant point ID)
+    assert req.entities[0].text_vector_id == expected_uuid
 
 
 def test_tkg_vector_writes_multiple_nodes():
