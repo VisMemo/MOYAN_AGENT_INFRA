@@ -332,7 +332,17 @@ class QdrantStore:
             except Exception:
                 # Best-effort only; never block writes because of debug fields.
                 pass
-            pid = e.id or hashlib.md5(str(payload).encode("utf-8")).hexdigest()
+            # Qdrant requires point IDs to be either uint64 or UUID strings.
+            # Convert readable IDs (like 'tkg_event_evt_001') to valid UUIDs.
+            raw_id = e.id or hashlib.md5(str(payload).encode("utf-8")).hexdigest()
+            try:
+                # Check if already a valid UUID
+                import uuid as _uuid
+                _uuid.UUID(raw_id)
+                pid = raw_id
+            except (ValueError, AttributeError):
+                # Not a valid UUID, hash it to create a deterministic UUID
+                pid = str(_uuid.UUID(hashlib.md5(raw_id.encode("utf-8")).hexdigest()))
             if e.modality == "text":
                 vec = None
                 if e.vectors and isinstance(e.vectors.get("text"), list):

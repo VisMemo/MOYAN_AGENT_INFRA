@@ -280,14 +280,14 @@ class GraphService:
         - Entity(PERSON) with face embedding -> memory_face collection
         - Entity(PERSON) with voice embedding -> memory_audio collection
         """
-        import hashlib
-        import uuid
-        
-        def _to_uuid(prefix: str, node_id: str) -> str:
-            """Convert node_id to a valid UUID for Qdrant point ID."""
-            # Use MD5 hash to generate deterministic UUID from node_id
-            h = hashlib.md5(f"{prefix}:{node_id}".encode()).hexdigest()
-            return str(uuid.UUID(h))
+        def _make_vector_id(prefix: str, node_id: str) -> str:
+            """Generate a prefixed vector ID for TKG nodes.
+            
+            Returns readable IDs like 'tkg_event_evt_001' that can be used for
+            tracking and debugging. The qdrant_store handles conversion to
+            valid Qdrant point IDs (UUIDs) internally.
+            """
+            return f"{prefix}_{node_id}"
         
         if self.vector_store is None:
             return
@@ -310,7 +310,7 @@ class GraphService:
         for ev in req.events:
             if not ev.summary or not ev.summary.strip():
                 continue
-            vector_id = _to_uuid("tkg_event", ev.id)
+            vector_id = _make_vector_id("tkg_event", ev.id)
             entry = MemoryEntry(
                 id=vector_id,
                 kind="semantic",
@@ -340,7 +340,7 @@ class GraphService:
                 
                 # Text vector from name
                 if ent.name and ent.name.strip():
-                    vector_id = _to_uuid("tkg_entity_text", ent.id)
+                    vector_id = _make_vector_id("tkg_entity_text", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
@@ -360,7 +360,7 @@ class GraphService:
                 # Face vector from embedding (for PERSON entities)
                 _has_face = getattr(ent, 'face_embedding', None) is not None and len(ent.face_embedding) > 0
                 if _has_face:
-                    vector_id = _to_uuid("tkg_entity_face", ent.id)
+                    vector_id = _make_vector_id("tkg_entity_face", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
@@ -382,7 +382,7 @@ class GraphService:
                 # Voice vector from embedding (for PERSON entities)
                 _has_voice = getattr(ent, 'voice_embedding', None) is not None and len(ent.voice_embedding) > 0
                 if _has_voice:
-                    vector_id = _to_uuid("tkg_entity_voice", ent.id)
+                    vector_id = _make_vector_id("tkg_entity_voice", ent.id)
                     entry = MemoryEntry(
                         id=vector_id,
                         kind="semantic",
