@@ -2494,23 +2494,32 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     os.makedirs(str(cache_dir), exist_ok=True)
                     db_path = os.path.join(str(cache_dir), "identity_registry.sqlite3")
                 from modules.memorization_agent.adapters.sqlite_identity_registry import SqliteIdentityRegistry
-                from modules.memorization_agent.application.services.identity_resolution import resolve_person_id_map
+                from modules.memorization_agent.application.services.identity_resolution import resolve_person_id_map, PersonIdInfo
 
                 reg = SqliteIdentityRegistry(db_path)
                 vg_local = ctx.get("vg")
                 char_map = getattr(vg_local, "character_mappings", None) if vg_local is not None else None
                 if not isinstance(char_map, dict):
                     char_map = None
-                person_tag_to_person_id = await resolve_person_id_map(
+                person_tag_to_person_id_info = await resolve_person_id_map(
                     tenant_id=str(tenant_id),
                     evidences=list(ctx_evidences),
                     character_mappings=char_map,
                     registry=reg,
                     face_cosine_threshold=float(identity_cfg.get("face_cosine_threshold", 0.75) or 0.75),
                     voice_cosine_threshold=float(identity_cfg.get("voice_cosine_threshold", 0.85) or 0.85),
+                    return_embeddings=True,  # P3: Get embeddings for TKG vector writes
                 )
+                # Build simple tag->pid map for backward compatibility
+                person_tag_to_person_id = {
+                    tag: (info.person_id if isinstance(info, PersonIdInfo) else str(info))
+                    for tag, info in person_tag_to_person_id_info.items()
+                }
+                # Store PersonIdInfo for Entity creation with embeddings
+                ctx["_person_tag_to_info"] = person_tag_to_person_id_info
         except Exception:
             person_tag_to_person_id = {}
+            ctx["_person_tag_to_info"] = {}
 
         for ev in ctx_evidences:
             try:
@@ -2642,6 +2651,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         type="OBJECT",
                         cluster_label=str(label),
                         manual_name=str(label),
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
             # Link Evidence(object) -> Entity(OBJECT) with audit edge.
@@ -2671,20 +2683,37 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 except Exception:
                     pass
         
+        # Get person_tag_to_info before clusters loop (needed for P3 embeddings)
+        person_tag_to_info = ctx.get("_person_tag_to_info", {})
         for j, c in enumerate(clusters):
             try:
                 ent_id = str(c.get("id") or c.get("entity_id") or f"entity_{j}")
+                # P3: Get embeddings from person_tag_to_info using cluster label (face_N tag)
+                _cluster_label = str(c.get("label")) if c.get("label") else None
+                _face_emb = None
+                _voice_emb = None
+                if _cluster_label and person_tag_to_info:
+                    _info = person_tag_to_info.get(_cluster_label)
+                    if _info and hasattr(_info, "face_embedding"):
+                        _face_emb = _info.face_embedding
+                        _voice_emb = _info.voice_embedding
                 graph_entities.append(
                     GEntity(
                         id=ent_id,
                         tenant_id=tenant_id,
                         type=str(c.get("type") or "PERSON"),
-                        cluster_label=str(c.get("label")) if c.get("label") else None,
+                        cluster_label=_cluster_label,
                         manual_name=str(c.get("name")) if c.get("name") else None,
+                        face_embedding=_face_emb,
+                        voice_embedding=_voice_emb,
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
                 entity_clips: set[int] = set()
-                for ev_ref in c.get("evidence_ids") or []:
+                _evidence_ids = c.get("evidence_ids") or []
+                for ev_ref in _evidence_ids:
                     try:
                         # BELONGS_TO_ENTITY edge with confidence
                         _add_graph_edge(str(ev_ref), ent_id, "BELONGS_TO_ENTITY")
@@ -2716,22 +2745,47 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 entity_clip_map[ent_id] = entity_clips
                 for clip_idx in entity_clips:
                     clip_to_entities.setdefault(clip_idx, set()).add(ent_id)
-            except Exception:
+            except Exception as cluster_exc:
                 continue
 
         # Attach voice evidences to canonical (or fallback) person entities (voice -> PERSON).
         if ctx_evidences:
             try:
                 existing_ent_ids = {str(getattr(e, "id")) for e in graph_entities if getattr(e, "id", None)}
+                # P3: Collect embeddings per person_id from PersonIdInfo
+                person_tag_to_info = ctx.get("_person_tag_to_info", {})
+                pid_face_emb: Dict[str, list] = {}
+                pid_voice_emb: Dict[str, list] = {}
+                pid_cluster_label: Dict[str, str] = {}
+                for tag, info in person_tag_to_info.items():
+                    if hasattr(info, "person_id"):
+                        pid = info.person_id
+                        if info.face_embedding:
+                            pid_face_emb[pid] = info.face_embedding
+                        if info.voice_embedding:
+                            pid_voice_emb[pid] = info.voice_embedding
+                        # Use first face tag as cluster_label
+                        if tag.startswith("face_") and pid not in pid_cluster_label:
+                            pid_cluster_label[pid] = tag
+                        elif tag.startswith("voice_") and pid not in pid_cluster_label:
+                            pid_cluster_label[pid] = tag
+                
                 for pid in set(person_tag_to_person_id.values()):
                     if pid and pid not in existing_ent_ids:
+                        _face_emb = pid_face_emb.get(pid)
+                        _voice_emb = pid_voice_emb.get(pid)
                         graph_entities.append(
                             GEntity(
                                 id=str(pid),
                                 tenant_id=tenant_id,
                                 type="PERSON",
-                                cluster_label=None,
+                                cluster_label=pid_cluster_label.get(pid),
                                 manual_name=None,
+                                face_embedding=_face_emb,
+                                voice_embedding=_voice_emb,
+                                # Scoping metadata for vector search (from routing_ctx)
+                                user_id=defaults.get("user_id"),
+                                memory_domain=defaults.get("memory_domain"),
                             )
                         )
                         existing_ent_ids.add(str(pid))
@@ -2756,6 +2810,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label=str(voice_tag),
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(str(pid))
@@ -2979,6 +3036,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label="UnknownSpeaker",
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(unknown_pid)
@@ -3010,6 +3070,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                     type="PERSON",
                                     cluster_label=str(voice_tag) if voice_tag else None,
                                     manual_name=None,
+                                    # Scoping metadata for vector search (from routing_ctx)
+                                    user_id=defaults.get("user_id"),
+                                    memory_domain=defaults.get("memory_domain"),
                                 )
                             )
                             existing_ent_ids.add(str(pid))
@@ -3469,6 +3532,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         event_type=getattr(ev, "event_type", None),
                         action=getattr(ev, "action", None),
                         actor_id=getattr(ev, "actor_id", None),
+                        # Scoping metadata for vector search (from routing_ctx)
+                        user_id=defaults.get("user_id"),
+                        memory_domain=defaults.get("memory_domain"),
                     )
                 )
             
@@ -3552,6 +3618,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             event_type=str(fb_event_type) if fb_event_type else None,
                             action=str(fb_action) if fb_action else None,
                             actor_id=str(fb_actor_id) if fb_actor_id else None,
+                            # Scoping metadata for vector search (from routing_ctx)
+                            user_id=defaults.get("user_id"),
+                            memory_domain=defaults.get("memory_domain"),
                         )
                     )
                     if clip_idx is not None:

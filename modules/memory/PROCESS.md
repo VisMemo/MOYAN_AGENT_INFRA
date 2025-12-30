@@ -20,6 +20,24 @@
 
 ## 1. 已完成里程碑
 
+### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
+- **范围**：
+  - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
+  - `modules/memorization_agent/application/pipeline_steps.py`：修复 `clusters` 循环中 Entity 创建与 embeddings 传递。
+  - `modules/memory/contracts/graph_models.py`：Entity 新增 `face_embedding`/`voice_embedding` 临时字段。
+- **决策（Why）**：
+  - 原有架构存在两个并行数据系统（MemoryNode 用于 /search，TKG 用于结构化查询），导致向量搜索无法返回 TKG 节点。
+  - Face evidence 与 Entity 之间的 `BELONGS_TO_ENTITY` 边未正确创建，导致前端无法显示人脸样本。
+- **实现（What/How）**：
+  - **TKG 向量写入**：在 `GraphService.upsert` 中调用 `_upsert_tkg_vectors`，将 Event/Entity 的文本/face/voice 向量写入现有 Qdrant collections，payload 中添加 `node_type`/`node_id` 以区分 TKG 节点。
+  - **Embeddings 传递修复**：在 `clusters` 循环之前获取 `person_tag_to_info`，从中提取 face/voice embeddings 并传递给 Entity。
+  - **MemoryEntry.kind 修复**：将 `kind="identity"` 改为 `kind="semantic"`，符合 Pydantic 验证。
+  - **边创建修复**：确保 `_add_graph_edge` 在 `clusters` 循环中正确创建 `BELONGS_TO_ENTITY` 边。
+- **验证（Test）**：
+  - Neo4j 查询确认 face evidence 正确关联到 Entity（74/39/22/18/15 个 evidence 分别关联到不同 Person）。
+  - Qdrant 向量写入成功（40 entries：22 events + 13 face + 5 voice）。
+  - 前端人脸样本正常显示。
+
 ### P0：修复服务启动死锁（2025-12-26）
 - **范围**：`modules/memory/api/server.py`。
 - **决策（Why）**：修复在存在 pending ingest jobs 时服务无法启动（hang 在 "Waiting for application startup"）的严重 bug。

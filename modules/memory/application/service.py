@@ -237,7 +237,8 @@ class MemoryService:
 
         cfg = load_memory_config()
         gating = get_graph_settings(cfg)
-        await GraphService(self.graph, gating=gating).upsert(body)
+        # Pass vector_store to enable TKG vector writes (Event/Entity -> Qdrant)
+        await GraphService(self.graph, gating=gating, vector_store=self.vectors).upsert(body)
 
     async def graph_list_events(
         self,
@@ -1763,7 +1764,22 @@ class MemoryService:
         upsert: bool = True,
         return_id_map: bool = False,
     ) -> Version | tuple[Version, dict[str, str]]:
-        """Normalize → enrich governance → dedup/merge → upsert (vectors + graph) → audit."""
+        """Normalize → enrich governance → dedup/merge → upsert (vectors + graph) → audit.
+
+        .. deprecated::
+            This method writes to the legacy MemoryEntry/:MemoryNode system.
+            **For new code, use TKG (Typed Knowledge Graph) instead:**
+            
+                await svc.graph_upsert(GraphUpsertRequest(
+                    events=[Event(...)],
+                    entities=[Entity(...)],
+                    edges=[GraphEdge(...)],
+                ))
+            
+            TKG provides richer semantics (evidence chains, entity resolution) and
+            automatic vector indexing with node_type/node_id for reverse lookup.
+            See: modules/memory/contracts/graph_models.py
+        """
         normalized: List[MemoryEntry] = []
 
         # Enrich governance metadata and normalize IDs (replace temporary ids)

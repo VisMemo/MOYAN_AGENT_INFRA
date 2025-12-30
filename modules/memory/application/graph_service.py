@@ -20,6 +20,7 @@ from modules.memory.contracts.graph_models import (
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.application.metrics import inc
+from modules.memory.contracts.memory_models import MemoryEntry
 
 
 class GraphValidationError(ValueError):
@@ -35,14 +36,30 @@ class GatingConfig:
 
 
 class GraphService:
-    """Thin orchestration layer for TKG Graph API v0 (schema aligned to TKG v1.0).
+    """Orchestration layer for TKG (Typed Knowledge Graph) - the PRIMARY memory storage system.
 
-    - Enforces tenant/time invariants before delegating to Neo4jStore.
-    - Provides minimal query helpers for segments and entity timelines.
+    TKG is the preferred way to store and retrieve memories. It provides:
+    - Typed nodes: Event, Entity, Evidence, MediaSegment, Place, TimeSlice
+    - Evidence chains: traceable provenance from raw media to semantic facts
+    - Entity resolution: face/voice clustering -> Person entities
+    - Vector search: TKG nodes are indexed in Qdrant with node_type/node_id payload
+
+    Usage:
+        svc = GraphService(neo4j_store, vector_store=qdrant_store)
+        await svc.upsert(GraphUpsertRequest(events=[...], entities=[...], edges=[...]))
+
+    Note: The legacy MemoryEntry/MemoryNode system is deprecated. Use TKG for all new code.
+    See: modules/memory/contracts/graph_models.py for TKG data models.
     """
 
-    def __init__(self, store: Neo4jStore, gating: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        store: Neo4jStore,
+        gating: Optional[Dict[str, Any]] = None,
+        vector_store: Optional[Any] = None,  # QdrantStore for TKG vector writes
+    ):
         self.store = store
+        self.vector_store = vector_store  # Optional: enables TKG vector writes to Qdrant
         self.equiv_store = EquivStore(store)
         self.gating = self._load_gating(gating or {})
         gating = gating or {}
@@ -230,6 +247,14 @@ class GraphService:
         self._validate_time_slices(req.time_slices)
         enriched = self._apply_ttl_defaults(req)
         gated = self._apply_gating(enriched)
+        
+        # Phase 1: Prepare TKG vector entries and set vector_ids on objects
+        # (IDs are set before Neo4j write so they can be persisted to the graph)
+        pending_vector_entries: List[MemoryEntry] = []
+        if self.vector_store is not None:
+            pending_vector_entries = self._prepare_tkg_vectors(gated)
+        
+        # Phase 2: Write to Neo4j (includes vector_ids set in Phase 1)
         await self.store.upsert_graph_v0(
             segments=gated.segments,
             evidences=gated.evidences,
@@ -244,8 +269,192 @@ class GraphService:
             pending_equivs=getattr(gated, "pending_equivs", []),
             edges=gated.edges,
         )
+        
+        # Phase 3: Write vectors to Qdrant ONLY after Neo4j succeeds
+        # This prevents orphaned vectors if graph write fails
+        if pending_vector_entries and self.vector_store is not None:
+            await self._write_tkg_vectors(pending_vector_entries)
+        
         if getattr(gated, "pending_equivs", []):
             self.equiv_store.upsert_pending(tenant_id=gated.pending_equivs[0].tenant_id, records=gated.pending_equivs)
+
+    def _prepare_tkg_vectors(self, req: GraphUpsertRequest) -> List[MemoryEntry]:
+        """Prepare TKG vector entries and set vector_ids on Event/Entity objects.
+        
+        This is Phase 1 of the two-phase vector write:
+        - Builds MemoryEntry objects for each node that needs vectorization
+        - Sets text_vector_id/face_vector_id/voice_vector_id on the objects
+        - Returns the entries list for later Qdrant write
+        
+        The vector_ids are set before Neo4j write so they can be persisted to the graph.
+        
+        Vector mapping:
+        - Event.summary -> memory_text collection (text embedding)
+        - Entity(PERSON) with face embedding -> memory_face collection
+        - Entity(PERSON) with voice embedding -> memory_audio collection
+        """
+        import hashlib
+        import uuid as _uuid
+        
+        def _make_vector_id(prefix: str, node_id: str) -> tuple[str, str]:
+            """Generate a UUID vector ID for TKG nodes.
+            
+            Uses the same deterministic MD5-to-UUID conversion as qdrant_store.py
+            to ensure the IDs stored in Neo4j match the actual Qdrant point IDs.
+            
+            Returns:
+                (uuid_id, readable_id) - UUID for Qdrant/Neo4j, readable for debugging
+            """
+            readable_id = f"{prefix}_{node_id}"
+            # Same logic as qdrant_store.py line 345
+            uuid_id = str(_uuid.UUID(hashlib.md5(readable_id.encode("utf-8")).hexdigest()))
+            return uuid_id, readable_id
+        
+        entries: List[MemoryEntry] = []
+        tenant_id = None
+        
+        # Extract tenant_id from first available node
+        for ev in req.events:
+            if ev.tenant_id:
+                tenant_id = ev.tenant_id
+                break
+        if tenant_id is None:
+            for ent in req.entities:
+                if ent.tenant_id:
+                    tenant_id = ent.tenant_id
+                    break
+        
+        # Build MemoryEntry for each Event (text vector from summary)
+        for ev in req.events:
+            if not ev.summary or not ev.summary.strip():
+                continue
+            vector_id, readable_id = _make_vector_id("tkg_event", ev.id)
+            entry = MemoryEntry(
+                id=vector_id,
+                kind="semantic",
+                modality="text",
+                contents=[ev.summary],
+                metadata={
+                    "node_type": "Event",
+                    "node_id": ev.id,
+                    "vector_id_readable": readable_id,  # For debugging
+                    "tenant_id": ev.tenant_id or tenant_id,
+                    "source": ev.source or "tkg",
+                    "event_type": ev.event_type,
+                    "actor_id": ev.actor_id,
+                    "t_start": ev.t_abs_start.isoformat() if ev.t_abs_start else None,
+                    "t_end": ev.t_abs_end.isoformat() if ev.t_abs_end else None,
+                    # Scoping metadata for search filtering
+                    "user_id": ev.user_id or [],
+                    "memory_domain": ev.memory_domain,
+                },
+                published=ev.published if ev.published is not None else True,
+            )
+            # Set text_vector_id on the Event object for Neo4j storage
+            ev.text_vector_id = vector_id
+            entries.append(entry)
+        
+        # Build MemoryEntry for each Entity with name (text vector)
+        for ent in req.entities:
+            try:
+                ent_tenant = ent.tenant_id or tenant_id
+                
+                # Text vector from name
+                if ent.name and ent.name.strip():
+                    vector_id, readable_id = _make_vector_id("tkg_entity_text", ent.id)
+                    entry = MemoryEntry(
+                        id=vector_id,
+                        kind="semantic",
+                        modality="text",
+                        contents=[ent.name],
+                        metadata={
+                            "node_type": "Entity",
+                            "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
+                            "tenant_id": ent_tenant,
+                            "entity_type": ent.type,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
+                        },
+                        published=ent.published if ent.published is not None else True,
+                    )
+                    ent.text_vector_id = vector_id
+                    entries.append(entry)
+                
+                # Face vector from embedding (for PERSON entities)
+                _has_face = getattr(ent, 'face_embedding', None) is not None and len(ent.face_embedding) > 0
+                if _has_face:
+                    vector_id, readable_id = _make_vector_id("tkg_entity_face", ent.id)
+                    entry = MemoryEntry(
+                        id=vector_id,
+                        kind="semantic",
+                        modality="image",
+                        contents=[ent.cluster_label or ent.name or ent.id],
+                        vectors={"face": ent.face_embedding},
+                        metadata={
+                            "node_type": "Entity",
+                            "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
+                            "tenant_id": ent_tenant,
+                            "entity_type": ent.type,
+                            "cluster_label": ent.cluster_label,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
+                        },
+                        published=ent.published if ent.published is not None else True,
+                    )
+                    ent.face_vector_id = vector_id
+                    entries.append(entry)
+                
+                # Voice vector from embedding (for PERSON entities)
+                _has_voice = getattr(ent, 'voice_embedding', None) is not None and len(ent.voice_embedding) > 0
+                if _has_voice:
+                    vector_id, readable_id = _make_vector_id("tkg_entity_voice", ent.id)
+                    entry = MemoryEntry(
+                        id=vector_id,
+                        kind="semantic",
+                        modality="audio",
+                        contents=[ent.cluster_label or ent.name or ent.id],
+                        vectors={"audio": ent.voice_embedding},
+                        metadata={
+                            "node_type": "Entity",
+                            "node_id": ent.id,
+                            "vector_id_readable": readable_id,  # For debugging
+                            "tenant_id": ent_tenant,
+                            "entity_type": ent.type,
+                            "cluster_label": ent.cluster_label,
+                            # Scoping metadata for search filtering
+                            "user_id": ent.user_id or [],
+                            "memory_domain": ent.memory_domain,
+                        },
+                        published=ent.published if ent.published is not None else True,
+                    )
+                    ent.voice_vector_id = vector_id
+                    entries.append(entry)
+            except Exception:
+                raise
+        
+        return entries
+
+    async def _write_tkg_vectors(self, entries: List[MemoryEntry]) -> None:
+        """Write prepared TKG vector entries to Qdrant.
+        
+        This is Phase 2 of the two-phase vector write, called AFTER Neo4j succeeds.
+        This prevents orphaned vectors if the graph write fails.
+        """
+        if not entries or self.vector_store is None:
+            return
+        
+        try:
+            await self.vector_store.upsert_vectors(entries)
+            inc("tkg_vector_upserts_total", len(entries))
+        except Exception as e:
+            # Log but don't fail - vector writes are best-effort after graph succeeds
+            # Vectors can be rebuilt from graph data if needed
+            import logging
+            logging.warning(f"TKG vector upsert failed (graph already persisted): {e}")
 
     async def touch(self, *, tenant_id: str, node_ids: List[str], extend_seconds: Optional[float] = None) -> Dict[str, int]:
         return await self.store.touch_nodes(tenant_id=tenant_id, node_ids=node_ids, extend_seconds=extend_seconds)

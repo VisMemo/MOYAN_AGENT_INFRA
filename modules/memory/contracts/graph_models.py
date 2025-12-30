@@ -1,3 +1,25 @@
+"""TKG (Typed Knowledge Graph) Data Models - PRIMARY memory storage system.
+
+This module defines the canonical data models for the memory system:
+- Event: semantic events with summary, actors, timestamps
+- Entity: persons, objects, places (with face/voice/text vector_ids)
+- Evidence: raw perceptual evidence (face detections, voice segments, etc.)
+- MediaSegment: video/audio clips with timestamps
+- GraphEdge: typed relationships between nodes
+
+Usage:
+    from modules.memory.contracts.graph_models import GraphUpsertRequest, Event, Entity
+    
+    req = GraphUpsertRequest(
+        events=[Event(id="evt_1", summary="Richard cooks dinner", tenant_id="t")],
+        entities=[Entity(id="person::richard", type="PERSON", name="Richard")],
+        edges=[GraphEdge(src_id="evt_1", dst_id="person::richard", rel_type="INVOLVES")],
+    )
+    await graph_service.upsert(req)
+
+Note: TKG replaces the deprecated MemoryEntry/MemoryNode system.
+      TKG nodes are automatically indexed in Qdrant with node_type/node_id payload.
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -26,6 +48,9 @@ class Provenanced(BaseModel):
     forgetting_policy: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    # Scoping metadata for vector search filtering (used by _upsert_tkg_vectors)
+    user_id: Optional[List[str]] = None  # List of user IDs that own this node
+    memory_domain: Optional[str] = None  # Domain/namespace for memory isolation
 
 
 class MediaSegment(Provenanced):
@@ -75,6 +100,13 @@ class Entity(Provenanced):
     name: Optional[str] = None
     cluster_label: Optional[str] = None
     manual_name: Optional[str] = None
+    # Multi-vector references (point to Qdrant vector IDs, set by GraphService)
+    face_vector_id: Optional[str] = None   # -> memory_face collection
+    voice_vector_id: Optional[str] = None  # -> memory_audio collection
+    text_vector_id: Optional[str] = None   # -> memory_text collection
+    # Transient embeddings for vector upsert (not persisted to Neo4j)
+    face_embedding: Optional[List[float]] = None
+    voice_embedding: Optional[List[float]] = None
 
 
 class SpatioTemporalRegion(Provenanced):
@@ -115,6 +147,9 @@ class Event(Provenanced):
     event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
     action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"
     actor_id: Optional[str] = None  # Entity ID of the actor
+    # Multi-vector references (point to Qdrant vector IDs)
+    text_vector_id: Optional[str] = None   # -> memory_text collection (summary embedding)
+    clip_vector_id: Optional[str] = None   # -> memory_image collection (CLIP scene embedding)
 
 
 class Place(Provenanced):

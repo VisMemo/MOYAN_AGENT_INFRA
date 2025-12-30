@@ -179,7 +179,8 @@ def _get_graph_svc() -> GraphService:
     with _init_lock:
         if _graph_svc is None:
             svc_local = _get_svc()
-            _graph_svc = GraphService(svc_local.graph)
+            # Pass vector_store to enable TKG vector writes to Qdrant
+            _graph_svc = GraphService(svc_local.graph, vector_store=svc_local.vectors)
     return _graph_svc  # type: ignore[return-value]
 
 
