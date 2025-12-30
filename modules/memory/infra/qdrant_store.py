@@ -447,9 +447,10 @@ class QdrantStore:
                     except Exception:
                         pass
                     import logging as _rootlog
-                    _rootlog.error("qdrant.upsert.error")
-                    # Surface clear diagnostic with backend response body to aid callers
+                    # Log the actual error body from Qdrant for debugging
                     body = resp.text[:500] if resp.text else ""
+                    _rootlog.error(f"qdrant.upsert.error: collection={coll} status={resp.status_code} body={body}")
+                    print(f"[QDRANT UPSERT ERROR] collection={coll} status={resp.status_code} body={body}")
                     raise RuntimeError(
                         f"qdrant_upsert_failed: modality={kind} collection={coll} status={resp.status_code} body={body}"
                     )

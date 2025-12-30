@@ -756,6 +756,8 @@ class M3StyleLLMProvider:
         # 读取提示配置档与批处理配置
         profile = str(llm_opts.get("prompt_profile", "strict_json")).lower()
         batch_cfg = (llm_opts.get("batch") or {}) if isinstance(llm_opts.get("batch"), dict) else {}
+        # Check if config explicitly sets batch mode (vs using default)
+        config_mode_explicit = "mode" in batch_cfg
         batch_mode = str(batch_cfg.get("mode", "multi")).lower()  # single | multi
         images_per_batch = int(batch_cfg.get("images_per_batch", 12))
         batches = int(batch_cfg.get("batches", 10))
@@ -765,9 +767,10 @@ class M3StyleLLMProvider:
         default_cap = 12
         if str(adapter_kind).lower() in ("openrouter_http", "openrouter"):
             # Free-tier VLMs are strict: keep requests tiny by default.
-            default_cap = 1
-            # And avoid multi-batch fan-out unless explicitly requested.
-            if os.getenv("MEMA_LLM_BATCH_MODE") is None:
+            # But use higher cap (8) when batch mode is explicitly configured
+            default_cap = 8 if config_mode_explicit else 1
+            # Only auto-downgrade to single if config doesn't explicitly set mode AND env var not set
+            if not config_mode_explicit and os.getenv("MEMA_LLM_BATCH_MODE") is None:
                 batch_mode = "single"
         try:
             max_images = int(os.getenv("MEMA_LLM_MAX_IMAGES_PER_REQUEST", str(default_cap)))

@@ -454,7 +454,9 @@ async def get_segment_clip(segment_id: str, start: float, end: float):
     orch, _, _, _, _ = _ensure_runtime()
     base = (Path(orch.cfg.artifacts_dir).resolve() / "segment_media" / run_id).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    clip_name = f"{seg_id}_{start:.3f}_{end:.3f}.mp4"
+    # Replace '#' with '_' in filename to avoid ffmpeg treating '#' as a special sequence
+    safe_seg_id = seg_id.replace("#", "_")
+    clip_name = f"{safe_seg_id}_{start:.3f}_{end:.3f}.mp4"
     out_path = (base / clip_name).resolve()
     if not str(out_path).startswith(str(base)):
         raise HTTPException(status_code=400, detail="invalid_path")
@@ -498,6 +500,8 @@ def _build_ffmpeg_clip_cmd(start: float, end: float, video_path: str, tmp_path: 
         "aac",
         "-movflags",
         "+faststart",
+        "-f",
+        "mp4",  # Explicitly specify output format (required for .tmp extension)
         str(tmp_path),
     ]
 

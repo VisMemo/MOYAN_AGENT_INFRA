@@ -6,6 +6,8 @@ import {
   fetchEntityVoiceSamples,
   fetchEventEvidence,
   fetchGraphSnapshot,
+  fetchPendingEquivalences,
+  fetchSemanticSummary,
   objectSearch,
   pollJob,
   purgeGraphBySource,
@@ -16,14 +18,19 @@ import {
 import { getDemoConfig } from "../lib/config"
 import { coerceNumber, resolveEvidenceMediaTime } from "../lib/media-time"
 import {
+  EntityEquivalence,
   FaceSample,
   GraphNode,
   GraphPayload,
   JobInfo,
+  JobProgress,
   QuestionTurn,
   QuickAnswerState,
+  SearchMode,
   SearchHit,
+  SemanticSummary,
   UploadResult,
+  VectorPoint,
   VoiceSample
 } from "../lib/types"
 import { buildPersonEntityId, getUtteranceSpeakerTag, normalizeSpeakerTag } from "../lib/speaker"
@@ -55,6 +62,13 @@ export function useDemoController() {
   const [entityMedia, setEntityMedia] = useState<Record<string, EntityMediaState>>({})
   const [searchResults, setSearchResults] = useState<SearchHit[]>([])
   const [searchError, setSearchError] = useState<string>("")
+  const [searchHints, setSearchHints] = useState<string>("")
+  const [vectorPoints, setVectorPoints] = useState<VectorPoint[]>([])
+  const [jobProgress, setJobProgress] = useState<JobProgress | null>(null)
+  // Semantic data state
+  const [equivalences, setEquivalences] = useState<EntityEquivalence[]>([])
+  const [semanticSummary, setSemanticSummary] = useState<SemanticSummary>({ episodic: [], semantic: [], equivalence: [] })
+  const [isLoadingSemantic, setIsLoadingSemantic] = useState(false)
   const pollTimer = useRef<number | null>(null)
   const expandedEventIds = useRef<Set<string>>(new Set())
   const faceSampleCache = useRef<Map<string, FaceSample[]>>(new Map())
@@ -116,11 +130,17 @@ export function useDemoController() {
     faceSampleCache.current.clear()
     voiceSampleCache.current.clear()
     setEntityMedia({})
+    setEquivalences([])
+    setSemanticSummary({ episodic: [], semantic: [], equivalence: [] })
   }, [sourceId])
 
   useEffect(() => {
     setQuickAnswer(null)
   }, [sourceId])
+
+  useEffect(() => {
+    setVectorPoints(buildVectorPoints({ hits: searchResults, graph }))
+  }, [searchResults, graph])
 
   async function handleUpload({ path, runId }: { path: string; runId?: string }) {
     setError("")
@@ -160,8 +180,9 @@ export function useDemoController() {
     }
     setIsPolling(true)
     try {
-      const { job: nextJob } = await pollJob({ jobId })
+      const { job: nextJob, progress } = await pollJob({ jobId })
       setJob(nextJob)
+      if (progress) setJobProgress(progress)
       if (nextJob.status === "running") {
         pollTimer.current = window.setTimeout(() => schedulePoll(jobId), cfg.pollIntervalMs)
       } else {
@@ -182,10 +203,35 @@ export function useDemoController() {
     try {
       const g = await fetchGraphSnapshot(requestedSourceId || sourceId)
       setGraph(g)
+      // Load semantic data after graph is loaded
+      void loadSemanticData(requestedSourceId || sourceId)
     } catch (e) {
       setError(parseError(e))
     } finally {
       setIsFetchingGraph(false)
+    }
+  }
+
+  async function loadSemanticData(src?: string) {
+    setIsLoadingSemantic(true)
+    try {
+      const [eqPending, eqApproved, summary] = await Promise.all([
+        fetchPendingEquivalences({ status: "pending", limit: 50 }),
+        fetchPendingEquivalences({ status: "approved", limit: 50 }),
+        fetchSemanticSummary({ sourceId: src || sourceId })
+      ])
+      // Merge pending and approved equivalences
+      const allEquivs = [...eqApproved, ...eqPending]
+      // Also include equivalences from semantic summary
+      const summaryEquivs = summary.equivalence.filter(
+        eq => !allEquivs.some(e => e.id === eq.id)
+      )
+      setEquivalences([...allEquivs, ...summaryEquivs])
+      setSemanticSummary(summary)
+    } catch {
+      // Silent fail - semantic data is optional enhancement
+    } finally {
+      setIsLoadingSemantic(false)
     }
   }
 
@@ -227,6 +273,9 @@ export function useDemoController() {
       setSearchError("")
       setQuestions([])
       setQuickAnswer(null)
+      // Clear semantic data
+      setEquivalences([])
+      setSemanticSummary({ episodic: [], semantic: [], equivalence: [] })
     } catch (e) {
       setError(parseError(e))
     } finally {
@@ -360,13 +409,54 @@ export function useDemoController() {
     }
   }
 
-  async function search({ query }: { query: string }) {
+  async function search({ query, mode, keywords, objects }: { query: string; mode: SearchMode; keywords?: string[]; objects?: string[] }) {
     const q = query.trim()
-    if (!q) return
+    if (!q && !keywords?.length && !objects?.length) return
     setSearchError("")
     setIsSearching(true)
+    setSearchHints("")
     try {
+      if (mode === "speech") {
+        const kws = (keywords && keywords.length ? keywords : q.split(/\s+/)).filter(Boolean)
+        const res = await speechSearch({ keywords: kws, runId: sourceId })
+        const hits: SearchHit[] = (res.utterances || []).map((u, idx) => ({
+          id: u.entryId || `utt_${idx}`,
+          score: typeof u.score === "number" ? u.score : 0.5,
+          entry: {
+            id: u.entryId || `utt_${idx}`,
+            modality: "audio",
+            contents: [u.text],
+            metadata: {
+              start: u.start,
+              end: u.end,
+              clip: u.clip,
+              source: u.source || "speech_search",
+              kind: "utterance"
+            }
+          }
+        }))
+        setSearchResults(hits)
+        return
+      }
+      if (mode === "object") {
+        const objs = (objects && objects.length ? objects : q.split(/\s+/)).filter(Boolean)
+        const res = await objectSearch({ objects: objs, query: q, runId: sourceId })
+        const first = res.items[0]
+        const hits: SearchHit[] = (first?.hits || []).map((h, idx) => ({
+          id: h.id || `obj_${idx}`,
+          score: typeof h.score === "number" ? h.score : 0,
+          entry: {
+            id: h.id || `obj_${idx}`,
+            modality: "image",
+            contents: [h.content || `object ${objs.join(",")}`],
+            metadata: { ...(h.metadata || {}), kind: "evidence" }
+          }
+        }))
+        setSearchResults(hits)
+        return
+      }
       const result = await searchMemory({ query: q, runId: sourceId })
+      setSearchHints(result.hints || "")
       setSearchResults(result.hits)
     } catch (e) {
       setSearchError(parseError(e))
@@ -525,7 +615,14 @@ export function useDemoController() {
     sourceId,
     searchResults,
     searchError,
+    searchHints,
+    vectorPoints,
+    jobProgress,
     quickAnswer,
+    // Semantic data
+    equivalences,
+    semanticSummary,
+    isLoadingSemantic,
     selectedNodeId,
     selectedNode,
     error,
@@ -543,7 +640,8 @@ export function useDemoController() {
     ask,
     search,
     runQuickQuestion,
-    selectNode
+    selectNode,
+    loadSemanticData
   }
 }
 
@@ -616,6 +714,70 @@ function formatTimeRange(start: number | null, end: number | null) {
   const s = typeof start === "number" ? `${start.toFixed(1)}s` : "?"
   const e = typeof end === "number" ? `${end.toFixed(1)}s` : "?"
   return `${s}–${e}`
+}
+
+function buildVectorPoints({ hits, graph }: { hits: SearchHit[]; graph: GraphPayload | null }): VectorPoint[] {
+  if (!hits || !hits.length) return []
+  const g = graph
+  const timeVals: number[] = []
+  const scoreVals: number[] = []
+  const metaList = hits.map(h => (h.entry?.metadata as Record<string, any>) || {})
+  metaList.forEach(m => {
+    const t = typeof m.timestamp === "number" ? m.timestamp : typeof m.start === "number" ? m.start : null
+    if (typeof t === "number" && !Number.isNaN(t)) timeVals.push(t)
+  })
+  hits.forEach(h => {
+    if (typeof h.score === "number") scoreVals.push(h.score)
+  })
+  const tMin = timeVals.length ? Math.min(...timeVals) : 0
+  const tMax = timeVals.length ? Math.max(...timeVals) : 1
+  const sMin = scoreVals.length ? Math.min(...scoreVals) : 0
+  const sMax = scoreVals.length ? Math.max(...scoreVals) : 1
+  const spanT = Math.max(tMax - tMin, 1)
+  const spanS = Math.max(sMax - sMin, 0.0001)
+
+  function resolveTarget(meta: Record<string, any>, hitId: string): string | undefined {
+    const candidates = [
+      meta.event_id,
+      meta.segment_id,
+      meta.entity_id,
+      meta.place_id,
+      meta.utterance_id,
+      meta.evidence_id,
+      meta.clip_id ? `${meta.clip_id}` : "",
+      hitId
+    ]
+      .map(v => (typeof v === "string" ? v : ""))
+      .filter(Boolean)
+    if (!g) return candidates[0]
+    for (const cid of candidates) {
+      if (g.nodes.some(n => n.id === cid)) return cid
+    }
+    return candidates[0]
+  }
+
+  return hits.map((hit, idx) => {
+    const meta = (hit.entry?.metadata as Record<string, any>) || {}
+    const t = typeof meta.timestamp === "number" ? meta.timestamp : typeof meta.start === "number" ? meta.start : null
+    const score = typeof hit.score === "number" ? hit.score : undefined
+    const normT = typeof t === "number" ? (t - tMin) / spanT : idx / Math.max(hits.length - 1, 1)
+    const normS = score !== undefined ? (score - sMin) / spanS : 0.5
+    const x = normT * 100
+    const y = (1 - normS) * 100
+    const kind = typeof meta.kind === "string" ? meta.kind : hit.entry?.kind || meta.modality || undefined
+    const targetId = resolveTarget(meta, hit.id)
+    return {
+      id: hit.id,
+      label: hit.entry?.contents?.[0] || hit.entry?.id || hit.id,
+      targetId,
+      kind: kind ? String(kind) : undefined,
+      score,
+      time: t ?? null,
+      x,
+      y,
+      z: normS * 100
+    }
+  })
 }
 
 function resolveSourceId({ upload, cfg }: { upload: UploadResult | null; cfg: ReturnType<typeof getDemoConfig> }) {

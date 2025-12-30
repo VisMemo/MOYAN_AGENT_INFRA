@@ -1943,7 +1943,7 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                         if clips:
                             from collections import Counter
                             clip_id = Counter(clips).most_common(1)[0][0]
-                        obj = {"text": text, "time_source": "llm_inferred", "batch_index": bi}
+                        obj = {"text": text, "time_source": "llm_inferred", "batch_index": bi, "source": "llm"}
                         event_type = ev.get("event_type")
                         action = ev.get("action")
                         actor_tag = ev.get("actor_tag") or ev.get("actor_id")
@@ -1967,7 +1967,8 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                         continue
             if objs_all:
                 ctx["semantic_objects"] = objs_all
-        elif timeline and img_map:
+        elif timeline:
+            # Process timeline even if img_map is empty (VLM output without time anchoring)
             objs: List[Dict[str, Any]] = []
             for ev in timeline:
                 try:
@@ -1992,7 +1993,7 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     if clips:
                         from collections import Counter
                         clip_id = Counter(clips).most_common(1)[0][0]
-                    obj = {"text": text, "time_source": "llm_inferred"}
+                    obj = {"text": text, "time_source": "llm_inferred", "source": "llm"}
                     event_type = ev.get("event_type")
                     action = ev.get("action")
                     actor_tag = ev.get("actor_tag") or ev.get("actor_id")
@@ -2017,6 +2018,21 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     continue
             if objs:
                 ctx["semantic_objects"] = objs
+        # Fallback: If timeline is empty but semantic (string list) has content,
+        # create semantic_objects from the string list directly
+        if not ctx.get("semantic_objects") and semantic:
+            objs_from_strings: List[Dict[str, Any]] = []
+            for idx, text_item in enumerate(semantic):
+                if isinstance(text_item, str) and text_item.strip():
+                    objs_from_strings.append({
+                        "text": text_item.strip(),
+                        "source": "llm",
+                        "time_source": "llm_inferred",
+                        "order": idx,  # Preserve order for potential time inference
+                    })
+            if objs_from_strings:
+                print(f"🔧 [VLM FALLBACK] Created {len(objs_from_strings)} semantic_objects from 'semantic' string list")
+                ctx["semantic_objects"] = objs_from_strings
         # 调试信息
         dbg = ctx.get("semantic_llm_debug") or {}
         if isinstance(dbg, dict):
@@ -2024,7 +2040,7 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
             ctx["semantic_llm_debug"] = dbg
     except Exception:
         pass
-    # Debug: 打印语义描述样例与计数，便于检查是否“句子型”足够
+    # Debug: 打印语义描述样例与计数，便于检查是否"句子型"足够
     try:
         if semantic:
             samples = ", ".join([str(s)[:48] for s in semantic[:5]])
@@ -2033,6 +2049,25 @@ def step_semantic_enhance(ctx: Dict[str, Any]) -> Dict[str, Any]:
             print("📝 语义描述: 0 条（可能仅存在标签型语义）")
     except Exception:
         pass
+
+    # P0-2 Debug: Trace semantic_objects from VLM to verify VLM fields propagation
+    try:
+        sem_objs = ctx.get("semantic_objects") or []
+        if sem_objs:
+            vlm_count = sum(1 for o in sem_objs if o.get("source") not in ("asr", "speech", "transcript"))
+            asr_count = len(sem_objs) - vlm_count
+            print(f"🎯 [VLM TRACE] semantic_objects: total={len(sem_objs)}, vlm={vlm_count}, asr={asr_count}")
+            # Sample first VLM object with fields
+            for o in sem_objs[:3]:
+                src = o.get("source", "unknown")
+                et = o.get("event_type")
+                act = o.get("action")
+                txt = str(o.get("text", ""))[:40]
+                print(f"    [{src}] event_type={et}, action={act}, text='{txt}...'")
+        else:
+            print("🎯 [VLM TRACE] semantic_objects: EMPTY - VLM may not have run or parsing failed")
+    except Exception as e:
+        print(f"🎯 [VLM TRACE] Error: {e}")
 
     # 若存在 equivalence pairs（如 ["face_1","character_A"]），先把它们写入 vg.character_mappings，后续 mapper.extract_equivalence_candidates 将引用
     if eq_pairs:
@@ -2173,13 +2208,13 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         overlap: list[tuple[float, dict]] = []
                         for o in cands:
                             try:
-                                os = float(o.get("start")) if o.get("start") is not None else float(o.get("timestamp")) if o.get("timestamp") is not None else None
-                                oe = float(o.get("end")) if o.get("end") is not None else os
-                                if os is None:
+                                obj_start = float(o.get("start")) if o.get("start") is not None else float(o.get("timestamp")) if o.get("timestamp") is not None else None
+                                obj_end = float(o.get("end")) if o.get("end") is not None else obj_start
+                                if obj_start is None:
                                     continue
                                 # 任意重叠视为匹配
-                                if not (oe < s or os > e):
-                                    overlap.append((abs(os - s), o))
+                                if not (obj_end < s or obj_start > e):
+                                    overlap.append((abs(obj_start - s), o))
                             except Exception:
                                 continue
                         if overlap:
@@ -3166,7 +3201,50 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
             )
 
             # L2: Enhance with semantic descriptions (if available)
-            semantic_objects = ctx.get("semantic_objects") or []
+            semantic_objects = list(ctx.get("semantic_objects") or [])
+            if semantic_objects is None:
+                semantic_objects = []
+            # Append ASR-derived semantic stubs so LLM summaries carry speaker+time anchors
+            try:
+                asr_items = ctx.get("asr_memories") or []
+                if asr_items:
+                    from modules.memorization_agent.application.services.speaker_tracks import infer_speaker_track_id
+
+                    def _float_or_none(val: Any) -> float | None:
+                        try:
+                            return float(val)  # type: ignore[arg-type]
+                        except Exception:
+                            return None
+
+                    for item in asr_items:
+                        txt = str(item.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        actor_tag = infer_speaker_track_id(item)
+                        start_val = item.get("start")
+                        if start_val is None:
+                            start_val = item.get("timestamp")
+                        end_val = item.get("end")
+                        start_num = _float_or_none(start_val)
+                        end_num = _float_or_none(end_val) if end_val is not None else None
+                        clip_val = item.get("clip_id")
+                        seg_val = item.get("segment_id")
+                        # P0-2: Use clean text without metadata prefix for event summary.
+                        # Metadata (speaker, time range) is stored in separate fields.
+                        semantic_objects.append(
+                            {
+                                "text": txt,  # Clean text, no [voice_*] [time] prefix
+                                "clip_id": clip_val,
+                                "segment_id": seg_val,
+                                "start": start_num,
+                                "end": end_num,
+                                "actor_tag": actor_tag,
+                                "source": "asr",
+                            }
+                        )
+            except Exception:
+                pass
+
             if semantic_objects:
                 # Helper function to create a semantic-only event
                 def _create_semantic_event(obj: Dict[str, Any]) -> Optional[GraphEvent]:
@@ -3208,6 +3286,9 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     # actor_tag is a tag like "face_1" or "voice_2", not an entity_id yet
                     # We'll map it to entity_id later if needed
                     
+                    # Preserve original source (asr, llm, etc.) instead of hardcoding to "llm"
+                    # This prevents ASR transcripts from being incorrectly labeled as LLM semantic events
+                    obj_source = obj.get("source", "llm")
                     return GraphEvent(
                         id=event_id,
                         summary=text,
@@ -3215,7 +3296,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         t_media_start=float(start_sec) if start_sec is not None else None,
                         t_media_end=float(end_sec) if end_sec is not None else None,
                         importance=importance_val,
-                        source="llm",
+                        source=str(obj_source) if obj_source else "llm",
                         event_type=str(event_type) if event_type else None,
                         action=str(action) if action else None,
                         actor_id=str(actor_tag) if actor_tag else None,  # Store actor_tag in actor_id for now
@@ -3237,8 +3318,31 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             det_edges.append(GEdge(src_id=event_id, dst_id=place_id, rel_type="OCCURS_AT", weight=0.5))
 
                 if detection_events:
+                    # P0-2 Debug: Log before merge
+                    try:
+                        vlm_objs = [o for o in semantic_objects if o.get("source") not in ("asr", "speech", "transcript")]
+                        asr_objs = [o for o in semantic_objects if o.get("source") in ("asr", "speech", "transcript")]
+                        print(f"🔀 [MERGE TRACE] Before merge: detection_events={len(detection_events)}, semantic_objects={len(semantic_objects)} (vlm={len(vlm_objs)}, asr={len(asr_objs)})")
+                        for det in detection_events[:2]:
+                            print(f"    Detection: id={det.id[:30]}, summary='{det.summary[:40]}...', source={det.source}")
+                        for obj in vlm_objs[:2]:
+                            print(f"    VLM obj: text='{str(obj.get('text', ''))[:40]}...', event_type={obj.get('event_type')}, action={obj.get('action')}")
+                    except Exception as e:
+                        print(f"🔀 [MERGE TRACE] Pre-merge log error: {e}")
+                    
                     # Merge semantic descriptions into existing detection events
                     detection_events = merge_semantic_events(detection_events, semantic_objects)
+                    
+                    # P0-2 Debug: Log after merge
+                    try:
+                        llm_sourced = [ev for ev in detection_events if ev.source == "llm"]
+                        with_event_type = [ev for ev in detection_events if ev.event_type]
+                        with_action = [ev for ev in detection_events if ev.action]
+                        print(f"🔀 [MERGE TRACE] After merge: total={len(detection_events)}, source=llm:{len(llm_sourced)}, with_event_type:{len(with_event_type)}, with_action:{len(with_action)}")
+                        for ev in detection_events[:3]:
+                            print(f"    Result: id={ev.id[:30]}, summary='{ev.summary[:40]}...', source={ev.source}, event_type={ev.event_type}, action={ev.action}")
+                    except Exception as e:
+                        print(f"🔀 [MERGE TRACE] Post-merge log error: {e}")
 
                     # CRITICAL: Also create events for semantic objects in clips WITHOUT detections
                     # This prevents data loss in mixed videos where some clips have detections and others don't
@@ -3367,6 +3471,15 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                         actor_id=getattr(ev, "actor_id", None),
                     )
                 )
+            
+            # P0-2 Debug: Log GEvent contract models before Neo4j write
+            try:
+                with_vlm = [g for g in graph_events if g.event_type or g.action]
+                print(f"📦 [CONTRACT TRACE] graph_events: total={len(graph_events)}, with_vlm_fields={len(with_vlm)}")
+                for g in graph_events[:3]:
+                    print(f"    GEvent: id={g.id[:30]}, summary='{g.summary[:35]}...', event_type={g.event_type}, action={g.action}")
+            except Exception as e:
+                print(f"📦 [CONTRACT TRACE] Error: {e}")
 
             # Event/Utterance binding: Event SUPPORTED_BY UtteranceEvidence (v1.0 schema).
             try:
@@ -3422,6 +3535,10 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                     if start_sec is None and obj.get("timestamp") is not None:
                         start_sec = obj.get("timestamp")
                     end_sec = obj.get("end")
+                    # P0-2: Extract VLM fields from semantic object (fallback path)
+                    fb_event_type = obj.get("event_type")
+                    fb_action = obj.get("action")
+                    fb_actor_id = obj.get("actor_tag") or obj.get("actor_id")
                     graph_events.append(
                         GEvent(
                             id=event_id,
@@ -3431,7 +3548,10 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                             t_abs_end=_seconds_to_datetime(end_sec),
                             time_origin="media",
                             importance=obj.get("importance"),
-                            source=obj.get("time_source"),
+                            source=obj.get("source") or obj.get("time_source") or "llm",
+                            event_type=str(fb_event_type) if fb_event_type else None,
+                            action=str(fb_action) if fb_action else None,
+                            actor_id=str(fb_actor_id) if fb_actor_id else None,
                         )
                     )
                     if clip_idx is not None:
@@ -3600,11 +3720,12 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
 
                         postprocess_flag = ctx.get("graph_postprocess")
                         if postprocess_flag is None:
-                            postprocess_flag = os.getenv("MEMA_GRAPH_POSTPROCESS")
-                        if _as_bool(postprocess_flag, False):
+                            postprocess_flag = os.getenv("MEMA_GRAPH_POSTPROCESS", "1")
+                        if _as_bool(postprocess_flag, True):
                             build_timeslices = _as_bool(os.getenv("MEMA_GRAPH_BUILD_TIMESLICES"), True)
                             build_relations = _as_bool(os.getenv("MEMA_GRAPH_BUILD_EVENT_RELATIONS"), True)
-                            build_cooccurs = _as_bool(os.getenv("MEMA_GRAPH_BUILD_COOCCURS", "0"), False)
+                            build_cooccurs = _as_bool(os.getenv("MEMA_GRAPH_BUILD_COOCCURS", "1"), True)
+                            build_first_meetings = _as_bool(os.getenv("MEMA_GRAPH_BUILD_FIRST_MEETINGS", "1"), True)
                             if mem_client and hasattr(mem_client, "build_time_slices") and build_timeslices:
                                 await mem_client.build_time_slices(
                                     tenant_id=tenant_id,
@@ -3618,6 +3739,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 )
                             if mem_client and hasattr(mem_client, "build_cooccurs") and build_cooccurs:
                                 await mem_client.build_cooccurs(tenant_id=tenant_id)
+                            if mem_client and hasattr(mem_client, "build_first_meetings") and build_first_meetings:
+                                await mem_client.build_first_meetings(tenant_id=tenant_id)
                     except Exception as exc:
                         logging.warning(f"Graph postprocess failed: {exc}")
             except AdapterError:

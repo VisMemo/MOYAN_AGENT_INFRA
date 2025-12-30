@@ -20,6 +20,15 @@
 
 ## 1. 已完成里程碑
 
+### P0：修复服务启动死锁（2025-12-26）
+- **范围**：`modules/memory/api/server.py`。
+- **决策（Why）**：修复在存在 pending ingest jobs 时服务无法启动（hang 在 "Waiting for application startup"）的严重 bug。
+- **实现（What/How）**：
+  - **问题根因**：`lifespan` 启动期间同步调用 `_schedule_ingest_job`，该函数内部触发 `_run_ingest_job` 并尝试访问 lazy service proxies (`svc`/`graph_svc`)。此时 event loop 尚未完全运行且 lazy proxy 初始化可能包含阻塞操作（如 Neo4j/Qdrant 建联），导致死锁。
+  - **修复方案**：将 pending jobs 的调度包装在 `asyncio.create_task` 中，并增加 `await asyncio.sleep(0.1)` 延迟，确保在 `lifespan` 上下文退出、服务完全启动后再执行任务调度。
+- **验证（Test）**：
+  - 手动验证：使用包含 17 个 pending jobs 的数据库启动服务，验证修复前 hang 住，修复后正常启动且 jobs 被从后台调度执行。
+
 ### P0：LLM 用量计量落地（Stage2/Stage3/retrieval_qa）（2025-12-26）
 - **范围**：
   - `modules/memory/application/llm_adapter.py`：新增 LLM usage hook/context，抽取 usage 并上报（含 tokens_missing）。
@@ -61,6 +70,19 @@
 - **实现（What/How）**：
   - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
 - **验证（Test）**：未运行（配置变更）。
+
+### P1：VLM 视频语义对齐与配置修正（2025-12-26）
+- **范围**：`modules/memory/config/memory.config.yaml`、`modules/memorization_agent/api/server.py`。
+- **决策（Why）**：
+  - Text Embedding Latency：原配置使用 OpenRouter 导致单次 embedding 耗时过长（>600ms），严重拖慢 pipeline；切换为本地 `jina-embeddings-v2-base-zh`。
+  - VLM 0ms 异常：发现 `MEMA_CONFIG` 环境变量未设置导致 server 加载默认配置（`llm_semantic.enable=False`），致使 VLM 步骤被跳过。
+- **实现（What/How）**：
+  - **Embedding 本地化**：`memory.config.yaml` 中 `text_embedding` 切换为 `local/jina`，重新创建对应的 Qdrant collection（768 dim）。
+  - **环境配置**：明确启动 Memorization Server 时必须指定 `MEMA_CONFIG` 指向用户配置文件。
+  - **Neo4j 降噪**：调整 `neo4j.notifications` 日志级别至 ERROR，抑制非关键警告。
+- **验证（Status）**：
+  - Embedding 切换已验证有效（latency 降低）。
+  - VLM 启用受阻于 Server 启动类型错误（用户误运行 Chat Memory Server 而非 Video Memorization Server），已在 `task.md` 中标记 BLOCKER。
 
 ### P2：实验输出规范化与核心洞察文档化（2025-12-21）
 - **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。

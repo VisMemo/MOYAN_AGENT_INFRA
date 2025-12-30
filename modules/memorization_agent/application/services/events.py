@@ -302,45 +302,82 @@ def merge_semantic_events(
 
     used_indices: set[int] = set()
 
+    def _is_llm_source(obj: Dict[str, Any]) -> bool:
+        """Check if object comes from LLM/VLM (not ASR)."""
+        src = str(obj.get("source") or "").lower()
+        return src not in ("asr", "speech", "transcript")
+
+    def _find_best_candidate(
+        candidates: list[tuple[int, Dict[str, Any]]]
+    ) -> tuple[Optional[str], Optional[Dict[str, Any]], Optional[int]]:
+        """Find best candidate, preferring LLM/VLM over ASR sources."""
+        # First pass: look for non-ASR candidates
+        for idx, obj in candidates:
+            if idx in used_indices:
+                continue
+            if not _is_llm_source(obj):
+                continue
+            text = str(obj.get("text") or "").strip()
+            if text:
+                return text, obj, idx
+        # Second pass: accept ASR if no VLM found
+        for idx, obj in candidates:
+            if idx in used_indices:
+                continue
+            text = str(obj.get("text") or "").strip()
+            if text:
+                return text, obj, idx
+        return None, None, None
+
     for event in detection_events:
         best_text: Optional[str] = None
         best_obj: Optional[Dict[str, Any]] = None
         best_idx: Optional[int] = None
 
-        # Try direct segment match first
-        if event.segment_id and event.segment_id in sem_by_segment:
-            candidates = sem_by_segment[event.segment_id]
-            for idx, obj in candidates:
+        # FIRST PRIORITY: Try VLM objects without time info (from string list fallback)
+        # These should be used BEFORE any other matching (segment/clip/time)
+        if best_text is None:
+            for idx, obj in enumerate(semantic_objects):
                 if idx in used_indices:
                     continue
+                if not _is_llm_source(obj):
+                    continue
+                # Check if this is a VLM object without time info
+                has_time_info = (
+                    obj.get("start") is not None or
+                    obj.get("end") is not None or
+                    obj.get("timestamp") is not None or
+                    obj.get("segment_id") is not None or
+                    obj.get("clip_id") is not None
+                )
+                if has_time_info:
+                    continue  # Skip objects with time info (they should match via segment/clip/time)
                 text = str(obj.get("text") or "").strip()
                 if text:
                     best_text = text
                     best_obj = obj
                     best_idx = idx
-                    break
+                    break  # Use first available VLM object
 
-        # Try clip_id match (extract from segment_id pattern)
+        # Second: Try segment match (if VLM priority didn't find anything)
+        if best_text is None and event.segment_id and event.segment_id in sem_by_segment:
+            candidates = sem_by_segment[event.segment_id]
+            best_text, best_obj, best_idx = _find_best_candidate(candidates)
+
+        # Third: Try clip_id match
         if best_text is None and event.segment_id:
             clip_id = _extract_clip_id_from_segment(event.segment_id)
             if clip_id is not None and clip_id in sem_by_clip:
                 candidates = sem_by_clip[clip_id]
-                for idx, obj in candidates:
-                    if idx in used_indices:
-                        continue
-                    text = str(obj.get("text") or "").strip()
-                    if text:
-                        best_text = text
-                        best_obj = obj
-                        best_idx = idx
-                        break
+                best_text, best_obj, best_idx = _find_best_candidate(candidates)
 
-        # Fallback: match by time overlap
+        # Fourth: match by time overlap (will use ASR if no VLM matched above)
         if best_text is None and event.t_media_start is not None:
             ev_start = event.t_media_start
             ev_end = event.t_media_end or ev_start
 
-            best_score = -1.0
+            # Collect all candidates with their scores
+            time_candidates: list[tuple[float, int, Dict[str, Any]]] = []
             for idx, obj in enumerate(semantic_objects):
                 if idx in used_indices:
                     continue
@@ -373,13 +410,15 @@ def merge_semantic_events(
                 else:
                     score = overlap
 
-                if score > best_score:
-                    best_score = score
-                    text = str(obj.get("text") or "").strip()
-                    if text:
-                        best_text = text
-                        best_obj = obj
-                        best_idx = idx
+                text = str(obj.get("text") or "").strip()
+                if text and score > 0:
+                    time_candidates.append((score, idx, obj))
+
+            # Sort by: VLM first (is_llm=True sorts before False), then by score descending
+            time_candidates.sort(key=lambda x: (not _is_llm_source(x[2]), -x[0]))
+            if time_candidates:
+                _, best_idx, best_obj = time_candidates[0]
+                best_text = str(best_obj.get("text") or "").strip()
 
         if best_text:
             if best_idx is not None:
@@ -417,6 +456,10 @@ def to_contract_events(events: Sequence[GraphEvent]) -> List[GEvent]:
                 t_abs_start=None,  # Media time, not absolute
                 t_abs_end=None,
                 source=ev.source,
+                # P0-2: Propagate VLM structured output fields
+                event_type=getattr(ev, "event_type", None),
+                action=getattr(ev, "action", None),
+                actor_id=getattr(ev, "actor_id", None),
             )
         )
     return result

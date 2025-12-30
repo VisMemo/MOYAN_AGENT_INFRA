@@ -18,6 +18,7 @@ class _GraphStub:
         self.last_build_event_rel_args = None
         self.last_build_timeslices_args = None
         self.last_build_cooccurs_args = None
+        self.last_build_first_meetings_args = None
         self.last_purge_args = None
         self.last_event_detail_args = None
         self.last_place_detail_args = None
@@ -88,6 +89,10 @@ class _GraphStub:
     async def build_cooccurs_from_timeslices(self, **kwargs):
         self.last_build_cooccurs_args = kwargs
         return {"co_occurs": 5}
+
+    async def build_first_meetings(self, **kwargs):
+        self.last_build_first_meetings_args = kwargs
+        return {"first_meet": 7}
 
     async def purge_source(self, **kwargs):
         self.last_purge_args = kwargs
@@ -421,6 +426,17 @@ def test_admin_build_cooccurs(monkeypatch):
     )
     assert resp.status_code == 200
     assert stub.last_build_cooccurs_args == {"tenant_id": "tenant-k", "min_weight": 2.0}
+
+
+def test_admin_build_first_meetings(monkeypatch):
+    _, stub, client = _setup(monkeypatch)
+    resp = client.post(
+        "/graph/v0/admin/build_first_meetings",
+        headers={"X-Tenant-ID": "tenant-f"},
+        json={"limit": 123},
+    )
+    assert resp.status_code == 200
+    assert stub.last_build_first_meetings_args == {"tenant_id": "tenant-f", "limit": 123}
 
 
 def test_graph_explain_first_meeting_endpoint(monkeypatch):

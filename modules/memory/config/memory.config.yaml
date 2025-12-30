@@ -13,13 +13,12 @@ memory:
       clip_image: memory_clip_image
       face: memory_face
     embedding:              # 嵌入提供商（上游未给向量时兜底）
-      provider: openrouter        # 通过 OpenRouter 使用 OpenAI 嵌入
-      model: openai/text-embedding-3-small   # LoCoMo 基准下区分度最佳
-      dim: 1536             # text-embedding-3-small 原生维度
-      api_key: ${OPENROUTER_API_KEY}  # 从环境变量/`.env` 读取，避免把密钥写进仓库
-      api_base: ${OPENROUTER_BASE_URL}  # 可选，默认 https://openrouter.ai/api/v1
+      provider: local             # 使用本地 Jina 模型（无网络延迟）
+      model: jina-embeddings-v2-base-zh   # 中英双语，768维
+      local_path: modules/memorization_agent/ops/models/jina-embeddings-v2-base-zh
+      dim: 768              # Jina v2 base 维度
       normalize: true       # L2 归一化
-      batch_size: 32        # 文本嵌入批大小（OpenRouter 下可安全提升并发）
+      batch_size: 32        # 文本嵌入批大小
       distance: cosine      # 相似度度量：cosine/dot/euclid
       image:                # 图像嵌入（占位，后续可替换为真实）
         provider: clip

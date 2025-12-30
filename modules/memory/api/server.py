@@ -327,7 +327,7 @@ def create_service() -> MemoryService:
         import logging
         # Silence verbose neo4j driver logs
         logging.getLogger("neo4j").setLevel(logging.WARNING)
-        logging.getLogger("neo4j.notifications").setLevel(logging.WARNING)
+        logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
         # Optional debug line, controlled by env MEMORY_GRAPH_DEBUG
         if str(os.getenv("MEMORY_GRAPH_DEBUG", "")).lower() in ("1", "true", "yes"):  # pragma: no cover
             logging.getLogger(__name__).warning(
@@ -2166,6 +2166,73 @@ async def graph_equiv_reject(body: RejectEquivBody, request: Request):
     return {"ok": True, "updated": res.get("updated", 0)}
 
 
+@app.get("/graph/v0/semantic_summary")
+async def graph_semantic_summary(request: Request, source_id: Optional[str] = None, limit: int = 100):
+    """Get VLM semantic summary: episodic facts, semantic facts, and equivalences.
+    
+    This endpoint aggregates VLM-generated semantic outputs for display in the demo UI.
+    """
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        # 1. Get episodic facts from events with VLM descriptions
+        events = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            source_id=source_id,
+            limit=limit,
+        )
+        episodic: list[str] = []
+        semantic: list[str] = []
+        
+        for ev in events:
+            summary = ev.get("summary") or ""
+            source = ev.get("source") or ""
+            event_type = ev.get("event_type")
+            
+            # VLM-generated events (source=llm) with Chinese/rich descriptions
+            if source == "llm" and summary:
+                # Check if this looks like a VLM semantic description (not just detection summary)
+                if not summary.startswith(("object(s)", "face(s)", "voice segment")):
+                    episodic.append(summary)
+            
+            # Events with event_type are semantic facts
+            if event_type and summary:
+                semantic.append(f"[{event_type}] {summary}")
+        
+        # 2. Get equivalences (PendingEquiv has entity_id/candidate_id, not source_id/target_name)
+        pending_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="pending", limit=50)
+        approved_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="approved", limit=50)
+        
+        equivalence: list[dict] = []
+        for eq in pending_equivs + approved_equivs:
+            if isinstance(eq, dict):
+                # Frontend expects targetName for display; use candidate_id as fallback name
+                candidate_id = eq.get("candidate_id") or ""
+                target_name = eq.get("target_name") or eq.get("name") or candidate_id
+                equivalence.append({
+                    "id": eq.get("id") or eq.get("pending_id"),
+                    "sourceId": eq.get("entity_id"),  # PendingEquiv.entity_id
+                    "targetId": candidate_id,  # PendingEquiv.candidate_id
+                    "targetName": target_name,  # For frontend display (fallback to candidate_id)
+                    "confidence": eq.get("confidence", 1.0),
+                    "status": eq.get("status", "pending"),
+                    "evidenceId": eq.get("evidence_id"),
+                    "reviewer": eq.get("reviewer"),
+                    "reviewedAt": eq.get("reviewed_at"),
+                })
+        
+        _record_graph_metrics("semantic_summary", started)
+        return {
+            "episodic": episodic[:50],  # Limit to 50 items
+            "semantic": semantic[:50],
+            "equivalence": equivalence,
+        }
+    except Exception as exc:
+        _record_graph_metrics("semantic_summary", started, "server_error")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 class CleanupTTLBody(BaseModel):
     buffer_hours: float = 24.0
     limit: int = 500
@@ -2574,6 +2641,10 @@ class BuildCooccursBody(BaseModel):
     min_weight: float = 1.0
 
 
+class BuildFirstMeetingsBody(BaseModel):
+    limit: int = 5000
+
+
 @app.post("/graph/v0/admin/build_cooccurs")
 async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
     ctx = await _enforce_security(request, require_signature=True)
@@ -2588,6 +2659,23 @@ async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
         return {"result": res}
     except Exception:
         _record_graph_metrics("admin.cooccurs", started, "server_error")
+        raise
+
+
+@app.post("/graph/v0/admin/build_first_meetings")
+async def graph_build_first_meetings(body: BuildFirstMeetingsBody, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.build_first_meetings(
+            tenant_id=tenant_id,
+            limit=body.limit,
+        )
+        _record_graph_metrics("admin.first_meetings", started)
+        return {"result": res}
+    except Exception:
+        _record_graph_metrics("admin.first_meetings", started, "server_error")
         raise
 
 

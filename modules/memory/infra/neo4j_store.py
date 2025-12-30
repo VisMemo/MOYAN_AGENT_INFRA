@@ -2165,6 +2165,64 @@ RETURN count(*) AS updated
             )
             raise
 
+    async def build_first_meetings(
+        self,
+        *,
+        tenant_id: str,
+        limit: int = 5000,
+    ) -> Dict[str, int]:
+        """Create FIRST_MEET edges using earliest co-involved events for each entity pair."""
+
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"first_meet": 0}
+        if not self._driver:
+            return {"first_meet": 0}
+
+        cypher = """
+// For each entity pair (a,b) that co-occur in an Event, find the earliest such Event and store as FIRST_MEET.
+MATCH (ev:Event {tenant_id: $tenant})-[:INVOLVES]->(a:Entity {tenant_id: $tenant})
+MATCH (ev)-[:INVOLVES]->(b:Entity {tenant_id: $tenant})
+WHERE a.id < b.id
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+WITH a, b, ev
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+WITH a, b, collect(ev)[0] AS first
+WHERE first IS NOT NULL
+WITH a, b, first
+OPTIONAL MATCH (first)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
+    AND (pl.published IS NULL OR pl.published = true)
+WITH a, b, first, pl
+LIMIT $limit
+MERGE (a)-[r:FIRST_MEET]->(b)
+SET r.tenant_id = $tenant,
+    r.event_id = first.id,
+    r.place_id = coalesce(pl.id, r.place_id),
+    r.t_abs_start = coalesce(first.t_abs_start, r.t_abs_start),
+    r.layer = coalesce(r.layer, 'fact'),
+    r.kind = coalesce(r.kind, 'derived'),
+    r.confidence = coalesce(r.confidence, 1.0)
+RETURN count(*) AS created
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, limit=int(limit)).single()
+                val = row.get("created") if row else 0
+                return {"first_meet": int(val or 0)}
+        except Exception as exc:
+            try:
+                self._logger.error(
+                    "neo4j.build_first_meetings.error",
+                    extra={"event": "neo4j.build_first_meetings", "status": "error", "reason": str(exc)},
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+            return {"first_meet": 0}
+
     async def cleanup_expired(self, *, tenant_id: str, buffer_hours: float = 24.0, limit: int = 500, dry_run: bool = False) -> Dict[str, int]:
         """Delete (or preview) expired nodes/edges based on ttl + created_at with a safety buffer.
 
