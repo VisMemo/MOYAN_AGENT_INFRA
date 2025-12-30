@@ -1,5 +1,5 @@
 import { useState, useMemo } from "react"
-import { Button, Input, Tooltip } from "@nextui-org/react"
+import { Button, Input } from "@nextui-org/react"
 import { GraphPayload, QuickAnswerState, SearchHit, TimeSlice } from "../lib/types"
 
 interface TimelineBarProps {
@@ -171,24 +171,15 @@ export function TimelineBar({
             const isSelected = ts.id === selectedTimeSliceId
             const colorClass = getTimeSliceColor(ts.kind)
             return (
-              <Tooltip
+              <button
                 key={ts.id}
-                content={
-                  <div className="text-xs">
-                    <div className="font-medium">{ts.kind || "timeslice"}</div>
-                    <div className="text-zinc-400">{formatTimeLabel(ts.start ?? 0)} - {formatTimeLabel(ts.end ?? 0)}</div>
-                  </div>
-                }
-                placement="top"
-              >
-                <button
-                  onClick={() => onSelectTimeSlice?.(ts)}
-                  className={`absolute top-1/2 -translate-y-1/2 h-4 rounded transition-all ${colorClass} ${
-                    isSelected ? "ring-1 ring-white/50 z-5" : "hover:brightness-125"
-                  }`}
-                  style={{ left: `${startPos}%`, width: `${width}%` }}
-                />
-              </Tooltip>
+                title={`${ts.kind || "timeslice"}: ${formatTimeLabel(ts.start ?? 0)} - ${formatTimeLabel(ts.end ?? 0)}`}
+                onClick={() => onSelectTimeSlice?.(ts)}
+                className={`absolute top-1/2 -translate-y-1/2 h-4 rounded transition-all ${colorClass} ${
+                  isSelected ? "ring-1 ring-white/50 z-5" : "hover:brightness-125"
+                }`}
+                style={{ left: `${startPos}%`, width: `${width}%` }}
+              />
             )
           })}
           

@@ -438,8 +438,24 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
         if response_format is not None:
             payload["response_format"] = response_format
 
+        # #region agent log
+        import time as _time_mod
+        _http_start = _time_mod.time()
+        _log_path = "/home/boshenzh/Projects/MOYAN_AGENT_INFRA/.cursor/debug.log"
+        def _log_http(msg: str, data: dict):
+            try:
+                with open(_log_path, "a") as _f:
+                    _f.write(json.dumps({"timestamp": int(_time_mod.time() * 1000), "location": "llm_adapter.py:openrouter", "message": msg, "data": data, "hypothesisId": "A", "sessionId": "debug-session"}, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        _log_http("HTTP_POST_START", {"url": url, "model": model})
+        # #endregion
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            # #region agent log
+            _http_elapsed = _time_mod.time() - _http_start
+            _log_http("HTTP_POST_END", {"status": resp.status_code, "elapsed_sec": round(_http_elapsed, 2)})
+            # #endregion
             if resp.status_code >= 400:
                 # Include response body for debuggability (OpenRouter often returns JSON error details).
                 body = ""
@@ -463,6 +479,10 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
                 content = choice.get("text") or data.get("output_text") or ""
             return content or json.dumps(data, ensure_ascii=False)
         except Exception as exc:
+            # #region agent log
+            _http_elapsed = _time_mod.time() - _http_start
+            _log_http("HTTP_POST_EXCEPTION", {"error": str(exc)[:200], "elapsed_sec": round(_http_elapsed, 2)})
+            # #endregion
             raise RuntimeError(f"openrouter_http_error: {exc}")
 
     return LLMAdapter(_fn, kind="openrouter_http")

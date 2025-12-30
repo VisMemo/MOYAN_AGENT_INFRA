@@ -18,6 +18,27 @@ import asyncio
 import concurrent.futures
 import logging
 
+# #region agent log
+def _debug_log(location: str, message: str, data: dict, hypothesis_id: str = ""):
+    """Write NDJSON debug log to file."""
+    import json
+    import time as _time
+    log_path = "/home/boshenzh/Projects/MOYAN_AGENT_INFRA/.cursor/debug.log"
+    entry = {
+        "timestamp": int(_time.time() * 1000),
+        "location": location,
+        "message": message,
+        "data": data,
+        "hypothesisId": hypothesis_id,
+        "sessionId": "debug-session"
+    }
+    try:
+        with open(log_path, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+# #endregion
+
 
 class LLMProvider(Protocol):
     def generate_semantic_memories(self, ctx: Dict[str, Any]) -> List[str]:
@@ -1362,6 +1383,11 @@ class M3StyleLLMProvider:
 
             def _process_single_batch(bi: int, idx_list: List[int]) -> Dict[str, Any]:
                 """单批次处理函数（无状态、纯函数，避免对ctx的并发访问）"""
+                # #region agent log
+                import time as _time_module  # use alias to avoid shadowing by later 'import time'
+                _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_START", {"batch_index": bi, "frame_count": len(idx_list)}, "A")
+                batch_start_time = _time_module.time()
+                # #endregion
                 # 构造 per-batch 用户消息（使用 frames_override，避免对 ctx 并发写）
                 user_mapping = _build_mapping_text(idx_list)
                 frames_subset = []
@@ -1386,8 +1412,16 @@ class M3StyleLLMProvider:
                     is_503_error = False
 
                     try:
+                        # #region agent log
+                        _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_LLM_CALL_START", {"batch_index": bi, "attempt": attempt + 1}, "A")
+                        llm_call_start = _time_module.time()
+                        # #endregion
                         # 第一阶段：无response_format调用（兼容性更好）
                         raw = self._adapter.generate([u2], response_format=None)
+                        # #region agent log
+                        llm_call_elapsed = _time_module.time() - llm_call_start
+                        _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_LLM_CALL_END", {"batch_index": bi, "attempt": attempt + 1, "elapsed_sec": round(llm_call_elapsed, 2), "raw_len": len(raw) if raw else 0}, "A")
+                        # #endregion
                         data = _enhanced_parse_llm_response(raw) if isinstance(raw, str) else None
 
                         # 记录第一阶段结果
@@ -1429,6 +1463,9 @@ class M3StyleLLMProvider:
                         # 检查是否是503错误
                         if "503" in str(batch_error) or "UNAVAILABLE" in str(batch_error):
                             is_503_error = True
+                        # #region agent log
+                        _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_ERROR", {"batch_index": bi, "attempt": attempt + 1, "error": str(batch_error)[:200], "is_503": is_503_error}, "B")
+                        # #endregion
                         try:
                             print(f"[LLM semantic] batch {bi} attempt {attempt + 1}/{max_retries} error: {batch_error}")
                         except Exception:
@@ -1443,6 +1480,9 @@ class M3StyleLLMProvider:
                                 delay = min(2 ** attempt, 10)  # 2^attempt秒，最大10秒
                             else:
                                 delay = 1.0  # 其他错误快速重试
+                            # #region agent log
+                            _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_RETRY_WAIT", {"batch_index": bi, "attempt": attempt + 1, "delay_sec": delay}, "B")
+                            # #endregion
                             time.sleep(delay)
                         except Exception:
                             pass
@@ -1486,22 +1526,41 @@ class M3StyleLLMProvider:
                 except Exception:
                     pass
 
+                # #region agent log
+                total_elapsed = _time_module.time() - batch_start_time
+                _debug_log(f"llm_provider.py:{bi}", f"batch_{bi}_COMPLETE", {"batch_index": bi, "success": batch_success, "events": len(timeline_events), "total_elapsed_sec": round(total_elapsed, 2)}, "A")
+                # #endregion
                 return result_entry
 
             # 使用线程池执行并发任务
+            # #region agent log
+            _debug_log("llm_provider.py:threadpool", "THREADPOOL_START", {"total_batches": len(attach_indices_batches), "max_workers": self.max_concurrent}, "D")
+            pool_start_time = time.time()
+            # #endregion
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_concurrent) as pool:
                 # 提交所有任务
                 futures = {pool.submit(_process_single_batch, bi, idx_list): bi
                           for bi, idx_list in enumerate(attach_indices_batches)}
+                # #region agent log
+                _debug_log("llm_provider.py:threadpool", "ALL_FUTURES_SUBMITTED", {"future_count": len(futures)}, "D")
+                # #endregion
 
                 # 收集结果
+                collected_count = 0
                 for future in concurrent.futures.as_completed(futures):
                     bi = futures[future]
+                    collected_count += 1
+                    # #region agent log
+                    _debug_log("llm_provider.py:threadpool", f"FUTURE_COLLECTED_{bi}", {"batch_index": bi, "collected_so_far": collected_count, "remaining": len(futures) - collected_count}, "D")
+                    # #endregion
                     try:
                         result = future.result()
                         results_dict[bi] = result
                     except Exception as e:
                         # 处理任务执行异常
+                        # #region agent log
+                        _debug_log("llm_provider.py:threadpool", f"FUTURE_ERROR_{bi}", {"batch_index": bi, "error": str(e)[:300]}, "C")
+                        # #endregion
                         results_dict[bi] = {
                             "batch_index": bi,
                             "batch_size": 0,
@@ -1517,6 +1576,10 @@ class M3StyleLLMProvider:
                             print(f"[LLM semantic] batch {bi} future error: {e}")
                         except Exception:
                             pass
+            # #region agent log
+            pool_elapsed = time.time() - pool_start_time
+            _debug_log("llm_provider.py:threadpool", "THREADPOOL_COMPLETE", {"total_collected": collected_count, "elapsed_sec": round(pool_elapsed, 2)}, "D")
+            # #endregion
 
             # 第3步：按batch_index排序重组结果（主线程，确保顺序稳定）
             results = [results_dict[i] for i in sorted(results_dict)]
