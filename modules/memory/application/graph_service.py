@@ -280,6 +280,15 @@ class GraphService:
         - Entity(PERSON) with face embedding -> memory_face collection
         - Entity(PERSON) with voice embedding -> memory_audio collection
         """
+        import hashlib
+        import uuid
+        
+        def _to_uuid(prefix: str, node_id: str) -> str:
+            """Convert node_id to a valid UUID for Qdrant point ID."""
+            # Use MD5 hash to generate deterministic UUID from node_id
+            h = hashlib.md5(f"{prefix}:{node_id}".encode()).hexdigest()
+            return str(uuid.UUID(h))
+        
         if self.vector_store is None:
             return
         
@@ -301,7 +310,7 @@ class GraphService:
         for ev in req.events:
             if not ev.summary or not ev.summary.strip():
                 continue
-            vector_id = f"tkg_event_{ev.id}"
+            vector_id = _to_uuid("tkg_event", ev.id)
             entry = MemoryEntry(
                 id=vector_id,
                 kind="semantic",
@@ -329,7 +338,7 @@ class GraphService:
             
             # Text vector from name
             if ent.name and ent.name.strip():
-                vector_id = f"tkg_entity_text_{ent.id}"
+                vector_id = _to_uuid("tkg_entity_text", ent.id)
                 entry = MemoryEntry(
                     id=vector_id,
                     kind="semantic",
@@ -348,7 +357,7 @@ class GraphService:
             
             # Face vector from embedding (for PERSON entities)
             if ent.face_embedding and len(ent.face_embedding) > 0:
-                vector_id = f"tkg_entity_face_{ent.id}"
+                vector_id = _to_uuid("tkg_entity_face", ent.id)
                 entry = MemoryEntry(
                     id=vector_id,
                     kind="identity",
@@ -369,7 +378,7 @@ class GraphService:
             
             # Voice vector from embedding (for PERSON entities)
             if ent.voice_embedding and len(ent.voice_embedding) > 0:
-                vector_id = f"tkg_entity_voice_{ent.id}"
+                vector_id = _to_uuid("tkg_entity_voice", ent.id)
                 entry = MemoryEntry(
                     id=vector_id,
                     kind="identity",
