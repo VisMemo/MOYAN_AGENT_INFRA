@@ -141,7 +141,7 @@ pipeline:
     fallback_from_tags: true      # 当 LLM 返回空时，从标签自动合成句子
     batch:                        # 分段批处理配置
       mode: multi                  # 启用批处理模式 (single | multi)
-      batches: 15                   # 💡 每批窗口，增至 15，覆盖更多片段
+      batches: 5                  # 💡 每批窗口，增至 15，覆盖更多片段
       images_per_batch: 30        # 💡 每批选取帧数（30 张）
       overlap_ratio: 0.0          # 批次间重叠比例
   # 语义写入附加控制（非LLM专属）

@@ -2680,20 +2680,34 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 except Exception:
                     pass
         
+        # Get person_tag_to_info before clusters loop (needed for P3 embeddings)
+        person_tag_to_info = ctx.get("_person_tag_to_info", {})
         for j, c in enumerate(clusters):
             try:
                 ent_id = str(c.get("id") or c.get("entity_id") or f"entity_{j}")
+                # P3: Get embeddings from person_tag_to_info using cluster label (face_N tag)
+                _cluster_label = str(c.get("label")) if c.get("label") else None
+                _face_emb = None
+                _voice_emb = None
+                if _cluster_label and person_tag_to_info:
+                    _info = person_tag_to_info.get(_cluster_label)
+                    if _info and hasattr(_info, "face_embedding"):
+                        _face_emb = _info.face_embedding
+                        _voice_emb = _info.voice_embedding
                 graph_entities.append(
                     GEntity(
                         id=ent_id,
                         tenant_id=tenant_id,
                         type=str(c.get("type") or "PERSON"),
-                        cluster_label=str(c.get("label")) if c.get("label") else None,
+                        cluster_label=_cluster_label,
                         manual_name=str(c.get("name")) if c.get("name") else None,
+                        face_embedding=_face_emb,
+                        voice_embedding=_voice_emb,
                     )
                 )
                 entity_clips: set[int] = set()
-                for ev_ref in c.get("evidence_ids") or []:
+                _evidence_ids = c.get("evidence_ids") or []
+                for ev_ref in _evidence_ids:
                     try:
                         # BELONGS_TO_ENTITY edge with confidence
                         _add_graph_edge(str(ev_ref), ent_id, "BELONGS_TO_ENTITY")
@@ -2725,7 +2739,7 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 entity_clip_map[ent_id] = entity_clips
                 for clip_idx in entity_clips:
                     clip_to_entities.setdefault(clip_idx, set()).add(ent_id)
-            except Exception:
+            except Exception as cluster_exc:
                 continue
 
         # Attach voice evidences to canonical (or fallback) person entities (voice -> PERSON).
@@ -2752,6 +2766,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                 
                 for pid in set(person_tag_to_person_id.values()):
                     if pid and pid not in existing_ent_ids:
+                        _face_emb = pid_face_emb.get(pid)
+                        _voice_emb = pid_voice_emb.get(pid)
                         graph_entities.append(
                             GEntity(
                                 id=str(pid),
@@ -2759,8 +2775,8 @@ async def step_write_memory(ctx: Dict[str, Any]) -> Any:
                                 type="PERSON",
                                 cluster_label=pid_cluster_label.get(pid),
                                 manual_name=None,
-                                face_embedding=pid_face_emb.get(pid),
-                                voice_embedding=pid_voice_emb.get(pid),
+                                face_embedding=_face_emb,
+                                voice_embedding=_voice_emb,
                             )
                         )
                         existing_ent_ids.add(str(pid))
