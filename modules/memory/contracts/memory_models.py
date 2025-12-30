@@ -8,6 +8,16 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class MemoryEntry(BaseModel):
     """Unified memory entry used across sources (m3/mem0/ctrl).
 
+    .. deprecated::
+        MemoryEntry and the associated :MemoryNode graph are being phased out.
+        **Prefer TKG (Typed Knowledge Graph) for new memory writes:**
+        - Use `GraphUpsertRequest` with `Event`, `Entity`, `Evidence` nodes
+        - TKG nodes are written to both Neo4j AND Qdrant (with node_type/node_id payload)
+        - TKG provides richer semantics: evidence chains, entity resolution, temporal reasoning
+        
+        See: `modules/memory/contracts/graph_models.py` for TKG models.
+        See: `modules/memory/application/graph_service.py::GraphService.upsert()` for TKG writes.
+
     - kind: episodic | semantic
     - modality: text | image | audio | structured
     - contents: primary textual form (ASR/summary/sentence). For non-text, a textual description.

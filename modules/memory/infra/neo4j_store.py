@@ -19,6 +19,10 @@ from modules.memory.contracts.graph_models import (
 import logging
 
 
+# DEPRECATED: MemoryNode is being phased out in favor of TKG (Typed Knowledge Graph).
+# New code should use GraphUpsertRequest with Event/Entity/Evidence nodes instead.
+# MemoryNode graph will be kept for backward compatibility but no longer actively developed.
+# See: modules/memory/contracts/graph_models.py for TKG models.
 MEMORY_NODE_LABEL = "MemoryNode"
 
 

@@ -1,3 +1,25 @@
+"""TKG (Typed Knowledge Graph) Data Models - PRIMARY memory storage system.
+
+This module defines the canonical data models for the memory system:
+- Event: semantic events with summary, actors, timestamps
+- Entity: persons, objects, places (with face/voice/text vector_ids)
+- Evidence: raw perceptual evidence (face detections, voice segments, etc.)
+- MediaSegment: video/audio clips with timestamps
+- GraphEdge: typed relationships between nodes
+
+Usage:
+    from modules.memory.contracts.graph_models import GraphUpsertRequest, Event, Entity
+    
+    req = GraphUpsertRequest(
+        events=[Event(id="evt_1", summary="Richard cooks dinner", tenant_id="t")],
+        entities=[Entity(id="person::richard", type="PERSON", name="Richard")],
+        edges=[GraphEdge(src_id="evt_1", dst_id="person::richard", rel_type="INVOLVES")],
+    )
+    await graph_service.upsert(req)
+
+Note: TKG replaces the deprecated MemoryEntry/MemoryNode system.
+      TKG nodes are automatically indexed in Qdrant with node_type/node_id payload.
+"""
 from __future__ import annotations
 
 from datetime import datetime

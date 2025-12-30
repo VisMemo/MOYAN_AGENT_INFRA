@@ -36,10 +36,20 @@ class GatingConfig:
 
 
 class GraphService:
-    """Thin orchestration layer for TKG Graph API v0 (schema aligned to TKG v1.0).
+    """Orchestration layer for TKG (Typed Knowledge Graph) - the PRIMARY memory storage system.
 
-    - Enforces tenant/time invariants before delegating to Neo4jStore.
-    - Provides minimal query helpers for segments and entity timelines.
+    TKG is the preferred way to store and retrieve memories. It provides:
+    - Typed nodes: Event, Entity, Evidence, MediaSegment, Place, TimeSlice
+    - Evidence chains: traceable provenance from raw media to semantic facts
+    - Entity resolution: face/voice clustering -> Person entities
+    - Vector search: TKG nodes are indexed in Qdrant with node_type/node_id payload
+
+    Usage:
+        svc = GraphService(neo4j_store, vector_store=qdrant_store)
+        await svc.upsert(GraphUpsertRequest(events=[...], entities=[...], edges=[...]))
+
+    Note: The legacy MemoryEntry/MemoryNode system is deprecated. Use TKG for all new code.
+    See: modules/memory/contracts/graph_models.py for TKG data models.
     """
 
     def __init__(
