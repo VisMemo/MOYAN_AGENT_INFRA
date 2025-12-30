@@ -396,6 +396,7 @@ def test_graph_timeslices_endpoint(monkeypatch):
     assert stub.last_timeslices_args == {
         "tenant_id": "tenant-h",
         "kind": "media",
+        "source_id": None,
         "covers_segment": "seg-a",
         "covers_event": "ev-1",
         "limit": 10,

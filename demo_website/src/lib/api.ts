@@ -813,18 +813,20 @@ function normalizeGraph(raw: any): GraphPayload {
   const timeslices: any[] = []
   if (Array.isArray(raw.timeslices)) {
     raw.timeslices.forEach((ts: any, idx: number) => {
-      const coversSegs = Array.isArray(ts.segment_ids) ? ts.segment_ids : []
-      const coversEvents = Array.isArray(ts.event_ids) ? ts.event_ids : []
-      const isRelevant =
-        !sourceId ||
-        coversSegs.some((id: any) => segmentIds.has(safeString(id))) ||
-        coversEvents.some((id: any) => eventIds.has(safeString(id)))
-      if (!isRelevant) return
+      const tsId = safeString(ts.id) || `ts_${idx}`
+      // TimeSlice IDs contain source_id as prefix (e.g., "video1#ts_day_0")
+      // Filter by source_id if provided, checking the ID prefix
+      if (sourceId && !tsId.startsWith(sourceId + "#") && !tsId.includes(sourceId)) {
+        return
+      }
       timeslices.push({
-        id: safeString(ts.id) || `ts_${idx}`,
+        id: tsId,
         label: safeString(ts.kind) || "timeslice",
+        kind: safeString(ts.kind) || undefined,
         start: safeNumber(ts.t_media_start) ?? null,
-        end: safeNumber(ts.t_media_end) ?? null
+        end: safeNumber(ts.t_media_end) ?? null,
+        parentId: safeString(ts.parent_id) || null,
+        granularityLevel: safeNumber(ts.granularity_level) ?? null
       })
     })
   }

@@ -2709,6 +2709,7 @@ async def graph_purge_source(body: PurgeSourceBody, request: Request):
 async def graph_list_timeslices(
     request: Request,
     kind: Optional[str] = None,
+    source_id: Optional[str] = None,
     covers_segment: Optional[str] = None,
     covers_event: Optional[str] = None,
     limit: int = 200,
@@ -2721,6 +2722,7 @@ async def graph_list_timeslices(
         res = await graph_svc.list_time_slices(
             tenant_id=tenant_id,
             kind=kind,
+            source_id=source_id,
             covers_segment=covers_segment,
             covers_event=covers_event,
             limit=bounded_limit,

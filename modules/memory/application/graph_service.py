@@ -428,6 +428,7 @@ class GraphService:
         *,
         tenant_id: str,
         kind: Optional[str] = None,
+        source_id: Optional[str] = None,
         covers_segment: Optional[str] = None,
         covers_event: Optional[str] = None,
         limit: int = 200,
@@ -435,6 +436,7 @@ class GraphService:
         return await self.store.query_time_slices(
             tenant_id=tenant_id,
             kind=kind,
+            source_id=source_id,
             covers_segment=covers_segment,
             covers_event=covers_event,
             limit=limit,

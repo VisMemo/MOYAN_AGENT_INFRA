@@ -1917,6 +1917,7 @@ LIMIT $limit
         *,
         tenant_id: str,
         kind: Optional[str] = None,
+        source_id: Optional[str] = None,
         covers_segment: Optional[str] = None,
         covers_event: Optional[str] = None,
         limit: int = 200,
@@ -1928,10 +1929,13 @@ LIMIT $limit
         if not self._driver:
             return []
 
+        # TimeSlice IDs are in format: {source_id}#ts_{kind}_{idx}
+        # Filter by source_id prefix if provided
         cypher = """
 MATCH (ts:TimeSlice {tenant_id: $tenant})
 WHERE (ts.expires_at IS NULL OR ts.expires_at > datetime())
   AND (ts.published IS NULL OR ts.published = true)
+  AND ($source_id IS NULL OR ts.id STARTS WITH ($source_id + '#'))
 OPTIONAL MATCH (ts)-[:COVERS_SEGMENT]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -1956,6 +1960,7 @@ LIMIT $limit
                     cypher,
                     tenant=tenant_id,
                     kind=kind,
+                    source_id=source_id,
                     covers_segment=covers_segment,
                     covers_event=covers_event,
                     limit=int(limit),
