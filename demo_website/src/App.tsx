@@ -38,6 +38,7 @@ function App() {
     isSearching,
     isQuickRunning,
     isPurging,
+    searchResults,
     handleUpload,
     startJob,
     refreshGraph,
@@ -257,6 +258,7 @@ function App() {
         onSelectNode={selectNode}
         onSearch={search}
         isSearching={isSearching}
+        searchResults={searchResults}
         quickAnswer={quickAnswer}
         isQuickRunning={isQuickRunning}
         onQuickQuestion={runQuickQuestion}

@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react"
 import { Button, Input } from "@nextui-org/react"
-import { GraphPayload, QuickAnswerState } from "../lib/types"
+import { GraphPayload, QuickAnswerState, SearchHit } from "../lib/types"
 
 interface TimelineBarProps {
   graph: GraphPayload | null
@@ -9,6 +9,7 @@ interface TimelineBarProps {
   // Search
   onSearch: (params: { query: string; mode: "semantic" | "speech" | "object" }) => void
   isSearching: boolean
+  searchResults: SearchHit[]
   // Quick questions
   quickAnswer: QuickAnswerState | null
   isQuickRunning: boolean
@@ -38,6 +39,7 @@ export function TimelineBar({
   onSelectNode,
   onSearch,
   isSearching,
+  searchResults,
   quickAnswer,
   isQuickRunning,
   onQuickQuestion,
@@ -46,6 +48,7 @@ export function TimelineBar({
 }: TimelineBarProps) {
   const [searchQuery, setSearchQuery] = useState("")
   const [searchExpanded, setSearchExpanded] = useState(false)
+  const [showSearchResults, setShowSearchResults] = useState(false)
 
   // Build timeline data from graph
   const timelineData = useMemo(() => {
@@ -63,6 +66,24 @@ export function TimelineBar({
     if (!searchQuery.trim()) return
     onSearch({ query: searchQuery.trim(), mode: "semantic" })
     setSearchExpanded(false)
+    setShowSearchResults(true)  // Show results panel after search
+  }
+
+  // Resolve target node ID from search hit
+  const resolveHitTarget = (hit: SearchHit): string => {
+    if (!graph) return ""
+    const meta = (hit.entry?.metadata as Record<string, unknown>) || {}
+    const candidates = [
+      meta.event_id,
+      meta.segment_id,
+      meta.entity_id,
+      hit.entry?.id,
+      hit.id
+    ].filter((v): v is string => typeof v === "string" && v.length > 0)
+    for (const cand of candidates) {
+      if (graph.nodes.some(n => n.id === cand)) return cand
+    }
+    return candidates[0] || ""
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -214,6 +235,71 @@ export function TimelineBar({
             </button>
           )}
         </div>
+
+        {/* Search results preview */}
+        {searchResults.length > 0 && (
+          <div className="relative">
+            <button
+              title="查看搜索结果"
+              className="px-2.5 py-1 rounded-full text-[10px] font-medium bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/20 transition-colors"
+              onClick={() => setShowSearchResults(!showSearchResults)}
+            >
+              🔍 {searchResults.length} 命中
+            </button>
+            
+            {/* Search results dropdown */}
+            {showSearchResults && (
+              <div className="absolute bottom-full right-0 mb-2 w-72 max-h-64 overflow-y-auto rounded-lg bg-zinc-900/95 border border-white/10 shadow-xl backdrop-blur-md">
+                <div className="sticky top-0 flex items-center justify-between px-3 py-2 bg-zinc-900/95 border-b border-white/10">
+                  <span className="text-[10px] uppercase tracking-wider text-zinc-500">搜索结果</span>
+                  <button
+                    onClick={() => setShowSearchResults(false)}
+                    className="text-zinc-500 hover:text-white"
+                  >
+                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                  </button>
+                </div>
+                <div className="p-2 space-y-1">
+                  {searchResults.slice(0, 10).map((hit, idx) => {
+                    const targetId = resolveHitTarget(hit)
+                    const content = hit.entry?.contents?.[0] || hit.id
+                    const isSelected = targetId === selectedNodeId
+                    return (
+                      <button
+                        key={hit.id || idx}
+                        onClick={() => {
+                          if (targetId) {
+                            onSelectNode(targetId)
+                            setShowSearchResults(false)
+                          }
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors ${
+                          isSelected
+                            ? "bg-cyan-500/20 text-cyan-300"
+                            : "hover:bg-white/5 text-zinc-300"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate flex-1">{typeof content === "string" ? content.slice(0, 50) : hit.id}</span>
+                          <span className="text-[9px] font-mono text-zinc-500 shrink-0">
+                            {hit.score.toFixed(2)}
+                          </span>
+                        </div>
+                      </button>
+                    )
+                  })}
+                  {searchResults.length > 10 && (
+                    <div className="text-center text-[10px] text-zinc-500 py-1">
+                      +{searchResults.length - 10} 更多
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Quick answer preview */}
         {quickAnswer && quickAnswer.items.length > 0 && (

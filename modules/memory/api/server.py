@@ -2200,7 +2200,7 @@ async def graph_semantic_summary(request: Request, source_id: Optional[str] = No
             if event_type and summary:
                 semantic.append(f"[{event_type}] {summary}")
         
-        # 2. Get equivalences
+        # 2. Get equivalences (PendingEquiv has entity_id/candidate_id, not source_id/target_name)
         pending_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="pending", limit=50)
         approved_equivs = equiv_store.list_pending(tenant_id=tenant_id, status="approved", limit=50)
         
@@ -2209,13 +2209,13 @@ async def graph_semantic_summary(request: Request, source_id: Optional[str] = No
             if isinstance(eq, dict):
                 equivalence.append({
                     "id": eq.get("id") or eq.get("pending_id"),
-                    "sourceId": eq.get("source_id") or eq.get("tag"),
-                    "targetName": eq.get("target_name") or eq.get("character"),
+                    "sourceId": eq.get("entity_id"),  # PendingEquiv.entity_id
+                    "targetId": eq.get("candidate_id"),  # PendingEquiv.candidate_id
                     "confidence": eq.get("confidence", 1.0),
                     "status": eq.get("status", "pending"),
-                    "sourceType": eq.get("source_type", "face"),
+                    "evidenceId": eq.get("evidence_id"),
                     "reviewer": eq.get("reviewer"),
-                    "updatedAt": eq.get("updated_at"),
+                    "reviewedAt": eq.get("reviewed_at"),
                 })
         
         _record_graph_metrics("semantic_summary", started)
