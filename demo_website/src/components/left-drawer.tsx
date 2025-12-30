@@ -235,6 +235,18 @@ export function LeftDrawer({
                   {isFetchingGraph ? "加载中..." : "刷新图谱"}
                 </Button>
               )}
+
+              {/* Load existing data button - shown when no job is running and there's a runId */}
+              {job.status === "idle" && sourceId && (
+                <Button
+                  size="sm"
+                  className="w-full btn-glass text-cyan-400 text-xs"
+                  isLoading={isFetchingGraph}
+                  onPress={onRefreshGraph}
+                >
+                  {isFetchingGraph ? "加载中..." : "加载现有图谱"}
+                </Button>
+              )}
             </section>
 
             {/* Latency Section (Collapsible) */}
