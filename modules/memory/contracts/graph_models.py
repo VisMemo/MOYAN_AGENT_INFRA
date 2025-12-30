@@ -97,10 +97,13 @@ class Entity(Provenanced):
     name: Optional[str] = None
     cluster_label: Optional[str] = None
     manual_name: Optional[str] = None
-    # Multi-vector references (point to Qdrant vector IDs)
+    # Multi-vector references (point to Qdrant vector IDs, set by GraphService)
     face_vector_id: Optional[str] = None   # -> memory_face collection
     voice_vector_id: Optional[str] = None  # -> memory_audio collection
     text_vector_id: Optional[str] = None   # -> memory_text collection
+    # Transient embeddings for vector upsert (not persisted to Neo4j)
+    face_embedding: Optional[List[float]] = None
+    voice_embedding: Optional[List[float]] = None
 
 
 class SpatioTemporalRegion(Provenanced):

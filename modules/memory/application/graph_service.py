@@ -325,6 +325,9 @@ class GraphService:
         
         # Build MemoryEntry for each Entity with name (text vector)
         for ent in req.entities:
+            ent_tenant = ent.tenant_id or tenant_id
+            
+            # Text vector from name
             if ent.name and ent.name.strip():
                 vector_id = f"tkg_entity_text_{ent.id}"
                 entry = MemoryEntry(
@@ -335,12 +338,54 @@ class GraphService:
                     metadata={
                         "node_type": "Entity",
                         "node_id": ent.id,
-                        "tenant_id": ent.tenant_id or tenant_id,
+                        "tenant_id": ent_tenant,
                         "entity_type": ent.type,
                     },
                     published=ent.published if ent.published is not None else True,
                 )
                 ent.text_vector_id = vector_id
+                entries.append(entry)
+            
+            # Face vector from embedding (for PERSON entities)
+            if ent.face_embedding and len(ent.face_embedding) > 0:
+                vector_id = f"tkg_entity_face_{ent.id}"
+                entry = MemoryEntry(
+                    id=vector_id,
+                    kind="identity",
+                    modality="image",
+                    contents=[ent.cluster_label or ent.name or ent.id],
+                    vectors={"face": ent.face_embedding},
+                    metadata={
+                        "node_type": "Entity",
+                        "node_id": ent.id,
+                        "tenant_id": ent_tenant,
+                        "entity_type": ent.type,
+                        "cluster_label": ent.cluster_label,
+                    },
+                    published=ent.published if ent.published is not None else True,
+                )
+                ent.face_vector_id = vector_id
+                entries.append(entry)
+            
+            # Voice vector from embedding (for PERSON entities)
+            if ent.voice_embedding and len(ent.voice_embedding) > 0:
+                vector_id = f"tkg_entity_voice_{ent.id}"
+                entry = MemoryEntry(
+                    id=vector_id,
+                    kind="identity",
+                    modality="audio",
+                    contents=[ent.cluster_label or ent.name or ent.id],
+                    vectors={"audio": ent.voice_embedding},
+                    metadata={
+                        "node_type": "Entity",
+                        "node_id": ent.id,
+                        "tenant_id": ent_tenant,
+                        "entity_type": ent.type,
+                        "cluster_label": ent.cluster_label,
+                    },
+                    published=ent.published if ent.published is not None else True,
+                )
+                ent.voice_vector_id = vector_id
                 entries.append(entry)
         
         # Write all entries to Qdrant

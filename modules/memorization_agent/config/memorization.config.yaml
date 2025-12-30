@@ -96,10 +96,8 @@ pipeline:
   identity:
     enable: true
     db_path: ".cache/memorization/identity_registry.sqlite3"
-    # Lowered thresholds to improve cross-frame identity matching
-    # Original: face=0.75, voice=0.85 (too strict, causing duplicate Person entities)
-    face_cosine_threshold: 0.60
-    voice_cosine_threshold: 0.75
+    face_cosine_threshold: 0.75
+    voice_cosine_threshold: 0.85
   scene:
     clip_model: ViT-B/32
     pretrained: laion2b_s34b_b79k
