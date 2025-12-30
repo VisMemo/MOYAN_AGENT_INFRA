@@ -75,6 +75,10 @@ class Entity(Provenanced):
     name: Optional[str] = None
     cluster_label: Optional[str] = None
     manual_name: Optional[str] = None
+    # Multi-vector references (point to Qdrant vector IDs)
+    face_vector_id: Optional[str] = None   # -> memory_face collection
+    voice_vector_id: Optional[str] = None  # -> memory_audio collection
+    text_vector_id: Optional[str] = None   # -> memory_text collection
 
 
 class SpatioTemporalRegion(Provenanced):
@@ -115,6 +119,9 @@ class Event(Provenanced):
     event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
     action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"
     actor_id: Optional[str] = None  # Entity ID of the actor
+    # Multi-vector references (point to Qdrant vector IDs)
+    text_vector_id: Optional[str] = None   # -> memory_text collection (summary embedding)
+    clip_vector_id: Optional[str] = None   # -> memory_image collection (CLIP scene embedding)
 
 
 class Place(Provenanced):

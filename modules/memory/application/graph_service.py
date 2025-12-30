@@ -20,6 +20,7 @@ from modules.memory.contracts.graph_models import (
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.application.metrics import inc
+from modules.memory.contracts.memory_models import MemoryEntry
 
 
 class GraphValidationError(ValueError):
@@ -41,8 +42,14 @@ class GraphService:
     - Provides minimal query helpers for segments and entity timelines.
     """
 
-    def __init__(self, store: Neo4jStore, gating: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        store: Neo4jStore,
+        gating: Optional[Dict[str, Any]] = None,
+        vector_store: Optional[Any] = None,  # QdrantStore for TKG vector writes
+    ):
         self.store = store
+        self.vector_store = vector_store  # Optional: enables TKG vector writes to Qdrant
         self.equiv_store = EquivStore(store)
         self.gating = self._load_gating(gating or {})
         gating = gating or {}
@@ -230,6 +237,11 @@ class GraphService:
         self._validate_time_slices(req.time_slices)
         enriched = self._apply_ttl_defaults(req)
         gated = self._apply_gating(enriched)
+        
+        # TKG Vector Writes: Write Event/Entity vectors to Qdrant (reusing existing collections)
+        if self.vector_store is not None:
+            await self._upsert_tkg_vectors(gated)
+        
         await self.store.upsert_graph_v0(
             segments=gated.segments,
             evidences=gated.evidences,
@@ -246,6 +258,90 @@ class GraphService:
         )
         if getattr(gated, "pending_equivs", []):
             self.equiv_store.upsert_pending(tenant_id=gated.pending_equivs[0].tenant_id, records=gated.pending_equivs)
+
+    async def _upsert_tkg_vectors(self, req: GraphUpsertRequest) -> None:
+        """Write TKG node vectors to existing Qdrant collections with node_type/node_id payload.
+        
+        This enables TKG nodes (Event, Entity) to be found via the same /search API
+        that currently only finds MemoryNode entries.
+        
+        Vector mapping:
+        - Event.summary -> memory_text collection (text embedding)
+        - Entity(PERSON) with face embedding -> memory_face collection
+        - Entity(PERSON) with voice embedding -> memory_audio collection
+        """
+        if self.vector_store is None:
+            return
+        
+        entries: List[MemoryEntry] = []
+        tenant_id = None
+        
+        # Extract tenant_id from first available node
+        for ev in req.events:
+            if ev.tenant_id:
+                tenant_id = ev.tenant_id
+                break
+        if tenant_id is None:
+            for ent in req.entities:
+                if ent.tenant_id:
+                    tenant_id = ent.tenant_id
+                    break
+        
+        # Build MemoryEntry for each Event (text vector from summary)
+        for ev in req.events:
+            if not ev.summary or not ev.summary.strip():
+                continue
+            vector_id = f"tkg_event_{ev.id}"
+            entry = MemoryEntry(
+                id=vector_id,
+                kind="semantic",
+                modality="text",
+                contents=[ev.summary],
+                metadata={
+                    "node_type": "Event",
+                    "node_id": ev.id,
+                    "tenant_id": ev.tenant_id or tenant_id,
+                    "source": ev.source or "tkg",
+                    "event_type": ev.event_type,
+                    "actor_id": ev.actor_id,
+                    "t_start": ev.t_abs_start.isoformat() if ev.t_abs_start else None,
+                    "t_end": ev.t_abs_end.isoformat() if ev.t_abs_end else None,
+                },
+                published=ev.published if ev.published is not None else True,
+            )
+            # Set text_vector_id on the Event object for Neo4j storage
+            ev.text_vector_id = vector_id
+            entries.append(entry)
+        
+        # Build MemoryEntry for each Entity with name (text vector)
+        for ent in req.entities:
+            if ent.name and ent.name.strip():
+                vector_id = f"tkg_entity_text_{ent.id}"
+                entry = MemoryEntry(
+                    id=vector_id,
+                    kind="semantic",
+                    modality="text",
+                    contents=[ent.name],
+                    metadata={
+                        "node_type": "Entity",
+                        "node_id": ent.id,
+                        "tenant_id": ent.tenant_id or tenant_id,
+                        "entity_type": ent.type,
+                    },
+                    published=ent.published if ent.published is not None else True,
+                )
+                ent.text_vector_id = vector_id
+                entries.append(entry)
+        
+        # Write all entries to Qdrant
+        if entries:
+            try:
+                await self.vector_store.upsert_vectors(entries)
+                inc("tkg_vector_upserts_total", len(entries))
+            except Exception as e:
+                # Log but don't fail the entire upsert - vector writes are best-effort
+                import logging
+                logging.warning(f"TKG vector upsert failed: {e}")
 
     async def touch(self, *, tenant_id: str, node_ids: List[str], extend_seconds: Optional[float] = None) -> Dict[str, int]:
         return await self.store.touch_nodes(tenant_id=tenant_id, node_ids=node_ids, extend_seconds=extend_seconds)

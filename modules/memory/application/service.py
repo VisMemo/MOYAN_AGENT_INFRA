@@ -237,7 +237,8 @@ class MemoryService:
 
         cfg = load_memory_config()
         gating = get_graph_settings(cfg)
-        await GraphService(self.graph, gating=gating).upsert(body)
+        # Pass vector_store to enable TKG vector writes (Event/Entity -> Qdrant)
+        await GraphService(self.graph, gating=gating, vector_store=self.vectors).upsert(body)
 
     async def graph_list_events(
         self,
