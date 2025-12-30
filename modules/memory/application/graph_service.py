@@ -457,6 +457,53 @@ class GraphService:
             limit=limit,
         )
 
+    async def list_timeslice_children(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Get child TimeSlices under a parent TimeSlice (drill-down in hierarchy)."""
+        return await self.store.query_timeslice_children(
+            tenant_id=tenant_id,
+            timeslice_id=timeslice_id,
+            limit=limit,
+        )
+
+    async def list_timeslice_events(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Get Events covered by a TimeSlice."""
+        return await self.store.query_timeslice_events(
+            tenant_id=tenant_id,
+            timeslice_id=timeslice_id,
+            limit=limit,
+        )
+
+    async def list_timeslice_tree(
+        self,
+        *,
+        tenant_id: str,
+        root_kind: str = "media_day",
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Get hierarchical TimeSlice tree (root-level nodes with child/event counts).
+        
+        Clients can use list_timeslice_children to drill down into the hierarchy.
+        """
+        return await self.store.query_timeslice_tree(
+            tenant_id=tenant_id,
+            root_kind=root_kind,
+            source_id=source_id,
+            limit=limit,
+        )
+
     async def build_event_relations(
         self,
         *,

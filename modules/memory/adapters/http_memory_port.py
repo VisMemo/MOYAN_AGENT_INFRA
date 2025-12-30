@@ -268,3 +268,53 @@ class HttpMemoryPort:
         data = await self._request_json("GET", "/graph/v0/timeslices/range", payload=None, params=params)
         items = data.get("items") or []
         return list(items) if isinstance(items, list) else []
+
+    async def graph_list_timeslice_tree(
+        self,
+        *,
+        tenant_id: str,
+        root_kind: str = "media_day",
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """Get hierarchical TimeSlice tree (root-level nodes with child/event counts)."""
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        params: Dict[str, Any] = {"limit": int(limit), "root_kind": str(root_kind)}
+        if source_id is not None:
+            params["source_id"] = str(source_id)
+        data = await self._request_json("GET", "/graph/v0/timeslices/tree", payload=None, params=params)
+        items = data.get("items") or []
+        return list(items) if isinstance(items, list) else []
+
+    async def graph_list_timeslice_children(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Get child TimeSlices under a parent TimeSlice (drill-down in hierarchy)."""
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        params: Dict[str, Any] = {"limit": int(limit)}
+        path = f"/graph/v0/timeslices/{str(timeslice_id)}/children"
+        data = await self._request_json("GET", path, payload=None, params=params)
+        items = data.get("items") or []
+        return list(items) if isinstance(items, list) else []
+
+    async def graph_list_timeslice_events(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Get Events covered by a TimeSlice."""
+        if str(tenant_id or "").strip() and str(tenant_id) != str(self.tenant_id):
+            raise ValueError("tenant_id mismatch for this HttpMemoryPort")
+        params: Dict[str, Any] = {"limit": int(limit)}
+        path = f"/graph/v0/timeslices/{str(timeslice_id)}/events"
+        data = await self._request_json("GET", path, payload=None, params=params)
+        items = data.get("items") or []
+        return list(items) if isinstance(items, list) else []

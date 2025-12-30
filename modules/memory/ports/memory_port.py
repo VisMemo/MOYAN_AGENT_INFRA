@@ -118,3 +118,31 @@ class MemoryPort(Protocol):
         limit: int = 200,
     ) -> List[dict]:
         """List TimeSlice nodes overlapping an absolute time window."""
+
+    async def graph_list_timeslice_tree(
+        self,
+        *,
+        tenant_id: str,
+        root_kind: str = "media_day",
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """Get hierarchical TimeSlice tree (root-level nodes with child/event counts)."""
+
+    async def graph_list_timeslice_children(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Get child TimeSlices under a parent TimeSlice (drill-down in hierarchy)."""
+
+    async def graph_list_timeslice_events(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Get Events covered by a TimeSlice."""

@@ -114,6 +114,23 @@ class _GraphStub:
         self.last_event_explain_args = kwargs
         return dict(self.event_evidence_response)
 
+    # TimeSlice hierarchy methods
+    async def list_time_slices_by_range(self, **kwargs):
+        self.last_timeslices_range_args = kwargs
+        return list(getattr(self, "timeslices_range_response", [{"id": "ts-range-1"}]))
+
+    async def list_timeslice_tree(self, **kwargs):
+        self.last_timeslice_tree_args = kwargs
+        return list(getattr(self, "timeslice_tree_response", [{"id": "ts-day-1", "kind": "media_day"}]))
+
+    async def list_timeslice_children(self, **kwargs):
+        self.last_timeslice_children_args = kwargs
+        return list(getattr(self, "timeslice_children_response", [{"id": "ts-hour-1", "kind": "media_hour"}]))
+
+    async def list_timeslice_events(self, **kwargs):
+        self.last_timeslice_events_args = kwargs
+        return list(getattr(self, "timeslice_events_response", [{"id": "event-ts-1", "summary": "Event in timeslice"}]))
+
 
 def _setup(monkeypatch):
     from modules.memory.api import server as srv
@@ -502,3 +519,79 @@ def test_graph_explain_event_evidence_404_when_missing(monkeypatch):
         headers={"X-Tenant-ID": "tenant-z"},
     )
     assert resp.status_code == 404
+
+
+# TimeSlice hierarchy endpoint tests
+
+def test_graph_timeslice_tree_endpoint(monkeypatch):
+    """Test the /graph/v0/timeslices/tree endpoint for hierarchical TimeSlice tree."""
+    _, stub, client = _setup(monkeypatch)
+    stub.timeslice_tree_response = [
+        {"id": "src#ts_day_0", "kind": "media_day", "t_media_start": 0.0, "t_media_end": 86400.0, "child_count": 3, "event_count": 10}
+    ]
+    resp = client.get(
+        "/graph/v0/timeslices/tree?root_kind=media_day&limit=50",
+        headers={"X-Tenant-ID": "tenant-tree"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["items"] == stub.timeslice_tree_response
+    assert stub.last_timeslice_tree_args == {
+        "tenant_id": "tenant-tree",
+        "root_kind": "media_day",
+        "source_id": None,
+        "limit": 50,
+    }
+
+
+def test_graph_timeslice_tree_with_source_filter(monkeypatch):
+    """Test the /graph/v0/timeslices/tree endpoint with source_id filter."""
+    _, stub, client = _setup(monkeypatch)
+    stub.timeslice_tree_response = [
+        {"id": "video1#ts_day_0", "kind": "media_day"}
+    ]
+    resp = client.get(
+        "/graph/v0/timeslices/tree?root_kind=media_day&source_id=video1",
+        headers={"X-Tenant-ID": "tenant-tree2"},
+    )
+    assert resp.status_code == 200
+    assert stub.last_timeslice_tree_args["source_id"] == "video1"
+
+
+def test_graph_timeslice_children_endpoint(monkeypatch):
+    """Test the /graph/v0/timeslices/{id}/children endpoint for drill-down."""
+    _, stub, client = _setup(monkeypatch)
+    stub.timeslice_children_response = [
+        {"id": "src#ts_hour_0", "kind": "media_hour", "parent_id": "src#ts_day_0", "event_count": 5},
+        {"id": "src#ts_hour_1", "kind": "media_hour", "parent_id": "src#ts_day_0", "event_count": 3},
+    ]
+    resp = client.get(
+        "/graph/v0/timeslices/src%23ts_day_0/children?limit=100",
+        headers={"X-Tenant-ID": "tenant-child"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["items"] == stub.timeslice_children_response
+    assert stub.last_timeslice_children_args == {
+        "tenant_id": "tenant-child",
+        "timeslice_id": "src#ts_day_0",
+        "limit": 100,
+    }
+
+
+def test_graph_timeslice_events_endpoint(monkeypatch):
+    """Test the /graph/v0/timeslices/{id}/events endpoint."""
+    _, stub, client = _setup(monkeypatch)
+    stub.timeslice_events_response = [
+        {"id": "event-1", "summary": "User arrived home", "event_type": "arrival"},
+        {"id": "event-2", "summary": "User used phone", "event_type": "device_use"},
+    ]
+    resp = client.get(
+        "/graph/v0/timeslices/src%23ts_hour_0/events?limit=50",
+        headers={"X-Tenant-ID": "tenant-events"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["items"] == stub.timeslice_events_response
+    assert stub.last_timeslice_events_args == {
+        "tenant_id": "tenant-events",
+        "timeslice_id": "src#ts_hour_0",
+        "limit": 50,
+    }

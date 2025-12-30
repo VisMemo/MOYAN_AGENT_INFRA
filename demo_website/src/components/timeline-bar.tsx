@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react"
-import { Button, Input } from "@nextui-org/react"
-import { GraphPayload, QuickAnswerState, SearchHit } from "../lib/types"
+import { Button, Input, Tooltip } from "@nextui-org/react"
+import { GraphPayload, QuickAnswerState, SearchHit, TimeSlice } from "../lib/types"
 
 interface TimelineBarProps {
   graph: GraphPayload | null
@@ -17,6 +17,9 @@ interface TimelineBarProps {
   // Node type filters
   visibleKinds: Set<string>
   onToggleKind: (kind: string) => void
+  // TimeSlice
+  onSelectTimeSlice?: (ts: TimeSlice) => void
+  selectedTimeSliceId?: string
 }
 
 const NODE_KINDS = [
@@ -44,22 +47,31 @@ export function TimelineBar({
   isQuickRunning,
   onQuickQuestion,
   visibleKinds,
-  onToggleKind
+  onToggleKind,
+  onSelectTimeSlice,
+  selectedTimeSliceId
 }: TimelineBarProps) {
   const [searchQuery, setSearchQuery] = useState("")
   const [searchExpanded, setSearchExpanded] = useState(false)
   const [showSearchResults, setShowSearchResults] = useState(false)
+  const [showTimeSlices, setShowTimeSlices] = useState(true)
 
   // Build timeline data from graph
   const timelineData = useMemo(() => {
-    if (!graph) return { events: [], minTime: 0, maxTime: 1 }
+    if (!graph) return { events: [], timeslices: [], minTime: 0, maxTime: 1 }
     const events = graph.nodes
       .filter(n => n.kind === "event" && typeof n.time === "number")
       .sort((a, b) => (a.time ?? 0) - (b.time ?? 0))
     const times = events.map(e => e.time ?? 0)
-    const minTime = times.length ? Math.min(...times) : 0
-    const maxTime = times.length ? Math.max(...times) : 1
-    return { events, minTime, maxTime }
+    // Also consider timeslice boundaries for time range
+    const tsStarts = graph.timeslices.filter(ts => ts.start !== null).map(ts => ts.start as number)
+    const tsEnds = graph.timeslices.filter(ts => ts.end !== null).map(ts => ts.end as number)
+    const allTimes = [...times, ...tsStarts, ...tsEnds]
+    const minTime = allTimes.length ? Math.min(...allTimes) : 0
+    const maxTime = allTimes.length ? Math.max(...allTimes) : 1
+    // Filter timeslices that have valid time ranges
+    const timeslices = graph.timeslices.filter(ts => ts.start !== null && ts.end !== null)
+    return { events, timeslices, minTime, maxTime }
   }, [graph])
 
   const handleSearch = () => {
@@ -127,6 +139,22 @@ export function TimelineBar({
               </button>
             )
           })}
+          {/* TimeSlice toggle */}
+          <button
+            title={`${showTimeSlices ? "隐藏" : "显示"}时间片`}
+            onClick={() => setShowTimeSlices(!showTimeSlices)}
+            className={`px-2 py-1 rounded text-[10px] font-medium transition-all flex items-center gap-1 ${
+              showTimeSlices
+                ? "bg-violet-500/20 text-violet-300 border border-violet-500/30"
+                : "bg-white/5 text-zinc-600 border border-white/5 hover:bg-white/10"
+            }`}
+          >
+            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            时间片
+            <span className="font-mono">{timelineData.timeslices.length}</span>
+          </button>
         </div>
 
         {/* Timeline scrubber */}
@@ -134,6 +162,35 @@ export function TimelineBar({
           <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-1 bg-white/10 rounded-full overflow-hidden">
             <div className="timeline-scrubber h-full" style={{ width: "100%" }} />
           </div>
+
+          {/* TimeSlice region markers */}
+          {showTimeSlices && timelineData.timeslices.slice(0, 50).map(ts => {
+            const startPos = ((ts.start ?? 0) - timelineData.minTime) / (timelineData.maxTime - timelineData.minTime || 1) * 100
+            const endPos = ((ts.end ?? 0) - timelineData.minTime) / (timelineData.maxTime - timelineData.minTime || 1) * 100
+            const width = Math.max(0.5, endPos - startPos)
+            const isSelected = ts.id === selectedTimeSliceId
+            const colorClass = getTimeSliceColor(ts.kind)
+            return (
+              <Tooltip
+                key={ts.id}
+                content={
+                  <div className="text-xs">
+                    <div className="font-medium">{ts.kind || "timeslice"}</div>
+                    <div className="text-zinc-400">{formatTimeLabel(ts.start ?? 0)} - {formatTimeLabel(ts.end ?? 0)}</div>
+                  </div>
+                }
+                placement="top"
+              >
+                <button
+                  onClick={() => onSelectTimeSlice?.(ts)}
+                  className={`absolute top-1/2 -translate-y-1/2 h-4 rounded transition-all ${colorClass} ${
+                    isSelected ? "ring-1 ring-white/50 z-5" : "hover:brightness-125"
+                  }`}
+                  style={{ left: `${startPos}%`, width: `${width}%` }}
+                />
+              </Tooltip>
+            )
+          })}
           
           {/* Event markers */}
           {timelineData.events.slice(0, 100).map(event => {
@@ -338,3 +395,17 @@ function getQuickQuestionTooltip(id: string): string {
   }
 }
 
+function getTimeSliceColor(kind?: string): string {
+  switch (kind) {
+    case "media_day":
+      return "bg-violet-500/20"
+    case "media_hour":
+      return "bg-cyan-500/20"
+    case "media_window":
+      return "bg-emerald-500/20"
+    case "dialog_session":
+      return "bg-amber-500/20"
+    default:
+      return "bg-zinc-500/20"
+  }
+}

@@ -22,8 +22,28 @@ export interface GraphEdge {
 export interface TimeSlice {
   id: string
   label: string
-  start: number | null
-  end: number | null
+  kind?: string  // e.g., "media_day", "media_hour", "media_window", "dialog_session"
+  start: number | null   // t_media_start
+  end: number | null     // t_media_end
+  absStart?: string | null  // t_abs_start (ISO)
+  absEnd?: string | null    // t_abs_end (ISO)
+  granularityLevel?: number | null  // in seconds (3600=hour, 86400=day)
+  parentId?: string | null  // parent TimeSlice ID for hierarchy
+  childCount?: number       // number of child TimeSlices (for drill-down)
+  eventCount?: number       // number of Events covered
+  timeOrigin?: string       // "media" or "abs"
+}
+
+export interface TimeSliceEvent {
+  id: string
+  summary?: string | null
+  tAbsStart?: string | null
+  tAbsEnd?: string | null
+  eventType?: string | null
+  action?: string | null
+  actorId?: string | null
+  importance?: number | null
+  entities?: Array<{ id: string; name?: string; type?: string }>
 }
 
 export interface GraphPayload {

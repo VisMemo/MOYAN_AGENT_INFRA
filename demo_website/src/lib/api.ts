@@ -13,6 +13,8 @@ import {
   SemanticSummary,
   SemanticTimelineItem,
   SpeechSearchResult,
+  TimeSlice,
+  TimeSliceEvent,
   UploadResult,
   VoiceSample
 } from "./types"
@@ -355,6 +357,117 @@ export async function fetchEventEvidence({ eventId }: { eventId: string }): Prom
   }
   const resp = await fetchJson(`${cfg.apiBase}/graph/v0/explain/event/${encodeURIComponent(eventId)}`, headers)
   return resp.item || resp
+}
+
+// TimeSlice Tree API functions
+
+export async function fetchTimeSliceTree({
+  rootKind = "media_day",
+  sourceId,
+  limit = 50
+}: {
+  rootKind?: string
+  sourceId?: string
+  limit?: number
+}): Promise<TimeSlice[]> {
+  const cfg = getDemoConfig()
+  const headers: Record<string, string> = { "X-Tenant-ID": cfg.tenantId }
+  if (cfg.apiKey) headers["x-api-key"] = cfg.apiKey
+
+  const qs = new URLSearchParams()
+  qs.set("root_kind", rootKind)
+  if (sourceId) qs.set("source_id", sourceId)
+  qs.set("limit", String(limit))
+
+  const res = await fetchJson(`${cfg.apiBase}/graph/v0/timeslices/tree?${qs.toString()}`, headers)
+  const items = Array.isArray(res.items) ? res.items : []
+  return items.map((ts: any) => ({
+    id: safeString(ts.id),
+    label: safeString(ts.kind) || "timeslice",
+    kind: safeString(ts.kind) || undefined,
+    start: safeNumber(ts.t_media_start),
+    end: safeNumber(ts.t_media_end),
+    absStart: safeString(ts.t_abs_start) || null,
+    absEnd: safeString(ts.t_abs_end) || null,
+    granularityLevel: safeNumber(ts.granularity_level),
+    parentId: safeString(ts.parent_id) || null,
+    childCount: safeNumber(ts.child_count) ?? 0,
+    eventCount: safeNumber(ts.event_count) ?? 0,
+    timeOrigin: safeString(ts.time_origin) || undefined
+  }))
+}
+
+export async function fetchTimeSliceChildren({
+  timesliceId,
+  limit = 100
+}: {
+  timesliceId: string
+  limit?: number
+}): Promise<TimeSlice[]> {
+  const cfg = getDemoConfig()
+  if (!timesliceId) throw new Error("缺少 timesliceId")
+  const headers: Record<string, string> = { "X-Tenant-ID": cfg.tenantId }
+  if (cfg.apiKey) headers["x-api-key"] = cfg.apiKey
+
+  const qs = new URLSearchParams()
+  qs.set("limit", String(limit))
+
+  const res = await fetchJson(
+    `${cfg.apiBase}/graph/v0/timeslices/${encodeURIComponent(timesliceId)}/children?${qs.toString()}`,
+    headers
+  )
+  const items = Array.isArray(res.items) ? res.items : []
+  return items.map((ts: any) => ({
+    id: safeString(ts.id),
+    label: safeString(ts.kind) || "timeslice",
+    kind: safeString(ts.kind) || undefined,
+    start: safeNumber(ts.t_media_start),
+    end: safeNumber(ts.t_media_end),
+    absStart: safeString(ts.t_abs_start) || null,
+    absEnd: safeString(ts.t_abs_end) || null,
+    granularityLevel: safeNumber(ts.granularity_level),
+    parentId: safeString(ts.parent_id) || null,
+    childCount: safeNumber(ts.child_count) ?? 0,
+    eventCount: safeNumber(ts.event_count) ?? 0,
+    timeOrigin: safeString(ts.time_origin) || undefined
+  }))
+}
+
+export async function fetchTimeSliceEvents({
+  timesliceId,
+  limit = 100
+}: {
+  timesliceId: string
+  limit?: number
+}): Promise<TimeSliceEvent[]> {
+  const cfg = getDemoConfig()
+  if (!timesliceId) throw new Error("缺少 timesliceId")
+  const headers: Record<string, string> = { "X-Tenant-ID": cfg.tenantId }
+  if (cfg.apiKey) headers["x-api-key"] = cfg.apiKey
+
+  const qs = new URLSearchParams()
+  qs.set("limit", String(limit))
+
+  const res = await fetchJson(
+    `${cfg.apiBase}/graph/v0/timeslices/${encodeURIComponent(timesliceId)}/events?${qs.toString()}`,
+    headers
+  )
+  const items = Array.isArray(res.items) ? res.items : []
+  return items.map((ev: any) => ({
+    id: safeString(ev.id),
+    summary: safeString(ev.summary) || null,
+    tAbsStart: safeString(ev.t_abs_start) || null,
+    tAbsEnd: safeString(ev.t_abs_end) || null,
+    eventType: safeString(ev.event_type) || null,
+    action: safeString(ev.action) || null,
+    actorId: safeString(ev.actor_id) || null,
+    importance: safeNumber(ev.importance),
+    entities: Array.isArray(ev.entities) ? ev.entities.map((ent: any) => ({
+      id: safeString(ent.id),
+      name: safeString(ent.name) || undefined,
+      type: safeString(ent.type) || undefined
+    })) : []
+  }))
 }
 
 export async function fetchEntityFaceSamples({

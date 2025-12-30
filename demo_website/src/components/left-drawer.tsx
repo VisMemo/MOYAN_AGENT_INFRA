@@ -1,7 +1,8 @@
 import { useState } from "react"
 import { Button, Input, Progress, Chip } from "@nextui-org/react"
-import { JobInfo, JobProgress, UploadResult } from "../lib/types"
+import { JobInfo, JobProgress, UploadResult, TimeSlice, TimeSliceEvent } from "../lib/types"
 import { getDemoConfig } from "../lib/config"
+import { TimeSliceTree } from "./timeslice-tree"
 
 interface LeftDrawerProps {
   isOpen: boolean
@@ -24,6 +25,10 @@ interface LeftDrawerProps {
   jobProgress: JobProgress | null
   // Error
   error: string
+  // TimeSlice callbacks
+  onSelectTimeSlice?: (ts: TimeSlice) => void
+  onSelectEvent?: (event: TimeSliceEvent) => void
+  onSeek?: (time: number) => void
 }
 
 export function LeftDrawer({
@@ -41,12 +46,16 @@ export function LeftDrawer({
   isExpanding,
   onRefreshGraph,
   jobProgress,
-  error
+  error,
+  onSelectTimeSlice,
+  onSelectEvent,
+  onSeek
 }: LeftDrawerProps) {
   const cfg = getDemoConfig()
   const [videoPath, setVideoPath] = useState(cfg.defaultVideoPath || "")
   const [runId, setRunId] = useState(cfg.defaultRunId || "")
   const [showLatency, setShowLatency] = useState(false)
+  const [showTimeSliceTree, setShowTimeSliceTree] = useState(false)
 
   const sourceId = upload?.filename || runId || inferSourceId(videoPath)
   const isJobRunning = job.status === "running"
@@ -271,6 +280,40 @@ export function LeftDrawer({
                 展开事件证据中...
               </div>
             )}
+
+            {/* TimeSlice Tree Section (Collapsible) */}
+            <section className="pt-3 border-t border-white/5">
+              <button
+                onClick={() => setShowTimeSliceTree(!showTimeSliceTree)}
+                className="w-full flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 font-medium hover:text-zinc-300 transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  时间片层级
+                </span>
+                <svg
+                  className={`w-3 h-3 transition-transform ${showTimeSliceTree ? "rotate-180" : ""}`}
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                </svg>
+              </button>
+
+              {showTimeSliceTree && (
+                <div className="mt-3 -mx-4 border-t border-white/5" style={{ height: "300px" }}>
+                  <TimeSliceTree
+                    sourceId={sourceId || undefined}
+                    onSelectTimeSlice={onSelectTimeSlice}
+                    onSelectEvent={onSelectEvent}
+                    onSeek={onSeek}
+                  />
+                </div>
+              )}
+            </section>
           </div>
         </div>
       </aside>

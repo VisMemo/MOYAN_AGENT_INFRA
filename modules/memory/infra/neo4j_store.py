@@ -2020,6 +2020,7 @@ LIMIT $limit
                 modes = modes or ["media_window", "day", "hour"]
                 buckets: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
                 covers: List[Dict[str, Any]] = []
+                hierarchy_edges: List[Dict[str, Any]] = []  # CONTAINS edges for TimeSlice hierarchy
                 for row in rows:
                     seg_id = row.get("id")
                     src = row.get("source_id") or "unknown"
@@ -2034,6 +2035,9 @@ LIMIT $limit
                             bucket_end = bucket_start + window_seconds
                             key = (mode, src, idx)
                             if key not in buckets:
+                                # Compute parent_id: media_window -> hour
+                                hour_idx = int(math.floor(t_start / 3600.0))
+                                parent_id = f"{src}#ts_hour_{hour_idx}"
                                 buckets[key] = {
                                     "id": f"{src}#ts_media_{idx}",
                                     "tenant_id": tenant_id,
@@ -2042,6 +2046,7 @@ LIMIT $limit
                                     "t_media_end": bucket_end,
                                     "time_origin": "media",
                                     "granularity_level": int(window_seconds),
+                                    "parent_id": parent_id,
                                 }
                             ts_id = buckets[key]["id"]
                         elif mode == "hour":
@@ -2050,6 +2055,9 @@ LIMIT $limit
                             bucket_end = bucket_start + 3600.0
                             key = (mode, src, hour_idx)
                             if key not in buckets:
+                                # Compute parent_id: hour -> day
+                                day_idx = int(math.floor(t_start / 86400.0))
+                                parent_id = f"{src}#ts_day_{day_idx}"
                                 buckets[key] = {
                                     "id": f"{src}#ts_hour_{hour_idx}",
                                     "tenant_id": tenant_id,
@@ -2058,6 +2066,7 @@ LIMIT $limit
                                     "t_media_end": bucket_end,
                                     "time_origin": "media",
                                     "granularity_level": 3600,
+                                    "parent_id": parent_id,
                                 }
                             ts_id = buckets[key]["id"]
                         elif mode == "day":
@@ -2074,6 +2083,7 @@ LIMIT $limit
                                     "t_media_end": bucket_end,
                                     "time_origin": "media",
                                     "granularity_level": 86400,
+                                    "parent_id": None,  # Day is root level
                                 }
                             ts_id = buckets[key]["id"]
                         else:
@@ -2090,8 +2100,25 @@ LIMIT $limit
                             }
                         )
 
+                # Build CONTAINS edges for TimeSlice hierarchy (parent -> child)
+                seen_hierarchy_edges: set[tuple[str, str]] = set()
+                for bucket in buckets.values():
+                    child_id = bucket["id"]
+                    parent_id = bucket.get("parent_id")
+                    if parent_id and (parent_id, child_id) not in seen_hierarchy_edges:
+                        seen_hierarchy_edges.add((parent_id, child_id))
+                        hierarchy_edges.append({
+                            "src_id": parent_id,
+                            "dst_id": child_id,
+                            "rel_type": "CONTAINS",
+                            "tenant_id": tenant_id,
+                            "src_type": "TimeSlice",
+                            "dst_type": "TimeSlice",
+                            "layer": "fact",
+                        })
+
                 ts_models = [GraphTimeSlice(**ts) for ts in buckets.values()]
-                edge_models = [GraphEdge(**edge) for edge in covers]
+                edge_models = [GraphEdge(**edge) for edge in covers + hierarchy_edges]
                 if ts_models or edge_models:
                     await self.upsert_graph_v0(
                         segments=[],
@@ -2164,6 +2191,186 @@ RETURN count(*) AS updated
                 exc_info=True,
             )
             raise
+
+    async def query_timeslice_children(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Get child TimeSlices via CONTAINS edge (drill-down in hierarchy)."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        cypher = """
+MATCH (parent:TimeSlice {tenant_id: $tenant, id: $ts_id})
+      -[:CONTAINS]->(child:TimeSlice {tenant_id: $tenant})
+WHERE (child.expires_at IS NULL OR child.expires_at > datetime())
+  AND (child.published IS NULL OR child.published = true)
+OPTIONAL MATCH (child)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
+WITH child, count(DISTINCT ev) AS event_count
+OPTIONAL MATCH (child)-[:CONTAINS]->(grandchild:TimeSlice {tenant_id: $tenant})
+WITH child, event_count, count(DISTINCT grandchild) AS child_count
+RETURN child AS timeslice, event_count, child_count
+ORDER BY child.t_media_start ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:
+                rows = sess.run(cypher, tenant=tenant_id, ts_id=timeslice_id, limit=int(limit))
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    ts = row.get("timeslice")
+                    if not ts:
+                        continue
+                    props = dict(ts)
+                    items.append({
+                        "id": props.get("id"),
+                        "kind": props.get("kind"),
+                        "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                        "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                        "t_media_start": props.get("t_media_start"),
+                        "t_media_end": props.get("t_media_end"),
+                        "time_origin": props.get("time_origin"),
+                        "granularity_level": props.get("granularity_level"),
+                        "parent_id": props.get("parent_id"),
+                        "event_count": int(row.get("event_count") or 0),
+                        "child_count": int(row.get("child_count") or 0),
+                    })
+                return items
+        except Exception:
+            return []
+
+    async def query_timeslice_events(
+        self,
+        *,
+        tenant_id: str,
+        timeslice_id: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Get Events covered by a TimeSlice (via COVERS_EVENT edge)."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        cypher = """
+MATCH (ts:TimeSlice {tenant_id: $tenant, id: $ts_id})
+      -[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+  WHERE (ent.published IS NULL OR ent.published = true)
+WITH ev, collect(DISTINCT {id: ent.id, name: ent.name, type: ent.type}) AS entities
+RETURN ev AS event, entities
+ORDER BY ev.t_abs_start ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:
+                rows = sess.run(cypher, tenant=tenant_id, ts_id=timeslice_id, limit=int(limit))
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    ev = row.get("event")
+                    if not ev:
+                        continue
+                    props = dict(ev)
+                    items.append({
+                        "id": props.get("id"),
+                        "summary": props.get("summary"),
+                        "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                        "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                        "event_type": props.get("event_type"),
+                        "action": props.get("action"),
+                        "actor_id": props.get("actor_id"),
+                        "importance": props.get("importance"),
+                        "entities": list(row.get("entities") or []),
+                    })
+                return items
+        except Exception:
+            return []
+
+    async def query_timeslice_tree(
+        self,
+        *,
+        tenant_id: str,
+        root_kind: str = "media_day",
+        source_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Get hierarchical TimeSlice tree for visualization.
+        
+        Returns root-level TimeSlices (e.g., days) with counts of children and events.
+        Clients can use query_timeslice_children to drill down.
+        """
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        cypher = """
+MATCH (root:TimeSlice {tenant_id: $tenant, kind: $kind})
+WHERE (root.expires_at IS NULL OR root.expires_at > datetime())
+  AND (root.published IS NULL OR root.published = true)
+  AND ($source_id IS NULL OR root.id STARTS WITH $source_id)
+OPTIONAL MATCH (root)-[:CONTAINS]->(child:TimeSlice {tenant_id: $tenant})
+  WHERE (child.expires_at IS NULL OR child.expires_at > datetime())
+OPTIONAL MATCH (root)-[:COVERS_EVENT]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+WITH root,
+     count(DISTINCT child) AS child_count,
+     count(DISTINCT ev) AS direct_event_count
+OPTIONAL MATCH (root)-[:CONTAINS*1..2]->(descendant:TimeSlice)-[:COVERS_EVENT]->(desc_ev:Event {tenant_id: $tenant})
+  WHERE (desc_ev.expires_at IS NULL OR desc_ev.expires_at > datetime())
+WITH root, child_count, direct_event_count, count(DISTINCT desc_ev) AS descendant_event_count
+RETURN root AS timeslice,
+       child_count,
+       direct_event_count + descendant_event_count AS total_event_count
+ORDER BY root.t_media_start DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    kind=root_kind,
+                    source_id=source_id,
+                    limit=int(limit),
+                )
+                items: List[Dict[str, Any]] = []
+                for row in rows:
+                    ts = row.get("timeslice")
+                    if not ts:
+                        continue
+                    props = dict(ts)
+                    items.append({
+                        "id": props.get("id"),
+                        "kind": props.get("kind"),
+                        "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                        "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                        "t_media_start": props.get("t_media_start"),
+                        "t_media_end": props.get("t_media_end"),
+                        "time_origin": props.get("time_origin"),
+                        "granularity_level": props.get("granularity_level"),
+                        "parent_id": props.get("parent_id"),
+                        "child_count": int(row.get("child_count") or 0),
+                        "event_count": int(row.get("total_event_count") or 0),
+                    })
+                return items
+        except Exception:
+            return []
 
     async def build_first_meetings(
         self,

@@ -2765,6 +2765,89 @@ async def graph_list_timeslices_range(
         raise
 
 
+@app.get("/graph/v0/timeslices/tree")
+async def graph_list_timeslice_tree(
+    request: Request,
+    root_kind: str = "media_day",
+    source_id: Optional[str] = None,
+    limit: int = 50,
+):
+    """Get hierarchical TimeSlice tree (root-level nodes with child/event counts)."""
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 200))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_timeslice_tree(
+            tenant_id=tenant_id,
+            root_kind=root_kind,
+            source_id=source_id,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.tree", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.tree", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.tree", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/timeslices/{timeslice_id}/children")
+async def graph_list_timeslice_children(
+    timeslice_id: str,
+    request: Request,
+    limit: int = 100,
+):
+    """Get child TimeSlices under a parent TimeSlice (drill-down in hierarchy)."""
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_timeslice_children(
+            tenant_id=tenant_id,
+            timeslice_id=timeslice_id,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.children", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.children", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.children", started, "server_error")
+        raise
+
+
+@app.get("/graph/v0/timeslices/{timeslice_id}/events")
+async def graph_list_timeslice_events(
+    timeslice_id: str,
+    request: Request,
+    limit: int = 100,
+):
+    """Get Events covered by a TimeSlice."""
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    bounded_limit = max(1, min(limit, 500))
+    started = time.perf_counter()
+    try:
+        res = await graph_svc.list_timeslice_events(
+            tenant_id=tenant_id,
+            timeslice_id=timeslice_id,
+            limit=bounded_limit,
+        )
+        _record_graph_metrics("timeslices.events", started)
+        return {"items": res}
+    except HTTPException as exc:
+        _record_graph_metrics("timeslices.events", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("timeslices.events", started, "server_error")
+        raise
+
+
 # ---- Qdrant modality weights hot-config ----
 class ModalityWeightsBody(BaseModel):
     weights: Optional[Dict[str, float]] = None

@@ -1672,6 +1672,7 @@ dependencies = [
     { name = "requests" },
     { name = "scikit-learn" },
     { name = "socksio" },
+    { name = "starlette" },
     { name = "ultralytics" },
     { name = "uvicorn" },
 ]
@@ -1756,6 +1757,7 @@ requires-dist = [
     { name = "seaborn", marker = "extra == 'benchmark'", specifier = ">=0.12.0" },
     { name = "socksio", specifier = ">=1.0.0" },
     { name = "speakerlab", marker = "extra == 'speakerlab'", specifier = ">=0.0.6" },
+    { name = "starlette", specifier = ">=0.50.0" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.2.0" },
     { name = "torchaudio", marker = "extra == 'torch'", specifier = ">=2.2.0" },
     { name = "torchcodec", marker = "extra == 'torch'", specifier = ">=0.9.1" },
