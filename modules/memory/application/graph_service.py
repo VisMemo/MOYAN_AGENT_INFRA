@@ -248,10 +248,13 @@ class GraphService:
         enriched = self._apply_ttl_defaults(req)
         gated = self._apply_gating(enriched)
         
-        # TKG Vector Writes: Write Event/Entity vectors to Qdrant (reusing existing collections)
+        # Phase 1: Prepare TKG vector entries and set vector_ids on objects
+        # (IDs are set before Neo4j write so they can be persisted to the graph)
+        pending_vector_entries: List[MemoryEntry] = []
         if self.vector_store is not None:
-            await self._upsert_tkg_vectors(gated)
+            pending_vector_entries = self._prepare_tkg_vectors(gated)
         
+        # Phase 2: Write to Neo4j (includes vector_ids set in Phase 1)
         await self.store.upsert_graph_v0(
             segments=gated.segments,
             evidences=gated.evidences,
@@ -266,14 +269,24 @@ class GraphService:
             pending_equivs=getattr(gated, "pending_equivs", []),
             edges=gated.edges,
         )
+        
+        # Phase 3: Write vectors to Qdrant ONLY after Neo4j succeeds
+        # This prevents orphaned vectors if graph write fails
+        if pending_vector_entries and self.vector_store is not None:
+            await self._write_tkg_vectors(pending_vector_entries)
+        
         if getattr(gated, "pending_equivs", []):
             self.equiv_store.upsert_pending(tenant_id=gated.pending_equivs[0].tenant_id, records=gated.pending_equivs)
 
-    async def _upsert_tkg_vectors(self, req: GraphUpsertRequest) -> None:
-        """Write TKG node vectors to existing Qdrant collections with node_type/node_id payload.
+    def _prepare_tkg_vectors(self, req: GraphUpsertRequest) -> List[MemoryEntry]:
+        """Prepare TKG vector entries and set vector_ids on Event/Entity objects.
         
-        This enables TKG nodes (Event, Entity) to be found via the same /search API
-        that currently only finds MemoryNode entries.
+        This is Phase 1 of the two-phase vector write:
+        - Builds MemoryEntry objects for each node that needs vectorization
+        - Sets text_vector_id/face_vector_id/voice_vector_id on the objects
+        - Returns the entries list for later Qdrant write
+        
+        The vector_ids are set before Neo4j write so they can be persisted to the graph.
         
         Vector mapping:
         - Event.summary -> memory_text collection (text embedding)
@@ -281,16 +294,8 @@ class GraphService:
         - Entity(PERSON) with voice embedding -> memory_audio collection
         """
         def _make_vector_id(prefix: str, node_id: str) -> str:
-            """Generate a prefixed vector ID for TKG nodes.
-            
-            Returns readable IDs like 'tkg_event_evt_001' that can be used for
-            tracking and debugging. The qdrant_store handles conversion to
-            valid Qdrant point IDs (UUIDs) internally.
-            """
+            """Generate a prefixed vector ID for TKG nodes."""
             return f"{prefix}_{node_id}"
-        
-        if self.vector_store is None:
-            return
         
         entries: List[MemoryEntry] = []
         tenant_id = None
@@ -335,9 +340,8 @@ class GraphService:
             ev.text_vector_id = vector_id
             entries.append(entry)
         
-        
         # Build MemoryEntry for each Entity with name (text vector)
-        for ent_idx, ent in enumerate(req.entities):
+        for ent in req.entities:
             try:
                 ent_tenant = ent.tenant_id or tenant_id
                 
@@ -412,19 +416,28 @@ class GraphService:
                     )
                     ent.voice_vector_id = vector_id
                     entries.append(entry)
-            except Exception as ent_exc:
+            except Exception:
                 raise
         
+        return entries
+
+    async def _write_tkg_vectors(self, entries: List[MemoryEntry]) -> None:
+        """Write prepared TKG vector entries to Qdrant.
         
-        # Write all entries to Qdrant
-        if entries:
-            try:
-                await self.vector_store.upsert_vectors(entries)
-                inc("tkg_vector_upserts_total", len(entries))
-            except Exception as e:
-                # Log but don't fail the entire upsert - vector writes are best-effort
-                import logging
-                logging.warning(f"TKG vector upsert failed: {e}")
+        This is Phase 2 of the two-phase vector write, called AFTER Neo4j succeeds.
+        This prevents orphaned vectors if the graph write fails.
+        """
+        if not entries or self.vector_store is None:
+            return
+        
+        try:
+            await self.vector_store.upsert_vectors(entries)
+            inc("tkg_vector_upserts_total", len(entries))
+        except Exception as e:
+            # Log but don't fail - vector writes are best-effort after graph succeeds
+            # Vectors can be rebuilt from graph data if needed
+            import logging
+            logging.warning(f"TKG vector upsert failed (graph already persisted): {e}")
 
     async def touch(self, *, tenant_id: str, node_ids: List[str], extend_seconds: Optional[float] = None) -> Dict[str, int]:
         return await self.store.touch_nodes(tenant_id=tenant_id, node_ids=node_ids, extend_seconds=extend_seconds)
