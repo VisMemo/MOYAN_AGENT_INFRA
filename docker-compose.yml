@@ -25,7 +25,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: moyan-memory-api:latest
+    image: ghcr.io/vismemo/moyan-memory:latest
     container_name: moyan-memory-api
     ports:
       - "8000:8000"
@@ -110,8 +110,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: moyan-memorization-agent:latest
+    image: ghcr.io/vismemo/moyan-memory:latest
     container_name: moyan-memorization-agent
+    # Override entrypoint for agent service (same image, different entrypoint)
+    entrypoint: ["/app/entrypoint-agent.sh"]
     ports:
       - "8081:8081"
     environment:
@@ -167,9 +169,6 @@ services:
     #         - driver: nvidia
     #           count: all
     #           capabilities: [gpu]
-    
-    # Use dedicated entrypoint that waits for Memory API
-    entrypoint: ["/app/entrypoint-agent.sh"]
     
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8081/health"]

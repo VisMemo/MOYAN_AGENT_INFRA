@@ -1,10 +1,32 @@
-name: Build and Push Docker Images
+# =============================================================================
+# GitHub Actions - Build and Push Docker Image to GHCR
+# =============================================================================
+# Triggers:
+#   - Push to main branch
+#   - Push of version tags (v1.0.0, v1.2.3, etc.)
+#   - Manual trigger (workflow_dispatch)
+#
+# Image: ghcr.io/vismemo/moyan-memory
+#   Single image supports both services via different entrypoints:
+#   - Memory API: /app/entrypoint.sh (default)
+#   - Memorization Agent: /app/entrypoint-agent.sh
+# =============================================================================
+
+name: Build and Push Docker Image
 
 on:
   push:
     branches: [main]
     tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      push_images:
+        description: 'Push images to GHCR'
+        required: false
+        default: 'true'
+        type: boolean
 
 env:
   REGISTRY: ghcr.io
@@ -16,18 +38,33 @@ jobs:
     permissions:
       contents: read
       packages: write
-    
-    strategy:
-      matrix:
-        include:
-          - image_name: moyan-memory-api
-          - image_name: moyan-memorization-agent
 
     steps:
-      - uses: actions/checkout@v4
-      
-      - uses: docker/setup-buildx-action@v3
-      
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------------
+      # Free up disk space for large Docker builds (CUDA + PyTorch)
+      # Standard practice for ML/CUDA projects on GitHub Actions
+      # Frees ~30GB by removing unused pre-installed software
+      # -----------------------------------------------------------------------
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Check available disk space
+        run: df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Login to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -36,21 +73,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
+      - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image_name }}
+          # Single image - both services use different entrypoints at runtime
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/moyan-memory
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push
+      - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          file: Dockerfile
+          push: ${{ github.event_name != 'pull_request' && (github.event.inputs.push_images != 'false') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          build-args: |
+            BUILDTIME=${{ github.event.head_commit.timestamp }}
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+
+      - name: Image digest
+        run: |
+          echo "## 🐳 Docker Image Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/moyan-memory\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Usage:** Both services use the same image with different entrypoints:" >> $GITHUB_STEP_SUMMARY
+          echo "- Memory API: \`/app/entrypoint.sh\` (default)" >> $GITHUB_STEP_SUMMARY
+          echo "- Memorization Agent: \`/app/entrypoint-agent.sh\`" >> $GITHUB_STEP_SUMMARY
