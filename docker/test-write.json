@@ -1,0 +1,9 @@
+{
+  "entries": [{
+    "kind": "semantic",
+    "modality": "text",
+    "contents": ["I love eating apples"],
+    "metadata": {"user_id": ["user1"], "memory_domain": "test"}
+  }]
+}
+

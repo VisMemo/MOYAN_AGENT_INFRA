@@ -1,0 +1,322 @@
+# =============================================================================
+# MOYAN Memory System - Full Stack Docker Compose (Production-Ready)
+# =============================================================================
+# Includes:
+#   - Memory API (port 8000) - Unified API for search/write/graph
+#   - Memorization Agent Ops (port 8081) - Video/media ingestion pipeline
+#   - Qdrant (port 6333) - Vector database
+#   - Neo4j (port 7687) - Graph database
+#
+# Usage:
+#   Production:   docker-compose up -d
+#   Development:  docker-compose -f docker-compose.yml -f docker-compose.override.yml up
+#   Logs:         docker-compose logs -f memory-api memorization-agent
+#   Stop:         docker-compose down
+#   Reset:        docker-compose down -v  (WARNING: deletes all data!)
+# =============================================================================
+
+version: "3.9"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Memory API Service (FastAPI + GPU)
+  # ---------------------------------------------------------------------------
+  memory-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: moyan-memory-api:latest
+    container_name: moyan-memory-api
+    ports:
+      - "8000:8000"
+    environment:
+      # --- Core Configuration ---
+      - MEMORY_CONFIG_PATH=/app/modules/memory/config/memory.config.yaml
+      
+      # --- Database Connections (internal Docker network) ---
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-moyan_secure_2024}
+      
+      # --- LLM API Keys (from .env file) ---
+      # OpenRouter is the primary LLM provider (supports multiple models)
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      # Optional: Direct provider keys (fallback/alternative)
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - ZHIPUAI_API_KEY=${ZHIPUAI_API_KEY:-}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      
+      # --- LLM Provider Selection ---
+      - LLM_PROVIDER=${LLM_PROVIDER:-openrouter}
+      
+      # --- Auth Configuration ---
+      - MEMORY_AUTH_ENABLED=${MEMORY_AUTH_ENABLED:-false}
+      - MEMORY_SIGNING_REQUIRED=${MEMORY_SIGNING_REQUIRED:-false}
+      
+      # --- Performance Tuning ---
+      - MEMORY_INGEST_MAX_RETRY_ATTEMPTS=3
+      - PYTHONUNBUFFERED=1
+    
+    volumes:
+      # Mount logs directory for persistence
+      - memory_logs:/app/logs
+      # Mount config directory (optional: for runtime config changes)
+      - ./modules/memory/config:/app/modules/memory/config:ro
+    
+    depends_on:
+      qdrant:
+        condition: service_started
+      neo4j:
+        condition: service_healthy
+    
+    # GPU support (requires nvidia-container-toolkit)
+    # Uncomment deploy section if you need resource limits
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 16G
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    restart: unless-stopped
+    
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+    
+    networks:
+      - moyan-network
+
+  # ---------------------------------------------------------------------------
+  # Memorization Agent Ops Service (Video/Media Ingestion Pipeline)
+  # ---------------------------------------------------------------------------
+  memorization-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: moyan-memorization-agent:latest
+    container_name: moyan-memorization-agent
+    ports:
+      - "8081:8081"
+    environment:
+      # --- Memory API Connection (internal Docker network) ---
+      - MEMA_MEMORY_MODE=http
+      - MEMA_MEMORY_API_URL=http://memory-api:8000
+      
+      # --- LLM Configuration ---
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-openrouter}
+      
+      # --- Pipeline Configuration ---
+      # VLM Settings (for video understanding)
+      - MEMA_LLM_MAX_IMAGES_PER_REQUEST=1
+      - MEMA_LLM_BATCH_MODE=single
+      - MEMA_LLM_MAX_IMAGE_EDGE=512
+      - MEMA_LLM_JPEG_QUALITY=65
+      
+      # Pipeline Features
+      - MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=${MEMA_PIPELINE_LLM_SEMANTIC_ENABLE:-true}
+      - MEMA_PIPELINE_ENABLE_DIARIZATION=${MEMA_PIPELINE_ENABLE_DIARIZATION:-1}
+      - MEMA_PIPELINE_ENABLE_CLIP_IMAGE=${MEMA_PIPELINE_ENABLE_CLIP_IMAGE:-false}
+      - MEMA_FORCE_HASH_EMBEDDINGS=${MEMA_FORCE_HASH_EMBEDDINGS:-0}
+      
+      # Device Configuration
+      - MEMA_PIPELINE_ASR_DEVICE=${MEMA_PIPELINE_ASR_DEVICE:-cuda}
+      - MEMA_VOICE_DEVICE=${MEMA_VOICE_DEVICE:-cuda}
+      
+      # Demo Mode (strict validation)
+      - MEMA_DEMO_STRICT=${MEMA_DEMO_STRICT:-0}
+      
+      # Python settings
+      - PYTHONUNBUFFERED=1
+    
+    volumes:
+      # Mount data directory for video files
+      - ./demo/data:/app/demo/data:ro
+      # Mount logs
+      - memorization_logs:/app/logs
+    
+    depends_on:
+      memory-api:
+        condition: service_healthy
+    
+    # GPU support (requires nvidia-container-toolkit)
+    # Uncomment deploy section if you need resource limits
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 16G
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    
+    # Use dedicated entrypoint that waits for Memory API
+    entrypoint: ["/app/entrypoint-agent.sh"]
+    
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    
+    restart: unless-stopped
+    
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+    
+    networks:
+      - moyan-network
+
+  # ---------------------------------------------------------------------------
+  # Qdrant - Vector Database
+  # ---------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    container_name: moyan-qdrant
+    ports:
+      - "6333:6333"   # REST API
+      - "6334:6334"   # gRPC API
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      # Performance tuning
+      - QDRANT__STORAGE__OPTIMIZERS__MEMMAP_THRESHOLD_KB=20480
+      - QDRANT__STORAGE__OPTIMIZERS__INDEXING_THRESHOLD_KB=10240
+    
+    volumes:
+      - qdrant_data:/qdrant/storage
+      - qdrant_snapshots:/qdrant/snapshots
+    
+    # Resource limits (uncomment if needed)
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 8G
+    
+    # Healthcheck disabled - Qdrant container doesn't have curl/wget
+    # healthcheck:
+    #   test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:6333/readyz || exit 1"]
+    #   interval: 30s
+    #   timeout: 5s
+    #   retries: 3
+    #   start_period: 10s
+    
+    restart: unless-stopped
+    
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    
+    networks:
+      - moyan-network
+
+  # ---------------------------------------------------------------------------
+  # Neo4j - Graph Database
+  # ---------------------------------------------------------------------------
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: moyan-neo4j
+    ports:
+      - "7474:7474"   # HTTP Browser
+      - "7687:7687"   # Bolt protocol
+    environment:
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-moyan_secure_2024}
+      # Memory configuration
+      - NEO4J_server_memory_heap_initial__size=2G
+      - NEO4J_server_memory_heap_max__size=4G
+      - NEO4J_server_memory_pagecache_size=2G
+      # Enable APOC plugin
+      - NEO4J_PLUGINS=["apoc"]
+      # Security (for internal network)
+      - NEO4J_dbms_security_auth__minimum__password__length=8
+      # Performance
+      - NEO4J_dbms_transaction_timeout=60s
+    
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    
+    # Resource limits (uncomment if needed)
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 8G
+    
+    # Simple HTTP healthcheck (no auth required for this endpoint)
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    
+    restart: unless-stopped
+    
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    
+    networks:
+      - moyan-network
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  moyan-network:
+    driver: bridge
+    name: moyan-network
+
+# =============================================================================
+# Volumes (Persistent Storage)
+# =============================================================================
+volumes:
+  # Memory API logs
+  memory_logs:
+    name: moyan_memory_logs
+  
+  # Memorization Agent logs
+  memorization_logs:
+    name: moyan_memorization_logs
+  
+  # Qdrant data
+  qdrant_data:
+    name: moyan_qdrant_data
+  qdrant_snapshots:
+    name: moyan_qdrant_snapshots
+  
+  # Neo4j data
+  neo4j_data:
+    name: moyan_neo4j_data
+  neo4j_logs:
+    name: moyan_neo4j_logs
+  neo4j_plugins:
+    name: moyan_neo4j_plugins
+

@@ -1,0 +1,140 @@
+# =============================================================================
+# Docker Ignore File - MOYAN Memory API
+# =============================================================================
+# Excludes files from Docker build context to speed up builds and reduce image size
+
+# -----------------------------------------------------------------------------
+# Version Control
+# -----------------------------------------------------------------------------
+.git/
+.gitignore
+.gitattributes
+
+# -----------------------------------------------------------------------------
+# Python Artifacts
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg
+*.egg-info/
+.eggs/
+dist/
+build/
+develop-eggs/
+.installed.cfg
+*.manifest
+*.spec
+
+# Virtual environments (we build our own in Docker)
+.venv/
+venv/
+ENV/
+env/
+
+# Type checking and linting caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# -----------------------------------------------------------------------------
+# IDE and Editor Files
+# -----------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.cursor/
+*.sublime-project
+*.sublime-workspace
+
+# -----------------------------------------------------------------------------
+# Development and Test Files
+# -----------------------------------------------------------------------------
+tests/
+**/tests/
+benchmark/
+Experiment/
+demo/
+demo_website/
+docs/
+tools/
+guidelines/
+scripts/
+
+# Jupyter notebooks
+*.ipynb
+.ipynb_checkpoints/
+
+# -----------------------------------------------------------------------------
+# Documentation (not needed in container)
+# -----------------------------------------------------------------------------
+*.md
+!modules/**/README.md
+*.rst
+*.txt
+!requirements*.txt
+
+# -----------------------------------------------------------------------------
+# Configuration and Secrets
+# -----------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.local
+secrets/
+*.pem
+*.key
+
+# -----------------------------------------------------------------------------
+# Logs and Data
+# -----------------------------------------------------------------------------
+*.log
+logs/
+*.sqlite
+*.db
+data/
+*.csv
+*.jsonl
+
+# -----------------------------------------------------------------------------
+# Build and CI
+# -----------------------------------------------------------------------------
+Makefile
+Dockerfile*
+!Dockerfile
+docker-compose*.yml
+!docker-compose.yml
+.dockerignore
+.github/
+.gitlab-ci.yml
+*.dockerfile
+
+# Lock files (we copy these explicitly)
+# uv.lock is needed for reproducible builds
+
+# -----------------------------------------------------------------------------
+# OS Files
+# -----------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
+
+# -----------------------------------------------------------------------------
+# Large Model Files (download at runtime if needed)
+# -----------------------------------------------------------------------------
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+models/
+

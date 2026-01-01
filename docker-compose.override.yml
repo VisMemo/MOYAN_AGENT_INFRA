@@ -1,0 +1,116 @@
+# =============================================================================
+# MOYAN Memory API - Development Override
+# =============================================================================
+# This file automatically applies when running `docker-compose up` without -f
+# For production, use: docker-compose -f docker-compose.yml up
+#
+# Development features:
+#   - Source code mounting (hot reload)
+#   - Debug ports exposed
+#   - Relaxed resource limits
+#   - Verbose logging
+# =============================================================================
+
+version: "3.9"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Memory API - Development Mode
+  # ---------------------------------------------------------------------------
+  memory-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Faster builds during development
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+    
+    environment:
+      # Enable debug mode
+      - MEMORY_DEBUG=true
+      - LOG_LEVEL=DEBUG
+      - PYTHONDONTWRITEBYTECODE=0
+      
+      # Auth disabled for development
+      - MEMORY_AUTH_ENABLED=false
+      - MEMORY_SIGNING_REQUIRED=false
+    
+    volumes:
+      # Mount source code for hot reload (development only!)
+      - ./modules:/app/modules:ro
+      - ./omem:/app/omem:ro
+      - ./shared:/app/shared:ro
+    
+    # Override command to enable auto-reload
+    command: >
+      python -m uvicorn modules.memory.api.server:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --reload-dir /app/modules
+      --log-level debug
+    
+    # Relaxed resource limits for development
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 8G
+    
+    # Faster health check for development
+    healthcheck:
+      interval: 10s
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Qdrant - Development Mode
+  # ---------------------------------------------------------------------------
+  qdrant:
+    # Relaxed limits
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+  # ---------------------------------------------------------------------------
+  # Memorization Agent - Development Mode
+  # ---------------------------------------------------------------------------
+  memorization-agent:
+    environment:
+      # P0 Config: Minimal dependencies for fast iteration
+      - MEMA_PIPELINE_LLM_SEMANTIC_ENABLE=false
+      - MEMA_PIPELINE_ENABLE_CLIP_IMAGE=false
+      - MEMA_FORCE_HASH_EMBEDDINGS=1
+      - MEMA_PIPELINE_ASR_DEVICE=cpu
+      - MEMA_VOICE_DEVICE=cpu
+      - MEMA_DEMO_STRICT=0
+    
+    volumes:
+      # Mount source code for development
+      - ./modules/memorization_agent:/app/modules/memorization_agent:ro
+      - ./demo/data:/app/demo/data:ro
+    
+    # Relaxed resource limits for development
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 8G
+
+  # ---------------------------------------------------------------------------
+  # Neo4j - Development Mode
+  # ---------------------------------------------------------------------------
+  neo4j:
+    environment:
+      # Lower memory for development
+      - NEO4J_server_memory_heap_initial__size=512M
+      - NEO4J_server_memory_heap_max__size=1G
+      - NEO4J_server_memory_pagecache_size=512M
+      # Enable query logging for debugging
+      - NEO4J_dbms_logs_query_enabled=INFO
+    
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
