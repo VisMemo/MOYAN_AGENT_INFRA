@@ -723,6 +723,118 @@ POST body（`ModalityWeightsBody`）：
 
 ---
 
+### 5.18 Agent SDK 专用（Agent Integration）
+
+> 目的：对 Agent/业务方只暴露“会话写入/会话检索”，屏蔽底层 `/write` 与 `/graph/*` 的细节。
+
+#### 5.18.1 会话提交（POST `/ingest/dialog/v1`）
+
+- Purpose：提交一段对话 turns，创建异步 ingest job（Stage2/Stage3 后台执行）
+- Auth：需要；属于写接口，**可能需要签名**（见 `auth.signing.required`）
+- Request（body：`IngestDialogBody`）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `session_id` | `string` | 是 | - | 会话稳定 ID（幂等/去重作用域；建议每个对话固定不变） |
+| `user_tokens` | `string[]` | 是 | - | 用户身份 token 列表（不能为空） |
+| `memory_domain` | `string` | 否 | `dialog` | 业务域（同 user 下的分类隔离） |
+| `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn Schema） |
+| `commit_id` | `string \| null` | 否 | `null` | 幂等键（同 `session_id` 下重复提交会返回同一个 `job_id`） |
+| `cursor` | `{base_turn_id?: string\|null} \| null` | 否 | `null` | 游标对齐（增量场景建议填“上次已提交的最后一个 turn_id”） |
+| `client_meta` | `object \| null` | 否 | `null` | 客户端控制参数/元信息（例如开关 stage2/stage3 行为） |
+| `llm_policy` | `string` | 否 | `require` | LLM 策略：`require` 表示缺 LLM 则 job 失败/重试 |
+
+Turn Schema（最小可用）：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `turn_id` | `string` | 强烈建议 | turn 稳定定位符（用于证据对齐/解释链） |
+| `text` / `content` | `string` | 是 | 原话文本（二选一；必须“无损”） |
+| `role` / `speaker` | `string` | 强烈建议 | 推荐 `user/assistant/tool/system` |
+| `timestamp_iso` | `string` | 否 | ISO8601（用于时序能力） |
+
+约束建议（务实版）：
+- `turns` 不能是空数组；且每个 turn 必须有 `text/content`（否则会被清洗掉，可能导致 job 失败）。
+
+示例：
+```bash
+curl -sS "http://127.0.0.1:8000/ingest/dialog/v1" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "session_id": "sess-1",
+    "user_tokens": ["u:1"],
+    "memory_domain": "dialog",
+    "turns": [
+      {"turn_id":"t0001","role":"user","text":"hi"},
+      {"turn_id":"t0002","role":"assistant","text":"hello"}
+    ],
+    "commit_id": "c1",
+    "cursor": {"base_turn_id": null}
+  }'
+```
+
+#### 5.18.2 任务状态（GET `/ingest/jobs/{job_id}`）
+
+- Purpose：查询 ingest job 状态、失败原因与重试信息
+- Auth：需要
+- Path：
+  - `job_id`：`POST /ingest/dialog/v1` 返回的 `job_id`
+- Response（示例）：
+
+```json
+{
+  "job_id": "job_123",
+  "session_id": "sess-1",
+  "status": "STAGE3_RUNNING",
+  "attempts": {"stage2": 1, "stage3": 0},
+  "next_retry_at": null,
+  "last_error": null,
+  "metrics": {"archived_turns": 12, "kept_turns": 10, "graph_nodes_written": 0, "vector_points_written": 0}
+}
+```
+
+Status 枚举（当前实现）：`RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, `STAGE3_FAILED`, `PAUSED`, `COMPLETED`。
+
+#### 5.18.3 会话检索（POST `/retrieval/dialog/v2`）
+
+- Purpose：面向对话场景的检索入口（同步返回证据；可选托管式 `with_answer`）
+- Auth：需要（高成本端点；可能 `503/504`）
+- Request（body：`RetrievalDialogBody`）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `query` | `string` | 是 | - | 用户当前问题 |
+| `user_tokens` | `string[]` | 是 | - | 用户身份 token 列表 |
+| `memory_domain` | `string` | 否 | `dialog` | 业务域 |
+| `run_id` | `string \| null` | 否 | `null` | 会话/任务 ID（用于 session 级隔离与归因） |
+| `strategy` | `string` | 否 | `dialog_v2` | 检索策略标识 |
+| `topk` | `number` | 否 | `30` | 召回证据数量 |
+| `debug` | `boolean` | 否 | `false` | 返回更多调试字段（不保证稳定） |
+| `with_answer` | `boolean` | 否 | `false` | 若启用，服务端会额外调用托管 LLM 生成 `answer`（可能需要额外权限/开关） |
+| `task` | `string` | 否 | `GENERAL` | 任务标签（用于策略/日志） |
+| `llm_policy` | `string` | 否 | `best_effort` | LLM 策略（仅影响 `with_answer` 等路径） |
+| `backend` | `string` | 否 | `tkg` | 后端：`tkg` 等 |
+| `tkg_explain` | `boolean` | 否 | `true` | 是否返回/生成图谱解释链（若后端支持） |
+| `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示（可用于提升召回/对齐） |
+| `time_hints` | `object \| null` | 否 | `null` | 时间提示（例如 `{"gte":"2025-01-01","lte":"2025-01-02"}`） |
+
+示例：
+```bash
+curl -sS "http://127.0.0.1:8000/retrieval/dialog/v2" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -d '{
+    "query": "我什么时候开会？",
+    "user_tokens": ["u:1"],
+    "memory_domain": "dialog",
+    "run_id": "sess-1",
+    "topk": 10,
+    "with_answer": false,
+    "backend": "tkg"
+  }'
+```
+
 ## 6. 错误码与重试
 
 | HTTP | 含义 | 你应该怎么做 |
@@ -830,11 +942,16 @@ graph TD
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `tenant_id` | `string` | 是 | 租户隔离边界 |
 | `user_tokens` | `string[]` | 是 | 用户身份 token 列表 |
 | `session_id` | `string` | 是 | 会话稳定 ID（用于幂等/去重） |
 | `memory_domain` | `string` | 否 | 默认 `dialog` |
 | `turns` | `object[]` | 是 | turn 列表（见下节） |
+| `commit_id` | `string` | 强烈建议 | 幂等键（建议每次提交都带，便于重试与去重） |
+| `cursor.base_turn_id` | `string \| null` | 否 | 增量提交游标（上次已提交的最后一个 turn_id） |
+
+说明：
+- `tenant_id` 不在 body 内传递；租户边界来自 `X-Tenant-ID` 或 `Authorization`（见 2. 鉴权与安全）。
+- 完整 HTTP 请求格式请参考 `POST /ingest/dialog/v1`（见 5.18.1）。
 
 ### 9.3 Turn Schema（无损原话是硬约束）
 
