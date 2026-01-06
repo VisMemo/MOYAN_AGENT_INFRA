@@ -48,7 +48,7 @@ mem = Memory(
     user_tokens=["xiaomo"],            # 可选：用户隔离 token（默认 [tenant_id]）
     memory_domain="dialog",            # 可选：记忆域（默认 "dialog"）
     timeout_s=30.0,                    # 可选：请求超时（默认 30 秒）
-    auto_timestamp=True,               # 可选：自动添加时间戳（默认 False）
+    auto_timestamp=True,               # 可选：自动添加时间戳（默认 True）
 )
 ```
 
@@ -56,14 +56,14 @@ mem = Memory(
 
 | `auto_timestamp` | 消息含时间戳 | 结果 |
 |------------------|-------------|------|
-| `False`（默认） | 否 | `timestamp_iso = None` |
-| `False` | 是 | 使用提供的时间戳 |
-| `True` | 否 | **自动生成当前时间** |
+| `True`（默认） | 否 | **自动生成当前时间** |
 | `True` | 是 | 使用提供的时间戳 |
+| `False` | 否 | `timestamp_iso = None` |
+| `False` | 是 | 使用提供的时间戳 |
 
 ```python
-# 启用自动时间戳
-mem = Memory(endpoint="...", tenant_id="xiaomo", api_key="sk-xxx", auto_timestamp=True)
+# 默认启用自动时间戳
+mem = Memory(endpoint="...", tenant_id="xiaomo", api_key="sk-xxx")
 
 # 消息会自动带上当前时间
 mem.add("conv-001", [
@@ -74,6 +74,9 @@ mem.add("conv-001", [
 mem.add("conv-001", [
     {"role": "user", "content": "Hello", "timestamp": "2026-01-05T10:00:00Z"},
 ])
+
+# 禁用自动时间戳（如果需要）
+mem = Memory(endpoint="...", tenant_id="xiaomo", api_key="sk-xxx", auto_timestamp=False)
 ```
 
 ---
