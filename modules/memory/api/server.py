@@ -30,7 +30,12 @@ except Exception:
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
-from modules.memory.application.config import load_memory_config
+from modules.memory.application.config import (
+    load_memory_config,
+    get_ann_settings,
+    get_graph_settings,
+    get_search_weights,
+)
 from modules.memory.application.metrics import (
     get_metrics,
     as_prometheus_text,
@@ -40,7 +45,9 @@ from modules.memory.application.metrics import (
     inc,
 )
 from modules.memory.application.llm_adapter import (
+    LLMAdapter,
     LLMUsageContext,
+    build_llm_from_byok,
     reset_llm_usage_context,
     reset_llm_usage_hook,
     set_llm_usage_context,
@@ -790,6 +797,38 @@ def _request_id_from_request(request: Request) -> Optional[str]:
     return getattr(request.state, "request_id", None)
 
 
+def _resolve_llm_adapter_from_client_meta(
+    client_meta: Optional[Dict[str, Any]],
+) -> Tuple[Optional[LLMAdapter], str, str]:
+    """Resolve per-request LLM adapter from client_meta."""
+    if not isinstance(client_meta, dict):
+        return None, "platform", "missing"
+    provider = str(client_meta.get("llm_provider") or client_meta.get("provider") or "").strip()
+    model = str(client_meta.get("llm_model") or client_meta.get("model") or "").strip()
+    api_key = str(client_meta.get("llm_api_key") or client_meta.get("api_key") or "").strip()
+    base_url = str(
+        client_meta.get("llm_base_url")
+        or client_meta.get("llm_api_base")
+        or client_meta.get("base_url")
+        or ""
+    ).strip()
+
+    if not provider and not model and not api_key and not base_url:
+        return None, "platform", "missing"
+    if not provider or not model or not api_key:
+        return None, "platform", "config_incomplete"
+
+    adapter = build_llm_from_byok(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        base_url=(base_url if base_url else None),
+    )
+    if adapter is None:
+        return None, "platform", "adapter_missing"
+    return adapter, "byok", "hit"
+
+
 def _resolve_rate_limit_key(request: Request) -> str:
     """Best-effort tenant key for throttling without enforcing auth in middleware."""
 
@@ -1003,6 +1042,9 @@ def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
                 "tokens_missing": bool(payload.get("tokens_missing")),
                 "call_index": call_index_int,
                 "source": payload.get("source"),
+                "byok_route": payload.get("byok_route"),
+                "credential_fingerprint": payload.get("credential_fingerprint"),
+                "resolver_status": payload.get("resolver_status"),
             },
         }
     )
@@ -1044,11 +1086,12 @@ async def _run_ingest_job(
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
     client_meta = dict(record.client_meta or {})
+    llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     stage2_strict = bool(client_meta.get("stage2_strict")) if client_meta.get("stage2_strict") is not None else False
     stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
     stage3_extract = bool(client_meta.get("stage3_extract")) if client_meta.get("stage3_extract") is not None else True
     if not marks:
-        extractor = None if stage2_skip_llm else build_turn_mark_extractor_v1_from_env()
+        extractor = None if stage2_skip_llm else build_turn_mark_extractor_v1_from_env(adapter=llm_adapter)
         if extractor is None:
             if str(llm_policy or "best_effort").lower() == "require":
                 err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
@@ -1091,6 +1134,8 @@ async def _run_ingest_job(
                         session_id=str(record.session_id),
                         call_index=None,
                         source="turn_mark_extractor",
+                        byok_route=llm_route,
+                        resolver_status=llm_status,
                     )
                 )
                 try:
@@ -1142,6 +1187,20 @@ async def _run_ingest_job(
     )
     try:
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
+        fact_extractor_override = None
+        if llm_adapter is not None:
+            try:
+                from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import (
+                    build_dialog_tkg_knowledge_extractor_v1_from_env,
+                )
+
+                fact_extractor_override = build_dialog_tkg_knowledge_extractor_v1_from_env(
+                    session_id=str(record.session_id),
+                    reference_time_iso=None,
+                    adapter=llm_adapter,
+                )
+            except Exception:
+                fact_extractor_override = None
         ctx_token = set_llm_usage_context(
             LLMUsageContext(
                 tenant_id=str(record.tenant_id),
@@ -1152,6 +1211,8 @@ async def _run_ingest_job(
                 session_id=str(record.session_id),
                 call_index=None,
                 source="session_write",
+                byok_route=llm_route,
+                resolver_status=llm_status,
             )
         )
         try:
@@ -1165,6 +1226,7 @@ async def _run_ingest_job(
                 llm_policy=str(llm_policy),
                 extra_facts=list(extra_facts),
                 turn_marks=list(marks),
+                fact_extractor=fact_extractor_override,
                 extract=bool(stage3_extract),
                 write_facts=bool(stage3_extract),
             )
@@ -1453,6 +1515,7 @@ class RetrievalDialogBody(BaseModel):
     tkg_explain: bool = True
     entity_hints: Optional[List[str]] = None
     time_hints: Optional[Dict[str, Any]] = None
+    client_meta: Optional[Dict[str, Any]] = None
 
 
 class WriteBody(BaseModel):
@@ -1644,8 +1707,21 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
     llm_ctx_token: Optional[object] = None
+    qa_generate: Optional[Callable[[str, str], str]] = None
+    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
+    llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     if bool(body.with_answer):
         _enforce_with_answer(ctx)
+        if llm_adapter is not None:
+            def _gen(system_prompt: str, user_prompt: str) -> str:
+                return llm_adapter.generate(
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ]
+                )
+
+            qa_generate = _gen
         llm_ctx_token = set_llm_usage_context(
             LLMUsageContext(
                 tenant_id=str(tenant_id),
@@ -1656,6 +1732,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 session_id=(str(body.run_id) if body.run_id else None),
                 call_index=None,
                 source="retrieval_qa",
+                byok_route=llm_route,
+                resolver_status=llm_status,
             )
         )
     try:
@@ -1676,6 +1754,7 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 llm_policy=str(body.llm_policy or "best_effort"),
                 backend=str(body.backend or "tkg"),
                 tkg_explain=bool(body.tkg_explain),
+                qa_generate=qa_generate,
                 entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
                 time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
             ),
@@ -1948,6 +2027,180 @@ async def equiv_pending_remove(body: EqPairsBody, request: Request):
     pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
     n = await svc.remove_pending_equivalence(pairs)
     return {"ok": True, "removed": int(n)}
+
+
+# ---- Config overview endpoints ----
+_CONFIG_SECRET_HINTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "access_key", "private_key")
+_CONFIG_READONLY_PATHS = [
+    "memory.llm",
+    "memory.vector_store",
+    "memory.graph_store",
+    "memory.governance",
+    "memory.reliability",
+    "memory.api",
+    "memory.events",
+    "memory.write.batch",
+    "memory.search.cache",
+    "memory.search.character_expansion",
+    "memory.search.sampling",
+]
+
+
+def _is_secret_key(name: str) -> bool:
+    key = str(name or "").lower()
+    return any(hint in key for hint in _CONFIG_SECRET_HINTS)
+
+
+def _redact_config(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if _is_secret_key(k):
+                out[k] = "******"
+            else:
+                out[k] = _redact_config(v)
+        return out
+    if isinstance(value, list):
+        return [_redact_config(v) for v in value]
+    return value
+
+
+def _get_scoping_defaults(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        sc = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("scoping", {}) or {})
+        if not isinstance(sc, dict):
+            return {}
+        return {
+            "default_scope": sc.get("default_scope"),
+            "user_match_mode": sc.get("user_match_mode"),
+            "fallback_order": sc.get("fallback_order"),
+            "require_user": sc.get("require_user"),
+        }
+    except Exception:
+        return {}
+
+
+def _modality_weights_supported() -> bool:
+    try:
+        return hasattr(svc, "vectors") and callable(getattr(svc.vectors, "set_modality_weights", None))
+    except Exception:
+        return False
+
+
+def _current_modality_weights() -> Dict[str, float]:
+    try:
+        if hasattr(svc, "vectors") and hasattr(svc.vectors, "_mod_weights"):
+            raw = getattr(svc.vectors, "_mod_weights", {}) or {}
+            if isinstance(raw, dict):
+                weights: Dict[str, float] = {}
+                for k, v in raw.items():
+                    try:
+                        weights[str(k)] = float(v)
+                    except Exception:
+                        continue
+                return weights
+    except Exception:
+        pass
+    return {}
+
+
+def _effective_modality_weights(cfg: Dict[str, Any]) -> Dict[str, float]:
+    current = _current_modality_weights()
+    if current:
+        return current
+    try:
+        base = (((cfg.get("memory", {}) or {}).get("vector_store", {}) or {}).get("search", {}) or {}).get("modality_weights", {}) or {}
+        if isinstance(base, dict):
+            weights: Dict[str, float] = {}
+            for k, v in base.items():
+                try:
+                    weights[str(k)] = float(v)
+                except Exception:
+                    continue
+            return weights
+    except Exception:
+        pass
+    return {}
+
+
+def _hot_update_paths() -> List[Dict[str, Any]]:
+    mod_supported = _modality_weights_supported()
+    return [
+        {"path": "memory.search.rerank", "endpoint": "/config/search/rerank", "supported": True},
+        {"path": "memory.search.graph", "endpoint": "/config/graph", "supported": True},
+        {"path": "memory.search.scoping", "endpoint": "/config/search/scoping", "supported": True},
+        {"path": "memory.search.ann", "endpoint": "/config/search/ann", "supported": True},
+        {
+            "path": "memory.vector_store.search.modality_weights",
+            "endpoint": "/config/search/modality_weights",
+            "supported": mod_supported,
+        },
+    ]
+
+
+def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    rerank_base = get_search_weights(cfg)
+    rerank_override = rtconf.get_rerank_weights_override()
+    rerank_effective = dict(rerank_base)
+    if rerank_override:
+        rerank_effective.update(rerank_override)
+
+    graph_base = get_graph_settings(cfg)
+    graph_override = rtconf.get_graph_params_override()
+    graph_effective = dict(graph_base)
+    if graph_override:
+        graph_effective.update(graph_override)
+
+    scoping_base = _get_scoping_defaults(cfg)
+    scoping_override = rtconf.get_scoping_override()
+    scoping_effective = dict(scoping_base)
+    if scoping_override:
+        scoping_effective.update(scoping_override)
+
+    ann_base = get_ann_settings(cfg)
+    ann_override = rtconf.get_ann_override()
+    ann_effective = dict(ann_base)
+    if ann_override:
+        ann_effective.update(ann_override)
+
+    modality_effective = _effective_modality_weights(cfg)
+
+    return {
+        "overrides": {
+            "rerank": rerank_override,
+            "graph": graph_override,
+            "scoping": scoping_override,
+            "ann": ann_override,
+            "modality_weights": _current_modality_weights(),
+        },
+        "effective": {
+            "search": {
+                "rerank": rerank_effective,
+                "scoping": scoping_effective,
+                "ann": ann_effective,
+            },
+            "graph": graph_effective,
+            "vector_store": {"search": {"modality_weights": modality_effective}},
+        },
+    }
+
+
+@app.get("/config")
+async def get_config(request: Request):
+    await _enforce_security(request)
+    cfg = load_memory_config()
+    memory_cfg = cfg.get("memory", {}) if isinstance(cfg, dict) else {}
+    core = _redact_config(memory_cfg)
+    hot_snapshot = _hot_update_snapshot(cfg)
+    return {
+        "core": core,
+        "hot_update": {
+            "paths": _hot_update_paths(),
+            "overrides": hot_snapshot.get("overrides", {}),
+            "effective": hot_snapshot.get("effective", {}),
+        },
+        "read_only_paths": list(_CONFIG_READONLY_PATHS),
+    }
 
 
 # ---- Runtime hot-config endpoints ----
@@ -2805,6 +3058,95 @@ async def set_modality_weights(body: ModalityWeightsBody, request: Request):
     except Exception:
         pass
     return {"ok": False}
+
+
+class ConfigSearchPatch(BaseModel):
+    rerank: Optional[RerankWeightsBody] = None
+    scoping: Optional[ScopingParamsBody] = None
+    ann: Optional[AnnParamsBody] = None
+    model_config = ConfigDict(extra="forbid")
+
+
+class ConfigVectorStorePatch(BaseModel):
+    modality_weights: Optional[Dict[str, float]] = None
+    model_config = ConfigDict(extra="forbid")
+
+
+class ConfigPatchBody(BaseModel):
+    search: Optional[ConfigSearchPatch] = None
+    graph: Optional[GraphParamsBody] = None
+    vector_store: Optional[ConfigVectorStorePatch] = None
+    model_config = ConfigDict(extra="forbid")
+
+
+@app.patch("/config")
+async def patch_config(body: ConfigPatchBody, request: Request):
+    await _enforce_security(request, require_signature=True)
+    applied: Dict[str, Any] = {}
+    persist = False
+
+    if body.search and body.search.rerank:
+        data = body.search.rerank.model_dump(exclude_none=True)
+        if data:
+            try:
+                rtconf.set_rerank_weights(data)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            applied["memory.search.rerank"] = data
+            persist = True
+
+    if body.graph:
+        rtconf.set_graph_params(
+            rel_whitelist=body.graph.rel_whitelist,
+            max_hops=body.graph.max_hops,
+            neighbor_cap_per_seed=body.graph.neighbor_cap_per_seed,
+            restrict_to_user=body.graph.restrict_to_user,
+            restrict_to_domain=body.graph.restrict_to_domain,
+            allow_cross_user=body.graph.allow_cross_user,
+            allow_cross_domain=body.graph.allow_cross_domain,
+        )
+        applied["memory.search.graph"] = body.graph.model_dump(exclude_none=True)
+        persist = True
+
+    if body.search and body.search.scoping:
+        rtconf.set_scoping_params(
+            default_scope=body.search.scoping.default_scope,
+            user_match_mode=body.search.scoping.user_match_mode,
+            fallback_order=body.search.scoping.fallback_order,
+            require_user=body.search.scoping.require_user,
+        )
+        applied["memory.search.scoping"] = body.search.scoping.model_dump(exclude_none=True)
+        persist = True
+
+    if body.search and body.search.ann:
+        rtconf.set_ann_params(
+            default_modalities=body.search.ann.default_modalities,
+            default_all_modalities=body.search.ann.default_all_modalities,
+        )
+        applied["memory.search.ann"] = body.search.ann.model_dump(exclude_none=True)
+        persist = True
+
+    if body.vector_store and body.vector_store.modality_weights is not None:
+        if not _modality_weights_supported():
+            raise HTTPException(status_code=400, detail="modality_weights_not_supported")
+        try:
+            if hasattr(svc, "vectors"):
+                setter = getattr(svc.vectors, "set_modality_weights", None)
+                if callable(setter):
+                    setter(body.vector_store.modality_weights)
+                    applied["memory.vector_store.search.modality_weights"] = body.vector_store.modality_weights
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    if not applied:
+        raise HTTPException(status_code=400, detail="no_hot_update_fields")
+
+    if persist:
+        rtconf.save_overrides()
+
+    cfg = load_memory_config()
+    hot_snapshot = _hot_update_snapshot(cfg)
+    return {"ok": True, "applied": applied, "hot_update": hot_snapshot}
 
 
 @app.post("/admin/ensure_collections")

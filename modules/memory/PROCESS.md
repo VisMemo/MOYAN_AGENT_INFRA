@@ -20,6 +20,23 @@
 
 ## 1. 已完成里程碑
 
+### P1：请求级 BYOK 路由（client_meta LLM 配置）（2026-01-07）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 `client_meta` 解析与 LLM 路由；Stage2/Stage3/with_answer 接入 BYOK adapter；usage 事件补充 byok_route/resolver_status。
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`：允许传入外部 adapter（用于 BYOK）。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`：新增 client_meta 路由测试。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`：新增 retrieval with_answer 使用 client_meta adapter 的测试。
+- **决策（Why）**：
+  - SaaS 请求可能直接携带 LLM 配置；只要可解析即优先走 BYOK，`llm_mode` 仅作为来源标记。
+  - 无有效 LLM 配置时回落平台默认配置，避免可用性回退。
+- **实现（What/How）**：
+  - `_resolve_llm_adapter_from_client_meta` 统一解析 `llm_provider/llm_model/llm_api_key/llm_base_url`。
+  - ingest Stage2/Stage3 通过 adapter 选择 LLM；retrieval `with_answer` 传入 `qa_generate`。
+  - usage 事件记录 `byok_route/resolver_status` 便于计量与审计。
+- **验证（Test）**：
+  - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
+
 ### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
 - **范围**：
   - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
@@ -2025,3 +2042,23 @@
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_byok_resolver.py -q`
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py -q`
   - `.venv/bin/python -m pytest modules/memory/byok_control/tests/unit/test_registry.py -q`
+
+---
+
+## 60. Patch：配置总览与批量热更新接口（2026-01-08）
+
+- 动机（Why）
+  - 需要通过 API 读取核心配置并明确哪些字段支持热更新，避免误改。
+  - 支持批量热更新，减少多次调用与配置漂移风险。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 新增 `GET /config`：返回核心配置快照、热更新路径与当前生效值（含脱敏处理）。
+    - 新增 `PATCH /config`：批量更新 rerank/graph/scoping/ann/modality_weights 并返回生效快照。
+  - `modules/memory/tests/unit/test_config_endpoints.py`
+    - 覆盖 GET/PATCH /config 的基础行为与生效结果。
+  - `SDK使用说明.md`、`开发者API 说明文档.md`
+    - 补充配置总览与批量热更新的接口说明与示例。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_config_endpoints.py -q`

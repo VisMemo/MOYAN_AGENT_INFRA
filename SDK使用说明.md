@@ -189,6 +189,7 @@ graph TD
     - 10. 状态接口：`GET /ingest/jobs/{job_id}`
     - 11. 检索接口：`POST /retrieval/dialog/v2`
     - 12. curl 示例（用于快速验证服务端）
+    - 13. 管理接口：`GET/PATCH /config`（内部配置）
 
 ---
 
@@ -380,12 +381,19 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
   "client_meta": {
     "client_tz": "Asia/Shanghai",
     "client_clock_source": "device",
-    "import_mode": false
+    "import_mode": false,
+    "llm_mode": "byok|platform",
+    "llm_provider": "openai|anthropic|azure|...",
+    "llm_model": "gpt-4o-mini|claude-3.5-sonnet|...",
+    "llm_api_key": "<llm_api_key>",
+    "llm_base_url": "<optional_base_url>"
   },
   "commit_id": "uuid-idempotency-key",
   "cursor": { "base_turn_id": "t0007" } 
 }
 ```
+说明：
+- `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
 
 ## 10. 状态接口
 **GET /ingest/jobs/{job_id}**
@@ -427,7 +435,14 @@ Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, 
   "query": "我什么时候开会？",
   "topk": 30,
   "with_answer": false,
-  "backend": "tkg"
+  "backend": "tkg",
+  "client_meta": {
+    "llm_mode": "byok|platform",
+    "llm_provider": "openai|anthropic|azure|...",
+    "llm_model": "gpt-4o-mini|claude-3.5-sonnet|...",
+    "llm_api_key": "<llm_api_key>",
+    "llm_base_url": "<optional_base_url>"
+  }
 }
 ```
 
@@ -449,6 +464,8 @@ Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, 
   "debug": { ... }
 }
 ```
+说明：
+- `client_meta.llm_*` 传入时，`with_answer=true` 将优先走请求中的 LLM 配置；未提供则走平台默认配置。
 
 ## 12. curl 示例
 可以直接复制验证：
@@ -481,5 +498,29 @@ curl -sS -X POST "http://127.0.0.1:8000/retrieval/dialog/v2" \
     "query":"你好",
     "strategy":"dialog_v2",
     "topk":5
+  }'
+```
+
+## 13. 管理接口：GET/PATCH /config（内部配置）
+
+用于查看与热更新核心配置；`GET /config` 会返回 `hot_update.paths`，明确哪些字段支持热更新。
+
+### 13.1 配置读取
+```bash
+curl -sS -X GET "http://127.0.0.1:8000/config" \
+  -H "X-Tenant-ID: demo_tenant"
+```
+
+### 13.2 批量热更新
+```bash
+curl -sS -X PATCH "http://127.0.0.1:8000/config" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -d '{
+    "search": {
+      "rerank": { "alpha_vector": 0.4, "beta_bm25": 0.3, "gamma_graph": 0.2, "delta_recency": 0.1 },
+      "scoping": { "default_scope": "domain", "fallback_order": ["session","domain","user"] }
+    },
+    "graph": { "max_hops": 2 }
   }'
 ```

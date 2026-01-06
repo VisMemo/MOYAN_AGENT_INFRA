@@ -104,6 +104,8 @@ Memory Server (Service Root)
 └── ⚙️ 5. 配置与运维 (Ops)
     ├── GET  /health                (健康检查)
     ├── GET  /metrics               (监控指标)
+    ├── GET  /config                (核心配置快照)
+    ├── PATCH /config               (批量热更新)
     └── POST /config/search/*       (动态调参)
 ```
 
@@ -503,7 +505,7 @@ graph LR
 | `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn 契约） |
 | `commit_id` | `string \| null` | 否 | `null` | 幂等 key；重复提交返回同一 job |
 | `cursor.base_turn_id` | `string \| null` | 否 | `null` | 客户端已提交到的 turn 位置 |
-| `client_meta` | `object \| null` | 否 | `null` | `client_tz/client_clock_source/import_mode` |
+| `client_meta` | `object \| null` | 否 | `null` | `client_tz/client_clock_source/import_mode/llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url` |
 | `llm_policy` | `string` | 否 | `require` | `require \| best_effort` |
 
 Turn 契约（推荐）：
@@ -535,6 +537,7 @@ Turn 契约（推荐）：
 - `timestamp_iso` 缺失会导致 `time_quality=logical_only`，时序能力退化。
 - `client_meta.import_mode=true` 表示历史导入/回放，服务端会标记 `time_quality=imported` 并跳过 skew 判定。
 - `commit_id` 重复提交会直接返回旧 job（`accepted_turns=0`）。
+- `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
 
 ### 5.3 写入任务状态（GET `/ingest/jobs/{job_id}`）
 
@@ -597,6 +600,7 @@ Turn 契约（推荐）：
 | `tkg_explain` | `boolean` | 否 | `true` | 是否返回图解释 |
 | `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示 |
 | `time_hints` | `object \| null` | 否 | `null` | 时间提示 |
+| `client_meta` | `object \| null` | 否 | `null` | `llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url` |
 
 - Response（摘要）：
 
@@ -613,9 +617,9 @@ Turn 契约（推荐）：
 }
 ```
 
-BYOK 行为（写死）：
-- 请求体不携带 `provider/api_key/model`；服务端按 `api_token -> api_key_id` 解析绑定。
-- `with_answer=true`：有 BYOK 绑定则用 BYOK；否则回落平台托管模型。
+BYOK 行为（基于 `client_meta`）：
+- 如果 `client_meta.llm_*` 能解析出 LLM 配置（`llm_provider/llm_model/llm_api_key`），本次请求优先使用该配置（视为 BYOK 路径），`llm_mode` 仅作来源标记。
+- 若 `client_meta` 缺省或配置不完整/解析失败，则回落平台默认配置（环境变量/配置文件）。
 
 ### 5.6 检索（POST `/search`）
 
@@ -752,6 +756,43 @@ curl -sS "http://127.0.0.1:8000/equiv/pending/add" \
 - `/config/search/scoping`：默认 scope 与 fallback（GET/POST）
 - `/config/search/ann`：默认 ANN 模态（GET/POST）
 - `/config/search/modality_weights`：不同模态权重（GET/POST）
+
+#### 5.19.0 配置总览与批量热更新（GET/PATCH `/config`）
+
+GET 返回当前核心配置快照（已做敏感字段脱敏），并明确标注哪些路径支持热更新：
+
+```json
+{
+  "core": { "...": "..." },
+  "hot_update": {
+    "paths": [
+      { "path": "memory.search.rerank", "endpoint": "/config/search/rerank", "supported": true }
+    ],
+    "overrides": { "rerank": { "alpha_vector": 0.4 } },
+    "effective": { "search": { "rerank": { "alpha_vector": 0.4 } } }
+  },
+  "read_only_paths": ["memory.llm", "memory.vector_store", "..."]
+}
+```
+
+PATCH 仅允许更新 `hot_update.paths` 中标记为 `supported=true` 的字段：
+
+```json
+{
+  "search": {
+    "rerank": { "alpha_vector": 0.4, "beta_bm25": 0.3, "gamma_graph": 0.2, "delta_recency": 0.1 },
+    "scoping": { "default_scope": "domain", "fallback_order": ["session","domain","user"] },
+    "ann": { "default_modalities": ["text"] }
+  },
+  "graph": { "max_hops": 2, "neighbor_cap_per_seed": 8 },
+  "vector_store": { "modality_weights": { "text": 1.0, "clip_image": 0.8 } }
+}
+```
+
+说明：
+- `vector_store.modality_weights` 仅在向量库实现支持时可用；否则返回 `modality_weights_not_supported`。
+- 未包含的字段不会被修改；没有任何可更新字段时返回 `no_hot_update_fields`。
+- `paths` 使用 YAML 结构路径（`memory.*`）标识热更新与只读配置。
 
 #### 5.19.1 重排权重（GET/POST `/config/search/rerank`）
 
@@ -893,7 +934,7 @@ POST body（`ModalityWeightsBody`）：
 | `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn Schema） |
 | `commit_id` | `string \| null` | 否 | `null` | 幂等键（同 `session_id` 下重复提交会返回同一个 `job_id`） |
 | `cursor` | `{base_turn_id?: string\|null} \| null` | 否 | `null` | 游标对齐（增量场景建议填“上次已提交的最后一个 turn_id”） |
-| `client_meta` | `object \| null` | 否 | `null` | 客户端控制参数/元信息（例如开关 stage2/stage3 行为） |
+| `client_meta` | `object \| null` | 否 | `null` | 客户端控制参数/元信息（含 `llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url`） |
 | `llm_policy` | `string` | 否 | `require` | LLM 策略：`require` 表示缺 LLM 则 job 失败/重试 |
 
 Turn Schema（最小可用）：
