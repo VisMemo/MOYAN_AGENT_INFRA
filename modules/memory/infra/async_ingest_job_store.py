@@ -455,6 +455,24 @@ class AsyncIngestJobStore:
         )
 
     def _row_to_record(self, row: Tuple[Any, ...]) -> "IngestJobRecord":
+        def _safe_json_list(val: Any) -> list:
+            """Safely parse JSON list, handling empty/whitespace strings."""
+            if not val or not str(val).strip():
+                return []
+            try:
+                return list(json.loads(val))
+            except (json.JSONDecodeError, TypeError):
+                return []
+
+        def _safe_json_dict(val: Any) -> dict:
+            """Safely parse JSON dict, handling empty/whitespace strings."""
+            if not val or not str(val).strip():
+                return {}
+            try:
+                return dict(json.loads(val))
+            except (json.JSONDecodeError, TypeError):
+                return {}
+
         return IngestJobRecord(
             job_id=str(row[0]),
             session_id=str(row[1]),
@@ -462,19 +480,19 @@ class AsyncIngestJobStore:
             tenant_id=str(row[3]),
             api_key_id=(str(row[4]) if len(row) > 4 and row[4] else None),
             request_id=(str(row[5]) if len(row) > 5 and row[5] else None),
-            user_tokens=list(json.loads(row[6] or "[]")),
+            user_tokens=_safe_json_list(row[6]),
             memory_domain=str(row[7]),
             llm_policy=str(row[8]),
             status=str(row[9]),
-            attempts=dict(json.loads(row[10] or "{}")),
+            attempts=_safe_json_dict(row[10]),
             next_retry_at=(str(row[11]) if row[11] else None),
-            last_error=(dict(json.loads(row[12])) if row[12] else None),
-            metrics=dict(json.loads(row[13] or "{}")),
+            last_error=_safe_json_dict(row[12]),
+            metrics=_safe_json_dict(row[13]),
             created_at=str(row[14]),
             updated_at=str(row[15]),
             cursor_committed=(str(row[16]) if row[16] else None),
-            turns=list(json.loads(row[17] or "[]")),
-            client_meta=(dict(json.loads(row[18])) if row[18] else {}),
-            stage2_marks=list(json.loads(row[19] or "[]")) if len(row) > 19 else [],
-            stage2_pin_intents=list(json.loads(row[20] or "[]")) if len(row) > 20 else [],
+            turns=_safe_json_list(row[17]),
+            client_meta=_safe_json_dict(row[18]),
+            stage2_marks=_safe_json_list(row[19]) if len(row) > 19 else [],
+            stage2_pin_intents=_safe_json_list(row[20]) if len(row) > 20 else [],
         )

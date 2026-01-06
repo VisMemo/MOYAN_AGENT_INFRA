@@ -1633,7 +1633,8 @@ async def object_search(body: ObjectSearchBody, request: Request):
     return res
 
 
-@app.post("/retrieval/dialog/v2")
+@app.post("/retrieval")  # Short path alias for SaaS gateway compatibility
+@app.post("/retrieval/dialog/v2")  # Full versioned path for direct access
 async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     ctx = await _enforce_security(request)
     gate = _gate_high_cost("retrieval")
@@ -1702,7 +1703,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     return res
 
 
-@app.post("/ingest/dialog/v1")
+@app.post("/ingest")  # Short path alias for SaaS gateway compatibility
+@app.post("/ingest/dialog/v1")  # Full versioned path for direct access
 async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     ctx = await _enforce_security(request, require_signature=True)
     tenant_id = str(ctx.get("tenant_id") or "")
