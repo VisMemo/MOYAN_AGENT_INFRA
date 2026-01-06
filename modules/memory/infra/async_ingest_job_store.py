@@ -56,6 +56,10 @@ class AsyncIngestJobStore:
 
     Uses connection-per-operation pattern with asyncio.to_thread.
     This avoids lock contention by not sharing connections between operations.
+
+    Thread safety:
+        - _create_lock: asyncio.Lock() protects commit_id idempotency check
+        - BEGIN IMMEDIATE: SQLite-level write lock for atomic transactions
     """
 
     def __init__(self, settings: Optional[Dict[str, Any]] = None) -> None:
@@ -67,8 +71,16 @@ class AsyncIngestJobStore:
             if base_dir and not os.path.exists(base_dir):
                 os.makedirs(base_dir, exist_ok=True)
         self._schema_initialized = False
+        # Lock for create_job to ensure commit_id idempotency under concurrent requests
+        self._create_lock: Optional[asyncio.Lock] = None
         # Initialize schema synchronously at startup
         self._init_schema_sync()
+
+    def _get_create_lock(self) -> asyncio.Lock:
+        """Lazily initialize the create lock (must be called from async context)."""
+        if self._create_lock is None:
+            self._create_lock = asyncio.Lock()
+        return self._create_lock
 
     def _get_conn_sync(self) -> sqlite3.Connection:
         """Create a new database connection with optimal settings."""
@@ -162,7 +174,11 @@ class AsyncIngestJobStore:
         base_turn_id: Optional[str],
         client_meta: Optional[Dict[str, Any]],
     ) -> Tuple["IngestJobRecord", bool]:
-        """Synchronous create_job - runs in thread pool."""
+        """Synchronous create_job - runs in thread pool.
+
+        Uses BEGIN IMMEDIATE to acquire write lock at transaction start,
+        ensuring atomic check-and-insert for commit_id idempotency.
+        """
         sid = str(session_id or "").strip()
         if not sid:
             raise ValueError("session_id is required")
@@ -170,7 +186,12 @@ class AsyncIngestJobStore:
 
         conn = self._get_conn_sync()
         try:
-            # Check for existing job with same commit_id
+            # BEGIN IMMEDIATE acquires RESERVED lock immediately, preventing
+            # concurrent writes from interleaving. This ensures the read-check
+            # and insert are atomic with respect to other writers.
+            conn.execute("BEGIN IMMEDIATE")
+
+            # Check for existing job with same commit_id (within transaction)
             if cid:
                 cursor = conn.execute(
                     "SELECT job_id FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
@@ -180,6 +201,7 @@ class AsyncIngestJobStore:
                 if row:
                     existing_job = self._get_job_sync_internal(conn, str(row[0]))
                     if existing_job is not None:
+                        conn.rollback()
                         return existing_job, False
 
             job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -224,6 +246,9 @@ class AsyncIngestJobStore:
             )
             conn.commit()
             return record, True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -242,11 +267,21 @@ class AsyncIngestJobStore:
         base_turn_id: Optional[str],
         client_meta: Optional[Dict[str, Any]],
     ) -> Tuple["IngestJobRecord", bool]:
-        return await asyncio.to_thread(
-            self._create_job_sync,
-            session_id, commit_id, tenant_id, api_key_id, request_id,
-            user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta,
-        )
+        """Create or retrieve an ingest job with commit_id idempotency.
+
+        Uses asyncio.Lock to serialize requests at Python level, plus
+        BEGIN IMMEDIATE transaction at SQLite level for double protection.
+        This ensures that concurrent requests with the same commit_id
+        will not create duplicate jobs.
+        """
+        # Use lock to serialize create_job calls and avoid race conditions
+        # where multiple threads check commit_id before any inserts
+        async with self._get_create_lock():
+            return await asyncio.to_thread(
+                self._create_job_sync,
+                session_id, commit_id, tenant_id, api_key_id, request_id,
+                user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta,
+            )
 
     def _get_job_sync(self, job_id: str) -> Optional["IngestJobRecord"]:
         """Synchronous get_job - runs in thread pool."""
