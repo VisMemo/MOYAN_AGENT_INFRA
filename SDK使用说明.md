@@ -38,6 +38,46 @@ for event in timeline:
 
 ---
 
+## 初始化选项
+
+```python
+mem = Memory(
+    endpoint="http://localhost:8000",  # 服务地址
+    tenant_id="xiaomo",                # 必填：租户 ID
+    api_key="sk-xxx",                  # 必填：API 密钥
+    user_tokens=["xiaomo"],            # 可选：用户隔离 token（默认 [tenant_id]）
+    memory_domain="dialog",            # 可选：记忆域（默认 "dialog"）
+    timeout_s=30.0,                    # 可选：请求超时（默认 30 秒）
+    auto_timestamp=True,               # 可选：自动添加时间戳（默认 False）
+)
+```
+
+### auto_timestamp 选项
+
+| `auto_timestamp` | 消息含时间戳 | 结果 |
+|------------------|-------------|------|
+| `False`（默认） | 否 | `timestamp_iso = None` |
+| `False` | 是 | 使用提供的时间戳 |
+| `True` | 否 | **自动生成当前时间** |
+| `True` | 是 | 使用提供的时间戳 |
+
+```python
+# 启用自动时间戳
+mem = Memory(endpoint="...", tenant_id="xiaomo", api_key="sk-xxx", auto_timestamp=True)
+
+# 消息会自动带上当前时间
+mem.add("conv-001", [
+    {"role": "user", "content": "Hello"},  # timestamp_iso = "2026-01-06T12:00:00+00:00"
+])
+
+# 手动提供的时间戳优先
+mem.add("conv-001", [
+    {"role": "user", "content": "Hello", "timestamp": "2026-01-05T10:00:00Z"},
+])
+```
+
+---
+
 ## 两种写入模式
 
 ### 模式 1：一行搞定（推荐，80% 场景）
