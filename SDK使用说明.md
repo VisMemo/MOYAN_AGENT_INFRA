@@ -1,13 +1,125 @@
 # omem SDK 使用说明（开发者版）
 
 > **版本信息**  
-> - SDK 版本：v1.0.0+  
+> - SDK 版本：v2.0.0+  
 > - API 稳定性：`/ingest/dialog/v1` 和 `/retrieval/dialog/v2` 为 **GA（稳定）** 接口  
-> - 最后更新：2025-12-25
+> - 最后更新：2025-01-05
+
+---
+
+## Quick Start（30 秒上手）
+
+```python
+from omem import Memory
+
+# 初始化
+mem = Memory(
+    endpoint="http://localhost:8000",
+    tenant_id="xiaomo",           # 必填：租户/机器人 ID
+    api_key="sk-xxx",             # 必填：API 密钥
+)
+
+# 写入对话（一行搞定，自动 commit）
+mem.add("conv-001", [
+    {"role": "user", "content": "明天和 Caroline 去西湖"},
+    {"role": "assistant", "content": "好的，我记住了"},
+])
+
+# 搜索记忆
+result = mem.search("我什么时候去西湖？")
+if result:
+    print(result.to_prompt())  # 格式化为 LLM 可用的字符串
+
+# TKG 图查询（omem 特有能力）
+timeline = mem.get_entity_timeline("Caroline")
+for event in timeline:
+    print(f"{event.timestamp}: {event.summary}")
+```
+
+---
+
+## 两种写入模式
+
+### 模式 1：一行搞定（推荐，80% 场景）
+
+```python
+# add() 内部自动 commit
+mem.add("conv-001", [
+    {"role": "user", "content": "Hello"},
+    {"role": "assistant", "content": "Hi!"},
+])
+```
+
+### 模式 2：显式 commit（需要批量控制时）
+
+```python
+# 使用 conversation() 获得精细控制
+conv = mem.conversation("conv-001")
+conv.add({"role": "user", "content": "第一句话"})
+conv.add({"role": "assistant", "content": "回复"})
+conv.add({"role": "user", "content": "第二句话"})
+result = conv.commit()  # 一次性提交，减少图变更次数
+
+# 或者使用 with 语句（退出时自动 commit）
+with mem.conversation("conv-001") as conv:
+    conv.add({"role": "user", "content": "Hello"})
+    conv.add({"role": "assistant", "content": "Hi!"})
+# 自动 commit
+```
+
+**为什么保留 commit？** 批量写入比逐条写入更高效，减少 TKG 图的变更次数。
+
+---
+
+## TKG 图查询（omem 特有能力）
+
+omem 不仅是向量检索，还构建了**时空知识图谱 (TKG)**。这让你能做到：
+
+```python
+# 实体解析：找到对话中提到的人/地点
+entity = mem.resolve_entity("Caroline")
+
+# 实体时间线：按时间顺序列出 Caroline 参与的所有事件
+events = mem.get_entity_timeline("Caroline")
+
+# 结构化事件搜索
+events = mem.search_events("开会", entities=["老板"])
+
+# 时间范围查询
+from datetime import datetime, timedelta
+events = mem.get_events_by_time(
+    start=datetime.now() - timedelta(days=7),
+    end=datetime.now(),
+)
+```
+
+**注意**：TKG API 在 tenant 级别操作，不受 `user_tokens` 隔离限制。
+
+---
+
+## 强类型返回值
+
+SDK v2 返回强类型对象，支持 IDE 自动补全：
+
+```python
+result = mem.search("query")
+
+# SearchResult 支持迭代和 bool 判断
+if result:
+    for item in result:
+        print(item.text, item.score)
+
+# 格式化为 Prompt
+prompt_block = result.to_prompt(max_items=5)
+```
+
+---
+
+## 文档结构
 
 这份文档分两部分：
-1) **“我在写 Agent 时怎么接入 SDK”**（面向开发者日常使用）  
-2) **“SDK 背后到底发了什么 HTTP”**（面向排查/自研客户端/网关对接）
+1) **"我在写 Agent 时怎么接入 SDK"**（面向开发者日常使用）  
+2) **"SDK 背后到底发了什么 HTTP"**（面向排查/自研客户端/网关对接）
 
 ## 架构概览
 

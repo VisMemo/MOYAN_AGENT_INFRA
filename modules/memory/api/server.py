@@ -47,7 +47,7 @@ from modules.memory.application.llm_adapter import (
     set_llm_usage_hook,
 )
 from modules.memory.application import runtime_config as rtconf
-from modules.memory.application.ingest_jobs import IngestJobStore
+from modules.memory.infra.async_ingest_job_store import AsyncIngestJobStore
 from modules.memory.application.turn_mark_extractor_dialog_v1 import (
     apply_turn_marks,
     build_turn_mark_extractor_v1_from_env,
@@ -934,7 +934,7 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
 
 
 _ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
-ingest_store = IngestJobStore({"sqlite_path": _ingest_db_path})
+ingest_store = AsyncIngestJobStore({"sqlite_path": _ingest_db_path})
 _ingest_tasks: Dict[str, asyncio.Task] = {}
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
@@ -1033,13 +1033,14 @@ async def _run_ingest_job(
     memory_domain: str,
     llm_policy: str,
 ) -> None:
-    record = ingest_store.get_job(job_id)
+    # Use asyncio.to_thread to prevent SQLite blocking the event loop
+    record = await ingest_store.get_job(job_id)
     if record is None:
         return
     if record.status == "COMPLETED":
         return
 
-    ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
+    await ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
     client_meta = dict(record.client_meta or {})
@@ -1051,17 +1052,20 @@ async def _run_ingest_job(
         if extractor is None:
             if str(llm_policy or "best_effort").lower() == "require":
                 err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
-                ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                record = ingest_store.get_job(job_id)
+                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = await ingest_store.get_job(job_id)
                 if record is None:
                     return
                 attempt = int(record.attempts.get("stage2", 0))
                 if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-                    ingest_store.update_status(job_id, status="PAUSED")
+                    await ingest_store.update_status(job_id, status="PAUSED")
                     return
                 delay = _next_retry_delay_s(attempt)
                 next_retry = datetime.now(timezone.utc).timestamp() + delay
-                ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+                await ingest_store.update_status(
+                    job_id,
+                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+                )
                 async def _retry() -> None:
                     await asyncio.sleep(float(delay))
                     await _run_ingest_job(
@@ -1096,17 +1100,20 @@ async def _run_ingest_job(
                 marks = validate_and_normalize_marks(turns=record.turns, marks=raw_marks, strict=stage2_strict)
             except Exception as exc:
                 err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
-                ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                record = ingest_store.get_job(job_id)
+                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = await ingest_store.get_job(job_id)
                 if record is None:
                     return
                 attempt = int(record.attempts.get("stage2", 0))
                 if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-                    ingest_store.update_status(job_id, status="PAUSED")
+                    await ingest_store.update_status(job_id, status="PAUSED")
                     return
                 delay = _next_retry_delay_s(attempt)
                 next_retry = datetime.now(timezone.utc).timestamp() + delay
-                ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+                await ingest_store.update_status(
+                    job_id,
+                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+                )
                 async def _retry() -> None:
                     await asyncio.sleep(float(delay))
                     await _run_ingest_job(
@@ -1120,27 +1127,17 @@ async def _run_ingest_job(
                     _track_ingest_task(job_id, asyncio.create_task(_retry()))
                 return
         pin_intents = generate_pin_intents(record.turns, marks, window=4)
-        ingest_store.update_stage2(
-            job_id,
-            marks=marks,
-            pin_intents=pin_intents,
-        )
+        await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
     elif marks and not pin_intents:
         pin_intents = generate_pin_intents(record.turns, marks, window=4)
         if pin_intents:
-            ingest_store.update_stage2(
-                job_id,
-                marks=marks,
-                pin_intents=pin_intents,
-            )
+            await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
 
     kept_turns_list = apply_turn_marks(record.turns, marks) if marks else list(record.turns)
     kept_turns = len(kept_turns_list)
-    ingest_store.update_status(
+    await ingest_store.update_status(
         job_id,
-        status="STAGE3_RUNNING",
-        stage="stage3",
-        attempt_inc=True,
+        status="STAGE3_RUNNING", stage="stage3", attempt_inc=True,
         metrics_patch={"kept_turns": kept_turns},
     )
     try:
@@ -1179,7 +1176,7 @@ async def _run_ingest_job(
         timeslice_id = graph_ids.get("timeslice_id") if isinstance(graph_ids, dict) else None
         graph_nodes_written = len(event_ids) + (1 if timeslice_id else 0)
         vector_written = int(res.get("written_entries") or 0) if isinstance(res, dict) else 0
-        ingest_store.update_status(
+        await ingest_store.update_status(
             job_id,
             status="COMPLETED",
             metrics_patch={
@@ -1208,18 +1205,21 @@ async def _run_ingest_job(
         )
     except Exception as exc:
         err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
-        ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
+        await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
 
-        record = ingest_store.get_job(job_id)
+        record = await ingest_store.get_job(job_id)
         if record is None:
             return
         attempt = int(record.attempts.get("stage3", 0))
         if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-            ingest_store.update_status(job_id, status="PAUSED")
+            await ingest_store.update_status(job_id, status="PAUSED")
             return
         delay = _next_retry_delay_s(attempt)
         next_retry = datetime.now(timezone.utc).timestamp() + delay
-        ingest_store.update_status(job_id, next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat())
+        await ingest_store.update_status(
+            job_id,
+            next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+        )
 
         async def _retry() -> None:
             await asyncio.sleep(float(delay))
@@ -1245,15 +1245,22 @@ def _schedule_ingest_job(
 ) -> None:
     if job_id in _ingest_tasks and not _ingest_tasks[job_id].done():
         return
-    task = asyncio.create_task(
-        _run_ingest_job(
+    
+    # Wrap task with a delay to allow HTTP response to be fully sent first.
+    # Without this, the sync SQLite calls in _run_ingest_job block the event loop
+    # before the response can be written to the client.
+    # 0.1s is needed because uvicorn's response sending is also async.
+    async def _delayed_run() -> None:
+        await asyncio.sleep(0.1)  # Yield to event loop, let response fully send
+        await _run_ingest_job(
             job_id=job_id,
             tenant_id=str(tenant_id),
             user_tokens=list(user_tokens),
             memory_domain=str(memory_domain),
             llm_policy=str(llm_policy),
         )
-    )
+    
+    task = asyncio.create_task(_delayed_run())
     _track_ingest_task(job_id, task)
 
 
@@ -1312,7 +1319,9 @@ async def lifespan(app: FastAPI):
         pass
     try:
         pending_statuses = ["RECEIVED", "STAGE2_FAILED", "STAGE3_FAILED", "STAGE2_RUNNING", "STAGE3_RUNNING"]
-        for job in ingest_store.list_jobs_by_status(pending_statuses):
+        # Use to_thread to avoid blocking event loop during startup
+        pending_jobs = await ingest_store.list_jobs_by_status(pending_statuses)
+        for job in pending_jobs:
             _schedule_ingest_job(
                 job_id=job.job_id,
                 tenant_id=str(job.tenant_id),
@@ -1624,7 +1633,8 @@ async def object_search(body: ObjectSearchBody, request: Request):
     return res
 
 
-@app.post("/retrieval/dialog/v2")
+@app.post("/retrieval")  # Short path alias for SaaS gateway compatibility
+@app.post("/retrieval/dialog/v2")  # Full versioned path for direct access
 async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     ctx = await _enforce_security(request)
     gate = _gate_high_cost("retrieval")
@@ -1693,7 +1703,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     return res
 
 
-@app.post("/ingest/dialog/v1")
+@app.post("/ingest")  # Short path alias for SaaS gateway compatibility
+@app.post("/ingest/dialog/v1")  # Full versioned path for direct access
 async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     ctx = await _enforce_security(request, require_signature=True)
     tenant_id = str(ctx.get("tenant_id") or "")
@@ -1707,7 +1718,7 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
         base_turn_id = str(body.cursor.base_turn_id or "").strip()
 
-    record, created = ingest_store.create_job(
+    record, created = await ingest_store.create_job(
         session_id=str(body.session_id),
         commit_id=(str(body.commit_id).strip() if body.commit_id else None),
         tenant_id=str(tenant_id),
@@ -1744,7 +1755,7 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
 @app.get("/ingest/jobs/{job_id}")
 async def ingest_job_status(job_id: str, request: Request):
     await _enforce_security(request)
-    record = ingest_store.get_job(job_id)
+    record = await ingest_store.get_job(job_id)
     if record is None:
         raise HTTPException(status_code=404, detail="job_not_found")
     return {
@@ -1761,7 +1772,7 @@ async def ingest_job_status(job_id: str, request: Request):
 @app.get("/ingest/sessions/{session_id}")
 async def ingest_session_status(session_id: str, request: Request):
     await _enforce_security(request)
-    data = ingest_store.get_session(session_id)
+    data = await ingest_store.get_session(session_id)
     return {
         "session_id": str(session_id),
         "latest_job_id": data.get("latest_job_id"),

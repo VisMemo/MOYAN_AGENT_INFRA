@@ -95,8 +95,12 @@ jobs:
           push: ${{ github.event_name != 'pull_request' && (github.event.inputs.push_images != 'false') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Use registry cache for better persistence across CI runs
+          # GHA cache has 10GB limit and expires quickly for large images
+          # Registry cache stores layers in GHCR, persists indefinitely
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/moyan-memory:buildcache
+          # Only write cache on main branch (PRs can read but not write)
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}/moyan-memory:buildcache,mode=max', env.REGISTRY, env.IMAGE_OWNER) || '' }}
           build-args: |
             BUILDTIME=${{ github.event.head_commit.timestamp }}
             VERSION=${{ github.ref_name }}
