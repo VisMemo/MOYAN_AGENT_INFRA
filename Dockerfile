@@ -3,8 +3,17 @@
 # =============================================================================
 # Multi-stage build for optimal image size while supporting CUDA/ML workloads
 #
-# Build: docker build -t moyan-memory-api:latest .
+# Build (with BuildKit for fast incremental builds):
+#   DOCKER_BUILDKIT=1 docker build -t moyan-memory-api:latest .
+#
+# Or set BuildKit as default in ~/.docker/config.json:
+#   { "features": { "buildkit": true } }
+#
 # Run:   docker-compose up -d
+#
+# Build times:
+#   - First build: ~30 min (downloads ~6GB ML dependencies)
+#   - Incremental: ~2-5 min (cached dependencies)
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -46,8 +55,16 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 
 # Create virtual environment and install dependencies
-# Include torch optional dependencies for full ML capabilities
-RUN uv venv /app/.venv --python python3.11 \
+# Uses BuildKit cache mount to persist downloaded packages across builds
+# First build: ~30 min (downloads ~6GB of ML dependencies)
+# Subsequent builds: ~2-5 min (uses cached packages)
+#
+# IMPORTANT: Build with BuildKit enabled:
+#   DOCKER_BUILDKIT=1 docker build -t moyan-memory-api:latest .
+#
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cache/pip \
+    uv venv /app/.venv --python python3.11 \
     && . /app/.venv/bin/activate \
     && uv sync --frozen --extra torch
 
