@@ -2831,30 +2831,17 @@ RETURN count(pl) AS deleted
     async def health(self) -> Dict[str, Any]:
         if not self._driver:
             return {"status": "unconfigured"}
-        
-        uri = self.settings.get("uri", "unknown")
         try:
             from neo4j.exceptions import AuthError, ServiceUnavailable
             with self._driver.session(database=self._database) as sess:
                 res = sess.run("RETURN 1 AS ok").single()
-                return {
-                    "status": "ok" if res and res.get("ok") == 1 else "unknown",
-                    "endpoint": uri,
-                }
+                return {"status": "ok" if res and res.get("ok") == 1 else "unknown"}
         except AuthError:
-            return {
-                "status": "auth_error", 
-                "message": "Authentication failed. Check NEO4J_USER and NEO4J_PASSWORD in your .env file.",
-                "endpoint": uri,
-            }
+            return {"status": "auth_error", "message": "Authentication failed. Check NEO4J_USER and NEO4J_PASSWORD in your .env file."}
         except ServiceUnavailable:
-            return {
-                "status": "unavailable", 
-                "message": "Cannot connect to Neo4j. Check if the service is running and the NEO4J_URI is correct.",
-                "endpoint": uri,
-            }
+            return {"status": "unavailable", "message": "Cannot connect to Neo4j. Check if the service is running and the NEO4J_URI is correct."}
         except Exception as e:
-            return {"status": "unknown", "error": str(e), "endpoint": uri}
+            return {"status": "unknown", "error": str(e)}
 
     async def set_nodes_published(self, *, tenant_id: str, node_ids: List[str], published: bool = True) -> int:
         if not self._driver or not node_ids:

@@ -49,7 +49,6 @@ class IngestJobRecord:
     client_meta: Dict[str, Any] = field(default_factory=dict)
     stage2_marks: List[Dict[str, Any]] = field(default_factory=list)
     stage2_pin_intents: List[Dict[str, Any]] = field(default_factory=list)
-    payload_raw: Optional[str] = None
 
 
 class AsyncIngestJobStore:
@@ -124,8 +123,7 @@ class AsyncIngestJobStore:
                     turns TEXT,
                     client_meta TEXT,
                     stage2_marks TEXT,
-                    stage2_pin_intents TEXT,
-                    payload_raw TEXT
+                    stage2_pin_intents TEXT
                 )
                 """
             )
@@ -153,13 +151,8 @@ class AsyncIngestJobStore:
             # Add columns if missing
             cursor = conn.execute("PRAGMA table_info(ingest_jobs)")
             existing = {row[1] for row in cursor.fetchall()}
-            for col, col_type in [
-                ("stage2_marks", "TEXT"),
-                ("stage2_pin_intents", "TEXT"),
-                ("api_key_id", "TEXT"),
-                ("request_id", "TEXT"),
-                ("payload_raw", "TEXT"),
-            ]:
+            for col, col_type in [("stage2_marks", "TEXT"), ("stage2_pin_intents", "TEXT"),
+                                   ("api_key_id", "TEXT"), ("request_id", "TEXT")]:
                 if col not in existing:
                     conn.execute(f"ALTER TABLE ingest_jobs ADD COLUMN {col} {col_type}")
             conn.commit()
@@ -180,7 +173,6 @@ class AsyncIngestJobStore:
         turns: List[Dict[str, Any]],
         base_turn_id: Optional[str],
         client_meta: Optional[Dict[str, Any]],
-        payload_raw: Optional[str],
     ) -> Tuple["IngestJobRecord", bool]:
         """Synchronous create_job - runs in thread pool.
 
@@ -199,29 +191,6 @@ class AsyncIngestJobStore:
             # and insert are atomic with respect to other writers.
             conn.execute("BEGIN IMMEDIATE")
 
-            def _payload_has_core(job: "IngestJobRecord") -> bool:
-                """Return True when job has enough payload to execute safely."""
-                if job.user_tokens and any(str(x).strip() for x in job.user_tokens):
-                    pass
-                else:
-                    return False
-                if job.turns and any(isinstance(t, dict) and str(t.get("text") or t.get("content") or "").strip() for t in job.turns):
-                    return True
-                # Allow raw payload to supply turns when stored turns got pruned/corrupted.
-                raw = str(job.payload_raw or "").strip()
-                if not raw:
-                    return False
-                try:
-                    data = json.loads(raw)
-                    if not isinstance(data, dict):
-                        return False
-                    turns_val = data.get("turns")
-                    if not isinstance(turns_val, list) or not turns_val:
-                        return False
-                    return any(isinstance(t, dict) and str(t.get("text") or t.get("content") or "").strip() for t in turns_val)
-                except Exception:
-                    return False
-
             # Check for existing job with same commit_id (within transaction)
             if cid:
                 cursor = conn.execute(
@@ -232,18 +201,8 @@ class AsyncIngestJobStore:
                 if row:
                     existing_job = self._get_job_sync_internal(conn, str(row[0]))
                     if existing_job is not None:
-                        # Never let a corrupted/empty job permanently block a commit_id.
-                        # If existing payload is unusable, drop it and allow a new job to be created.
-                        if existing_job.status != "COMPLETED" and not _payload_has_core(existing_job):
-                            conn.execute("DELETE FROM ingest_jobs WHERE job_id=?", (str(existing_job.job_id),))
-                            conn.execute(
-                                "DELETE FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
-                                (sid, cid),
-                            )
-                            existing_job = None
-                        else:
-                            conn.rollback()
-                            return existing_job, False
+                        conn.rollback()
+                        return existing_job, False
 
             job_id = f"job_{uuid.uuid4().hex[:12]}"
             now = _now_iso()
@@ -273,7 +232,6 @@ class AsyncIngestJobStore:
                 cursor_committed=cursor_val,
                 turns=list(turns),
                 client_meta=dict(client_meta or {}),
-                payload_raw=(str(payload_raw) if payload_raw is not None else None),
             )
             self._upsert_job_sync_internal(conn, record)
             if cid:
@@ -308,7 +266,6 @@ class AsyncIngestJobStore:
         turns: List[Dict[str, Any]],
         base_turn_id: Optional[str],
         client_meta: Optional[Dict[str, Any]],
-        payload_raw: Optional[str] = None,
     ) -> Tuple["IngestJobRecord", bool]:
         """Create or retrieve an ingest job with commit_id idempotency.
 
@@ -323,7 +280,7 @@ class AsyncIngestJobStore:
             return await asyncio.to_thread(
                 self._create_job_sync,
                 session_id, commit_id, tenant_id, api_key_id, request_id,
-                user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta, payload_raw,
+                user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta,
             )
 
     def _get_job_sync(self, job_id: str) -> Optional["IngestJobRecord"]:
@@ -334,17 +291,12 @@ class AsyncIngestJobStore:
         finally:
             conn.close()
 
-    def _get_columns_sync(self, conn: sqlite3.Connection) -> List[str]:
-        cursor = conn.execute("PRAGMA table_info(ingest_jobs)")
-        return [row[1] for row in cursor.fetchall()]
-
     def _get_job_sync_internal(self, conn: sqlite3.Connection, job_id: str) -> Optional["IngestJobRecord"]:
-        columns = self._get_columns_sync(conn)
         cursor = conn.execute("SELECT * FROM ingest_jobs WHERE job_id=?", (str(job_id),))
         row = cursor.fetchone()
         if not row:
             return None
-        return self._row_to_record(row, columns)
+        return self._row_to_record(row)
 
     async def get_job(self, job_id: str) -> Optional["IngestJobRecord"]:
         return await asyncio.to_thread(self._get_job_sync, job_id)
@@ -372,10 +324,9 @@ class AsyncIngestJobStore:
         conn = self._get_conn_sync()
         try:
             qs = ",".join("?" for _ in statuses)
-            columns = self._get_columns_sync(conn)
             cursor = conn.execute(f"SELECT * FROM ingest_jobs WHERE status IN ({qs})", tuple(statuses))
             rows = cursor.fetchall()
-            return [self._row_to_record(row, columns) for row in rows]
+            return [self._row_to_record(row) for row in rows]
         finally:
             conn.close()
 
@@ -469,82 +420,14 @@ class AsyncIngestJobStore:
             job_id, marks, pin_intents, metrics_patch,
         )
 
-    def _prune_payload_sync(self, job_id: str) -> bool:
-        conn = self._get_conn_sync()
-        try:
-            job = self._get_job_sync_internal(conn, job_id)
-            if job is None:
-                return False
-            if str(job.status) != "COMPLETED":
-                return False
-            job.turns = []
-            job.client_meta = {}
-            job.stage2_marks = []
-            job.stage2_pin_intents = []
-            job.payload_raw = None
-            job.updated_at = _now_iso()
-            self._upsert_job_sync_internal(conn, job)
-            conn.commit()
-            return True
-        finally:
-            conn.close()
-
-    async def prune_payload(self, job_id: str) -> bool:
-        return await asyncio.to_thread(self._prune_payload_sync, job_id)
-
-    def _purge_jobs_sync(
-        self,
-        statuses: List[str],
-        older_than_iso: Optional[str],
-        require_no_retry: bool,
-    ) -> int:
-        if not statuses:
-            return 0
-        conn = self._get_conn_sync()
-        try:
-            qs = ",".join("?" for _ in statuses)
-            cursor = conn.execute(
-                f"SELECT job_id, session_id, commit_id, next_retry_at, updated_at FROM ingest_jobs WHERE status IN ({qs})",
-                tuple(statuses),
-            )
-            rows = cursor.fetchall()
-            purged = 0
-            for job_id, session_id, commit_id, next_retry_at, updated_at in rows:
-                if older_than_iso and str(updated_at or "") >= str(older_than_iso):
-                    continue
-                if require_no_retry and str(next_retry_at or "").strip():
-                    continue
-                conn.execute("DELETE FROM ingest_jobs WHERE job_id=?", (str(job_id),))
-                if commit_id:
-                    conn.execute(
-                        "DELETE FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
-                        (str(session_id), str(commit_id)),
-                    )
-                purged += 1
-            conn.commit()
-            return purged
-        finally:
-            conn.close()
-
-    async def purge_jobs(
-        self,
-        *,
-        statuses: List[str],
-        older_than_iso: Optional[str],
-        require_no_retry: bool = False,
-    ) -> int:
-        return await asyncio.to_thread(
-            self._purge_jobs_sync, statuses, older_than_iso, require_no_retry,
-        )
-
     def _upsert_job_sync_internal(self, conn: sqlite3.Connection, record: "IngestJobRecord") -> None:
         conn.execute(
             """
             INSERT OR REPLACE INTO ingest_jobs(
                 job_id, session_id, commit_id, tenant_id, api_key_id, request_id, user_tokens, memory_domain, llm_policy, status,
                 attempts, next_retry_at, last_error, metrics, created_at, updated_at, cursor_committed, turns, client_meta,
-                stage2_marks, stage2_pin_intents, payload_raw
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                stage2_marks, stage2_pin_intents
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 record.job_id,
@@ -568,19 +451,10 @@ class AsyncIngestJobStore:
                 json.dumps(record.client_meta, ensure_ascii=False) if record.client_meta else None,
                 json.dumps(record.stage2_marks, ensure_ascii=False) if record.stage2_marks else None,
                 json.dumps(record.stage2_pin_intents, ensure_ascii=False) if record.stage2_pin_intents else None,
-                record.payload_raw,
             ),
         )
 
-    def _row_to_record(self, row: Tuple[Any, ...], columns: List[str]) -> "IngestJobRecord":
-        col_map = {name: idx for idx, name in enumerate(columns)}
-
-        def _get_col(name: str) -> Any:
-            idx = col_map.get(name)
-            if idx is None or idx >= len(row):
-                return None
-            return row[idx]
-
+    def _row_to_record(self, row: Tuple[Any, ...]) -> "IngestJobRecord":
         def _safe_json_list(val: Any) -> list:
             """Safely parse JSON list, handling empty/whitespace strings."""
             if not val or not str(val).strip():
@@ -600,26 +474,25 @@ class AsyncIngestJobStore:
                 return {}
 
         return IngestJobRecord(
-            job_id=str(_get_col("job_id") or ""),
-            session_id=str(_get_col("session_id") or ""),
-            commit_id=(str(_get_col("commit_id")) if _get_col("commit_id") is not None else None),
-            tenant_id=str(_get_col("tenant_id") or ""),
-            api_key_id=(str(_get_col("api_key_id")) if _get_col("api_key_id") else None),
-            request_id=(str(_get_col("request_id")) if _get_col("request_id") else None),
-            user_tokens=_safe_json_list(_get_col("user_tokens")),
-            memory_domain=str(_get_col("memory_domain") or ""),
-            llm_policy=str(_get_col("llm_policy") or ""),
-            status=str(_get_col("status") or ""),
-            attempts=_safe_json_dict(_get_col("attempts")),
-            next_retry_at=(str(_get_col("next_retry_at")) if _get_col("next_retry_at") else None),
-            last_error=_safe_json_dict(_get_col("last_error")),
-            metrics=_safe_json_dict(_get_col("metrics")),
-            created_at=str(_get_col("created_at") or ""),
-            updated_at=str(_get_col("updated_at") or ""),
-            cursor_committed=(str(_get_col("cursor_committed")) if _get_col("cursor_committed") else None),
-            turns=_safe_json_list(_get_col("turns")),
-            client_meta=_safe_json_dict(_get_col("client_meta")),
-            stage2_marks=_safe_json_list(_get_col("stage2_marks")),
-            stage2_pin_intents=_safe_json_list(_get_col("stage2_pin_intents")),
-            payload_raw=(str(_get_col("payload_raw")) if _get_col("payload_raw") else None),
+            job_id=str(row[0]),
+            session_id=str(row[1]),
+            commit_id=(str(row[2]) if row[2] is not None else None),
+            tenant_id=str(row[3]),
+            api_key_id=(str(row[4]) if len(row) > 4 and row[4] else None),
+            request_id=(str(row[5]) if len(row) > 5 and row[5] else None),
+            user_tokens=_safe_json_list(row[6]),
+            memory_domain=str(row[7]),
+            llm_policy=str(row[8]),
+            status=str(row[9]),
+            attempts=_safe_json_dict(row[10]),
+            next_retry_at=(str(row[11]) if row[11] else None),
+            last_error=_safe_json_dict(row[12]),
+            metrics=_safe_json_dict(row[13]),
+            created_at=str(row[14]),
+            updated_at=str(row[15]),
+            cursor_committed=(str(row[16]) if row[16] else None),
+            turns=_safe_json_list(row[17]),
+            client_meta=_safe_json_dict(row[18]),
+            stage2_marks=_safe_json_list(row[19]) if len(row) > 19 else [],
+            stage2_pin_intents=_safe_json_list(row[20]) if len(row) > 20 else [],
         )

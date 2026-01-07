@@ -22,15 +22,6 @@ _metrics: Dict[str, Any] = {
     "request_too_large_total": 0,
     "errors_4xx_total": 0,
     "errors_5xx_total": 0,
-    # usage (global counters, best-effort)
-    "usage_llm_calls_total": 0,
-    "usage_llm_prompt_tokens_total": 0,
-    "usage_llm_completion_tokens_total": 0,
-    "usage_llm_total_tokens_total": 0,
-    "usage_llm_cost_usd_total": 0.0,
-    "usage_embedding_calls_total": 0,
-    "usage_embedding_tokens_total": 0,
-    "usage_embedding_cost_usd_total": 0.0,
 }
 
 # simple histogram buckets for search latency (ms)
@@ -204,23 +195,6 @@ def as_prometheus_text() -> str:
     lines.append(f"memory_throttled_requests_total {int(m.get('throttled_requests_total', 0))}")
     lines.append("# TYPE memory_request_too_large_total counter")
     lines.append(f"memory_request_too_large_total {int(m.get('request_too_large_total', 0))}")
-    # usage counters
-    lines.append("# TYPE memory_usage_llm_calls_total counter")
-    lines.append(f"memory_usage_llm_calls_total {int(m.get('usage_llm_calls_total', 0))}")
-    lines.append("# TYPE memory_usage_llm_prompt_tokens_total counter")
-    lines.append(f"memory_usage_llm_prompt_tokens_total {int(m.get('usage_llm_prompt_tokens_total', 0))}")
-    lines.append("# TYPE memory_usage_llm_completion_tokens_total counter")
-    lines.append(f"memory_usage_llm_completion_tokens_total {int(m.get('usage_llm_completion_tokens_total', 0))}")
-    lines.append("# TYPE memory_usage_llm_total_tokens_total counter")
-    lines.append(f"memory_usage_llm_total_tokens_total {int(m.get('usage_llm_total_tokens_total', 0))}")
-    lines.append("# TYPE memory_usage_llm_cost_usd_total counter")
-    lines.append(f"memory_usage_llm_cost_usd_total {float(m.get('usage_llm_cost_usd_total', 0.0))}")
-    lines.append("# TYPE memory_usage_embedding_calls_total counter")
-    lines.append(f"memory_usage_embedding_calls_total {int(m.get('usage_embedding_calls_total', 0))}")
-    lines.append("# TYPE memory_usage_embedding_tokens_total counter")
-    lines.append(f"memory_usage_embedding_tokens_total {int(m.get('usage_embedding_tokens_total', 0))}")
-    lines.append("# TYPE memory_usage_embedding_cost_usd_total counter")
-    lines.append(f"memory_usage_embedding_cost_usd_total {float(m.get('usage_embedding_cost_usd_total', 0.0))}")
     lines.append("# TYPE memory_graph_requests_total counter")
     lines.append(f"memory_graph_requests_total {int(m.get('graph_requests_total', 0))}")
     if _graph_request_counters:

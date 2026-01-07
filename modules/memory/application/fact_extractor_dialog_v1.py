@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 import json
 
-from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_env
+from modules.memory.application.llm_adapter import build_llm_from_env
 
 
 # IMPORTANT: keep in sync with `benchmark/scripts/step2_extract_facts.py::SYSTEM_PROMPT`.
@@ -96,11 +96,9 @@ def build_dialog_fact_extractor_v1_from_env(
     *,
     session_id: str,
     reference_time_iso: Optional[str] = None,
-    adapter: Optional[LLMAdapter] = None,
 ) -> Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]]:
     """Build a fact extractor using the project LLM adapter (returns None if LLM is not configured)."""
-    if adapter is None:
-        adapter = build_llm_from_env()
+    adapter = build_llm_from_env()
     if adapter is None:
         return None
 

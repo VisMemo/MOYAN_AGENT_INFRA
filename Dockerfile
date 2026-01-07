@@ -25,9 +25,7 @@ FROM nvidia/cuda:12.1.1-runtime-ubuntu22.04 AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install Python 3.11 and build dependencies
-RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list \
-    && apt-get update -o Acquire::Retries=5 \
-    && apt-get install -y --no-install-recommends --fix-missing \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 \
     python3.11-venv \
     python3.11-dev \
@@ -84,9 +82,7 @@ LABEL org.opencontainers.image.version="1.0.0"
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies only (no build tools)
-RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list \
-    && apt-get update -o Acquire::Retries=5 \
-    && apt-get install -y --no-install-recommends --fix-missing \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 \
     python3.11-venv \
     libgl1-mesa-glx \
@@ -110,7 +106,7 @@ COPY --from=builder /app/.venv /app/.venv
 
 # Set up environment
 ENV PATH="/app/.venv/bin:$PATH"
-ENV PYTHONPATH="/app"
+ENV PYTHONPATH="/app:$PYTHONPATH"
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
@@ -156,3 +152,4 @@ EXPOSE 8000
 
 # Default entrypoint - initializes collections, then starts server
 ENTRYPOINT ["/app/entrypoint.sh"]
+

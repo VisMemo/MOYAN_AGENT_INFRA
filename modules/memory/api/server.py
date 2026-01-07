@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import os
 import threading
 import uuid
@@ -16,7 +15,7 @@ import httpx
 import jwt
 from jwt import InvalidTokenError, PyJWKClient
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import PlainTextResponse, JSONResponse
+from fastapi.responses import PlainTextResponse
 try:
     from dotenv import load_dotenv  # type: ignore
     import os as _os
@@ -31,25 +30,17 @@ except Exception:
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
-from modules.memory.application.config import (
-    load_memory_config,
-    get_ann_settings,
-    get_graph_settings,
-    get_search_weights,
-)
+from modules.memory.application.config import load_memory_config
 from modules.memory.application.metrics import (
     get_metrics,
     as_prometheus_text,
     record_graph_request,
     add_graph_latency,
     record_ttl_cleanup,
-    add,
     inc,
 )
 from modules.memory.application.llm_adapter import (
-    LLMAdapter,
     LLMUsageContext,
-    build_llm_from_byok,
     reset_llm_usage_context,
     reset_llm_usage_hook,
     set_llm_usage_context,
@@ -67,7 +58,6 @@ from modules.memory.application.turn_mark_extractor_dialog_v1 import (
 )
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
-from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail, EmbeddingUsage
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
@@ -84,15 +74,14 @@ HIGH_COST_TIMEOUT_FALLBACK = 15.0
 HIGH_COST_FAILURE_THRESHOLD = 4
 HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
+INGEST_RETRY_DELAYS_S = [60, 300, 1800, 7200]
+INGEST_MAX_RETRY_ATTEMPTS = int(os.getenv("MEMORY_INGEST_MAX_RETRY_ATTEMPTS", "0") or 0)
+
 PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
 PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
-    "/api/list": "memory.read",
-    "/ingest": "memory.write",
     "/ingest/dialog/v1": "memory.write",
-    "/ingest/jobs/execute": "memory.write",
     "/ingest/jobs/": "memory.read",
     "/ingest/sessions/": "memory.read",
-    "/retrieval": "memory.read",
     "/retrieval/dialog/v2": "memory.read",
     "/search": "memory.read",
     "/timeline_summary": "memory.read",
@@ -363,16 +352,7 @@ def create_service() -> MemoryService:
     except Exception:
         pass
     audit = AuditStore()
-    
-    # Initialize usage WAL if not already active (ensure singleton usage)
-    global _usage_wal
-    if _usage_wal is None:
-        try:
-            _usage_wal = _init_usage_wal()
-        except Exception:
-            pass
-            
-    return MemoryService(qdr, neo, audit, usage_wal=_usage_wal)
+    return MemoryService(qdr, neo, audit)
 
 
 def _auth_settings() -> dict:
@@ -605,64 +585,6 @@ def _check_scope(ctx: AuthContext, required_scope: Optional[str]) -> None:
         raise HTTPException(status_code=403, detail="insufficient_scope")
 
 
-def _lookup_scope_mapping(path: str) -> tuple[Optional[str], bool]:
-    """Return (required_scope, matched_explicit_rule)."""
-    if path in PUBLIC_PATHS:
-        return None, True
-    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
-        if pattern.endswith("/") and path.startswith(pattern):
-            return scope, True
-        if path == pattern:
-            return scope, True
-    return "memory.admin", False
-
-
-def _category_for_path(path: str) -> tuple[str, str]:
-    """Business-domain classification used by /api/list."""
-    if path in PUBLIC_PATHS or path.startswith("/metrics"):
-        return "health_metrics", "健康与监控"
-    if path.startswith("/ingest"):
-        return "ingest", "写入与任务"
-    if path.startswith("/retrieval"):
-        return "retrieval", "检索编排"
-    if path in {"/search", "/timeline_summary", "/object_search", "/speech_search", "/entity_event_anchor"}:
-        return "search", "核心检索"
-    if path.startswith("/graph"):
-        return "graph", "图谱接口"
-    if path.startswith("/config"):
-        return "config", "配置管理"
-    if path.startswith("/admin") or path.startswith("/equiv") or path in {
-        "/write",
-        "/update",
-        "/delete",
-        "/link",
-        "/rollback",
-        "/batch_delete",
-        "/batch_link",
-    }:
-        return "admin", "管理接口"
-    if path.startswith("/api/"):
-        return "meta", "元信息"
-    return "other", "其他"
-
-
-def _iter_api_routes() -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    for r in app.routes:
-        path = getattr(r, "path", None)
-        if not path or not isinstance(path, str):
-            continue
-        if path.startswith("/docs") or path.startswith("/openapi") or path.startswith("/redoc"):
-            continue
-        methods = list(getattr(r, "methods", []) or [])
-        # Drop implicit HEAD/OPTIONS to reduce noise for callers.
-        methods = sorted({m for m in methods if m and m.upper() not in {"HEAD", "OPTIONS"}})
-        out.append({"path": path, "methods": methods})
-    out.sort(key=lambda x: (x["path"], ",".join(x["methods"])))
-    return out
-
-
-
 def _authenticate_request(request: Request) -> AuthContext:
     settings = _auth_settings()
     header = settings.get("header") or "X-API-Token"
@@ -727,18 +649,6 @@ async def _get_request_body_bytes(request: Request) -> bytes:
     body = await request.body()
     request._body = body
     return body
-
-
-def _parse_payload_raw(payload_raw: Optional[str]) -> Optional[Dict[str, Any]]:
-    if not payload_raw:
-        return None
-    try:
-        if isinstance(payload_raw, (bytes, bytearray)):
-            payload_raw = payload_raw.decode("utf-8")
-        data = json.loads(payload_raw)
-        return dict(data) if isinstance(data, dict) else None
-    except Exception:
-        return None
 
 
 async def _require_signature(request: Request, ctx: AuthContext) -> None:
@@ -878,93 +788,6 @@ def _request_id_from_request(request: Request) -> Optional[str]:
     if rid:
         return str(rid).strip()
     return getattr(request.state, "request_id", None)
-
-
-def _resolve_llm_adapter_from_client_meta(
-    client_meta: Optional[Dict[str, Any]],
-) -> Tuple[Optional[LLMAdapter], str, str]:
-    """Resolve per-request LLM adapter from client_meta.llm_* (BYOK or platform)."""
-    if not isinstance(client_meta, dict):
-        return None, "platform", "missing"
-    llm_mode = str(client_meta.get("llm_mode") or "").strip().lower()
-    provider = str(client_meta.get("llm_provider") or "").strip()
-    model = str(client_meta.get("llm_model") or "").strip()
-    api_key = str(client_meta.get("llm_api_key") or "").strip()
-    base_url = str(
-        client_meta.get("llm_base_url")
-        or client_meta.get("llm_api_base")
-        or ""
-    ).strip()
-
-    has_any = bool(provider or model or api_key or base_url)
-    if llm_mode == "platform":
-        return None, "platform", "platform"
-    if not llm_mode and not has_any:
-        return None, "platform", "missing"
-    if provider and model and api_key:
-        adapter = build_llm_from_byok(
-            provider=provider,
-            model=model,
-            api_key=api_key,
-            base_url=(base_url if base_url else None),
-        )
-        if adapter is None:
-            return None, "platform", "adapter_missing"
-        return adapter, "byok", "hit"
-    if llm_mode == "byok":
-        if provider and model and not api_key:
-            return None, "platform", "platform_key_missing"
-        return None, "platform", "config_incomplete"
-    if provider or model or api_key:
-        return None, "platform", "config_incomplete"
-    return None, "platform", "missing"
-
-
-def _missing_core_requirements(missing: List[str], *, target: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=400,
-        content={
-            "code": "missing_core_requirements",
-            "message": f"Missing required data for core {target}",
-            "missing": list(missing),
-        },
-    )
-
-
-def _llm_meta_missing(client_meta: Optional[Dict[str, Any]]) -> List[str]:
-    if not isinstance(client_meta, dict):
-        return []
-    llm_mode = str(client_meta.get("llm_mode") or "").strip().lower()
-    provider = str(client_meta.get("llm_provider") or "").strip()
-    model = str(client_meta.get("llm_model") or "").strip()
-    api_key = str(client_meta.get("llm_api_key") or "").strip()
-    base_url = str(
-        client_meta.get("llm_base_url")
-        or client_meta.get("llm_api_base")
-        or ""
-    ).strip()
-    has_any = bool(provider or model or api_key or base_url)
-    if llm_mode == "platform" or (not llm_mode and not has_any):
-        return []
-    missing: List[str] = []
-    if not provider:
-        missing.append("client_meta.llm_provider")
-    if not model:
-        missing.append("client_meta.llm_model")
-    if not api_key:
-        missing.append("client_meta.llm_api_key")
-    return missing
-
-
-def _client_meta_missing(client_meta: Optional[Dict[str, Any]]) -> List[str]:
-    missing: List[str] = []
-    if not isinstance(client_meta, dict):
-        return ["client_meta.memory_policy", "client_meta.user_id"]
-    if not str(client_meta.get("memory_policy") or "").strip():
-        missing.append("client_meta.memory_policy")
-    if not str(client_meta.get("user_id") or "").strip():
-        missing.append("client_meta.user_id")
-    return missing
 
 
 def _resolve_rate_limit_key(request: Request) -> str:
@@ -1112,11 +935,11 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
 
 _ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
 ingest_store = AsyncIngestJobStore({"sqlite_path": _ingest_db_path})
+_ingest_tasks: Dict[str, asyncio.Task] = {}
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
 _usage_wal_task: Optional[asyncio.Task] = None
 _llm_usage_hook_token: Optional[object] = None
-_embedding_usage_hook_token: Optional[object] = None
 
 
 def _init_usage_wal() -> Optional[UsageWAL]:
@@ -1160,70 +983,46 @@ def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
         return
     seed = f"{tenant_id}|{api_key_id or ''}|{anchor}|{stage}|{call_index_int}"
     event_id = _hash_usage_event_id("llm", seed)
-    byok_route = str(payload.get("byok_route") or "").strip()
-    byok = byok_route == "byok"
-    prompt_tokens = int(payload.get("prompt_tokens") or 0)
-    completion_tokens = int(payload.get("completion_tokens") or 0)
-    total_tokens = int(payload.get("total_tokens") or 0) or (prompt_tokens + completion_tokens)
-    usage = TokenUsageDetail(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        cost_usd=(float(payload.get("cost_usd")) if payload.get("cost_usd") is not None else None),
+    _emit_usage_event(
+        {
+            "event_id": event_id,
+            "event_type": "llm",
+            "tenant_id": tenant_id,
+            "api_key_id": api_key_id,
+            "request_id": request_id,
+            "job_id": job_id,
+            "session_id": session_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "metrics": {
+                "stage": stage,
+                "provider": payload.get("provider"),
+                "model": payload.get("model"),
+                "prompt_tokens": payload.get("prompt_tokens"),
+                "completion_tokens": payload.get("completion_tokens"),
+                "total_tokens": payload.get("total_tokens"),
+                "tokens_missing": bool(payload.get("tokens_missing")),
+                "call_index": call_index_int,
+                "source": payload.get("source"),
+            },
+        }
     )
-    try:
-        add("usage_llm_calls_total", 1)
-        add("usage_llm_prompt_tokens_total", prompt_tokens)
-        add("usage_llm_completion_tokens_total", completion_tokens)
-        add("usage_llm_total_tokens_total", total_tokens)
-        if usage.cost_usd is not None:
-            add("usage_llm_cost_usd_total", float(usage.cost_usd))
-    except Exception:
-        pass
-    evt = UsageEvent(
-        event_id=event_id,
-        event_type="llm",
-        tenant_id=tenant_id,
-        api_key_id=api_key_id,
-        request_id=request_id,
-        job_id=job_id,
-        session_id=session_id,
-        stage=stage,
-        source=str(payload.get("source") or "").strip() or None,
-        call_index=call_index_int,
-        provider=str(payload.get("provider") or "unknown"),
-        model=str(payload.get("model") or "unknown"),
-        billable=not byok,
-        byok=byok,
-        usage=usage,
-        status=str(payload.get("status") or "ok"),
-        error_code=(str(payload.get("error_code") or "").strip() or None),
-        error_detail=(str(payload.get("error_detail") or "").strip() or None),
-        meta={
-            "tokens_missing": bool(payload.get("tokens_missing")),
-            "byok_route": byok_route or None,
-            "credential_fingerprint": payload.get("credential_fingerprint"),
-            "resolver_status": payload.get("resolver_status"),
-            "generation_id": payload.get("generation_id"),
-        },
-    )
-    _emit_usage_event(evt.model_dump())
 
 
-def _handle_embedding_usage_event(usage: EmbeddingUsage) -> None:
-    """Best-effort embedding usage metrics/WAL.
+def _next_retry_delay_s(attempt: int) -> int:
+    if attempt <= 0:
+        return int(INGEST_RETRY_DELAYS_S[0])
+    if attempt <= len(INGEST_RETRY_DELAYS_S):
+        return int(INGEST_RETRY_DELAYS_S[attempt - 1])
+    return int(INGEST_RETRY_DELAYS_S[-1])
 
-    EmbeddingUsage hook does not carry tenant context; record global counters only.
-    """
-    try:
-        tokens = int(getattr(usage, "tokens", 0) or 0)
-        add("usage_embedding_calls_total", 1)
-        add("usage_embedding_tokens_total", tokens)
-        cost_usd = getattr(usage, "cost_usd", None)
-        if cost_usd is not None:
-            add("usage_embedding_cost_usd_total", float(cost_usd))
-    except Exception:
-        return
+
+def _track_ingest_task(job_id: str, task: asyncio.Task) -> None:
+    _ingest_tasks[job_id] = task
+
+    def _cleanup(_task: asyncio.Task) -> None:
+        _ingest_tasks.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
 
 
 async def _run_ingest_job(
@@ -1233,7 +1032,6 @@ async def _run_ingest_job(
     user_tokens: List[str],
     memory_domain: str,
     llm_policy: str,
-    payload: Optional[Dict[str, Any]] = None,
 ) -> None:
     # Use asyncio.to_thread to prevent SQLite blocking the event loop
     record = await ingest_store.get_job(job_id)
@@ -1242,120 +1040,108 @@ async def _run_ingest_job(
     if record.status == "COMPLETED":
         return
 
-    payload_data = payload or _parse_payload_raw(record.payload_raw)
-    turns = list(record.turns or [])
-    client_meta = dict(record.client_meta or {})
-    if isinstance(payload_data, dict):
-        payload_turns = payload_data.get("turns")
-        if isinstance(payload_turns, list) and payload_turns:
-            turns = list(payload_turns)
-        payload_meta = payload_data.get("client_meta")
-        if isinstance(payload_meta, dict):
-            client_meta = dict(payload_meta)
-        payload_tokens = payload_data.get("user_tokens")
-        if isinstance(payload_tokens, list) and payload_tokens:
-            user_tokens = [str(x).strip() for x in payload_tokens if str(x).strip()]
-        payload_domain = payload_data.get("memory_domain")
-        if payload_domain:
-            memory_domain = str(payload_domain)
-        payload_llm = payload_data.get("llm_policy")
-        if payload_llm:
-            llm_policy = str(payload_llm)
-
-    # Guardrails: never block on an invalid/corrupted job payload.
-    if not user_tokens:
-        err = {"stage": "stage3", "code": "invalid_job_payload", "message": "user_tokens must be non-empty"}
-        await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
-        return
-    if not turns:
-        err = {"stage": "stage3", "code": "invalid_job_payload", "message": "turns must be non-empty"}
-        await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
-        return
-
     await ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
-    llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
+    client_meta = dict(record.client_meta or {})
     stage2_strict = bool(client_meta.get("stage2_strict")) if client_meta.get("stage2_strict") is not None else False
-    # Stage2 (turn marks) default is OFF: worker-driven ingest should never be blocked by LLM marking.
-    # Enable explicitly via client_meta.stage2_enabled=true or env MEMORY_STAGE2_ENABLED=true.
-    stage2_enabled = client_meta.get("stage2_enabled")
-    if stage2_enabled is None:
-        stage2_enabled_env = str(os.getenv("MEMORY_STAGE2_ENABLED", "false")).strip().lower()
-        stage2_enabled = stage2_enabled_env not in ("0", "false", "no", "")
-    stage2_enabled = bool(stage2_enabled)
     stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
     stage3_extract = bool(client_meta.get("stage3_extract")) if client_meta.get("stage3_extract") is not None else True
     if not marks:
-        if not stage2_enabled or stage2_skip_llm:
-            marks = default_marks_keep_all(turns)
-        else:
-            extractor = build_turn_mark_extractor_v1_from_env(adapter=llm_adapter)
-            if extractor is None:
-                if str(llm_policy or "best_effort").lower() == "require":
-                    err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
-                    await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+        extractor = None if stage2_skip_llm else build_turn_mark_extractor_v1_from_env()
+        if extractor is None:
+            if str(llm_policy or "best_effort").lower() == "require":
+                err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
+                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = await ingest_store.get_job(job_id)
+                if record is None:
                     return
-                marks = default_marks_keep_all(turns)
-            else:
-                try:
-                    ctx_token = set_llm_usage_context(
-                        LLMUsageContext(
-                            tenant_id=str(record.tenant_id),
-                            api_key_id=(str(record.api_key_id) if record.api_key_id else None),
-                            request_id=(str(record.request_id) if record.request_id else None),
-                            stage="stage2",
-                            job_id=str(record.job_id),
-                            session_id=str(record.session_id),
-                            call_index=None,
-                            source="turn_mark_extractor",
-                            byok_route=llm_route,
-                            resolver_status=llm_status,
-                        )
+                attempt = int(record.attempts.get("stage2", 0))
+                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+                    await ingest_store.update_status(job_id, status="PAUSED")
+                    return
+                delay = _next_retry_delay_s(attempt)
+                next_retry = datetime.now(timezone.utc).timestamp() + delay
+                await ingest_store.update_status(
+                    job_id,
+                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+                )
+                async def _retry() -> None:
+                    await asyncio.sleep(float(delay))
+                    await _run_ingest_job(
+                        job_id=job_id,
+                        tenant_id=str(tenant_id),
+                        user_tokens=list(user_tokens),
+                        memory_domain=str(memory_domain),
+                        llm_policy=str(llm_policy),
                     )
-                    try:
-                        raw_marks = extractor(list(turns))
-                    finally:
-                        reset_llm_usage_context(ctx_token)
-                    marks = validate_and_normalize_marks(turns=turns, marks=raw_marks, strict=stage2_strict)
-                except Exception as exc:
-                    err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
-                    await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
+                return
+            marks = default_marks_keep_all(record.turns)
+        else:
+            try:
+                ctx_token = set_llm_usage_context(
+                    LLMUsageContext(
+                        tenant_id=str(record.tenant_id),
+                        api_key_id=(str(record.api_key_id) if record.api_key_id else None),
+                        request_id=(str(record.request_id) if record.request_id else None),
+                        stage="stage2",
+                        job_id=str(record.job_id),
+                        session_id=str(record.session_id),
+                        call_index=None,
+                        source="turn_mark_extractor",
+                    )
+                )
+                try:
+                    raw_marks = extractor(list(record.turns))
+                finally:
+                    reset_llm_usage_context(ctx_token)
+                marks = validate_and_normalize_marks(turns=record.turns, marks=raw_marks, strict=stage2_strict)
+            except Exception as exc:
+                err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                record = await ingest_store.get_job(job_id)
+                if record is None:
                     return
-        pin_intents = generate_pin_intents(turns, marks, window=4)
+                attempt = int(record.attempts.get("stage2", 0))
+                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+                    await ingest_store.update_status(job_id, status="PAUSED")
+                    return
+                delay = _next_retry_delay_s(attempt)
+                next_retry = datetime.now(timezone.utc).timestamp() + delay
+                await ingest_store.update_status(
+                    job_id,
+                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+                )
+                async def _retry() -> None:
+                    await asyncio.sleep(float(delay))
+                    await _run_ingest_job(
+                        job_id=job_id,
+                        tenant_id=str(tenant_id),
+                        user_tokens=list(user_tokens),
+                        memory_domain=str(memory_domain),
+                        llm_policy=str(llm_policy),
+                    )
+                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
+                return
+        pin_intents = generate_pin_intents(record.turns, marks, window=4)
         await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
     elif marks and not pin_intents:
-        pin_intents = generate_pin_intents(turns, marks, window=4)
+        pin_intents = generate_pin_intents(record.turns, marks, window=4)
         if pin_intents:
             await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
 
-    kept_turns_list = apply_turn_marks(turns, marks) if marks else list(turns)
-    relaxed_keep_all = False
-    if not kept_turns_list and turns:
-        kept_turns_list = list(turns)
-        relaxed_keep_all = True
+    kept_turns_list = apply_turn_marks(record.turns, marks) if marks else list(record.turns)
     kept_turns = len(kept_turns_list)
     await ingest_store.update_status(
         job_id,
         status="STAGE3_RUNNING", stage="stage3", attempt_inc=True,
-        metrics_patch={"kept_turns": kept_turns, "kept_turns_relaxed": bool(relaxed_keep_all)},
+        metrics_patch={"kept_turns": kept_turns},
     )
     try:
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
-        fact_extractor_override = None
-        if llm_adapter is not None:
-            try:
-                from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import (
-                    build_dialog_tkg_knowledge_extractor_v1_from_env,
-                )
-
-                fact_extractor_override = build_dialog_tkg_knowledge_extractor_v1_from_env(
-                    session_id=str(record.session_id),
-                    reference_time_iso=None,
-                    adapter=llm_adapter,
-                )
-            except Exception:
-                fact_extractor_override = None
         ctx_token = set_llm_usage_context(
             LLMUsageContext(
                 tenant_id=str(record.tenant_id),
@@ -1366,8 +1152,6 @@ async def _run_ingest_job(
                 session_id=str(record.session_id),
                 call_index=None,
                 source="session_write",
-                byok_route=llm_route,
-                resolver_status=llm_status,
             )
         )
         try:
@@ -1381,7 +1165,6 @@ async def _run_ingest_job(
                 llm_policy=str(llm_policy),
                 extra_facts=list(extra_facts),
                 turn_marks=list(marks),
-                fact_extractor=fact_extractor_override,
                 extract=bool(stage3_extract),
                 write_facts=bool(stage3_extract),
             )
@@ -1403,36 +1186,82 @@ async def _run_ingest_job(
             error=None,
             next_retry_at=None,
         )
-        seed = f"{record.tenant_id}|{record.api_key_id or ''}|{record.job_id}|stage3|0"
-        evt = UsageEvent(
-            event_id=_hash_usage_event_id("write", seed),
-            event_type="write",
-            tenant_id=str(record.tenant_id),
-            api_key_id=(str(record.api_key_id) if record.api_key_id else None),
-            request_id=(str(record.request_id) if record.request_id else None),
-            job_id=str(record.job_id),
-            session_id=str(record.session_id),
-            stage="stage3",
-            source="session_write",
-            provider="memory_service",
-            model="write",
-            billable=False,
-            byok=False,
-            usage=None,
-            status="ok",
-            meta={
-                "archived_turns": int(record.metrics.get("archived_turns") or 0),
-                "kept_turns": int(kept_turns),
-                "graph_nodes_written": int(graph_nodes_written),
-                "vector_points_written": int(vector_written),
-            },
+        _emit_usage_event(
+            {
+                "event_type": "write",
+                "tenant_id": str(record.tenant_id),
+                "api_key_id": (str(record.api_key_id) if record.api_key_id else None),
+                "request_id": (str(record.request_id) if record.request_id else None),
+                "job_id": str(record.job_id),
+                "session_id": str(record.session_id),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "metrics": {
+                    "archived_turns": int(record.metrics.get("archived_turns") or 0),
+                    "kept_turns": int(kept_turns),
+                    "graph_nodes_written": int(graph_nodes_written),
+                    "vector_points_written": int(vector_written),
+                },
+            }
         )
-        _emit_usage_event(evt.model_dump())
     except Exception as exc:
         err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
 
+        record = await ingest_store.get_job(job_id)
+        if record is None:
+            return
+        attempt = int(record.attempts.get("stage3", 0))
+        if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
+            await ingest_store.update_status(job_id, status="PAUSED")
+            return
+        delay = _next_retry_delay_s(attempt)
+        next_retry = datetime.now(timezone.utc).timestamp() + delay
+        await ingest_store.update_status(
+            job_id,
+            next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
+        )
+
+        async def _retry() -> None:
+            await asyncio.sleep(float(delay))
+            await _run_ingest_job(
+                job_id=job_id,
+                tenant_id=str(tenant_id),
+                user_tokens=list(user_tokens),
+                memory_domain=str(memory_domain),
+                llm_policy=str(llm_policy),
+            )
+
+        if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
+            _track_ingest_task(job_id, asyncio.create_task(_retry()))
+
+
+def _schedule_ingest_job(
+    *,
+    job_id: str,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    llm_policy: str,
+) -> None:
+    if job_id in _ingest_tasks and not _ingest_tasks[job_id].done():
         return
+    
+    # Wrap task with a delay to allow HTTP response to be fully sent first.
+    # Without this, the sync SQLite calls in _run_ingest_job block the event loop
+    # before the response can be written to the client.
+    # 0.1s is needed because uvicorn's response sending is also async.
+    async def _delayed_run() -> None:
+        await asyncio.sleep(0.1)  # Yield to event loop, let response fully send
+        await _run_ingest_job(
+            job_id=job_id,
+            tenant_id=str(tenant_id),
+            user_tokens=list(user_tokens),
+            memory_domain=str(memory_domain),
+            llm_policy=str(llm_policy),
+        )
+    
+    task = asyncio.create_task(_delayed_run())
+    _track_ingest_task(job_id, task)
 
 
 # Lazy services (avoid import-time side effects)
@@ -1489,7 +1318,21 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     try:
-        global _usage_wal, _usage_wal_stop, _usage_wal_task, _llm_usage_hook_token, _embedding_usage_hook_token
+        pending_statuses = ["RECEIVED", "STAGE2_FAILED", "STAGE3_FAILED", "STAGE2_RUNNING", "STAGE3_RUNNING"]
+        # Use to_thread to avoid blocking event loop during startup
+        pending_jobs = await ingest_store.list_jobs_by_status(pending_statuses)
+        for job in pending_jobs:
+            _schedule_ingest_job(
+                job_id=job.job_id,
+                tenant_id=str(job.tenant_id),
+                user_tokens=list(job.user_tokens),
+                memory_domain=str(job.memory_domain),
+                llm_policy=str(job.llm_policy),
+            )
+    except Exception:
+        pass
+    try:
+        global _usage_wal, _usage_wal_stop, _usage_wal_task, _llm_usage_hook_token
         if _usage_wal is None:
             _usage_wal = _init_usage_wal()
         if _usage_wal is not None and _usage_wal_task is None:
@@ -1497,27 +1340,12 @@ async def lifespan(app: FastAPI):
             _usage_wal_task = asyncio.create_task(_usage_wal.run_flush_loop(_usage_wal_stop))
         if _usage_wal is not None and _llm_usage_hook_token is None:
             _llm_usage_hook_token = set_llm_usage_hook(_handle_llm_usage_event)
-        if _usage_wal is not None and _embedding_usage_hook_token is None:
-            try:
-                from modules.memory.application.embedding_adapter import set_embedding_usage_hook
-
-                _embedding_usage_hook_token = set_embedding_usage_hook(_handle_embedding_usage_event)
-            except Exception:
-                _embedding_usage_hook_token = None
     except Exception:
         pass
     yield
     if _llm_usage_hook_token is not None:
         reset_llm_usage_hook(_llm_usage_hook_token)
         _llm_usage_hook_token = None
-    if _embedding_usage_hook_token is not None:
-        try:
-            from modules.memory.application.embedding_adapter import reset_embedding_usage_hook
-
-            reset_embedding_usage_hook(_embedding_usage_hook_token)
-        except Exception:
-            pass
-        _embedding_usage_hook_token = None
     if _usage_wal_stop is not None:
         _usage_wal_stop.set()
     if _usage_wal_task is not None:
@@ -1599,15 +1427,11 @@ class IngestCursorBody(BaseModel):
     base_turn_id: Optional[str] = None
 
 
-class IngestExecuteBody(BaseModel):
-    job_id: str
-
-
 class IngestDialogBody(BaseModel):
-    session_id: Optional[str] = None
-    user_tokens: List[str] = []
+    session_id: str
+    user_tokens: List[str]
     memory_domain: str = "dialog"
-    turns: List[Dict[str, Any]] = []
+    turns: List[Dict[str, Any]]
     commit_id: Optional[str] = None
     cursor: Optional[IngestCursorBody] = None
     client_meta: Optional[Dict[str, Any]] = None
@@ -1615,8 +1439,8 @@ class IngestDialogBody(BaseModel):
 
 
 class RetrievalDialogBody(BaseModel):
-    query: Optional[str] = None
-    user_tokens: List[str] = []
+    query: str
+    user_tokens: List[str]
     memory_domain: str = "dialog"
     run_id: Optional[str] = None
     strategy: str = "dialog_v2"
@@ -1629,7 +1453,6 @@ class RetrievalDialogBody(BaseModel):
     tkg_explain: bool = True
     entity_hints: Optional[List[str]] = None
     time_hints: Optional[Dict[str, Any]] = None
-    client_meta: Optional[Dict[str, Any]] = None
 
 
 class WriteBody(BaseModel):
@@ -1667,9 +1490,7 @@ class RollbackBody(BaseModel):
 
 @app.get("/health")
 async def health():
-    result = await svc.health_check()
-    status_code = 200 if result.get("status") == "ok" else 503
-    return JSONResponse(content=result, status_code=status_code)
+    return await svc.health_check()
 
 
 @app.get("/metrics")
@@ -1822,33 +1643,9 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
-    missing: List[str] = []
-    query = str(body.query or "").strip()
-    if not query:
-        missing.append("query")
-    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
-    if not user_tokens:
-        missing.append("user_tokens")
-    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
-    missing.extend(_client_meta_missing(client_meta))
-    missing.extend(_llm_meta_missing(client_meta))
-    if missing:
-        return _missing_core_requirements(missing, target="retrieval")
     llm_ctx_token: Optional[object] = None
-    qa_generate: Optional[Callable[[str, str], str]] = None
-    llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     if bool(body.with_answer):
         _enforce_with_answer(ctx)
-        if llm_adapter is not None:
-            def _gen(system_prompt: str, user_prompt: str) -> str:
-                return llm_adapter.generate(
-                    [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ]
-                )
-
-            qa_generate = _gen
         llm_ctx_token = set_llm_usage_context(
             LLMUsageContext(
                 tenant_id=str(tenant_id),
@@ -1859,8 +1656,6 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 session_id=(str(body.run_id) if body.run_id else None),
                 call_index=None,
                 source="retrieval_qa",
-                byok_route=llm_route,
-                resolver_status=llm_status,
             )
         )
     try:
@@ -1868,8 +1663,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval(
                 svc,
                 tenant_id=str(tenant_id),
-                user_tokens=list(user_tokens),
-                query=query,
+                user_tokens=list(body.user_tokens or []),
+                query=str(body.query or ""),
                 strategy=str(body.strategy or "dialog_v2"),
                 topk=int(body.topk),
                 memory_domain=str(body.memory_domain or "dialog"),
@@ -1881,12 +1676,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 llm_policy=str(body.llm_policy or "best_effort"),
                 backend=str(body.backend or "tkg"),
                 tkg_explain=bool(body.tkg_explain),
-                qa_generate=qa_generate,
                 entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
                 time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
-                request_id=_request_id_from_request(request),
-                trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
-                byok_route=llm_route,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )
@@ -1909,15 +1700,6 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     finally:
         if llm_ctx_token is not None:
             reset_llm_usage_context(llm_ctx_token)
-    if isinstance(res, dict) and "usage" not in res:
-        billable = str(llm_route or "").strip().lower() != "byok"
-        res["usage"] = {
-            "total": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
-            "llm": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
-            "embedding": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
-            "billable": bool(billable),
-            "details": None,
-        }
     return res
 
 
@@ -1928,37 +1710,16 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
-    missing: List[str] = []
-    session_id = str(body.session_id or "").strip()
-    if not session_id:
-        fallback = str(_request_id_from_request(request) or "").strip()
-        session_id = fallback
-    if not session_id:
-        missing.append("session_id")
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
     if not user_tokens:
-        missing.append("user_tokens")
+        raise HTTPException(status_code=400, detail="user_tokens_required")
     turns = list(body.turns or [])
-    if not turns:
-        missing.append("turns")
-    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
-    missing.extend(_client_meta_missing(client_meta))
-    missing.extend(_llm_meta_missing(client_meta))
-    if missing:
-        return _missing_core_requirements(missing, target="ingest")
     base_turn_id = None
     if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
         base_turn_id = str(body.cursor.base_turn_id or "").strip()
-    client_meta_payload = dict(client_meta or {})
-    payload_raw: Optional[str] = None
-    try:
-        raw_bytes = await _get_request_body_bytes(request)
-        payload_raw = raw_bytes.decode("utf-8")
-    except Exception:
-        payload_raw = None
 
     record, created = await ingest_store.create_job(
-        session_id=str(session_id),
+        session_id=str(body.session_id),
         commit_id=(str(body.commit_id).strip() if body.commit_id else None),
         tenant_id=str(tenant_id),
         api_key_id=(str(ctx.get("subject")) if ctx.get("subject") else None),
@@ -1966,11 +1727,19 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
         turns=turns,
         user_tokens=list(user_tokens),
         base_turn_id=base_turn_id,
-        client_meta=client_meta_payload,
+        client_meta=(dict(body.client_meta) if isinstance(body.client_meta, dict) else None),
         memory_domain=str(body.memory_domain or "dialog"),
         llm_policy=str(body.llm_policy or "require"),
-        payload_raw=payload_raw,
     )
+    if created:
+        _schedule_ingest_job(
+            job_id=record.job_id,
+            tenant_id=str(record.tenant_id),
+            user_tokens=list(record.user_tokens),
+            memory_domain=str(record.memory_domain),
+            llm_policy=str(record.llm_policy),
+        )
+
     accepted = len(turns) if created else 0
     deduped = 0 if created else len(turns)
     return {
@@ -2000,38 +1769,6 @@ async def ingest_job_status(job_id: str, request: Request):
     }
 
 
-@app.post("/ingest/jobs/execute")
-async def ingest_job_execute(body: IngestExecuteBody, request: Request):
-    ctx = await _enforce_security(request, require_signature=True)
-    record = await ingest_store.get_job(str(body.job_id).strip())
-    if record is None:
-        raise HTTPException(status_code=404, detail="job_not_found")
-    tenant_id = str(ctx.get("tenant_id") or "")
-    if tenant_id and str(record.tenant_id or "") != tenant_id:
-        raise HTTPException(status_code=403, detail="forbidden")
-    payload = _parse_payload_raw(record.payload_raw)
-    await _run_ingest_job(
-        job_id=record.job_id,
-        tenant_id=str(record.tenant_id),
-        user_tokens=list(record.user_tokens),
-        memory_domain=str(record.memory_domain),
-        llm_policy=str(record.llm_policy),
-        payload=payload,
-    )
-    record = await ingest_store.get_job(record.job_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="job_not_found")
-    return {
-        "job_id": record.job_id,
-        "session_id": record.session_id,
-        "status": record.status,
-        "attempts": dict(record.attempts or {}),
-        "next_retry_at": record.next_retry_at,
-        "last_error": record.last_error,
-        "metrics": record.metrics,
-    }
-
-
 @app.get("/ingest/sessions/{session_id}")
 async def ingest_session_status(session_id: str, request: Request):
     await _enforce_security(request)
@@ -2041,66 +1778,6 @@ async def ingest_session_status(session_id: str, request: Request):
         "latest_job_id": data.get("latest_job_id"),
         "latest_status": data.get("latest_status"),
         "cursor_committed": data.get("cursor_committed"),
-    }
-
-
-@app.get("/api/list")
-async def api_list(request: Request, category: Optional[str] = None, include_internal: bool = False):
-    ctx = await _enforce_security(request)
-    internal_allowed = (ctx.get("method") == "disabled") or ("memory.admin" in (ctx.get("scopes") or []))
-
-    routes = _iter_api_routes()
-    cats: Dict[str, Dict[str, Any]] = {}
-    ungrouped: List[Dict[str, Any]] = []
-
-    for item in routes:
-        path = str(item.get("path") or "")
-        methods = list(item.get("methods") or [])
-        required_scope, matched = _lookup_scope_mapping(path)
-        is_public = path in PUBLIC_PATHS
-
-        # Hide admin/internal endpoints unless explicitly requested and caller is allowed.
-        if required_scope == "memory.admin" and not is_public:
-            if not include_internal or not internal_allowed:
-                continue
-
-        cat_id, cat_name = _category_for_path(path)
-        if category and str(category).strip():
-            if str(category).strip().lower() != str(cat_id).lower():
-                continue
-
-        ep = {
-            "path": path,
-            "methods": methods,
-            "category": cat_id,
-            "auth_scope": required_scope,
-            "public": bool(is_public),
-            "missing_scope_mapping": (not matched),
-        }
-        if cat_id == "other":
-            ungrouped.append(ep)
-        else:
-            if cat_id not in cats:
-                cats[cat_id] = {"id": cat_id, "name": cat_name, "endpoints": []}
-            cats[cat_id]["endpoints"].append(ep)
-
-    # stable category ordering for clients
-    categories = list(cats.values())
-    categories.sort(key=lambda c: str(c.get("id") or ""))
-    for c in categories:
-        c["endpoints"].sort(key=lambda e: (e.get("path") or "", ",".join(e.get("methods") or [])))
-
-    from datetime import datetime, timezone
-
-    return {
-        "version": "1.0",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "service": {
-            "name": "memory",
-            "base_url": str(request.base_url).rstrip("/"),
-        },
-        "categories": categories,
-        "ungrouped": ungrouped,
     }
 
 
@@ -2271,180 +1948,6 @@ async def equiv_pending_remove(body: EqPairsBody, request: Request):
     pairs = [(p.src_id, p.dst_id) for p in (body.pairs or [])]
     n = await svc.remove_pending_equivalence(pairs)
     return {"ok": True, "removed": int(n)}
-
-
-# ---- Config overview endpoints ----
-_CONFIG_SECRET_HINTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "access_key", "private_key")
-_CONFIG_READONLY_PATHS = [
-    "memory.llm",
-    "memory.vector_store",
-    "memory.graph_store",
-    "memory.governance",
-    "memory.reliability",
-    "memory.api",
-    "memory.events",
-    "memory.write.batch",
-    "memory.search.cache",
-    "memory.search.character_expansion",
-    "memory.search.sampling",
-]
-
-
-def _is_secret_key(name: str) -> bool:
-    key = str(name or "").lower()
-    return any(hint in key for hint in _CONFIG_SECRET_HINTS)
-
-
-def _redact_config(value: Any) -> Any:
-    if isinstance(value, dict):
-        out: Dict[str, Any] = {}
-        for k, v in value.items():
-            if _is_secret_key(k):
-                out[k] = "******"
-            else:
-                out[k] = _redact_config(v)
-        return out
-    if isinstance(value, list):
-        return [_redact_config(v) for v in value]
-    return value
-
-
-def _get_scoping_defaults(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    try:
-        sc = (((cfg.get("memory", {}) or {}).get("search", {}) or {}).get("scoping", {}) or {})
-        if not isinstance(sc, dict):
-            return {}
-        return {
-            "default_scope": sc.get("default_scope"),
-            "user_match_mode": sc.get("user_match_mode"),
-            "fallback_order": sc.get("fallback_order"),
-            "require_user": sc.get("require_user"),
-        }
-    except Exception:
-        return {}
-
-
-def _modality_weights_supported() -> bool:
-    try:
-        return hasattr(svc, "vectors") and callable(getattr(svc.vectors, "set_modality_weights", None))
-    except Exception:
-        return False
-
-
-def _current_modality_weights() -> Dict[str, float]:
-    try:
-        if hasattr(svc, "vectors") and hasattr(svc.vectors, "_mod_weights"):
-            raw = getattr(svc.vectors, "_mod_weights", {}) or {}
-            if isinstance(raw, dict):
-                weights: Dict[str, float] = {}
-                for k, v in raw.items():
-                    try:
-                        weights[str(k)] = float(v)
-                    except Exception:
-                        continue
-                return weights
-    except Exception:
-        pass
-    return {}
-
-
-def _effective_modality_weights(cfg: Dict[str, Any]) -> Dict[str, float]:
-    current = _current_modality_weights()
-    if current:
-        return current
-    try:
-        base = (((cfg.get("memory", {}) or {}).get("vector_store", {}) or {}).get("search", {}) or {}).get("modality_weights", {}) or {}
-        if isinstance(base, dict):
-            weights: Dict[str, float] = {}
-            for k, v in base.items():
-                try:
-                    weights[str(k)] = float(v)
-                except Exception:
-                    continue
-            return weights
-    except Exception:
-        pass
-    return {}
-
-
-def _hot_update_paths() -> List[Dict[str, Any]]:
-    mod_supported = _modality_weights_supported()
-    return [
-        {"path": "memory.search.rerank", "endpoint": "/config/search/rerank", "supported": True},
-        {"path": "memory.search.graph", "endpoint": "/config/graph", "supported": True},
-        {"path": "memory.search.scoping", "endpoint": "/config/search/scoping", "supported": True},
-        {"path": "memory.search.ann", "endpoint": "/config/search/ann", "supported": True},
-        {
-            "path": "memory.vector_store.search.modality_weights",
-            "endpoint": "/config/search/modality_weights",
-            "supported": mod_supported,
-        },
-    ]
-
-
-def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    rerank_base = get_search_weights(cfg)
-    rerank_override = rtconf.get_rerank_weights_override()
-    rerank_effective = dict(rerank_base)
-    if rerank_override:
-        rerank_effective.update(rerank_override)
-
-    graph_base = get_graph_settings(cfg)
-    graph_override = rtconf.get_graph_params_override()
-    graph_effective = dict(graph_base)
-    if graph_override:
-        graph_effective.update(graph_override)
-
-    scoping_base = _get_scoping_defaults(cfg)
-    scoping_override = rtconf.get_scoping_override()
-    scoping_effective = dict(scoping_base)
-    if scoping_override:
-        scoping_effective.update(scoping_override)
-
-    ann_base = get_ann_settings(cfg)
-    ann_override = rtconf.get_ann_override()
-    ann_effective = dict(ann_base)
-    if ann_override:
-        ann_effective.update(ann_override)
-
-    modality_effective = _effective_modality_weights(cfg)
-
-    return {
-        "overrides": {
-            "rerank": rerank_override,
-            "graph": graph_override,
-            "scoping": scoping_override,
-            "ann": ann_override,
-            "modality_weights": _current_modality_weights(),
-        },
-        "effective": {
-            "search": {
-                "rerank": rerank_effective,
-                "scoping": scoping_effective,
-                "ann": ann_effective,
-            },
-            "graph": graph_effective,
-            "vector_store": {"search": {"modality_weights": modality_effective}},
-        },
-    }
-
-
-@app.get("/config")
-async def get_config(request: Request):
-    await _enforce_security(request)
-    cfg = load_memory_config()
-    memory_cfg = cfg.get("memory", {}) if isinstance(cfg, dict) else {}
-    core = _redact_config(memory_cfg)
-    hot_snapshot = _hot_update_snapshot(cfg)
-    return {
-        "core": core,
-        "hot_update": {
-            "paths": _hot_update_paths(),
-            "overrides": hot_snapshot.get("overrides", {}),
-            "effective": hot_snapshot.get("effective", {}),
-        },
-        "read_only_paths": list(_CONFIG_READONLY_PATHS),
-    }
 
 
 # ---- Runtime hot-config endpoints ----
@@ -3302,95 +2805,6 @@ async def set_modality_weights(body: ModalityWeightsBody, request: Request):
     except Exception:
         pass
     return {"ok": False}
-
-
-class ConfigSearchPatch(BaseModel):
-    rerank: Optional[RerankWeightsBody] = None
-    scoping: Optional[ScopingParamsBody] = None
-    ann: Optional[AnnParamsBody] = None
-    model_config = ConfigDict(extra="forbid")
-
-
-class ConfigVectorStorePatch(BaseModel):
-    modality_weights: Optional[Dict[str, float]] = None
-    model_config = ConfigDict(extra="forbid")
-
-
-class ConfigPatchBody(BaseModel):
-    search: Optional[ConfigSearchPatch] = None
-    graph: Optional[GraphParamsBody] = None
-    vector_store: Optional[ConfigVectorStorePatch] = None
-    model_config = ConfigDict(extra="forbid")
-
-
-@app.patch("/config")
-async def patch_config(body: ConfigPatchBody, request: Request):
-    await _enforce_security(request, require_signature=True)
-    applied: Dict[str, Any] = {}
-    persist = False
-
-    if body.search and body.search.rerank:
-        data = body.search.rerank.model_dump(exclude_none=True)
-        if data:
-            try:
-                rtconf.set_rerank_weights(data)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-            applied["memory.search.rerank"] = data
-            persist = True
-
-    if body.graph:
-        rtconf.set_graph_params(
-            rel_whitelist=body.graph.rel_whitelist,
-            max_hops=body.graph.max_hops,
-            neighbor_cap_per_seed=body.graph.neighbor_cap_per_seed,
-            restrict_to_user=body.graph.restrict_to_user,
-            restrict_to_domain=body.graph.restrict_to_domain,
-            allow_cross_user=body.graph.allow_cross_user,
-            allow_cross_domain=body.graph.allow_cross_domain,
-        )
-        applied["memory.search.graph"] = body.graph.model_dump(exclude_none=True)
-        persist = True
-
-    if body.search and body.search.scoping:
-        rtconf.set_scoping_params(
-            default_scope=body.search.scoping.default_scope,
-            user_match_mode=body.search.scoping.user_match_mode,
-            fallback_order=body.search.scoping.fallback_order,
-            require_user=body.search.scoping.require_user,
-        )
-        applied["memory.search.scoping"] = body.search.scoping.model_dump(exclude_none=True)
-        persist = True
-
-    if body.search and body.search.ann:
-        rtconf.set_ann_params(
-            default_modalities=body.search.ann.default_modalities,
-            default_all_modalities=body.search.ann.default_all_modalities,
-        )
-        applied["memory.search.ann"] = body.search.ann.model_dump(exclude_none=True)
-        persist = True
-
-    if body.vector_store and body.vector_store.modality_weights is not None:
-        if not _modality_weights_supported():
-            raise HTTPException(status_code=400, detail="modality_weights_not_supported")
-        try:
-            if hasattr(svc, "vectors"):
-                setter = getattr(svc.vectors, "set_modality_weights", None)
-                if callable(setter):
-                    setter(body.vector_store.modality_weights)
-                    applied["memory.vector_store.search.modality_weights"] = body.vector_store.modality_weights
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
-
-    if not applied:
-        raise HTTPException(status_code=400, detail="no_hot_update_fields")
-
-    if persist:
-        rtconf.save_overrides()
-
-    cfg = load_memory_config()
-    hot_snapshot = _hot_update_snapshot(cfg)
-    return {"ok": True, "applied": applied, "hot_update": hot_snapshot}
 
 
 @app.post("/admin/ensure_collections")

@@ -34,8 +34,6 @@ def test_llm_usage_hook_increments_call_index() -> None:
             provider="litellm",
             model="gpt-test",
             usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
-            generation_id="gen_123",
-            cost_usd=0.001,
         )
         _emit_llm_usage(
             provider="litellm",
@@ -51,8 +49,6 @@ def test_llm_usage_hook_increments_call_index() -> None:
     assert events[1]["call_index"] == 1
     assert events[0]["tokens_missing"] is False
     assert events[1]["tokens_missing"] is True
-    assert events[0]["generation_id"] == "gen_123"
-    assert events[0]["cost_usd"] == 0.001
 
 
 def test_llm_usage_event_emits_metrics(monkeypatch) -> None:
@@ -86,9 +82,5 @@ def test_llm_usage_event_emits_metrics(monkeypatch) -> None:
     seed = "tenant-a|key-1|job-123|stage2|0"
     assert evt["event_id"] == srv._hash_usage_event_id("llm", seed)
     assert evt["event_type"] == "llm"
-    assert evt["stage"] == "stage2"
-    usage = evt["usage"]
-    assert usage["prompt_tokens"] == 0
-    assert usage["completion_tokens"] == 0
-    assert usage["total_tokens"] == 0
-    assert evt["meta"]["tokens_missing"] is True
+    assert evt["metrics"]["stage"] == "stage2"
+    assert evt["metrics"]["tokens_missing"] is True

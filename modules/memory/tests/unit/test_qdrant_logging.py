@@ -35,7 +35,7 @@ def test_qdrant_upsert_error_logs_and_raises(caplog):
         asyncio.run(store.upsert_vectors([e]))
     except RuntimeError:
         pass
-    logs = [rec for rec in caplog.records if "qdrant.upsert.error" in rec.msg]
+    logs = [rec for rec in caplog.records if rec.msg == "qdrant.upsert.error"]
     assert logs, "expected qdrant.upsert.error log record"
 
 

@@ -4,7 +4,6 @@ import json
 import random
 import time
 import uuid
-from datetime import datetime, timedelta
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -83,44 +82,6 @@ def _turn_id_from_index(i: int) -> str:
     return f"t{i:04d}"
 
 
-def _default_timestamp_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _format_utc_offset(offset: Optional[timedelta]) -> Optional[str]:
-    if offset is None:
-        return None
-    total = int(offset.total_seconds())
-    sign = "+" if total >= 0 else "-"
-    total = abs(total)
-    hours, rem = divmod(total, 3600)
-    minutes = rem // 60
-    return f"{sign}{hours:02d}:{minutes:02d}"
-
-
-def _default_client_meta() -> Dict[str, Any]:
-    now = datetime.now().astimezone()
-    tzinfo = now.tzinfo
-    tz_name = None
-    if tzinfo is not None:
-        tz_name = getattr(tzinfo, "key", None) or tzinfo.tzname(None)
-    if not tz_name:
-        tz_name = _format_utc_offset(now.utcoffset())
-    if not tz_name:
-        tz_name = "UTC"
-    return {"client_tz": str(tz_name), "client_clock_source": "device"}
-
-
-def _merge_client_meta(client_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    merged = dict(client_meta) if isinstance(client_meta, dict) else {}
-    defaults = _default_client_meta()
-    for key, value in defaults.items():
-        raw = merged.get(key)
-        if raw is None or str(raw).strip() == "":
-            merged[key] = value
-    return merged
-
-
 def _as_jsonable_turn(t: CanonicalTurnV1) -> Dict[str, Any]:
     attachments: List[Dict[str, Any]] = []
     for a in (t.attachments or [])[:]:
@@ -133,14 +94,11 @@ def _as_jsonable_turn(t: CanonicalTurnV1) -> Dict[str, Any]:
                 "ref": a.ref,
             }
         )
-    ts = str(t.timestamp_iso or "").strip()
-    if not ts:
-        ts = _default_timestamp_iso()
     return {
         "turn_id": t.turn_id,
         "role": t.role,
         "name": t.name,
-        "timestamp_iso": ts,
+        "timestamp_iso": t.timestamp_iso,
         "text": t.text,
         "attachments": (attachments if attachments else None),
         "meta": (dict(t.meta) if isinstance(t.meta, dict) else None),
@@ -248,15 +206,11 @@ class SessionBuffer:
                 except Exception:
                     pass
 
-        ts = str(timestamp_iso).strip() if timestamp_iso else ""
-        if not ts:
-            ts = _default_timestamp_iso()
-
         turn = CanonicalTurnV1(
             turn_id=turn_id,
             role=r,  # type: ignore[arg-type]
             name=(str(name).strip() if name else None),
-            timestamp_iso=ts,
+            timestamp_iso=(str(timestamp_iso).strip() if timestamp_iso else None),
             text=t,
             attachments=(list(attachments) if attachments is not None else None),
             meta=(dict(meta) if isinstance(meta, dict) else None),
@@ -363,7 +317,7 @@ class MemoryClient:
             "turns": [_as_jsonable_turn(t) for t in turns],
             "commit_id": cid,
             "cursor": {"base_turn_id": (str(base_turn_id).strip() if base_turn_id else None)},
-            "client_meta": _merge_client_meta(client_meta),
+            "client_meta": (dict(client_meta) if isinstance(client_meta, dict) else None),
         }
         payload = self._request_json(
             "POST",

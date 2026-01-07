@@ -17,9 +17,8 @@ try:
     if _MOD_ENV.exists():
         load_dotenv(_MOD_ENV, override=False)
 except Exception:
+    # dotenv 非硬依赖，缺失时保持兼容
     pass
-
-from modules.memory.contracts.usage_models import EmbeddingUsage
 
 
 def _sanitize_placeholder(value: Optional[str]) -> str:
@@ -61,31 +60,6 @@ def _hash_embed(text: str, dim: int = 1536) -> List[float]:
     norm = math.sqrt(sum(v * v for v in buckets)) or 1.0
     return [v / norm for v in buckets]
 
-
-
-# Usage Hook Mechanism (Analogue to LLMAdapter)
-import contextvars
-_EMBEDDING_USAGE_HOOK: contextvars.ContextVar[Optional[Callable[[EmbeddingUsage], None]]] = contextvars.ContextVar(
-    "embedding_usage_hook", default=None
-)
-
-def set_embedding_usage_hook(
-    hook: Optional[Callable[[EmbeddingUsage], None]]
-) -> contextvars.Token[Optional[Callable[[EmbeddingUsage], None]]]:
-    return _EMBEDDING_USAGE_HOOK.set(hook)
-
-def reset_embedding_usage_hook(token: contextvars.Token[Optional[Callable[[EmbeddingUsage], None]]]) -> None:
-    _EMBEDDING_USAGE_HOOK.reset(token)
-
-def _emit_embedding_usage(usage: Optional[EmbeddingUsage]) -> None:
-    if usage is None:
-        return
-    hook = _EMBEDDING_USAGE_HOOK.get()
-    if hook:
-        try:
-            hook(usage)
-        except Exception:
-            pass
 
 def _l2_normalize(vec: List[float]) -> List[float]:
     try:
@@ -132,51 +106,29 @@ def _build_openai_sdk_embedder(
             client = OpenAI(api_key=api_key, base_url=base)
         except Exception:
             client = None
-            
-    def _extract_usage_from_data(data: Dict[str, Any], provider_k: str = "openai_compat") -> Optional[EmbeddingUsage]:
-        try:
-            u = data.get("usage")
-            if not u:
-                return None
-            # usage can be dict or object
-            if isinstance(u, dict):
-                pt = int(u.get("prompt_tokens") or 0)
-                tt = int(u.get("total_tokens") or 0)
-            else:
-                pt = int(getattr(u, "prompt_tokens", 0) or 0)
-                tt = int(getattr(u, "total_tokens", 0) or 0)
-            return EmbeddingUsage(
-                provider=provider_k,
-                model=model_name,
-                tokens=(pt if pt > 0 else tt), # fallback to total if prompt missing
-                cost_usd=None,
-                source="response"
-            )
-        except Exception:
-            return None
 
-    def _post_full(payload: Dict[str, Any]) -> Tuple[Optional[List[float]], Optional[EmbeddingUsage]]:
+    def _post(payload: Dict[str, Any]) -> Optional[List[float]]:
         try:
             with lock:
                 resp = session.post(url, headers=headers, json=payload, timeout=30)
             if resp.status_code != 200:
-                return None, None
+                return None
             data = resp.json()
             embedding = (data.get("data") or [{}])[0].get("embedding")
-            usage = _extract_usage_from_data(data, "openai_rest")
             if embedding:
                 vec = [float(v) for v in embedding]
-                return vec, usage
+                return vec
         except Exception:
-            return None, None
-        return None, None
+            return None
+        return None
 
-    def _embed_with_usage(text: str) -> Tuple[List[float], Optional[EmbeddingUsage]]:
+    def _embed(text: str) -> List[float]:
+        # 显式指定 dimensions 参数，确保返回正确维度的向量
+        # DashScope text-embedding-v4 默认返回 1024 维，需要明确指定
         payload: Dict[str, Any] = {"model": model_name, "input": text}
         if dim and dim > 0:
             payload["dimensions"] = dim
         vec: List[float] = []
-        usage: Optional[EmbeddingUsage] = None
 
         if client is not None:
             try:
@@ -185,59 +137,28 @@ def _build_openai_sdk_embedder(
                 embedding = data[0].embedding if data else None  # type: ignore[index]
                 if embedding:
                     vec = [float(v) for v in embedding]
-                    # extract usage from SDK response
-                    raw_usage = getattr(resp, "usage", None)
-                    if raw_usage:
-                        usage = _extract_usage_from_data({"usage": raw_usage}, "openai_sdk")
             except Exception:
                 vec = []
-                usage = None
 
         if not vec:
-            vec, usage = _post_full(payload)
-            
+            vec = _post(payload) or []
         if not vec:
-            # fallback hash -> source="missing"
-            fallback_vec = _hash_embed(text, dim)
-            return fallback_vec, EmbeddingUsage(
-                provider="hash_fallback",
-                model=model_name,
-                tokens=len(_iter_tokens(text)),
-                cost_usd=None,
-                source="missing"
-            )
-            
-        # normalize
-        final_vec = vec
+            return _hash_embed(text, dim)
+        if len(vec) == dim:
+            return vec
         if len(vec) > dim:
-            final_vec = vec[:dim]
-        elif len(vec) < dim:
-            final_vec = vec + [0.0] * (dim - len(vec))
-            
-        if usage is None:
-            usage = EmbeddingUsage(
-                provider="openai_unknown",
-                model=model_name,
-                tokens=0,
-                cost_usd=None,
-                source="missing"
-            )
-        # Emit usage via hook if listeners are present (e.g. QdrantStore context)
-        _emit_embedding_usage(usage)
-        return final_vec, usage
-
-    def _embed(text: str) -> List[float]:
-        # Legacy stub that uses cache
-        return _embed_cached(text)
+            return vec[:dim]
+        return vec + [0.0] * (dim - len(vec))
 
     def _embed_batch(texts: List[str], *, bsz: Optional[int] = None) -> List[List[float]]:
-        # ... (Same as before, keep logic for batch without usage support for now)
-        # For Phase 1 we don't strictly require batch usage support unless Ingest uses it heavily.
-        # But wait, QdrantStore uses encode_batch. If we don't update this, batch calls won't have usage.
-        # Currently _embed_batch implementation in original file DOES NOT support usage return.
-        # Minimal implementation: just delegate to original logic.
+        """Best-effort batch embedding for OpenAI-compatible endpoints.
+
+        - Uses OpenAI SDK embeddings.create when available.
+        - Falls back to per-text _embed on failure.
+        """
         if not texts:
             return []
+        # If no SDK client, fall back to per-text embedding (still respects dim normalization)
         if client is None:
             return [_embed(t) for t in texts]
 
@@ -247,6 +168,7 @@ def _build_openai_sdk_embedder(
         except Exception:
             b = 32
         b = max(1, b)
+        # DashScope 对 batch 有严格限制，这里保守控制在 10 以内，避免破坏 Qwen 现有用法
         if "dashscope.aliyuncs.com" in base:
             b = min(b, 10)
 
@@ -258,7 +180,6 @@ def _build_openai_sdk_embedder(
             try:
                 resp = client.embeddings.create(**payload)
                 data = getattr(resp, "data", None) or []
-                # WE LOSE USAGE HERE FOR BATCH, ACCEPTABLE FOR PHASE 1.
                 for item in data:
                     emb = getattr(item, "embedding", None) or []
                     try:
@@ -271,41 +192,40 @@ def _build_openai_sdk_embedder(
                         vec = vec + [0.0] * (dim - len(vec))
                     out.append(vec)
             except Exception:
+                # Fallback for this chunk: per-text embedding
                 for s in chunk:
                     out.append(_embed(s))
 
+        # Defensive: ensure output length与输入一致
         if len(out) < len(texts):
             out.extend([[0.0] * dim for _ in range(len(texts) - len(out))])
         elif len(out) > len(texts):
             out = out[: len(texts)]
         return out
 
-    # LRU cache to reduce repeated HTTP calls for identical inputs (legacy path)
+    # LRU cache to reduce repeated HTTP calls for identical inputs（单条路径）
     try:
         from functools import lru_cache
 
         @lru_cache(maxsize=4096)
         def _cached(s: str) -> tuple:
-            # We call _embed_with_usage internally but discard usage to support caching
-            v, _ = _embed_with_usage(s)
-            return tuple(v)
+            vec = _embed(s)
+            return tuple(vec)
 
         def _embed_cached(s: str) -> List[float]:
             return list(_cached(s))
 
+        # Attach batch encoder for callers that can leverage it（如 QdrantStore.upsert_vectors）
         try:
             setattr(_embed_cached, "encode_batch", _embed_batch)
         except Exception:
             pass
-        
-        # Attach new capability
-        setattr(_embed_cached, "embed_with_usage", _embed_with_usage)
 
         return _embed_cached
     except Exception:
+        # 无法启用 LRU 缓存时，仍然暴露 encode_batch
         try:
             setattr(_embed, "encode_batch", _embed_batch)
-            setattr(_embed, "embed_with_usage", _embed_with_usage)
         except Exception:
             pass
         return _embed

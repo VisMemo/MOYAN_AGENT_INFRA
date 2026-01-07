@@ -13,9 +13,10 @@ memory:
       clip_image: memory_clip_image
       face: memory_face
     embedding:              # 嵌入提供商（上游未给向量时兜底）
-      provider: openrouter         # 使用 OpenRouter API
-      model: openai/text-embedding-3-small   # OpenAI 兼容模型
-      dim: 1536             # text-embedding-3-small 维度
+      provider: local             # 使用本地 Jina 模型（无网络延迟）
+      model: jina-embeddings-v2-base-zh   # 中英双语，768维
+      local_path: modules/memorization_agent/ops/models/jina-embeddings-v2-base-zh
+      dim: 768              # Jina v2 base 维度
       normalize: true       # L2 归一化
       batch_size: 32        # 文本嵌入批大小
       distance: cosine      # 相似度度量：cosine/dot/euclid

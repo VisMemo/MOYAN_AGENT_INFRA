@@ -45,7 +45,6 @@ dependencies = [
   "faster-whisper>=1.2.1",
   "socksio>=1.0.0",
   "starlette>=0.50.0",
-  "cryptography>=46.0.3",
 ]
 
 [project.optional-dependencies]

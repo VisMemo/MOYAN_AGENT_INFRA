@@ -22,9 +22,6 @@ class UsageWALSettings:
     enabled: bool
     sqlite_path: str
     sink_url: str
-    sink_auth_internal_key: Optional[str]
-    sink_auth_internal_header: str
-    sink_auth_authorization: Optional[str]
     flush_interval_s: float
     batch_size: int
     timeout_s: float
@@ -34,14 +31,6 @@ class UsageWALSettings:
         enabled = str(os.getenv("MEMORY_USAGE_WAL_ENABLED", "")).strip().lower() in {"1", "true", "yes", "on"}
         sqlite_path = os.getenv("MEMORY_USAGE_WAL_PATH", "modules/memory/outputs/usage_wal.db")
         sink_url = os.getenv("MEMORY_USAGE_SINK_URL", "")
-        internal_key = (
-            os.getenv("MEMORY_USAGE_SINK_INTERNAL_KEY")
-            or os.getenv("MEMORY_INTERNAL_KEY")
-            or os.getenv("MEMA_INTERNAL_KEY")
-            or ""
-        ).strip()
-        internal_header = str(os.getenv("MEMORY_USAGE_SINK_INTERNAL_HEADER", "X-Internal-Key") or "X-Internal-Key").strip()
-        authorization = str(os.getenv("MEMORY_USAGE_SINK_AUTHORIZATION", "") or "").strip() or None
         flush_interval_s = float(os.getenv("MEMORY_USAGE_FLUSH_INTERVAL_S", "5.0") or 5.0)
         batch_size = int(os.getenv("MEMORY_USAGE_BATCH_SIZE", "100") or 100)
         timeout_s = float(os.getenv("MEMORY_USAGE_TIMEOUT_S", "5.0") or 5.0)
@@ -49,9 +38,6 @@ class UsageWALSettings:
             enabled=bool(enabled and sink_url),
             sqlite_path=str(sqlite_path),
             sink_url=str(sink_url),
-            sink_auth_internal_key=(internal_key if internal_key else None),
-            sink_auth_internal_header=(internal_header if internal_header else "X-Internal-Key"),
-            sink_auth_authorization=authorization,
             flush_interval_s=max(0.1, flush_interval_s),
             batch_size=max(1, batch_size),
             timeout_s=max(0.5, timeout_s),
@@ -163,16 +149,9 @@ class UsageWAL:
             return 0
         event_ids = [eid for eid, _ in pending]
         payload = {"events": [item for _, item in pending]}
-        headers = {"Content-Type": "application/json"}
-        if self.settings.sink_auth_internal_key:
-            headers[str(self.settings.sink_auth_internal_header or "X-Internal-Key")] = str(
-                self.settings.sink_auth_internal_key
-            )
-        if self.settings.sink_auth_authorization:
-            headers["Authorization"] = str(self.settings.sink_auth_authorization)
         try:
             async with httpx.AsyncClient(timeout=self.settings.timeout_s) as client:
-                resp = await client.post(self.settings.sink_url, json=payload, headers=headers)
+                resp = await client.post(self.settings.sink_url, json=payload)
             if 200 <= resp.status_code < 300:
                 self._mark_sent(event_ids)
                 return len(event_ids)

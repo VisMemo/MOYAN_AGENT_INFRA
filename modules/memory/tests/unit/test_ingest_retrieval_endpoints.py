@@ -7,7 +7,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")  # noqa: F401
 from fastapi.testclient import TestClient
 
-from modules.memory.infra.async_ingest_job_store import AsyncIngestJobStore
+from modules.memory.application.ingest_jobs import IngestJobStore
 
 
 def _auth_disabled_settings() -> Dict[str, Any]:
@@ -21,12 +21,12 @@ def _auth_disabled_settings() -> Dict[str, Any]:
     }
 
 
-def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
+def test_ingest_dialog_v1_creates_job_and_status(monkeypatch) -> None:
     from modules.memory.api import server as srv
 
     monkeypatch.setattr(srv, "_auth_settings", _auth_disabled_settings)
-    db_path = tmp_path / "ingest_jobs.db"
-    monkeypatch.setattr(srv, "ingest_store", AsyncIngestJobStore({"sqlite_path": str(db_path)}))
+    monkeypatch.setattr(srv, "ingest_store", IngestJobStore({"sqlite_path": ":memory:"}))
+    monkeypatch.setattr(srv, "_schedule_ingest_job", lambda **_: None)
 
     client = TestClient(srv.app)
     body = {
@@ -39,7 +39,6 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
         ],
         "commit_id": "c1",
         "cursor": {"base_turn_id": None},
-        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
     res = client.post("/ingest/dialog/v1", headers={"X-Tenant-ID": "t1"}, json=body)
     assert res.status_code == 200
@@ -83,7 +82,6 @@ def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:
         "task": "L1",
         "backend": "tkg",
         "tkg_explain": True,
-        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
     res = client.post("/retrieval/dialog/v2", headers={"X-Tenant-ID": "t1"}, json=body)
     assert res.status_code == 200
@@ -91,42 +89,3 @@ def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:
     assert called["topk"] == 12
     assert called["run_id"] == "sess-1"
     assert called["task"] == "L1"
-
-
-def test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter(monkeypatch) -> None:
-    from modules.memory.api import server as srv
-
-    called: Dict[str, Any] = {}
-
-    class _FakeAdapter:
-        def generate(self, messages, response_format=None):  # type: ignore[no-untyped-def]
-            return "ok"
-
-    async def _retrieval_stub(_store, **kwargs):
-        called.update(kwargs)
-        return {"evidence": [], "debug": {"executed_calls": []}}
-
-    monkeypatch.setattr(srv, "_auth_settings", _auth_disabled_settings)
-    monkeypatch.setattr(srv, "retrieval", _retrieval_stub)
-    monkeypatch.setattr(srv, "build_llm_from_byok", lambda **_: _FakeAdapter())
-
-    client = TestClient(srv.app)
-    body = {
-        "query": "who am i",
-        "user_tokens": ["u:1"],
-        "memory_domain": "dialog",
-        "run_id": "sess-1",
-        "with_answer": True,
-        "client_meta": {
-            "memory_policy": "user",
-            "user_id": "u:1",
-            "llm_mode": "byok",
-            "llm_provider": "openai",
-            "llm_model": "gpt-4o-mini",
-            "llm_api_key": "sk-test",
-        },
-    }
-    res = client.post("/retrieval/dialog/v2", headers={"X-Tenant-ID": "t1"}, json=body)
-    assert res.status_code == 200
-    assert called.get("qa_generate") is not None
-    assert called["qa_generate"]("sys", "user") == "ok"
