@@ -2175,3 +2175,125 @@
 
 - 验证（Test）
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py modules/memory/tests/unit/test_with_answer_gate.py modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+
+---
+
+## 64. Refactor：Ingest 单一队列消费（2026-01-07）
+
+- 目标（Goal）
+  - 取消 Memory Service 内部 SQLite 队列调度，外部 worker 负责消费并触发执行。
+  - 保留 job/status 语义与 `_run_ingest_job` 执行器。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 移除 `_schedule_ingest_job` 与启动时 pending job 续跑逻辑；
+    - `_run_ingest_job` 不再做内部重试调度，仅标记失败状态；
+    - 新增 `POST /ingest/jobs/execute` 作为 worker 执行入口。
+  - `Sealos_Saas/Qbrain_Saas/apps/worker/src/index.js`
+    - `/ingest/dialog/v1` 后追加调用 `/ingest/jobs/execute`，并校验最终状态为 `COMPLETED`。
+  - `开发者API 说明文档.md` / `SDK使用说明.md`
+    - 说明外部队列消费模式需要显式调用 `POST /ingest/jobs/execute`。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
+
+---
+
+## 65. Fix：Ingest Job Store 透传与列错位修复（2026-01-07）
+
+- 目标（Goal）
+  - Job store 仅做“账本”，请求体原样透传，避免协议演进导致阻塞。
+  - 修复旧库列顺序错位导致的 status/attempts/metrics/user_tokens 读错问题。
+
+- 实现（What）
+  - `modules/memory/infra/async_ingest_job_store.py`
+    - 新增 `payload_raw` 字段；写入原始请求 JSON；
+    - 读取使用列名映射，避免 `SELECT *` 顺序错位。
+  - `modules/memory/infra/ingest_job_store.py`
+    - 同步补齐 `payload_raw` 与列名映射读取。
+  - `modules/memory/api/server.py`
+    - `/ingest/dialog/v1` 保存原始 payload；
+    - `/ingest/jobs/execute` 使用 payload_raw 优先驱动执行。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
+
+---
+
+## 64. Feat：Usage & Metering Phase 1 - 核心契约（2026-01-07）
+
+- 目标（Goal）
+  - 建立“事实级”计费信任根（WAL）与“回执级”响应（UsageSummary）。
+  - 定义统一的数据模型。
+
+- 实现（What）
+  - `modules/memory/contracts/usage_models.py`
+    - 定义 `UsageEvent`：WAL 落库用的原子事实。
+    - 定义 `UsageSummary` / `TokenUsageDetail`：API Response 用的聚合回执。
+    - 定义 `EmbeddingUsage` / `LLMUsage`：中间层传递结构。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_usage_models.py -v` 通过。
+
+---
+
+## 65. Feat：Usage & Metering Phase 1 - Adapter 改造（2026-01-07）
+
+- 目标（Goal）
+  - 让底层 Adapter 具备提取 Usage 但不破坏旧签名的能力。
+
+- 实现（What）
+  - `modules/memory/application/embedding_adapter.py`
+    - 重构 `_build_openai_sdk_embedder`，在旧 `_embed` 上挂载 `embed_with_usage` 方法。
+    - 支持解析 OpenAI SDK / REST 响应中的 usage 字段。
+  - `modules/memory/application/llm_adapter.py`
+    - 新增 `generate_with_usage`，利用 `contextvars` hook 捕获内部 `_emit_llm_usage` 发出的事件，实现无侵入式改造。
+
+- 验证（Test）
+  - `modules/memory/tests/unit/test_adapters_usage.py`
+    - 验证 `embedder.embed_with_usage` 返回 `(vec, usage)`。
+    - 验证 `llm_adapter.generate_with_usage` 捕获 upstream usage。
+
+---
+
+## 66. Feat：Usage & Metering Phase 1 - Retrieval/WAL 全链路打通（2026-01-07）
+
+- 目标（Goal）
+  - 在检索主流程收集 embedding/LLM usage，聚合回执并写入 WAL。
+  - 统一 WAL 事件结构，兼容 write 事件。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - 增加 usage hook 收集与 `UsageSummary` 聚合回执（含 `usage` 字段）。
+    - 在检索结束后写入 WAL（embedding/LLM 事件）。
+  - `modules/memory/api/server.py`
+    - LLM usage WAL 事件统一为 `UsageEvent` 结构。
+    - write 事件使用 `UsageEvent` 结构落 WAL。
+  - `modules/memory/contracts/usage_models.py`
+    - 补充 `UsageEvent` 字段（trace/接口上下文与可选 usage）。
+  - `omem/usage.py`
+    - SDK 侧改为新 `UsageEvent` 结构，保持一致。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
+
+---
+
+## 67. Feat：Usage & Metering Phase 1 - OpenRouter 真实计费与失败事件（2026-01-07）
+
+- 目标（Goal）
+  - OpenRouter 成本必须通过 `/api/v1/generation` 获取真实 cost。
+  - 失败调用也要写入 WAL，避免计费与可观测性缺口。
+
+- 实现（What）
+  - `modules/memory/application/llm_adapter.py`
+    - OpenRouter HTTP 路径拉取 generation stats 并回填 cost/token。
+    - LLM hook 支持失败事件与 error_code/error_detail。
+    - LiteLLM 路径在异常时发出失败事件。
+  - `modules/memory/api/server.py` / `modules/memory/retrieval.py`
+    - WAL 事件接入 `status/error_code/cost_usd/generation_id`。
+  - 文档更新：
+    - `开发者API 说明文档.md`、`SDK使用说明.md` 增补 OpenRouter 计费说明。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`

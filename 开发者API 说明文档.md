@@ -98,6 +98,7 @@ Memory Server (Service Root)
 │
 ├── 🤖 4. Agent SDK 专用 (Agent Integration)
 │   ├── POST /ingest/dialog/v1      (会话提交)
+│   ├── POST /ingest/jobs/execute   (内部执行器：worker 消费后触发)
 │   ├── GET  /ingest/jobs/{id}      (任务状态)
 │   └── POST /retrieval/dialog/v2   (会话检索)
 │
@@ -585,6 +586,7 @@ Turn 契约（推荐）：
 - `client_meta.import_mode=true` 表示历史导入/回放，服务端会标记 `time_quality=imported` 并跳过 skew 判定。
 - `commit_id` 重复提交会直接返回旧 job（`accepted_turns=0`）。
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
+- 外部队列消费模式：`POST /ingest/dialog/v1` 仅创建 job；worker 需调用 `POST /ingest/jobs/execute` 执行 Stage2/Stage3。
 
 ### 5.3 写入任务状态（GET `/ingest/jobs/{job_id}`）
 
@@ -660,13 +662,23 @@ Turn 契约（推荐）：
     { "text": "用户提到明天上午10点有会议", "score": 0.88, "source": "E_vec" }
   ],
   "answer": null,
-  "debug": {}
+  "debug": {},
+  "usage": {
+    "total": { "prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160, "cost_usd": null },
+    "llm": { "prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120, "cost_usd": null },
+    "embedding": { "prompt_tokens": 40, "completion_tokens": 0, "total_tokens": 40, "cost_usd": null },
+    "billable": true
+  }
 }
 ```
 
 BYOK 行为（基于 `client_meta`）：
 - 如果 `client_meta.llm_*` 能解析出 LLM 配置（`llm_provider/llm_model/llm_api_key`），本次请求优先使用该配置（视为 BYOK 路径），`llm_mode` 仅作来源标记。
 - 若 `client_meta` 缺省或配置不完整/解析失败，则回落平台默认配置（环境变量/配置文件）。
+
+Usage 回执：
+- 默认返回 `usage`（请求级聚合），`debug=true` 时可能包含更详细的 `usage.details`。
+- OpenRouter 计费：当底层为 OpenRouter 时，会使用 `/api/v1/generation` 获取真实 token 与 cost 并回填到 `usage.cost_usd`。
 
 ### 5.6 检索（POST `/search`）
 
@@ -969,7 +981,7 @@ POST body（`ModalityWeightsBody`）：
 
 #### 5.18.1 会话提交（POST `/ingest/dialog/v1`）
 
-- Purpose：提交一段对话 turns，创建异步 ingest job（Stage2/Stage3 后台执行）
+- Purpose：提交一段对话 turns，创建 ingest job（外部队列消费时需由 worker 触发执行）
 - Auth：需要；属于写接口，**可能需要签名**（见 `auth.signing.required`）
 - Request（body：`IngestDialogBody`）：
 
@@ -1058,6 +1070,8 @@ Status 枚举（当前实现）：`RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`,
 | `tkg_explain` | `boolean` | 否 | `true` | 是否返回/生成图谱解释链（若后端支持） |
 | `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示（可用于提升召回/对齐） |
 | `time_hints` | `object \| null` | 否 | `null` | 时间提示（例如 `{"gte":"2025-01-01","lte":"2025-01-02"}`） |
+
+- Response：返回 `usage` 字段（请求级聚合回执），`debug=true` 时可能附带 `usage.details`。
 
 示例：
 ```bash

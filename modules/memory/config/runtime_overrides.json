@@ -36,7 +36,8 @@
       "text",
       "image",
       "audio"
-    ]
+    ],
+    "default_all_modalities": false
   },
   "write": {}
 }

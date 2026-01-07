@@ -394,6 +394,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ```
 说明：
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
+- 外部队列消费模式：`POST /ingest/dialog/v1` 仅创建 job；worker 需调用 `POST /ingest/jobs/execute` 执行 Stage2/Stage3。
 
 ## 10. 状态接口
 **GET /ingest/jobs/{job_id}**
@@ -461,11 +462,19 @@ Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, 
     }
   ],
   "answer": null,  // 如果 with_answer=true，这里会有 AI 总结
-  "debug": { ... }
+  "debug": { ... },
+  "usage": {
+    "total": { "prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160, "cost_usd": null },
+    "llm": { "prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120, "cost_usd": null },
+    "embedding": { "prompt_tokens": 40, "completion_tokens": 0, "total_tokens": 40, "cost_usd": null },
+    "billable": true
+  }
 }
 ```
 说明：
 - `client_meta.llm_*` 传入时，`with_answer=true` 将优先走请求中的 LLM 配置；未提供则走平台默认配置。
+- `usage` 为请求级回执（聚合统计），`debug=true` 时可能包含 `usage.details`。
+- 若底层为 OpenRouter，会使用 `/api/v1/generation` 拉取真实 cost，回填 `usage.cost_usd`。
 
 ## 12. curl 示例
 可以直接复制验证：

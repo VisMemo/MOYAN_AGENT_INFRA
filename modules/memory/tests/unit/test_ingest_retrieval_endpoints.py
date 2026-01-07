@@ -27,7 +27,6 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(srv, "_auth_settings", _auth_disabled_settings)
     db_path = tmp_path / "ingest_jobs.db"
     monkeypatch.setattr(srv, "ingest_store", AsyncIngestJobStore({"sqlite_path": str(db_path)}))
-    monkeypatch.setattr(srv, "_schedule_ingest_job", lambda **_: None)
 
     client = TestClient(srv.app)
     body = {

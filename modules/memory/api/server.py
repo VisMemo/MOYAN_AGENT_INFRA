@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import os
 import threading
 import uuid
@@ -65,6 +66,7 @@ from modules.memory.application.turn_mark_extractor_dialog_v1 import (
 )
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
+from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
@@ -81,14 +83,14 @@ HIGH_COST_TIMEOUT_FALLBACK = 15.0
 HIGH_COST_FAILURE_THRESHOLD = 4
 HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
-INGEST_RETRY_DELAYS_S = [60, 300, 1800, 7200]
-INGEST_MAX_RETRY_ATTEMPTS = int(os.getenv("MEMORY_INGEST_MAX_RETRY_ATTEMPTS", "0") or 0)
-
 PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
 PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
+    "/ingest": "memory.write",
     "/ingest/dialog/v1": "memory.write",
+    "/ingest/jobs/execute": "memory.write",
     "/ingest/jobs/": "memory.read",
     "/ingest/sessions/": "memory.read",
+    "/retrieval": "memory.read",
     "/retrieval/dialog/v2": "memory.read",
     "/search": "memory.read",
     "/timeline_summary": "memory.read",
@@ -359,7 +361,16 @@ def create_service() -> MemoryService:
     except Exception:
         pass
     audit = AuditStore()
-    return MemoryService(qdr, neo, audit)
+    
+    # Initialize usage WAL if not already active (ensure singleton usage)
+    global _usage_wal
+    if _usage_wal is None:
+        try:
+            _usage_wal = _init_usage_wal()
+        except Exception:
+            pass
+            
+    return MemoryService(qdr, neo, audit, usage_wal=_usage_wal)
 
 
 def _auth_settings() -> dict:
@@ -656,6 +667,18 @@ async def _get_request_body_bytes(request: Request) -> bytes:
     body = await request.body()
     request._body = body
     return body
+
+
+def _parse_payload_raw(payload_raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not payload_raw:
+        return None
+    try:
+        if isinstance(payload_raw, (bytes, bytearray)):
+            payload_raw = payload_raw.decode("utf-8")
+        data = json.loads(payload_raw)
+        return dict(data) if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
 async def _require_signature(request: Request, ctx: AuthContext) -> None:
@@ -1029,7 +1052,6 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
 
 _ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
 ingest_store = AsyncIngestJobStore({"sqlite_path": _ingest_db_path})
-_ingest_tasks: Dict[str, asyncio.Task] = {}
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
 _usage_wal_task: Optional[asyncio.Task] = None
@@ -1077,49 +1099,45 @@ def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
         return
     seed = f"{tenant_id}|{api_key_id or ''}|{anchor}|{stage}|{call_index_int}"
     event_id = _hash_usage_event_id("llm", seed)
-    _emit_usage_event(
-        {
-            "event_id": event_id,
-            "event_type": "llm",
-            "tenant_id": tenant_id,
-            "api_key_id": api_key_id,
-            "request_id": request_id,
-            "job_id": job_id,
-            "session_id": session_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "metrics": {
-                "stage": stage,
-                "provider": payload.get("provider"),
-                "model": payload.get("model"),
-                "prompt_tokens": payload.get("prompt_tokens"),
-                "completion_tokens": payload.get("completion_tokens"),
-                "total_tokens": payload.get("total_tokens"),
-                "tokens_missing": bool(payload.get("tokens_missing")),
-                "call_index": call_index_int,
-                "source": payload.get("source"),
-                "byok_route": payload.get("byok_route"),
-                "credential_fingerprint": payload.get("credential_fingerprint"),
-                "resolver_status": payload.get("resolver_status"),
-            },
-        }
+    byok_route = str(payload.get("byok_route") or "").strip()
+    byok = byok_route == "byok"
+    prompt_tokens = int(payload.get("prompt_tokens") or 0)
+    completion_tokens = int(payload.get("completion_tokens") or 0)
+    total_tokens = int(payload.get("total_tokens") or 0) or (prompt_tokens + completion_tokens)
+    usage = TokenUsageDetail(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cost_usd=(float(payload.get("cost_usd")) if payload.get("cost_usd") is not None else None),
     )
-
-
-def _next_retry_delay_s(attempt: int) -> int:
-    if attempt <= 0:
-        return int(INGEST_RETRY_DELAYS_S[0])
-    if attempt <= len(INGEST_RETRY_DELAYS_S):
-        return int(INGEST_RETRY_DELAYS_S[attempt - 1])
-    return int(INGEST_RETRY_DELAYS_S[-1])
-
-
-def _track_ingest_task(job_id: str, task: asyncio.Task) -> None:
-    _ingest_tasks[job_id] = task
-
-    def _cleanup(_task: asyncio.Task) -> None:
-        _ingest_tasks.pop(job_id, None)
-
-    task.add_done_callback(_cleanup)
+    evt = UsageEvent(
+        event_id=event_id,
+        event_type="llm",
+        tenant_id=tenant_id,
+        api_key_id=api_key_id,
+        request_id=request_id,
+        job_id=job_id,
+        session_id=session_id,
+        stage=stage,
+        source=str(payload.get("source") or "").strip() or None,
+        call_index=call_index_int,
+        provider=str(payload.get("provider") or "unknown"),
+        model=str(payload.get("model") or "unknown"),
+        billable=not byok,
+        byok=byok,
+        usage=usage,
+        status=str(payload.get("status") or "ok"),
+        error_code=(str(payload.get("error_code") or "").strip() or None),
+        error_detail=(str(payload.get("error_detail") or "").strip() or None),
+        meta={
+            "tokens_missing": bool(payload.get("tokens_missing")),
+            "byok_route": byok_route or None,
+            "credential_fingerprint": payload.get("credential_fingerprint"),
+            "resolver_status": payload.get("resolver_status"),
+            "generation_id": payload.get("generation_id"),
+        },
+    )
+    _emit_usage_event(evt.model_dump())
 
 
 async def _run_ingest_job(
@@ -1129,6 +1147,7 @@ async def _run_ingest_job(
     user_tokens: List[str],
     memory_domain: str,
     llm_policy: str,
+    payload: Optional[Dict[str, Any]] = None,
 ) -> None:
     # Use asyncio.to_thread to prevent SQLite blocking the event loop
     record = await ingest_store.get_job(job_id)
@@ -1137,10 +1156,39 @@ async def _run_ingest_job(
     if record.status == "COMPLETED":
         return
 
+    payload_data = payload or _parse_payload_raw(record.payload_raw)
+    turns = list(record.turns or [])
+    client_meta = dict(record.client_meta or {})
+    if isinstance(payload_data, dict):
+        payload_turns = payload_data.get("turns")
+        if isinstance(payload_turns, list) and payload_turns:
+            turns = list(payload_turns)
+        payload_meta = payload_data.get("client_meta")
+        if isinstance(payload_meta, dict):
+            client_meta = dict(payload_meta)
+        payload_tokens = payload_data.get("user_tokens")
+        if isinstance(payload_tokens, list) and payload_tokens:
+            user_tokens = [str(x).strip() for x in payload_tokens if str(x).strip()]
+        payload_domain = payload_data.get("memory_domain")
+        if payload_domain:
+            memory_domain = str(payload_domain)
+        payload_llm = payload_data.get("llm_policy")
+        if payload_llm:
+            llm_policy = str(payload_llm)
+
+    # Guardrails: never block on an invalid/corrupted job payload.
+    if not user_tokens:
+        err = {"stage": "stage3", "code": "invalid_job_payload", "message": "user_tokens must be non-empty"}
+        await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
+        return
+    if not turns:
+        err = {"stage": "stage3", "code": "invalid_job_payload", "message": "turns must be non-empty"}
+        await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
+        return
+
     await ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
-    client_meta = dict(record.client_meta or {})
     llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     stage2_strict = bool(client_meta.get("stage2_strict")) if client_meta.get("stage2_strict") is not None else False
     stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
@@ -1151,32 +1199,8 @@ async def _run_ingest_job(
             if str(llm_policy or "best_effort").lower() == "require":
                 err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
                 await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                record = await ingest_store.get_job(job_id)
-                if record is None:
-                    return
-                attempt = int(record.attempts.get("stage2", 0))
-                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-                    await ingest_store.update_status(job_id, status="PAUSED")
-                    return
-                delay = _next_retry_delay_s(attempt)
-                next_retry = datetime.now(timezone.utc).timestamp() + delay
-                await ingest_store.update_status(
-                    job_id,
-                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
-                )
-                async def _retry() -> None:
-                    await asyncio.sleep(float(delay))
-                    await _run_ingest_job(
-                        job_id=job_id,
-                        tenant_id=str(tenant_id),
-                        user_tokens=list(user_tokens),
-                        memory_domain=str(memory_domain),
-                        llm_policy=str(llm_policy),
-                    )
-                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
-                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
                 return
-            marks = default_marks_keep_all(record.turns)
+            marks = default_marks_keep_all(turns)
         else:
             try:
                 ctx_token = set_llm_usage_context(
@@ -1194,46 +1218,22 @@ async def _run_ingest_job(
                     )
                 )
                 try:
-                    raw_marks = extractor(list(record.turns))
+                    raw_marks = extractor(list(turns))
                 finally:
                     reset_llm_usage_context(ctx_token)
-                marks = validate_and_normalize_marks(turns=record.turns, marks=raw_marks, strict=stage2_strict)
+                marks = validate_and_normalize_marks(turns=turns, marks=raw_marks, strict=stage2_strict)
             except Exception as exc:
                 err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
                 await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                record = await ingest_store.get_job(job_id)
-                if record is None:
-                    return
-                attempt = int(record.attempts.get("stage2", 0))
-                if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-                    await ingest_store.update_status(job_id, status="PAUSED")
-                    return
-                delay = _next_retry_delay_s(attempt)
-                next_retry = datetime.now(timezone.utc).timestamp() + delay
-                await ingest_store.update_status(
-                    job_id,
-                    next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
-                )
-                async def _retry() -> None:
-                    await asyncio.sleep(float(delay))
-                    await _run_ingest_job(
-                        job_id=job_id,
-                        tenant_id=str(tenant_id),
-                        user_tokens=list(user_tokens),
-                        memory_domain=str(memory_domain),
-                        llm_policy=str(llm_policy),
-                    )
-                if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
-                    _track_ingest_task(job_id, asyncio.create_task(_retry()))
                 return
-        pin_intents = generate_pin_intents(record.turns, marks, window=4)
+        pin_intents = generate_pin_intents(turns, marks, window=4)
         await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
     elif marks and not pin_intents:
-        pin_intents = generate_pin_intents(record.turns, marks, window=4)
+        pin_intents = generate_pin_intents(turns, marks, window=4)
         if pin_intents:
             await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
 
-    kept_turns_list = apply_turn_marks(record.turns, marks) if marks else list(record.turns)
+    kept_turns_list = apply_turn_marks(turns, marks) if marks else list(turns)
     kept_turns = len(kept_turns_list)
     await ingest_store.update_status(
         job_id,
@@ -1303,82 +1303,36 @@ async def _run_ingest_job(
             error=None,
             next_retry_at=None,
         )
-        _emit_usage_event(
-            {
-                "event_type": "write",
-                "tenant_id": str(record.tenant_id),
-                "api_key_id": (str(record.api_key_id) if record.api_key_id else None),
-                "request_id": (str(record.request_id) if record.request_id else None),
-                "job_id": str(record.job_id),
-                "session_id": str(record.session_id),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "metrics": {
-                    "archived_turns": int(record.metrics.get("archived_turns") or 0),
-                    "kept_turns": int(kept_turns),
-                    "graph_nodes_written": int(graph_nodes_written),
-                    "vector_points_written": int(vector_written),
-                },
-            }
+        seed = f"{record.tenant_id}|{record.api_key_id or ''}|{record.job_id}|stage3|0"
+        evt = UsageEvent(
+            event_id=_hash_usage_event_id("write", seed),
+            event_type="write",
+            tenant_id=str(record.tenant_id),
+            api_key_id=(str(record.api_key_id) if record.api_key_id else None),
+            request_id=(str(record.request_id) if record.request_id else None),
+            job_id=str(record.job_id),
+            session_id=str(record.session_id),
+            stage="stage3",
+            source="session_write",
+            provider="memory_service",
+            model="write",
+            billable=False,
+            byok=False,
+            usage=None,
+            status="ok",
+            meta={
+                "archived_turns": int(record.metrics.get("archived_turns") or 0),
+                "kept_turns": int(kept_turns),
+                "graph_nodes_written": int(graph_nodes_written),
+                "vector_points_written": int(vector_written),
+            },
         )
+        _emit_usage_event(evt.model_dump())
     except Exception as exc:
         err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
 
-        record = await ingest_store.get_job(job_id)
-        if record is None:
-            return
-        attempt = int(record.attempts.get("stage3", 0))
-        if INGEST_MAX_RETRY_ATTEMPTS and attempt >= INGEST_MAX_RETRY_ATTEMPTS:
-            await ingest_store.update_status(job_id, status="PAUSED")
-            return
-        delay = _next_retry_delay_s(attempt)
-        next_retry = datetime.now(timezone.utc).timestamp() + delay
-        await ingest_store.update_status(
-            job_id,
-            next_retry_at=datetime.fromtimestamp(next_retry, tz=timezone.utc).isoformat()
-        )
-
-        async def _retry() -> None:
-            await asyncio.sleep(float(delay))
-            await _run_ingest_job(
-                job_id=job_id,
-                tenant_id=str(tenant_id),
-                user_tokens=list(user_tokens),
-                memory_domain=str(memory_domain),
-                llm_policy=str(llm_policy),
-            )
-
-        if job_id not in _ingest_tasks or _ingest_tasks[job_id].done():
-            _track_ingest_task(job_id, asyncio.create_task(_retry()))
-
-
-def _schedule_ingest_job(
-    *,
-    job_id: str,
-    tenant_id: str,
-    user_tokens: List[str],
-    memory_domain: str,
-    llm_policy: str,
-) -> None:
-    if job_id in _ingest_tasks and not _ingest_tasks[job_id].done():
         return
-    
-    # Wrap task with a delay to allow HTTP response to be fully sent first.
-    # Without this, the sync SQLite calls in _run_ingest_job block the event loop
-    # before the response can be written to the client.
-    # 0.1s is needed because uvicorn's response sending is also async.
-    async def _delayed_run() -> None:
-        await asyncio.sleep(0.1)  # Yield to event loop, let response fully send
-        await _run_ingest_job(
-            job_id=job_id,
-            tenant_id=str(tenant_id),
-            user_tokens=list(user_tokens),
-            memory_domain=str(memory_domain),
-            llm_policy=str(llm_policy),
-        )
-    
-    task = asyncio.create_task(_delayed_run())
-    _track_ingest_task(job_id, task)
 
 
 # Lazy services (avoid import-time side effects)
@@ -1432,20 +1386,6 @@ async def lifespan(app: FastAPI):
                         return
 
                 asyncio.create_task(_ensure_graph_schema())
-    except Exception:
-        pass
-    try:
-        pending_statuses = ["RECEIVED", "STAGE2_FAILED", "STAGE3_FAILED", "STAGE2_RUNNING", "STAGE3_RUNNING"]
-        # Use to_thread to avoid blocking event loop during startup
-        pending_jobs = await ingest_store.list_jobs_by_status(pending_statuses)
-        for job in pending_jobs:
-            _schedule_ingest_job(
-                job_id=job.job_id,
-                tenant_id=str(job.tenant_id),
-                user_tokens=list(job.user_tokens),
-                memory_domain=str(job.memory_domain),
-                llm_policy=str(job.llm_policy),
-            )
     except Exception:
         pass
     try:
@@ -1542,6 +1482,10 @@ class EntityAnchorBody(BaseModel):
 
 class IngestCursorBody(BaseModel):
     base_turn_id: Optional[str] = None
+
+
+class IngestExecuteBody(BaseModel):
+    job_id: str
 
 
 class IngestDialogBody(BaseModel):
@@ -1825,6 +1769,9 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 qa_generate=qa_generate,
                 entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
                 time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
+                request_id=_request_id_from_request(request),
+                trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                byok_route=llm_route,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )
@@ -1879,6 +1826,12 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
         base_turn_id = str(body.cursor.base_turn_id or "").strip()
     client_meta_payload = dict(client_meta or {})
+    payload_raw: Optional[str] = None
+    try:
+        raw_bytes = await _get_request_body_bytes(request)
+        payload_raw = raw_bytes.decode("utf-8")
+    except Exception:
+        payload_raw = None
 
     record, created = await ingest_store.create_job(
         session_id=str(session_id),
@@ -1892,16 +1845,8 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
         client_meta=client_meta_payload,
         memory_domain=str(body.memory_domain or "dialog"),
         llm_policy=str(body.llm_policy or "require"),
+        payload_raw=payload_raw,
     )
-    if created:
-        _schedule_ingest_job(
-            job_id=record.job_id,
-            tenant_id=str(record.tenant_id),
-            user_tokens=list(record.user_tokens),
-            memory_domain=str(record.memory_domain),
-            llm_policy=str(record.llm_policy),
-        )
-
     accepted = len(turns) if created else 0
     deduped = 0 if created else len(turns)
     return {
@@ -1918,6 +1863,38 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
 async def ingest_job_status(job_id: str, request: Request):
     await _enforce_security(request)
     record = await ingest_store.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    return {
+        "job_id": record.job_id,
+        "session_id": record.session_id,
+        "status": record.status,
+        "attempts": dict(record.attempts or {}),
+        "next_retry_at": record.next_retry_at,
+        "last_error": record.last_error,
+        "metrics": record.metrics,
+    }
+
+
+@app.post("/ingest/jobs/execute")
+async def ingest_job_execute(body: IngestExecuteBody, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    record = await ingest_store.get_job(str(body.job_id).strip())
+    if record is None:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if tenant_id and str(record.tenant_id or "") != tenant_id:
+        raise HTTPException(status_code=403, detail="forbidden")
+    payload = _parse_payload_raw(record.payload_raw)
+    await _run_ingest_job(
+        job_id=record.job_id,
+        tenant_id=str(record.tenant_id),
+        user_tokens=list(record.user_tokens),
+        memory_domain=str(record.memory_domain),
+        llm_policy=str(record.llm_policy),
+        payload=payload,
+    )
+    record = await ingest_store.get_job(record.job_id)
     if record is None:
         raise HTTPException(status_code=404, detail="job_not_found")
     return {

@@ -68,5 +68,4 @@ async def test_internal_retry_disabled_does_not_schedule_retry(monkeypatch, tmp_
     assert updated is not None
     assert updated.status == "STAGE2_FAILED"
     assert updated.next_retry_at in (None, "")
-    assert record.job_id not in srv._ingest_tasks
-
+    # Service no longer schedules internal retry tasks; worker drives retries.

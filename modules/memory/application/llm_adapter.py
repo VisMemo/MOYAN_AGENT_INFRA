@@ -19,10 +19,11 @@ Supported via LiteLLM by model string + env keys (examples):
 If not configured, returns None and callers should fallback to heuristics.
 """
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import contextvars
 import os
 import json
+from modules.memory.contracts.usage_models import LLMUsage
 
 # Be robust about env loading: load both repo root .env and module-specific .env
 try:
@@ -52,6 +53,35 @@ class LLMAdapter:
 
     def generate(self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
         return self._fn(messages, response_format)
+
+    def generate_with_usage(
+        self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, Optional[LLMUsage]]:
+        """Generate content and capture usage via hook mechanism."""
+        captured: List[Dict[str, Any]] = []
+
+        def _capture(payload: Dict[str, Any]) -> None:
+            captured.append(payload)
+
+        # Hook into the contextvar
+        token = _LLM_USAGE_HOOK.set(_capture)
+        try:
+            content = self._fn(messages, response_format)
+            usage_obj = None
+            if captured:
+                # Assuming the last event is the one (or the only one)
+                last = captured[-1]
+                usage_obj = LLMUsage(
+                    provider=str(last.get("provider") or "unknown"),
+                    model=str(last.get("model") or "unknown"),
+                    prompt_tokens=int(last.get("prompt_tokens") or 0),
+                    completion_tokens=int(last.get("completion_tokens") or 0),
+                    total_tokens=int(last.get("total_tokens") or 0),
+                    cost_usd=None,
+                )
+            return content, usage_obj
+        finally:
+            _LLM_USAGE_HOOK.reset(token)
 
 
 class LLMUsageContext:
@@ -185,11 +215,64 @@ def _extract_usage_from_response(resp: Any) -> Dict[str, Optional[int]]:
     return usage
 
 
+def _fetch_openrouter_generation_stats(
+    *,
+    generation_id: str,
+    api_key: str,
+    api_base: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch OpenRouter generation stats to obtain native token counts and cost."""
+    try:
+        import requests  # type: ignore
+    except Exception:
+        return None
+    gen_id = str(generation_id or "").strip()
+    if not gen_id:
+        return None
+    base = (api_base or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+    url = f"{base}/generation"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        resp = requests.get(url, headers=headers, params={"id": gen_id}, timeout=8)
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json() or {}
+    except Exception:
+        return None
+    # OpenRouter returns a normalized payload; keep parsing defensive.
+    payload = data.get("data") if isinstance(data, dict) else None
+    if payload is None and isinstance(data, dict):
+        payload = data
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage") or {}
+    cost = (
+        payload.get("cost")
+        or payload.get("cost_usd")
+        or payload.get("total_cost")
+        or payload.get("total_cost_usd")
+    )
+    try:
+        cost_usd = float(cost) if cost is not None else None
+    except Exception:
+        cost_usd = None
+    usage_dict = _extract_usage_from_response({"usage": usage})
+    return {"usage": usage_dict, "cost_usd": cost_usd}
+
+
 def _emit_llm_usage(
     *,
     provider: str,
     model: str,
-    usage: Dict[str, Optional[int]],
+    usage: Optional[Dict[str, Optional[int]]] = None,
+    status: str = "ok",
+    error_code: Optional[str] = None,
+    error_detail: Optional[str] = None,
+    generation_id: Optional[str] = None,
+    cost_usd: Optional[float] = None,
 ) -> None:
     hook = _LLM_USAGE_HOOK.get()
     if hook is None:
@@ -205,6 +288,7 @@ def _emit_llm_usage(
             call_index = int(ctx.call_index)
         except Exception:
             call_index = ctx.call_index
+    usage = usage or {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
     payload: Dict[str, Any] = {
         "event_type": "llm",
         "tenant_id": getattr(ctx, "tenant_id", None) if ctx else None,
@@ -223,6 +307,11 @@ def _emit_llm_usage(
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
         "total_tokens": usage.get("total_tokens"),
+        "cost_usd": cost_usd,
+        "generation_id": generation_id,
+        "status": status,
+        "error_code": error_code,
+        "error_detail": error_detail,
         "tokens_missing": bool(usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None),
     }
     try:
@@ -305,16 +394,50 @@ def _litellm_adapter(
                 params["api_key"] = api_key
             if response_format is not None:
                 params["response_format"] = response_format
-            resp = litellm.completion(**params)
-            usage = _extract_usage_from_response(resp)
-            _emit_llm_usage(provider="litellm", model=str(model), usage=usage)
             try:
-                # chat style response
-                content = resp.choices[0].message["content"]  # type: ignore
-            except Exception:
-                # text style response
-                content = getattr(resp, "choices", [{}])[0].get("text", "{}")  # type: ignore
-            return content or "{}"
+                resp = litellm.completion(**params)
+                usage = _extract_usage_from_response(resp)
+                generation_id = None
+                try:
+                    generation_id = getattr(resp, "id", None) or (resp.get("id") if isinstance(resp, dict) else None)
+                except Exception:
+                    generation_id = None
+                cost_usd = None
+                if str(model).startswith("openrouter/"):
+                    key = api_key or os.getenv("OPENROUTER_API_KEY")
+                    base = os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
+                    if key and generation_id:
+                        stats = _fetch_openrouter_generation_stats(
+                            generation_id=str(generation_id),
+                            api_key=str(key),
+                            api_base=base,
+                        )
+                        if stats:
+                            usage = stats.get("usage") or usage
+                            cost_usd = stats.get("cost_usd")
+                _emit_llm_usage(
+                    provider="litellm",
+                    model=str(model),
+                    usage=usage,
+                    generation_id=(str(generation_id) if generation_id else None),
+                    cost_usd=cost_usd,
+                )
+                try:
+                    # chat style response
+                    content = resp.choices[0].message["content"]  # type: ignore
+                except Exception:
+                    # text style response
+                    content = getattr(resp, "choices", [{}])[0].get("text", "{}")  # type: ignore
+                return content or "{}"
+            except Exception as exc:
+                _emit_llm_usage(
+                    provider="litellm",
+                    model=str(model),
+                    status="fail",
+                    error_code="LITELLM_ERROR",
+                    error_detail=str(exc)[:500],
+                )
+                raise
 
         return LLMAdapter(_fn, kind="litellm")
     except Exception:
@@ -456,10 +579,38 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
                     body = resp.text or ""
                 except Exception:
                     body = ""
+                _emit_llm_usage(
+                    provider="openrouter_http",
+                    model=str(model),
+                    status="fail",
+                    error_code=f"HTTP_{resp.status_code}",
+                    error_detail=body[:800],
+                )
                 raise RuntimeError(f"openrouter_http_{resp.status_code}: {body[:800]}")
             data = resp.json()
             usage = _extract_usage_from_response(data)
-            _emit_llm_usage(provider="openrouter_http", model=str(model), usage=usage)
+            generation_id = None
+            try:
+                generation_id = data.get("id")
+            except Exception:
+                generation_id = None
+            cost_usd = None
+            if generation_id:
+                stats = _fetch_openrouter_generation_stats(
+                    generation_id=str(generation_id),
+                    api_key=api_key,
+                    api_base=base,
+                )
+                if stats:
+                    usage = stats.get("usage") or usage
+                    cost_usd = stats.get("cost_usd")
+            _emit_llm_usage(
+                provider="openrouter_http",
+                model=str(model),
+                usage=usage,
+                generation_id=(str(generation_id) if generation_id else None),
+                cost_usd=cost_usd,
+            )
             # Follow OpenAI-compatible structure
             choice = (data.get("choices") or [{}])[0]
             message = choice.get("message") or {}
@@ -472,6 +623,13 @@ def _openrouter_http_adapter(model: str, api_key: str, api_base: Optional[str] =
                 content = choice.get("text") or data.get("output_text") or ""
             return content or json.dumps(data, ensure_ascii=False)
         except Exception as exc:
+            _emit_llm_usage(
+                provider="openrouter_http",
+                model=str(model),
+                status="fail",
+                error_code="OPENROUTER_HTTP_ERROR",
+                error_detail=str(exc)[:800],
+            )
             raise RuntimeError(f"openrouter_http_error: {exc}")
 
     return LLMAdapter(_fn, kind="openrouter_http")

@@ -37,8 +37,12 @@ class InMemVectorStore:
         tenant = filters.get("tenant_id")
         if tenant is not None and str(e.metadata.get("tenant_id")) != str(tenant):
             return False
-        if (mods := filters.get("modality")) and e.modality not in set(mods):
-            return False
+        if (mods := filters.get("modality")):
+            modset = set(mods)
+            if e.modality not in modset:
+                # Treat structured payloads as searchable under the text modality for in-mem tests.
+                if not (e.modality == "structured" and "text" in modset):
+                    return False
         if (mtypes := filters.get("memory_type")) and e.kind not in set(mtypes):
             return False
         if (srcs := filters.get("source")) and e.metadata.get("source") not in set(srcs):
@@ -145,26 +149,47 @@ class InMemVectorStore:
         if not query or not entry.contents:
             return 0.0
 
-        def _tok(s: str) -> list[str]:
-            s = (s or "").strip().lower()
-            if not s:
-                return []
-            if " " in s:
-                return [t for t in s.split() if t]
+        def _bigrams(s: str) -> list[str]:
             if len(s) == 1:
                 return [s]
             return [s[i : i + 2] for i in range(len(s) - 1)]
 
+        def _tok(s: str) -> list[str]:
+            s = (s or "").strip().lower()
+            if not s:
+                return []
+            if any(ch.isspace() for ch in s):
+                out: list[str] = []
+                for term in (t for t in s.split() if t):
+                    out.append(term)
+                    out.extend(_bigrams(term))
+                    # also include unigrams to improve recall for short CJK terms
+                    if len(term) > 1:
+                        out.extend(list(term))
+                return out
+            out = _bigrams(s)
+            if len(s) > 1:
+                out.extend(list(s))
+            return out
+
         q_list = _tok(query)
         q_tokens = set(q_list)
-        # quick substring match
         q_lower = (query or "").strip().lower()
         best = 0.0
+        q_terms = [t for t in q_lower.split() if t] if q_lower else []
         for c in entry.contents:
             cstr = str(c)
+            c_lower = cstr.strip().lower()
             ctoks = set(_tok(cstr))
-            if q_lower and q_lower in cstr.lower():
-                return max(best, float(len(q_lower)))
+            # quick substring match (both directions) and per-term matching for whitespace queries
+            if q_lower:
+                if q_lower in c_lower:
+                    return max(best, float(len(q_lower)))
+                if c_lower and c_lower in q_lower:
+                    best = max(best, float(len(c_lower)))
+                for term in q_terms:
+                    if term and term in c_lower:
+                        best = max(best, float(len(term)))
             inter = q_tokens.intersection(ctoks)
             base = float(len(inter))
             # prioritize earlier query tokens (e.g., first token carries higher weight)

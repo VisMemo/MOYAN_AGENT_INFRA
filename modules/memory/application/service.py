@@ -36,6 +36,27 @@ try:
 except Exception:  # fallback when not installed
     BM25Okapi = None  # type: ignore
 
+try:
+    from modules.memory.infra.usage_wal import UsageWAL, UsageWALSettings
+    from modules.memory.contracts.usage_models import (
+        UsageEvent,
+        UsageSummary,
+        TokenUsageDetail,
+        EmbeddingUsage,
+        LLMUsage,
+    )
+    from modules.memory.application.llm_adapter import (
+        set_llm_usage_hook,
+        reset_llm_usage_hook,
+    )
+    from modules.memory.application.embedding_adapter import (
+        set_embedding_usage_hook,
+        reset_embedding_usage_hook,
+    )
+except ImportError:
+    # Just in case of circular dep or missing files during dev
+    pass
+
 
 class _SimpleBM25:
     """Minimal BM25 implementation used when rank_bm25 is unavailable.
@@ -98,10 +119,11 @@ class MemoryService:
     Infra stores must implement minimal methods: upsert_vectors(), search_vectors(), merge_nodes_edges(), audit().
     """
 
-    def __init__(self, vector_store, graph_store, audit_store):
+    def __init__(self, vector_store, graph_store, audit_store, usage_wal: Optional[Any] = None):
         self.vectors = vector_store
         self.graph = graph_store
         self.audit = audit_store
+        self.usage_wal = usage_wal
         # Optional LLM-style update decision hook (mem0 alignment)
         # Signature: decider(existing_neighbors: list[MemoryEntry], new_entry: MemoryEntry) -> tuple[str, str|None]
         # where action in {"ADD","UPDATE","DELETE","NONE"} and target_id for UPDATE/DELETE
@@ -1495,11 +1517,12 @@ class MemoryService:
         end_time: Optional[float] = None,
         topk_search: int = 200,
     ) -> Dict[str, Any]:
-        """Return distinct 'places' (from metadata.entities) within a time range.
+        """Return distinct 'places' within a time range.
 
         对标清单 L1：「某个时间范围内我去了哪些地方？」的最小实现版本：
         - 使用 search() + time_range 过滤，限定为 episodic 文本记忆；
-        - 从 metadata.entities 中提取地点标签（例如 room:/place:/loc: 前缀），去重并统计频次；
+        - 优先从 graph 的 occurs_at 边聚合 Place 节点（若图可用）；
+        - 退化路径：从 metadata.entities 中提取地点标签，去重并统计频次；
         - 返回 {places: [{id, count}], trace:{...}} 结构，供上层 API 或 LLM 使用。
         """
         fdict: Dict[str, Any] = {}
@@ -1530,20 +1553,56 @@ class MemoryService:
             expand_graph=False,
             threshold=0.0,
         )
-        # 聚合地点标签
+
         counts: Dict[str, int] = {}
-        for h in res.hits or []:
-            e = h.entry
-            ents = e.metadata.get("entities") or []
+        # Prefer graph OCCURS_AT aggregation when available.
+        try:
+            seed_ids = [h.id for h in (res.hits or []) if h and h.id]
+            if seed_ids and hasattr(self.graph, "expand_neighbors"):
+                g = await self.graph.expand_neighbors(
+                    seed_ids,
+                    rel_whitelist=["occurs_at"],
+                    max_hops=1,
+                    neighbor_cap_per_seed=5,
+                    user_ids=(list(filters.user_id) if isinstance(filters, SearchFilters) and filters.user_id else None),
+                    memory_domain=(str(filters.memory_domain) if isinstance(filters, SearchFilters) and filters.memory_domain else None),
+                    restrict_to_user=False,
+                    restrict_to_domain=False,
+                )
+                neighbors = (g or {}).get("neighbors") or {}
+                for sid in seed_ids:
+                    for nb in neighbors.get(sid, []) or []:
+                        pid = str(nb.get("to") or "").strip()
+                        if pid:
+                            counts[pid] = counts.get(pid, 0) + 1
+        except Exception:
+            counts = {}
+
+        # Fallback: aggregate from metadata.entities
+        if not counts:
+            for h in res.hits or []:
+                e = h.entry
+                ents = e.metadata.get("entities") or []
+                try:
+                    for ent in ents:
+                        sval = str(ent)
+                        if sval:
+                            counts[sval] = counts.get(sval, 0) + 1
+                except Exception:
+                    continue
+
+        places: List[Dict[str, Any]] = []
+        for pid, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            name = ""
             try:
-                for ent in ents:
-                    sval = str(ent)
-                    # 简单前缀约定：视 room:/place:/loc: 为地点标签；否则仍可记录为“泛实体”
-                    if sval:
-                        counts[sval] = counts.get(sval, 0) + 1
+                get_fn = getattr(self.vectors, "get", None)
+                if callable(get_fn):
+                    ent = await get_fn(str(pid))
+                    if ent is not None:
+                        name = str(getattr(ent, "get_primary_content", lambda *_: "")() or "").strip()
             except Exception:
-                continue
-        places = [{"id": pid, "count": cnt} for pid, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+                name = ""
+            places.append({"id": pid, "name": name or pid, "count": cnt})
         return {
             "places": places,
             "trace": {

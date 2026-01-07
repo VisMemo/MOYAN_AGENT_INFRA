@@ -60,15 +60,15 @@ def test_omem_llm_usage_reporter_posts_llm_event() -> None:
     assert evt["tenant_id"] == "t1"
     assert evt["api_key_id"] == "key_1"
     assert evt["request_id"] == "req_1"
-    metrics = evt["metrics"]
-    assert metrics["stage"] == "byok"
-    assert metrics["provider"] == "openai"
-    assert metrics["model"] == "gpt-4o-mini"
-    assert metrics["prompt_tokens"] == 10
-    assert metrics["completion_tokens"] == 5
-    assert metrics["total_tokens"] == 15
-    assert metrics["tokens_missing"] is False
-    assert metrics["call_index"] == 2
+    assert evt["stage"] == "byok"
+    assert evt["provider"] == "openai"
+    assert evt["model"] == "gpt-4o-mini"
+    assert evt["call_index"] == 2
+    usage = evt["usage"]
+    assert usage["prompt_tokens"] == 10
+    assert usage["completion_tokens"] == 5
+    assert usage["total_tokens"] == 15
+    assert evt["meta"]["tokens_missing"] is False
 
 
 def test_omem_llm_usage_reporter_generates_request_id() -> None:
@@ -87,4 +87,4 @@ def test_omem_llm_usage_reporter_generates_request_id() -> None:
 
     evt = seen["json"]["events"][0]
     assert evt["request_id"].startswith("req_")
-    assert evt["metrics"]["tokens_missing"] is True
+    assert evt["meta"]["tokens_missing"] is True

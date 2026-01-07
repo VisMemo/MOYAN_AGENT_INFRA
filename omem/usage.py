@@ -4,7 +4,6 @@ import hashlib
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, Optional
 
 import httpx
@@ -16,6 +15,7 @@ from modules.memory import (
     set_llm_usage_context,
     set_llm_usage_hook,
 )
+from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -28,10 +28,6 @@ def _normalize_base_url(base_url: str) -> str:
 def _hash_usage_event_id(prefix: str, seed: str) -> str:
     digest = hashlib.sha256(seed.encode()).hexdigest()[:32]
     return f"{prefix}_{digest}"
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)
@@ -117,27 +113,37 @@ class LLMUsageReporter:
             seed = f"{tenant_id}|{api_key_id or ''}|{anchor}|{stage}|{call_index_int}"
             event_id = _hash_usage_event_id("llm", seed)
 
-        return {
-            "event_id": event_id,
-            "event_type": "llm",
-            "tenant_id": tenant_id,
-            "api_key_id": api_key_id,
-            "request_id": request_id,
-            "job_id": job_id,
-            "session_id": session_id,
-            "timestamp": _now_iso(),
-            "metrics": {
-                "stage": stage,
-                "provider": provider,
-                "model": model,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
+        byok = bool(raw.get("byok")) if raw.get("byok") is not None else (stage == "byok")
+        prompt_tokens_int = int(prompt_tokens or 0)
+        completion_tokens_int = int(completion_tokens or 0)
+        total_tokens_int = int(total_tokens or 0) or (prompt_tokens_int + completion_tokens_int)
+        evt = UsageEvent(
+            event_id=event_id,
+            event_type="llm",
+            tenant_id=tenant_id,
+            api_key_id=api_key_id,
+            request_id=request_id,
+            job_id=job_id,
+            session_id=session_id,
+            stage=stage,
+            source=source,
+            call_index=call_index_int,
+            provider=str(provider or "unknown"),
+            model=str(model or "unknown"),
+            billable=not byok,
+            byok=bool(byok),
+            usage=TokenUsageDetail(
+                prompt_tokens=prompt_tokens_int,
+                completion_tokens=completion_tokens_int,
+                total_tokens=total_tokens_int,
+                cost_usd=None,
+            ),
+            status="ok",
+            meta={
                 "tokens_missing": bool(tokens_missing),
-                "call_index": call_index_int,
-                "source": source,
             },
-        }
+        )
+        return evt.model_dump()
 
     def emit(self, payload: Dict[str, Any]) -> Optional[str]:
         try:
