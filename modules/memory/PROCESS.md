@@ -2062,3 +2062,64 @@
 
 - 验证（Test）
   - `pytest modules/memory/tests/unit/test_config_endpoints.py -q`
+
+---
+
+## 61. Patch：深度健康检查 (Deep Health Check)（2026-01-07）
+
+- 动机（Why）
+  - 原有 `/health` 仅检查 vectors/graph 存活状态，无法发现 OpenRouter 余额耗尽或磁盘空间不足等隐患。
+  - SaaS Worker 依赖 503 状态码判断是否暂停派单，需要服务主动降级。
+
+- 实现（What）
+  - `modules/memory/application/service.py`
+    - 新增 `_check_llm_provider_health()`：检查 OpenRouter 认证 (`/auth/key`) 与余额 (`/credits`)，区分 `API_KEY_MISSING`/`AUTH_FAILED`/`CONNECTION_FAILED`/`BALANCE_BELOW_THRESHOLD` 四种错误码，返回实际余额数值 (`remaining_usd`)，带 60 秒缓存。
+    - 新增 `_check_disk_health()`：检查指定路径的剩余空间，区分 `PATH_NOT_ACCESSIBLE`/`SPACE_BELOW_THRESHOLD`，返回实际空间 (`free_mb`)。
+    - 重构 `health_check()`：聚合 vectors/graph/llm_provider/disk 四项检查，任一失败则整体 `status=fail`。
+  - `modules/memory/api/server.py`
+    - `/health` 端点根据 `status` 返回 200 OK 或 503 Service Unavailable。
+    - 新增 `JSONResponse` import。
+  - `modules/memory/tests/unit/test_health_readiness.py`
+    - 更新断言以匹配新的嵌套响应结构 (`dependencies.llm_provider`/`dependencies.disk`)。
+
+- 环境变量配置
+  | 变量名 | 默认值 | 说明 |
+  |--------|--------|------|
+  | `OPENROUTER_API_KEY` | (必填) | OpenRouter API Key |
+  | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API 地址 |
+  | `MEMORY_HEALTH_OPENROUTER_MIN_USD` | `1.0` | 最小余额阈值 (美元) |
+  | `MEMORY_HEALTH_LLM_CACHE_TTL_S` | `60` | LLM 检查缓存 TTL (秒) |
+  | `MEMORY_HEALTH_DISK_PATH` | (自动检测) | 磁盘检查路径 |
+  | `MEMORY_HEALTH_DISK_MIN_FREE_MB` | `512` | 最小剩余空间阈值 (MB) |
+
+- 错误码定义
+  | 组件 | 错误码 | 含义 |
+  |------|--------|------|
+  | LLM Auth | `API_KEY_MISSING` | 环境变量未配置 |
+  | LLM Auth | `AUTH_FAILED` | Key 无效 (401/403) |
+  | LLM Auth | `CONNECTION_FAILED` | 网络不可达 |
+  | LLM Balance | `BALANCE_BELOW_THRESHOLD` | 余额低于阈值 |
+  | Disk | `PATH_NOT_ACCESSIBLE` | 路径不存在或无权限 |
+  | Disk | `SPACE_BELOW_THRESHOLD` | 剩余空间低于阈值 |
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_health_readiness.py -v`
+  - 结果：**3 passed in 0.26s**
+    - `test_health_check_includes_openrouter_and_disk_ok` ✅
+    - `test_health_check_fails_when_openrouter_key_missing` ✅
+    - `test_health_http_returns_503_when_unhealthy` ✅
+
+#### 2026-01-07 深层健康检查审计修复
+- 背景：审查发现文档与实现漂移、时间戳格式不严谨、测试用例不足。
+- 变更：
+  - 代码修正：
+    - `MemoryService.health_check`：时间戳格式修正为 `%Y-%m-%dT%H:%M:%SZ`（严格 ISO 8601 UTC）。
+  - 文档修正：
+    - 此操作并未修改公开接口行为，而是确认内网/SaaS模型下 `/health` 详细信息的合理性。
+    - 开发者文档补充错误码 `CREDITS_API_FAILED`。
+  - 测试补全：
+    - 新增 `test_health_check_fails_when_balance_low`
+    - 新增 `test_health_check_handles_credits_api_failure`
+    - 新增 `test_health_check_fails_when_disk_inaccessible`
+    - 新增 `test_health_check_timestamp_format`
+  - 验证：`pytest modules/memory/tests/unit/test_health_readiness.py` 全部通过。

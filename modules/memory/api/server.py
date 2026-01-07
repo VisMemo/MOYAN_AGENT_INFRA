@@ -15,7 +15,7 @@ import httpx
 import jwt
 from jwt import InvalidTokenError, PyJWKClient
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, JSONResponse
 try:
     from dotenv import load_dotenv  # type: ignore
     import os as _os
@@ -1553,7 +1553,9 @@ class RollbackBody(BaseModel):
 
 @app.get("/health")
 async def health():
-    return await svc.health_check()
+    result = await svc.health_check()
+    status_code = 200 if result.get("status") == "ok" else 503
+    return JSONResponse(content=result, status_code=status_code)
 
 
 @app.get("/metrics")

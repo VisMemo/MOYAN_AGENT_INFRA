@@ -479,9 +479,56 @@ graph LR
 
 #### 5.1.1 健康检查（GET `/health`）
 
-- Purpose：探活（以及后端健康状态）
+- Purpose：深度健康检查（vectors/graph/LLM Provider/磁盘）
 - Auth：需要（与部署一致；开发环境仅需 `X-Tenant-ID`）
-- Response：由服务端返回健康信息（结构可能变化）
+- Response（HTTP 200 OK 或 503 Service Unavailable）：
+
+```json
+{
+  "status": "ok",
+  "timestamp": "2026-01-07T14:28:00Z",
+  "dependencies": {
+    "vectors": { "status": "ok" },
+    "graph": { "status": "ok", "endpoint": "bolt://127.0.0.1:7687" },
+    "llm_provider": {
+      "status": "ok",
+      "provider": "openrouter",
+      "auth": { "status": "ok", "label": "my-key" },
+      "balance": {
+        "status": "ok",
+        "total_credits_usd": 16.00,
+        "used_usd": 12.50,
+        "remaining_usd": 3.50,
+        "threshold_usd": 1.00
+      },
+      "latency_ms": 145
+    },
+    "disk": {
+      "status": "ok",
+      "path": "/data/moyan",
+      "total_mb": 51200.00,
+      "used_mb": 40960.00,
+      "free_mb": 10240.00,
+      "threshold_mb": 512.0
+    }
+  }
+}
+```
+
+状态码逻辑：
+- **200 OK**：所有依赖检查通过（`status="ok"`）
+- **503 Service Unavailable**：任一依赖失败（`status="fail"`）
+
+错误码速查：
+| 组件 | 错误码 | 含义 |
+|------|--------|------|
+| LLM Auth | `API_KEY_MISSING` | 环境变量未配置 |
+| LLM Auth | `AUTH_FAILED` | Key 无效 (401/403) |
+| LLM Auth | `CONNECTION_FAILED` | 网络不可达 |
+| LLM Balance | `BALANCE_BELOW_THRESHOLD` | 余额低于阈值 |
+| LLM Balance | `CREDITS_API_FAILED` | 余额查询接口异常(非200) |
+| Disk | `PATH_NOT_ACCESSIBLE` | 路径不存在或无权限 |
+| Disk | `SPACE_BELOW_THRESHOLD` | 剩余空间低于阈值 |
 
 #### 5.1.2 指标（GET `/metrics`，GET `/metrics_prom`）
 

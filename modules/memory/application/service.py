@@ -2442,9 +2442,231 @@ class MemoryService:
         await self.audit.add_one("LINK", f"{src_id}->{dst_id}:{rel_type}", {"weight": weight})
         return True
 
-    # Optional health check hook
-    async def health_check(self) -> dict:
-        return {"vectors": await self.vectors.health(), "graph": await self.graph.health()}
+    # ---- Deep Health Check ----
+    # Configuration defaults (can be overridden via environment variables)
+    _HEALTH_LLM_CACHE_TTL_S: float = 60.0
+    _health_llm_cache: Optional[Dict[str, Any]] = None
+    _health_llm_cache_time: float = 0.0
+
+    async def _check_llm_provider_health(self) -> Dict[str, Any]:
+        """Check LLM provider (OpenRouter) connectivity, auth, and balance.
+        
+        Returns a structured status dict with auth/balance details and specific error codes.
+        Uses caching to avoid hitting OpenRouter API too frequently.
+        """
+        import httpx
+        import time as _time
+        
+        provider = "openrouter"
+        api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+        min_usd = float(os.getenv("MEMORY_HEALTH_OPENROUTER_MIN_USD", "1.0"))
+        cache_ttl = float(os.getenv("MEMORY_HEALTH_LLM_CACHE_TTL_S", "60"))
+        
+        result: Dict[str, Any] = {
+            "status": "fail",
+            "provider": provider,
+            "auth": {"status": "fail"},
+            "balance": None,
+            "latency_ms": None,
+        }
+        
+        # Check if API key is configured
+        if not api_key:
+            result["auth"]["error"] = "API_KEY_MISSING"
+            return result
+        
+        # Check cache
+        now = _time.time()
+        if (
+            self._health_llm_cache is not None
+            and (now - self._health_llm_cache_time) < cache_ttl
+        ):
+            return dict(self._health_llm_cache)
+        
+        # Make actual API calls
+        headers = {"Authorization": f"Bearer {api_key}"}
+        timeout = httpx.Timeout(10.0, connect=5.0)
+        
+        try:
+            start = _time.perf_counter()
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                # Step 1: Auth check via /auth/key
+                auth_resp = await client.get(f"{base_url}/auth/key", headers=headers)
+                latency_ms = int((_time.perf_counter() - start) * 1000)
+                result["latency_ms"] = latency_ms
+                
+                if auth_resp.status_code == 401 or auth_resp.status_code == 403:
+                    result["auth"]["error"] = "AUTH_FAILED"
+                    result["auth"]["detail"] = f"HTTP {auth_resp.status_code}"
+                    self._health_llm_cache = dict(result)
+                    self._health_llm_cache_time = now
+                    return result
+                
+                if auth_resp.status_code != 200:
+                    result["auth"]["error"] = "AUTH_FAILED"
+                    result["auth"]["detail"] = f"HTTP {auth_resp.status_code}: {auth_resp.text[:200]}"
+                    self._health_llm_cache = dict(result)
+                    self._health_llm_cache_time = now
+                    return result
+                
+                auth_data = auth_resp.json().get("data", {})
+                result["auth"] = {
+                    "status": "ok",
+                    "label": auth_data.get("label", "unknown"),
+                }
+                
+                # Step 2: Balance check via /credits
+                credits_resp = await client.get(f"{base_url}/credits", headers=headers)
+                if credits_resp.status_code == 200:
+                    credits_data = credits_resp.json().get("data", {})
+                    total_credits = float(credits_data.get("total_credits", 0.0))
+                    total_usage = float(credits_data.get("total_usage", 0.0))
+                    remaining = total_credits - total_usage
+                    
+                    balance_ok = remaining >= min_usd
+                    result["balance"] = {
+                        "status": "ok" if balance_ok else "fail",
+                        "total_credits_usd": round(total_credits, 2),
+                        "used_usd": round(total_usage, 2),
+                        "remaining_usd": round(remaining, 2),
+                        "threshold_usd": min_usd,
+                    }
+                    if not balance_ok:
+                        result["balance"]["error"] = "BALANCE_BELOW_THRESHOLD"
+                        result["status"] = "fail"
+                    else:
+                        result["status"] = "ok"
+                else:
+                    result["balance"] = {
+                        "status": "fail",
+                        "error": "CREDITS_API_FAILED",
+                        "detail": f"HTTP {credits_resp.status_code}",
+                    }
+                    
+        except httpx.ConnectTimeout as e:
+            result["auth"]["error"] = "CONNECTION_FAILED"
+            result["auth"]["detail"] = f"ConnectTimeout: {str(e)}"
+        except httpx.TimeoutException as e:
+            result["auth"]["error"] = "CONNECTION_FAILED"
+            result["auth"]["detail"] = f"Timeout: {str(e)}"
+        except httpx.ConnectError as e:
+            result["auth"]["error"] = "CONNECTION_FAILED"
+            result["auth"]["detail"] = f"ConnectError: {str(e)}"
+        except Exception as e:
+            result["auth"]["error"] = "CONNECTION_FAILED"
+            result["auth"]["detail"] = f"{type(e).__name__}: {str(e)}"
+        
+        # Cache result
+        self._health_llm_cache = dict(result)
+        self._health_llm_cache_time = now
+        return result
+
+    def _check_disk_health(self) -> Dict[str, Any]:
+        """Check disk space availability for the data storage path.
+        
+        Returns structured status with actual free space and threshold.
+        """
+        import shutil
+        
+        # Determine path to check
+        disk_path = os.getenv("MEMORY_HEALTH_DISK_PATH", "").strip()
+        if not disk_path:
+            # Fallback to ingest job store directory or current directory
+            disk_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "")
+            if disk_path:
+                disk_path = os.path.dirname(os.path.abspath(disk_path))
+            if not disk_path:
+                disk_path = os.getcwd()
+        
+        min_free_mb = float(os.getenv("MEMORY_HEALTH_DISK_MIN_FREE_MB", "512"))
+        
+        result: Dict[str, Any] = {
+            "status": "fail",
+            "path": disk_path,
+            "threshold_mb": min_free_mb,
+        }
+        
+        # Check path accessibility
+        if not os.path.exists(disk_path):
+            result["error"] = "PATH_NOT_ACCESSIBLE"
+            result["detail"] = f"Path does not exist: {disk_path}"
+            return result
+        
+        if not os.access(disk_path, os.R_OK | os.W_OK):
+            result["error"] = "PATH_NOT_ACCESSIBLE"
+            result["detail"] = f"Path not readable/writable: {disk_path}"
+            return result
+        
+        try:
+            usage = shutil.disk_usage(disk_path)
+            total_mb = usage.total / (1024 * 1024)
+            used_mb = usage.used / (1024 * 1024)
+            free_mb = usage.free / (1024 * 1024)
+            
+            result["total_mb"] = round(total_mb, 2)
+            result["used_mb"] = round(used_mb, 2)
+            result["free_mb"] = round(free_mb, 2)
+            
+            if free_mb >= min_free_mb:
+                result["status"] = "ok"
+            else:
+                result["status"] = "fail"
+                result["error"] = "SPACE_BELOW_THRESHOLD"
+                
+        except PermissionError as e:
+            result["error"] = "PATH_NOT_ACCESSIBLE"
+            result["detail"] = f"PermissionError: {str(e)}"
+        except Exception as e:
+            result["error"] = "PATH_NOT_ACCESSIBLE"
+            result["detail"] = f"{type(e).__name__}: {str(e)}"
+        
+        return result
+
+    async def health_check(self) -> Dict[str, Any]:
+        """Comprehensive deep health check including LLM provider and disk space.
+        
+        Returns:
+            Dict with 'status' ('ok'/'fail'), 'timestamp', and detailed 'dependencies' dict.
+            Individual dependency checks include actual values and specific error codes.
+        """
+        from datetime import datetime, timezone
+        
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        
+        # Base infrastructure checks
+        try:
+            vec_status = await self.vectors.health()
+        except Exception as e:
+            vec_status = {"status": "fail", "error": str(e)}
+        
+        try:
+            graph_status = await self.graph.health()
+        except Exception as e:
+            graph_status = {"status": "fail", "error": str(e)}
+        
+        # Deep checks
+        llm_status = await self._check_llm_provider_health()
+        disk_status = self._check_disk_health()
+        
+        # Aggregate status
+        all_ok = (
+            vec_status.get("status") == "ok"
+            and graph_status.get("status") == "ok"
+            and llm_status.get("status") == "ok"
+            and disk_status.get("status") == "ok"
+        )
+        
+        return {
+            "status": "ok" if all_ok else "fail",
+            "timestamp": timestamp,
+            "dependencies": {
+                "vectors": vec_status,
+                "graph": graph_status,
+                "llm_provider": llm_status,
+                "disk": disk_status,
+            },
+        }
 
     # ---- Write batching ----
     def enable_write_batching(self, *, enabled: bool = True, max_items: int | None = None) -> None:
