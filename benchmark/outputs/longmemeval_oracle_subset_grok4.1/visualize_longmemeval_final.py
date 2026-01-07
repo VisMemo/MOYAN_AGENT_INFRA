@@ -17,7 +17,7 @@ import matplotlib.font_manager as fm
 # ============================================================
 # 1. 配置与数据
 # ============================================================
-BASE_DIR = '/Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA/benchmark/outputs/longmemeval_oracle_subset_v3'
+BASE_DIR = '/Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA/benchmark/outputs/longmemeval_oracle_subset_grok4.1'
 IMG_DIR = os.path.join(BASE_DIR, 'images/final_report')
 os.makedirs(IMG_DIR, exist_ok=True)
 

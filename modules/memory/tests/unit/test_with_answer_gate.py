@@ -31,6 +31,7 @@ def _default_body(with_answer: bool) -> Dict[str, Any]:
         "with_answer": with_answer,
         "task": "GENERAL",
         "backend": "tkg",
+        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
 
 

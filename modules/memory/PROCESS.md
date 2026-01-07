@@ -20,6 +20,23 @@
 
 ## 1. 已完成里程碑
 
+### P1：请求级 BYOK 路由（client_meta LLM 配置）（2026-01-07）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 `client_meta` 解析与 LLM 路由；Stage2/Stage3/with_answer 接入 BYOK adapter；usage 事件补充 byok_route/resolver_status。
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`：允许传入外部 adapter（用于 BYOK）。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`：新增 client_meta 路由测试。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`：新增 retrieval with_answer 使用 client_meta adapter 的测试。
+- **决策（Why）**：
+  - SaaS 请求可能直接携带 LLM 配置；只要可解析即优先走 BYOK，`llm_mode` 仅作为来源标记。
+  - 无有效 LLM 配置时回落平台默认配置，避免可用性回退。
+- **实现（What/How）**：
+  - `_resolve_llm_adapter_from_client_meta` 统一解析 `llm_provider/llm_model/llm_api_key/llm_base_url`。
+  - ingest Stage2/Stage3 通过 adapter 选择 LLM；retrieval `with_answer` 传入 `qa_generate`。
+  - usage 事件记录 `byok_route/resolver_status` 便于计量与审计。
+- **验证（Test）**：
+  - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
+
 ### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
 - **范围**：
   - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
@@ -81,6 +98,23 @@
 - **验证（Test）**：
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_http.py modules/memory/tests/unit/test_api_auth_security.py modules/memory/tests/unit/test_api_scope_coverage.py -q`
   - **结果**：通过（19 passed）。
+
+### P0：Usage WAL 上报鉴权头补齐（2025-12-29）
+- **范围**：
+  - `modules/memory/infra/usage_wal.py`：flush 请求支持 `X-Internal-Key`/`Authorization`（避免控制面开启鉴权后 WAL 永久 403 堆积）。
+  - `modules/memory/tests/unit/test_usage_wal_sink_auth.py`：新增单测覆盖 internal key 与 authorization 两种路径。
+- **决策（Why）**：
+  - SaaS 计费数据“丢失”是不可接受的 Bug；控制面启用 internal key 后，数据面必须能带鉴权头完成 at-least-once 投递；
+  - 不能把这种风险交给运维“靠配置碰运气”，必须在代码里写死可用路径。
+- **实现（What/How）**：
+  - `UsageWALSettings` 增加 sink 鉴权配置：
+    - `MEMORY_USAGE_SINK_INTERNAL_KEY`（优先）/`MEMORY_INTERNAL_KEY`/`MEMA_INTERNAL_KEY`（fallback）
+    - `MEMORY_USAGE_SINK_INTERNAL_HEADER`（默认 `X-Internal-Key`）
+    - `MEMORY_USAGE_SINK_AUTHORIZATION`（可选，直接透传到 `Authorization`）
+  - flush 时统一携带 `Content-Type: application/json`，并按配置注入鉴权头。
+- **验证（Test）**：
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_usage_wal_sink_auth.py -q`
+  - **结果**：通过（2 passed）。
 
 ### P0：多模态 LLM 模型对齐（2025-12-24）
 - **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
@@ -1964,3 +1998,302 @@
 - 验证（Test）
   - `.venv/bin/python -m pytest modules/memory -q`
   - `.venv/bin/python -m pytest modules/saas_gateway -q`
+
+---
+
+## 58. Patch：Ingest commit 级时间锚定与质量汇总（2025-12-28）
+
+- 动机（Why）
+  - 增量提交需要独立的时间可信度判定；不能用 session 创建时的单次 skew 代表后续 commits。
+  - 为检索与诊断提供可追溯的时间锚（server_received_at_utc + clock_skew_s + time_quality）。
+
+- 实现（What）
+  - `modules/memory/infra/ingest_job_store.py`
+    - `ingest_jobs` 增加 `server_received_at_utc/clock_skew_s/time_quality`；
+    - `ingest_session_state` 增加 `time_quality_summary`，按最差值汇总（`trusted < suspect < logical_only`，纯 imported 例外）。
+  - `modules/memory/api/server.py`
+    - `/ingest/dialog/v1` 计算 commit 级 `clock_skew_s/time_quality` 并写入 job；
+    - `/ingest/jobs/{job_id}` 与 `/ingest/sessions/{session_id}` 回传时间字段。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 断言无 `timestamp_iso` 时 `time_quality=logical_only` 且 session 汇总一致。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
+
+---
+
+## 59. Patch：BYOK 数据面解析与 LLM 路由（2025-12-29）
+
+- 动机（Why）
+  - BYOK 已在控制面具备 Registry/密钥托管，数据面需要解析绑定并统一接入 Stage2/Stage3/QA。
+
+- 实现（What）
+  - `modules/memory/application/byok_resolver.py`
+    - 新增 `ByokResolver`（binding/profile/credential 解析 + TTL 缓存）；
+    - 解析结果不缓存明文 key，仅缓存 `secret_cipher`（满足“明文只存单次调用”）。
+  - `modules/memory/application/llm_adapter.py`
+    - 新增 `build_llm_from_byok`，按 provider 生成 LLMAdapter（OpenRouter/Qwen/GLM/Gemini 等）。
+    - `LLMUsageContext` 增补 BYOK 元信息字段，usage 事件包含 `byok_route/credential_fingerprint/resolver_status`。
+  - `modules/memory/api/server.py`
+    - Stage2/Stage3/QA 使用 BYOK adapter 优先；解析失败时回落平台路径；
+    - LLM usage 事件携带 BYOK 解析状态。
+
+- 验证（Test）
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_byok_resolver.py -q`
+  - `.venv/bin/python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py -q`
+  - `.venv/bin/python -m pytest modules/memory/byok_control/tests/unit/test_registry.py -q`
+
+---
+
+## 60. Patch：配置总览与批量热更新接口（2026-01-08）
+
+- 动机（Why）
+  - 需要通过 API 读取核心配置并明确哪些字段支持热更新，避免误改。
+  - 支持批量热更新，减少多次调用与配置漂移风险。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 新增 `GET /config`：返回核心配置快照、热更新路径与当前生效值（含脱敏处理）。
+    - 新增 `PATCH /config`：批量更新 rerank/graph/scoping/ann/modality_weights 并返回生效快照。
+  - `modules/memory/tests/unit/test_config_endpoints.py`
+    - 覆盖 GET/PATCH /config 的基础行为与生效结果。
+  - `SDK使用说明.md`、`开发者API 说明文档.md`
+    - 补充配置总览与批量热更新的接口说明与示例。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_config_endpoints.py -q`
+
+---
+
+## 61. Patch：深度健康检查 (Deep Health Check)（2026-01-07）
+
+- 动机（Why）
+  - 原有 `/health` 仅检查 vectors/graph 存活状态，无法发现 OpenRouter 余额耗尽或磁盘空间不足等隐患。
+  - SaaS Worker 依赖 503 状态码判断是否暂停派单，需要服务主动降级。
+
+- 实现（What）
+  - `modules/memory/application/service.py`
+    - 新增 `_check_llm_provider_health()`：检查 OpenRouter 认证 (`/auth/key`) 与余额 (`/credits`)，区分 `API_KEY_MISSING`/`AUTH_FAILED`/`CONNECTION_FAILED`/`BALANCE_BELOW_THRESHOLD` 四种错误码，返回实际余额数值 (`remaining_usd`)，带 60 秒缓存。
+    - 新增 `_check_disk_health()`：检查指定路径的剩余空间，区分 `PATH_NOT_ACCESSIBLE`/`SPACE_BELOW_THRESHOLD`，返回实际空间 (`free_mb`)。
+    - 重构 `health_check()`：聚合 vectors/graph/llm_provider/disk 四项检查，任一失败则整体 `status=fail`。
+  - `modules/memory/api/server.py`
+    - `/health` 端点根据 `status` 返回 200 OK 或 503 Service Unavailable。
+    - 新增 `JSONResponse` import。
+  - `modules/memory/tests/unit/test_health_readiness.py`
+    - 更新断言以匹配新的嵌套响应结构 (`dependencies.llm_provider`/`dependencies.disk`)。
+
+- 环境变量配置
+  | 变量名 | 默认值 | 说明 |
+  |--------|--------|------|
+  | `OPENROUTER_API_KEY` | (必填) | OpenRouter API Key |
+  | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API 地址 |
+  | `MEMORY_HEALTH_OPENROUTER_MIN_USD` | `1.0` | 最小余额阈值 (美元) |
+  | `MEMORY_HEALTH_LLM_CACHE_TTL_S` | `60` | LLM 检查缓存 TTL (秒) |
+  | `MEMORY_HEALTH_DISK_PATH` | (自动检测) | 磁盘检查路径 |
+  | `MEMORY_HEALTH_DISK_MIN_FREE_MB` | `512` | 最小剩余空间阈值 (MB) |
+
+- 错误码定义
+  | 组件 | 错误码 | 含义 |
+  |------|--------|------|
+  | LLM Auth | `API_KEY_MISSING` | 环境变量未配置 |
+  | LLM Auth | `AUTH_FAILED` | Key 无效 (401/403) |
+  | LLM Auth | `CONNECTION_FAILED` | 网络不可达 |
+  | LLM Balance | `BALANCE_BELOW_THRESHOLD` | 余额低于阈值 |
+  | Disk | `PATH_NOT_ACCESSIBLE` | 路径不存在或无权限 |
+  | Disk | `SPACE_BELOW_THRESHOLD` | 剩余空间低于阈值 |
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_health_readiness.py -v`
+  - 结果：**3 passed in 0.26s**
+    - `test_health_check_includes_openrouter_and_disk_ok` ✅
+    - `test_health_check_fails_when_openrouter_key_missing` ✅
+    - `test_health_http_returns_503_when_unhealthy` ✅
+
+#### 2026-01-07 深层健康检查审计修复
+- 背景：审查发现文档与实现漂移、时间戳格式不严谨、测试用例不足。
+- 变更：
+  - 代码修正：
+    - `MemoryService.health_check`：时间戳格式修正为 `%Y-%m-%dT%H:%M:%SZ`（严格 ISO 8601 UTC）。
+  - 文档修正：
+    - 此操作并未修改公开接口行为，而是确认内网/SaaS模型下 `/health` 详细信息的合理性。
+    - 开发者文档补充错误码 `CREDITS_API_FAILED`。
+  - 测试补全：
+    - 新增 `test_health_check_fails_when_balance_low`
+    - 新增 `test_health_check_handles_credits_api_failure`
+    - 新增 `test_health_check_fails_when_disk_inaccessible`
+    - 新增 `test_health_check_timestamp_format`
+- 验证：`pytest modules/memory/tests/unit/test_health_readiness.py` 全部通过。
+
+---
+
+## 62. Fix：BYOK 请求体对齐（platform 兜底 + 统一校验 400）（2026-01-07）
+
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 请求体：新增 `byok.provider/model_name/llm_api_key`，并允许 platform 缺省回退。
+  - 统一 ingest/retrieval 的校验失败响应为 `{code,message,missing}` 结构。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 新增 `ByokBody`，`IngestDialogBody` / `RetrievalDialogBody` 增加 `byok` 字段；
+    - `byok` 缺省或 `provider=platform` 或 `llm_api_key` 为空 → platform 路由；
+    - 仅在 `provider+model_name+llm_api_key` 齐全时走 BYOK；
+    - `session_id` 为空时回填 `X-Request-Id`；
+    - ingest/retrieval 校验失败统一返回 `missing_core_requirements`。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 按新 schema 补齐 `byok` + `client_meta`。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
+    - 更新为 `byok` resolver 测试。
+  - `modules/memory/tests/unit/test_with_answer_gate.py`
+    - 补齐 `byok` + `client_meta` 以通过新校验。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_calls_retrieval -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter -q`
+  - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+  - `pytest modules/memory/tests/unit/test_with_answer_gate.py -q`
+
+---
+
+## 63. Fix：BYOK 回归 client_meta 结构（2026-01-07）
+
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 结构：仅使用 `client_meta.llm_*`，移除顶层 `byok`。
+  - 保持平台兜底与缺字段校验的一致性。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 移除 `ByokBody` 与 `IngestDialogBody` / `RetrievalDialogBody` 的 `byok` 字段；
+    - 新增 `_llm_meta_missing`，仅当 `llm_mode=byok` 或携带不完整 `llm_*` 时返回缺字段；
+    - LLM 路由统一从 `client_meta.llm_*` 解析。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 请求体改为 `client_meta.llm_*`。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
+    - 路由测试改为 `client_meta` 输入。
+  - `modules/memory/tests/unit/test_with_answer_gate.py`
+    - 默认请求体改为 `client_meta.llm_mode=platform`。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py modules/memory/tests/unit/test_with_answer_gate.py modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+
+---
+
+## 64. Refactor：Ingest 单一队列消费（2026-01-07）
+
+- 目标（Goal）
+  - 取消 Memory Service 内部 SQLite 队列调度，外部 worker 负责消费并触发执行。
+  - 保留 job/status 语义与 `_run_ingest_job` 执行器。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 移除 `_schedule_ingest_job` 与启动时 pending job 续跑逻辑；
+    - `_run_ingest_job` 不再做内部重试调度，仅标记失败状态；
+    - 新增 `POST /ingest/jobs/execute` 作为 worker 执行入口。
+  - `Sealos_Saas/Qbrain_Saas/apps/worker/src/index.js`
+    - `/ingest/dialog/v1` 后追加调用 `/ingest/jobs/execute`，并校验最终状态为 `COMPLETED`。
+  - `开发者API 说明文档.md` / `SDK使用说明.md`
+    - 说明外部队列消费模式需要显式调用 `POST /ingest/jobs/execute`。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
+
+---
+
+## 65. Fix：Ingest Job Store 透传与列错位修复（2026-01-07）
+
+- 目标（Goal）
+  - Job store 仅做“账本”，请求体原样透传，避免协议演进导致阻塞。
+  - 修复旧库列顺序错位导致的 status/attempts/metrics/user_tokens 读错问题。
+
+- 实现（What）
+  - `modules/memory/infra/async_ingest_job_store.py`
+    - 新增 `payload_raw` 字段；写入原始请求 JSON；
+    - 读取使用列名映射，避免 `SELECT *` 顺序错位。
+  - `modules/memory/infra/ingest_job_store.py`
+    - 同步补齐 `payload_raw` 与列名映射读取。
+  - `modules/memory/api/server.py`
+    - `/ingest/dialog/v1` 保存原始 payload；
+    - `/ingest/jobs/execute` 使用 payload_raw 优先驱动执行。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
+
+---
+
+## 64. Feat：Usage & Metering Phase 1 - 核心契约（2026-01-07）
+
+- 目标（Goal）
+  - 建立“事实级”计费信任根（WAL）与“回执级”响应（UsageSummary）。
+  - 定义统一的数据模型。
+
+- 实现（What）
+  - `modules/memory/contracts/usage_models.py`
+    - 定义 `UsageEvent`：WAL 落库用的原子事实。
+    - 定义 `UsageSummary` / `TokenUsageDetail`：API Response 用的聚合回执。
+    - 定义 `EmbeddingUsage` / `LLMUsage`：中间层传递结构。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_usage_models.py -v` 通过。
+
+---
+
+## 65. Feat：Usage & Metering Phase 1 - Adapter 改造（2026-01-07）
+
+- 目标（Goal）
+  - 让底层 Adapter 具备提取 Usage 但不破坏旧签名的能力。
+
+- 实现（What）
+  - `modules/memory/application/embedding_adapter.py`
+    - 重构 `_build_openai_sdk_embedder`，在旧 `_embed` 上挂载 `embed_with_usage` 方法。
+    - 支持解析 OpenAI SDK / REST 响应中的 usage 字段。
+  - `modules/memory/application/llm_adapter.py`
+    - 新增 `generate_with_usage`，利用 `contextvars` hook 捕获内部 `_emit_llm_usage` 发出的事件，实现无侵入式改造。
+
+- 验证（Test）
+  - `modules/memory/tests/unit/test_adapters_usage.py`
+    - 验证 `embedder.embed_with_usage` 返回 `(vec, usage)`。
+    - 验证 `llm_adapter.generate_with_usage` 捕获 upstream usage。
+
+---
+
+## 66. Feat：Usage & Metering Phase 1 - Retrieval/WAL 全链路打通（2026-01-07）
+
+- 目标（Goal）
+  - 在检索主流程收集 embedding/LLM usage，聚合回执并写入 WAL。
+  - 统一 WAL 事件结构，兼容 write 事件。
+
+- 实现（What）
+  - `modules/memory/retrieval.py`
+    - 增加 usage hook 收集与 `UsageSummary` 聚合回执（含 `usage` 字段）。
+    - 在检索结束后写入 WAL（embedding/LLM 事件）。
+  - `modules/memory/api/server.py`
+    - LLM usage WAL 事件统一为 `UsageEvent` 结构。
+    - write 事件使用 `UsageEvent` 结构落 WAL。
+  - `modules/memory/contracts/usage_models.py`
+    - 补充 `UsageEvent` 字段（trace/接口上下文与可选 usage）。
+  - `omem/usage.py`
+    - SDK 侧改为新 `UsageEvent` 结构，保持一致。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
+
+---
+
+## 67. Feat：Usage & Metering Phase 1 - OpenRouter 真实计费与失败事件（2026-01-07）
+
+- 目标（Goal）
+  - OpenRouter 成本必须通过 `/api/v1/generation` 获取真实 cost。
+  - 失败调用也要写入 WAL，避免计费与可观测性缺口。
+
+- 实现（What）
+  - `modules/memory/application/llm_adapter.py`
+    - OpenRouter HTTP 路径拉取 generation stats 并回填 cost/token。
+    - LLM hook 支持失败事件与 error_code/error_detail。
+    - LiteLLM 路径在异常时发出失败事件。
+  - `modules/memory/api/server.py` / `modules/memory/retrieval.py`
+    - WAL 事件接入 `status/error_code/cost_usd/generation_id`。
+  - 文档更新：
+    - `开发者API 说明文档.md`、`SDK使用说明.md` 增补 OpenRouter 计费说明。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
