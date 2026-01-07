@@ -800,33 +800,88 @@ def _request_id_from_request(request: Request) -> Optional[str]:
 def _resolve_llm_adapter_from_client_meta(
     client_meta: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[LLMAdapter], str, str]:
-    """Resolve per-request LLM adapter from client_meta."""
+    """Resolve per-request LLM adapter from client_meta.llm_* (BYOK or platform)."""
     if not isinstance(client_meta, dict):
         return None, "platform", "missing"
-    provider = str(client_meta.get("llm_provider") or client_meta.get("provider") or "").strip()
-    model = str(client_meta.get("llm_model") or client_meta.get("model") or "").strip()
-    api_key = str(client_meta.get("llm_api_key") or client_meta.get("api_key") or "").strip()
+    llm_mode = str(client_meta.get("llm_mode") or "").strip().lower()
+    provider = str(client_meta.get("llm_provider") or "").strip()
+    model = str(client_meta.get("llm_model") or "").strip()
+    api_key = str(client_meta.get("llm_api_key") or "").strip()
     base_url = str(
         client_meta.get("llm_base_url")
         or client_meta.get("llm_api_base")
-        or client_meta.get("base_url")
         or ""
     ).strip()
 
-    if not provider and not model and not api_key and not base_url:
+    has_any = bool(provider or model or api_key or base_url)
+    if llm_mode == "platform":
+        return None, "platform", "platform"
+    if not llm_mode and not has_any:
         return None, "platform", "missing"
-    if not provider or not model or not api_key:
+    if provider and model and api_key:
+        adapter = build_llm_from_byok(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=(base_url if base_url else None),
+        )
+        if adapter is None:
+            return None, "platform", "adapter_missing"
+        return adapter, "byok", "hit"
+    if llm_mode == "byok":
+        if provider and model and not api_key:
+            return None, "platform", "platform_key_missing"
         return None, "platform", "config_incomplete"
+    if provider or model or api_key:
+        return None, "platform", "config_incomplete"
+    return None, "platform", "missing"
 
-    adapter = build_llm_from_byok(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=(base_url if base_url else None),
+
+def _missing_core_requirements(missing: List[str], *, target: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={
+            "code": "missing_core_requirements",
+            "message": f"Missing required data for core {target}",
+            "missing": list(missing),
+        },
     )
-    if adapter is None:
-        return None, "platform", "adapter_missing"
-    return adapter, "byok", "hit"
+
+
+def _llm_meta_missing(client_meta: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(client_meta, dict):
+        return []
+    llm_mode = str(client_meta.get("llm_mode") or "").strip().lower()
+    provider = str(client_meta.get("llm_provider") or "").strip()
+    model = str(client_meta.get("llm_model") or "").strip()
+    api_key = str(client_meta.get("llm_api_key") or "").strip()
+    base_url = str(
+        client_meta.get("llm_base_url")
+        or client_meta.get("llm_api_base")
+        or ""
+    ).strip()
+    has_any = bool(provider or model or api_key or base_url)
+    if llm_mode == "platform" or (not llm_mode and not has_any):
+        return []
+    missing: List[str] = []
+    if not provider:
+        missing.append("client_meta.llm_provider")
+    if not model:
+        missing.append("client_meta.llm_model")
+    if not api_key:
+        missing.append("client_meta.llm_api_key")
+    return missing
+
+
+def _client_meta_missing(client_meta: Optional[Dict[str, Any]]) -> List[str]:
+    missing: List[str] = []
+    if not isinstance(client_meta, dict):
+        return ["client_meta.memory_policy", "client_meta.user_id"]
+    if not str(client_meta.get("memory_policy") or "").strip():
+        missing.append("client_meta.memory_policy")
+    if not str(client_meta.get("user_id") or "").strip():
+        missing.append("client_meta.user_id")
+    return missing
 
 
 def _resolve_rate_limit_key(request: Request) -> str:
@@ -1490,10 +1545,10 @@ class IngestCursorBody(BaseModel):
 
 
 class IngestDialogBody(BaseModel):
-    session_id: str
-    user_tokens: List[str]
+    session_id: Optional[str] = None
+    user_tokens: List[str] = []
     memory_domain: str = "dialog"
-    turns: List[Dict[str, Any]]
+    turns: List[Dict[str, Any]] = []
     commit_id: Optional[str] = None
     cursor: Optional[IngestCursorBody] = None
     client_meta: Optional[Dict[str, Any]] = None
@@ -1501,8 +1556,8 @@ class IngestDialogBody(BaseModel):
 
 
 class RetrievalDialogBody(BaseModel):
-    query: str
-    user_tokens: List[str]
+    query: Optional[str] = None
+    user_tokens: List[str] = []
     memory_domain: str = "dialog"
     run_id: Optional[str] = None
     strategy: str = "dialog_v2"
@@ -1708,9 +1763,20 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
+    missing: List[str] = []
+    query = str(body.query or "").strip()
+    if not query:
+        missing.append("query")
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens:
+        missing.append("user_tokens")
+    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
+    missing.extend(_client_meta_missing(client_meta))
+    missing.extend(_llm_meta_missing(client_meta))
+    if missing:
+        return _missing_core_requirements(missing, target="retrieval")
     llm_ctx_token: Optional[object] = None
     qa_generate: Optional[Callable[[str, str], str]] = None
-    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
     llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     if bool(body.with_answer):
         _enforce_with_answer(ctx)
@@ -1743,8 +1809,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval(
                 svc,
                 tenant_id=str(tenant_id),
-                user_tokens=list(body.user_tokens or []),
-                query=str(body.query or ""),
+                user_tokens=list(user_tokens),
+                query=query,
                 strategy=str(body.strategy or "dialog_v2"),
                 topk=int(body.topk),
                 memory_domain=str(body.memory_domain or "dialog"),
@@ -1791,16 +1857,31 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
+    missing: List[str] = []
+    session_id = str(body.session_id or "").strip()
+    if not session_id:
+        fallback = str(_request_id_from_request(request) or "").strip()
+        session_id = fallback
+    if not session_id:
+        missing.append("session_id")
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
     if not user_tokens:
-        raise HTTPException(status_code=400, detail="user_tokens_required")
+        missing.append("user_tokens")
     turns = list(body.turns or [])
+    if not turns:
+        missing.append("turns")
+    client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
+    missing.extend(_client_meta_missing(client_meta))
+    missing.extend(_llm_meta_missing(client_meta))
+    if missing:
+        return _missing_core_requirements(missing, target="ingest")
     base_turn_id = None
     if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
         base_turn_id = str(body.cursor.base_turn_id or "").strip()
+    client_meta_payload = dict(client_meta or {})
 
     record, created = await ingest_store.create_job(
-        session_id=str(body.session_id),
+        session_id=str(session_id),
         commit_id=(str(body.commit_id).strip() if body.commit_id else None),
         tenant_id=str(tenant_id),
         api_key_id=(str(ctx.get("subject")) if ctx.get("subject") else None),
@@ -1808,7 +1889,7 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
         turns=turns,
         user_tokens=list(user_tokens),
         base_turn_id=base_turn_id,
-        client_meta=(dict(body.client_meta) if isinstance(body.client_meta, dict) else None),
+        client_meta=client_meta_payload,
         memory_domain=str(body.memory_domain or "dialog"),
         llm_policy=str(body.llm_policy or "require"),
     )

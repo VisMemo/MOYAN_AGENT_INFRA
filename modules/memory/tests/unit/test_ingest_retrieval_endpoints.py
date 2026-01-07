@@ -40,6 +40,7 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
         ],
         "commit_id": "c1",
         "cursor": {"base_turn_id": None},
+        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
     res = client.post("/ingest/dialog/v1", headers={"X-Tenant-ID": "t1"}, json=body)
     assert res.status_code == 200
@@ -83,6 +84,7 @@ def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:
         "task": "L1",
         "backend": "tkg",
         "tkg_explain": True,
+        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
     res = client.post("/retrieval/dialog/v2", headers={"X-Tenant-ID": "t1"}, json=body)
     assert res.status_code == 200
@@ -117,6 +119,9 @@ def test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter(monkeypatch) -
         "run_id": "sess-1",
         "with_answer": True,
         "client_meta": {
+            "memory_policy": "user",
+            "user_id": "u:1",
+            "llm_mode": "byok",
             "llm_provider": "openai",
             "llm_model": "gpt-4o-mini",
             "llm_api_key": "sk-test",

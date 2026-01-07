@@ -2122,4 +2122,56 @@
     - 新增 `test_health_check_handles_credits_api_failure`
     - 新增 `test_health_check_fails_when_disk_inaccessible`
     - 新增 `test_health_check_timestamp_format`
-  - 验证：`pytest modules/memory/tests/unit/test_health_readiness.py` 全部通过。
+- 验证：`pytest modules/memory/tests/unit/test_health_readiness.py` 全部通过。
+
+---
+
+## 62. Fix：BYOK 请求体对齐（platform 兜底 + 统一校验 400）（2026-01-07）
+
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 请求体：新增 `byok.provider/model_name/llm_api_key`，并允许 platform 缺省回退。
+  - 统一 ingest/retrieval 的校验失败响应为 `{code,message,missing}` 结构。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 新增 `ByokBody`，`IngestDialogBody` / `RetrievalDialogBody` 增加 `byok` 字段；
+    - `byok` 缺省或 `provider=platform` 或 `llm_api_key` 为空 → platform 路由；
+    - 仅在 `provider+model_name+llm_api_key` 齐全时走 BYOK；
+    - `session_id` 为空时回填 `X-Request-Id`；
+    - ingest/retrieval 校验失败统一返回 `missing_core_requirements`。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 按新 schema 补齐 `byok` + `client_meta`。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
+    - 更新为 `byok` resolver 测试。
+  - `modules/memory/tests/unit/test_with_answer_gate.py`
+    - 补齐 `byok` + `client_meta` 以通过新校验。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_calls_retrieval -q`
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter -q`
+  - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
+  - `pytest modules/memory/tests/unit/test_with_answer_gate.py -q`
+
+---
+
+## 63. Fix：BYOK 回归 client_meta 结构（2026-01-07）
+
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 结构：仅使用 `client_meta.llm_*`，移除顶层 `byok`。
+  - 保持平台兜底与缺字段校验的一致性。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - 移除 `ByokBody` 与 `IngestDialogBody` / `RetrievalDialogBody` 的 `byok` 字段；
+    - 新增 `_llm_meta_missing`，仅当 `llm_mode=byok` 或携带不完整 `llm_*` 时返回缺字段；
+    - LLM 路由统一从 `client_meta.llm_*` 解析。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
+    - 请求体改为 `client_meta.llm_*`。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
+    - 路由测试改为 `client_meta` 输入。
+  - `modules/memory/tests/unit/test_with_answer_gate.py`
+    - 默认请求体改为 `client_meta.llm_mode=platform`。
+
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py modules/memory/tests/unit/test_with_answer_gate.py modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
