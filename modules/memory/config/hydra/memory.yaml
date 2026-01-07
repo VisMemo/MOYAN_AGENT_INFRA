@@ -75,6 +75,11 @@ memory:
     importance_overrides:
       work: 0.1
 
+  api:
+    topk_defaults:
+      search: 10
+      retrieval: 15
+      graph_search: 10
   search:
     character_expansion:
       enabled: true

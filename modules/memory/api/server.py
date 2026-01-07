@@ -32,8 +32,10 @@ from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
 from modules.memory.application.config import (
+    SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
     get_ann_settings,
+    get_api_topk_defaults,
     get_graph_settings,
     get_search_weights,
 )
@@ -1037,6 +1039,10 @@ cb_cfg = reliability_cfg.get("circuit_breaker", {}) if isinstance(reliability_cf
 _cb_failure_threshold = _as_int(cb_cfg.get("failure_threshold"), HIGH_COST_FAILURE_THRESHOLD)
 _cb_cooldown_seconds = _as_int(cb_cfg.get("cooldown_seconds"), HIGH_COST_COOLDOWN_SECONDS)
 HIGH_COST_TIMEOUT = float(API_LIMITS.get("high_cost_timeout_seconds", HIGH_COST_TIMEOUT_FALLBACK))
+_api_topk = get_api_topk_defaults(cfg)
+_API_DEFAULT_TOPK_SEARCH = int(_api_topk.get("search", 10))
+_API_DEFAULT_TOPK_RETRIEVAL = int(_api_topk.get("retrieval", 15))
+_API_DEFAULT_TOPK_GRAPH_SEARCH = int(_api_topk.get("graph_search", 10))
 HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
@@ -1588,7 +1594,7 @@ async def enforce_api_limits(request: Request, call_next):
 
 class SearchBody(BaseModel):
     query: str
-    topk: int = 10
+    topk: Optional[int] = None
     expand_graph: bool = True
     graph_backend: str = "memory"  # memory|tkg (optional; default keeps userspace stable)
     threshold: Optional[float] = None
@@ -1661,7 +1667,7 @@ class RetrievalDialogBody(BaseModel):
     memory_domain: str = "dialog"
     run_id: Optional[str] = None
     strategy: str = "dialog_v2"
-    topk: int = 30
+    topk: Optional[int] = None
     debug: bool = False
     with_answer: bool = False
     task: str = "GENERAL"
@@ -1730,6 +1736,11 @@ async def search(body: SearchBody, request: Request):
     gate = _gate_high_cost("search")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_SEARCH
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_SEARCH
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
     # If tenant_id is not provided in filters, allow X-Tenant-ID header to fill it (useful for TKG graph backend).
     try:
@@ -1743,7 +1754,7 @@ async def search(body: SearchBody, request: Request):
         res = await asyncio.wait_for(
             svc.search(
                 body.query,
-                topk=body.topk,
+                topk=topk,
                 filters=filters,
                 expand_graph=body.expand_graph,
                 graph_backend=body.graph_backend,
@@ -1860,6 +1871,11 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     gate = _gate_high_cost("retrieval")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_RETRIEVAL
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_RETRIEVAL
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -1912,7 +1928,7 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 user_tokens=list(user_tokens),
                 query=query,
                 strategy=str(body.strategy or "dialog_v2"),
-                topk=int(body.topk),
+                topk=topk,
                 memory_domain=str(body.memory_domain or "dialog"),
                 user_match="all",
                 run_id=(str(body.run_id) if body.run_id else None),
@@ -2603,7 +2619,7 @@ class GraphUpsertBody(GraphUpsertRequest):
 
 class GraphSearchV1Body(BaseModel):
     query: str
-    topk: int = 10
+    topk: Optional[int] = None
     source_id: Optional[str] = None
     include_evidence: bool = True
 
@@ -2615,13 +2631,18 @@ async def graph_search_v1(body: GraphSearchV1Body, request: Request):
     gate = _gate_high_cost("graph_search")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_GRAPH_SEARCH
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_GRAPH_SEARCH
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     started = time.perf_counter()
     try:
         res = await asyncio.wait_for(
             graph_svc.search_events_v1(
                 tenant_id=tenant_id,
                 query=body.query,
-                topk=body.topk,
+                topk=topk,
                 source_id=body.source_id,
                 include_evidence=body.include_evidence,
             ),

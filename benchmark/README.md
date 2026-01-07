@@ -1,7 +1,53 @@
-# LoCoMo Benchmark Pipeline（当前版本说明）
+# LoCoMo Benchmark Pipeline
 
-> 从 LoCoMo 原始对话，到记忆图谱，再到 LLM‑Judge 评分的完整链路说明  
-> 适用代码：`benchmark/scripts`、`benchmark/adapters`、`benchmark/evaluation`  
+## 0. E2E HTTP Benchmark (Recommended)
+
+这是最新的端到端测试工具，直接调用 Memory Service HTTP API (`/ingest/dialog/v1` 和 `/retrieval/dialog/v2`)，模拟真实集成场景。
+
+它不依赖手动分步脚本，而是直接完成：
+1.  **Ingest**: 将 LoCoMo 对话通过 HTTP API 推送给 Service。
+2.  **Execute**: 等待 Service 后台处理完成（Graph + Vector 构建）。
+3.  **Retrieval & QA**: 对 LoCoMo 问题进行 HTTP 检索测试。
+4.  **Judge**: 使用 LLM Judge 计算准确率。
+
+### 运行方式
+
+```bash
+# 进入项目根目录
+source .venv/bin/activate
+
+# 启动 Server (如果尚未启动)
+python modules/memory/api/server.py &
+
+# 运行 E2E Benchmark (自动生成 output 目录)
+python benchmark/scripts/e2e_http_benchmark.py \
+  --sample-id conv-26 \
+  --memory-policy user \
+  --overwrite-existing \
+  --with-answer \
+  --judge \
+  --concurrency 5 \
+  --timeout-seconds 600
+```
+
+### 常用参数
+
+*   `--sample-id`: 指定测试样本，如 `conv-26`。用 `0` 跑所有样本。
+*   `--concurrency`: 并发检索数（建议 5-10）。
+*   `--query-retries`: 检索失败重试次数（默认 2）。
+*   `--fail-fast`: 首次失败即停止（用于调试）。
+*   `--skip-session-write`: 如果数据已导入，跳过 Ingest 阶段，直接跑检索。
+*   `--output-dir`: 指定输出目录（默认自动生成 `benchmark/outputs/run_<seq>_<ts>_<sample>_<tag>`）。
+*   `--run-tag`: 为自动生成的目录添加自定义标签（如 `baseline`, `fix-bug`），方便识别。
+
+### 结果分析
+
+运行结束后，脚本会自动生成详细报告（Markdown）和聚合数据（JSON）。
+你也可以使用分析工具手动分析：
+
+```bash
+python benchmark/scripts/analyze_benchmark.py benchmark/outputs/run_YYYYMMDD_HHMMSS_conv-26/results_conv-26.jsonl
+```
 
 ---
 
