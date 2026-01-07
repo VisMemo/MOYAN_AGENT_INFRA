@@ -34,6 +34,7 @@ async def test_internal_retry_disabled_does_not_schedule_retry(monkeypatch, tmp_
             "MEMORY_INGEST_JOB_DB_PATH": str(tmp_path / "ingest_jobs.db"),
             "MEMORY_INGEST_INTERNAL_RETRY_ENABLED": "false",
             "MEMORY_INGEST_MAX_RETRY_ATTEMPTS": "3",
+            "MEMORY_STAGE2_ENABLED": "true",
         },
     )
 

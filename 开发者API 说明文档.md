@@ -539,6 +539,46 @@ graph LR
   - `/metrics` 返回 JSON
   - `/metrics_prom` 返回 Prometheus 文本
 
+#### 5.1.3 API 列表（GET `/api/list`）
+
+- Purpose：返回当前服务端可用的 HTTP 端点清单（按业务域分组），用于网关/客户端自发现与排障。
+- Auth：需要 `memory.read`；默认不暴露 `memory.admin` 端点。
+  - 当 `include_internal=true` 时：仅当调用方具备 `memory.admin`（或服务端关闭鉴权）才会返回内部/管理端点。
+- Query：
+  - `category`（可选）：只返回某个业务域（如 `search` / `write` / `graph` / `config` / `admin` 等）。
+  - `include_internal`（可选，默认 `false`）：是否包含内部/管理端点（见上方权限说明）。
+- Response（HTTP 200）：
+
+```json
+{
+  "version": "1.0",
+  "generated_at": "2026-01-07T12:00:00+00:00",
+  "service": { "name": "memory", "base_url": "http://127.0.0.1:8000" },
+  "categories": [
+    {
+      "id": "search",
+      "name": "Core Search",
+      "endpoints": [
+        {
+          "path": "/search",
+          "methods": ["POST"],
+          "category": "search",
+          "auth_scope": "memory.read",
+          "public": false,
+          "missing_scope_mapping": false
+        }
+      ]
+    }
+  ],
+  "ungrouped": []
+}
+```
+
+字段说明：
+- `auth_scope`：该路由要求的最小 scope（来源于服务端的 scope 映射表）。
+- `public`：是否属于 `PUBLIC_PATHS`（无需鉴权的公开端点；默认极少）。
+- `missing_scope_mapping`：是否缺少显式的 scope 映射（用于发现“漏配鉴权规则”的端点）。
+
 ### 5.2 会话提交（POST `/ingest/dialog/v1`）
 
 - Purpose：提交“会话增量 turns”，触发 Stage2/Stage3 异步管线

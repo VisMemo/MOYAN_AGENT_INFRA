@@ -533,3 +533,19 @@ curl -sS -X PATCH "http://127.0.0.1:8000/config" \
     "graph": { "max_hops": 2 }
   }'
 ```
+
+## 14. API 列表：GET /api/list
+
+用于“自发现”当前服务端暴露的端点清单（按业务域分类）。默认只返回对外端点；内部/管理端点需要 `include_internal=true` 且调用方具备 `memory.admin`（或服务端关闭鉴权）才会返回。
+
+```bash
+curl -sS "http://127.0.0.1:8000/api/list" \
+  -H "X-Tenant-ID: demo_tenant"
+```
+
+按业务域过滤：
+
+```bash
+curl -sS "http://127.0.0.1:8000/api/list?category=search" \
+  -H "X-Tenant-ID: demo_tenant"
+```

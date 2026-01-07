@@ -43,6 +43,7 @@ from modules.memory.application.metrics import (
     record_graph_request,
     add_graph_latency,
     record_ttl_cleanup,
+    add,
     inc,
 )
 from modules.memory.application.llm_adapter import (
@@ -66,7 +67,7 @@ from modules.memory.application.turn_mark_extractor_dialog_v1 import (
 )
 from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
-from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail
+from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail, EmbeddingUsage
 from modules.memory.infra.qdrant_store import QdrantStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
@@ -85,6 +86,7 @@ HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
 PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
 PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
+    "/api/list": "memory.read",
     "/ingest": "memory.write",
     "/ingest/dialog/v1": "memory.write",
     "/ingest/jobs/execute": "memory.write",
@@ -603,6 +605,64 @@ def _check_scope(ctx: AuthContext, required_scope: Optional[str]) -> None:
         raise HTTPException(status_code=403, detail="insufficient_scope")
 
 
+def _lookup_scope_mapping(path: str) -> tuple[Optional[str], bool]:
+    """Return (required_scope, matched_explicit_rule)."""
+    if path in PUBLIC_PATHS:
+        return None, True
+    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
+        if pattern.endswith("/") and path.startswith(pattern):
+            return scope, True
+        if path == pattern:
+            return scope, True
+    return "memory.admin", False
+
+
+def _category_for_path(path: str) -> tuple[str, str]:
+    """Business-domain classification used by /api/list."""
+    if path in PUBLIC_PATHS or path.startswith("/metrics"):
+        return "health_metrics", "健康与监控"
+    if path.startswith("/ingest"):
+        return "ingest", "写入与任务"
+    if path.startswith("/retrieval"):
+        return "retrieval", "检索编排"
+    if path in {"/search", "/timeline_summary", "/object_search", "/speech_search", "/entity_event_anchor"}:
+        return "search", "核心检索"
+    if path.startswith("/graph"):
+        return "graph", "图谱接口"
+    if path.startswith("/config"):
+        return "config", "配置管理"
+    if path.startswith("/admin") or path.startswith("/equiv") or path in {
+        "/write",
+        "/update",
+        "/delete",
+        "/link",
+        "/rollback",
+        "/batch_delete",
+        "/batch_link",
+    }:
+        return "admin", "管理接口"
+    if path.startswith("/api/"):
+        return "meta", "元信息"
+    return "other", "其他"
+
+
+def _iter_api_routes() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for r in app.routes:
+        path = getattr(r, "path", None)
+        if not path or not isinstance(path, str):
+            continue
+        if path.startswith("/docs") or path.startswith("/openapi") or path.startswith("/redoc"):
+            continue
+        methods = list(getattr(r, "methods", []) or [])
+        # Drop implicit HEAD/OPTIONS to reduce noise for callers.
+        methods = sorted({m for m in methods if m and m.upper() not in {"HEAD", "OPTIONS"}})
+        out.append({"path": path, "methods": methods})
+    out.sort(key=lambda x: (x["path"], ",".join(x["methods"])))
+    return out
+
+
+
 def _authenticate_request(request: Request) -> AuthContext:
     settings = _auth_settings()
     header = settings.get("header") or "X-API-Token"
@@ -1056,6 +1116,7 @@ _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
 _usage_wal_task: Optional[asyncio.Task] = None
 _llm_usage_hook_token: Optional[object] = None
+_embedding_usage_hook_token: Optional[object] = None
 
 
 def _init_usage_wal() -> Optional[UsageWAL]:
@@ -1110,6 +1171,15 @@ def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
         total_tokens=total_tokens,
         cost_usd=(float(payload.get("cost_usd")) if payload.get("cost_usd") is not None else None),
     )
+    try:
+        add("usage_llm_calls_total", 1)
+        add("usage_llm_prompt_tokens_total", prompt_tokens)
+        add("usage_llm_completion_tokens_total", completion_tokens)
+        add("usage_llm_total_tokens_total", total_tokens)
+        if usage.cost_usd is not None:
+            add("usage_llm_cost_usd_total", float(usage.cost_usd))
+    except Exception:
+        pass
     evt = UsageEvent(
         event_id=event_id,
         event_type="llm",
@@ -1138,6 +1208,22 @@ def _handle_llm_usage_event(payload: Dict[str, Any]) -> None:
         },
     )
     _emit_usage_event(evt.model_dump())
+
+
+def _handle_embedding_usage_event(usage: EmbeddingUsage) -> None:
+    """Best-effort embedding usage metrics/WAL.
+
+    EmbeddingUsage hook does not carry tenant context; record global counters only.
+    """
+    try:
+        tokens = int(getattr(usage, "tokens", 0) or 0)
+        add("usage_embedding_calls_total", 1)
+        add("usage_embedding_tokens_total", tokens)
+        cost_usd = getattr(usage, "cost_usd", None)
+        if cost_usd is not None:
+            add("usage_embedding_cost_usd_total", float(cost_usd))
+    except Exception:
+        return
 
 
 async def _run_ingest_job(
@@ -1191,41 +1277,51 @@ async def _run_ingest_job(
     pin_intents = list(record.stage2_pin_intents or [])
     llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
     stage2_strict = bool(client_meta.get("stage2_strict")) if client_meta.get("stage2_strict") is not None else False
+    # Stage2 (turn marks) default is OFF: worker-driven ingest should never be blocked by LLM marking.
+    # Enable explicitly via client_meta.stage2_enabled=true or env MEMORY_STAGE2_ENABLED=true.
+    stage2_enabled = client_meta.get("stage2_enabled")
+    if stage2_enabled is None:
+        stage2_enabled_env = str(os.getenv("MEMORY_STAGE2_ENABLED", "false")).strip().lower()
+        stage2_enabled = stage2_enabled_env not in ("0", "false", "no", "")
+    stage2_enabled = bool(stage2_enabled)
     stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
     stage3_extract = bool(client_meta.get("stage3_extract")) if client_meta.get("stage3_extract") is not None else True
     if not marks:
-        extractor = None if stage2_skip_llm else build_turn_mark_extractor_v1_from_env(adapter=llm_adapter)
-        if extractor is None:
-            if str(llm_policy or "best_effort").lower() == "require":
-                err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
-                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                return
+        if not stage2_enabled or stage2_skip_llm:
             marks = default_marks_keep_all(turns)
         else:
-            try:
-                ctx_token = set_llm_usage_context(
-                    LLMUsageContext(
-                        tenant_id=str(record.tenant_id),
-                        api_key_id=(str(record.api_key_id) if record.api_key_id else None),
-                        request_id=(str(record.request_id) if record.request_id else None),
-                        stage="stage2",
-                        job_id=str(record.job_id),
-                        session_id=str(record.session_id),
-                        call_index=None,
-                        source="turn_mark_extractor",
-                        byok_route=llm_route,
-                        resolver_status=llm_status,
-                    )
-                )
+            extractor = build_turn_mark_extractor_v1_from_env(adapter=llm_adapter)
+            if extractor is None:
+                if str(llm_policy or "best_effort").lower() == "require":
+                    err = {"stage": "stage2", "code": "llm_missing", "message": "stage2_extractor_missing"}
+                    await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                    return
+                marks = default_marks_keep_all(turns)
+            else:
                 try:
-                    raw_marks = extractor(list(turns))
-                finally:
-                    reset_llm_usage_context(ctx_token)
-                marks = validate_and_normalize_marks(turns=turns, marks=raw_marks, strict=stage2_strict)
-            except Exception as exc:
-                err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
-                await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
-                return
+                    ctx_token = set_llm_usage_context(
+                        LLMUsageContext(
+                            tenant_id=str(record.tenant_id),
+                            api_key_id=(str(record.api_key_id) if record.api_key_id else None),
+                            request_id=(str(record.request_id) if record.request_id else None),
+                            stage="stage2",
+                            job_id=str(record.job_id),
+                            session_id=str(record.session_id),
+                            call_index=None,
+                            source="turn_mark_extractor",
+                            byok_route=llm_route,
+                            resolver_status=llm_status,
+                        )
+                    )
+                    try:
+                        raw_marks = extractor(list(turns))
+                    finally:
+                        reset_llm_usage_context(ctx_token)
+                    marks = validate_and_normalize_marks(turns=turns, marks=raw_marks, strict=stage2_strict)
+                except Exception as exc:
+                    err = {"stage": "stage2", "code": "stage2_invalid", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                    await ingest_store.update_status(job_id, status="STAGE2_FAILED", error=err)
+                    return
         pin_intents = generate_pin_intents(turns, marks, window=4)
         await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
     elif marks and not pin_intents:
@@ -1234,11 +1330,15 @@ async def _run_ingest_job(
             await ingest_store.update_stage2(job_id, marks=marks, pin_intents=pin_intents)
 
     kept_turns_list = apply_turn_marks(turns, marks) if marks else list(turns)
+    relaxed_keep_all = False
+    if not kept_turns_list and turns:
+        kept_turns_list = list(turns)
+        relaxed_keep_all = True
     kept_turns = len(kept_turns_list)
     await ingest_store.update_status(
         job_id,
         status="STAGE3_RUNNING", stage="stage3", attempt_inc=True,
-        metrics_patch={"kept_turns": kept_turns},
+        metrics_patch={"kept_turns": kept_turns, "kept_turns_relaxed": bool(relaxed_keep_all)},
     )
     try:
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
@@ -1389,7 +1489,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     try:
-        global _usage_wal, _usage_wal_stop, _usage_wal_task, _llm_usage_hook_token
+        global _usage_wal, _usage_wal_stop, _usage_wal_task, _llm_usage_hook_token, _embedding_usage_hook_token
         if _usage_wal is None:
             _usage_wal = _init_usage_wal()
         if _usage_wal is not None and _usage_wal_task is None:
@@ -1397,12 +1497,27 @@ async def lifespan(app: FastAPI):
             _usage_wal_task = asyncio.create_task(_usage_wal.run_flush_loop(_usage_wal_stop))
         if _usage_wal is not None and _llm_usage_hook_token is None:
             _llm_usage_hook_token = set_llm_usage_hook(_handle_llm_usage_event)
+        if _usage_wal is not None and _embedding_usage_hook_token is None:
+            try:
+                from modules.memory.application.embedding_adapter import set_embedding_usage_hook
+
+                _embedding_usage_hook_token = set_embedding_usage_hook(_handle_embedding_usage_event)
+            except Exception:
+                _embedding_usage_hook_token = None
     except Exception:
         pass
     yield
     if _llm_usage_hook_token is not None:
         reset_llm_usage_hook(_llm_usage_hook_token)
         _llm_usage_hook_token = None
+    if _embedding_usage_hook_token is not None:
+        try:
+            from modules.memory.application.embedding_adapter import reset_embedding_usage_hook
+
+            reset_embedding_usage_hook(_embedding_usage_hook_token)
+        except Exception:
+            pass
+        _embedding_usage_hook_token = None
     if _usage_wal_stop is not None:
         _usage_wal_stop.set()
     if _usage_wal_task is not None:
@@ -1794,6 +1909,15 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     finally:
         if llm_ctx_token is not None:
             reset_llm_usage_context(llm_ctx_token)
+    if isinstance(res, dict) and "usage" not in res:
+        billable = str(llm_route or "").strip().lower() != "byok"
+        res["usage"] = {
+            "total": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
+            "llm": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
+            "embedding": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": None},
+            "billable": bool(billable),
+            "details": None,
+        }
     return res
 
 
@@ -1917,6 +2041,66 @@ async def ingest_session_status(session_id: str, request: Request):
         "latest_job_id": data.get("latest_job_id"),
         "latest_status": data.get("latest_status"),
         "cursor_committed": data.get("cursor_committed"),
+    }
+
+
+@app.get("/api/list")
+async def api_list(request: Request, category: Optional[str] = None, include_internal: bool = False):
+    ctx = await _enforce_security(request)
+    internal_allowed = (ctx.get("method") == "disabled") or ("memory.admin" in (ctx.get("scopes") or []))
+
+    routes = _iter_api_routes()
+    cats: Dict[str, Dict[str, Any]] = {}
+    ungrouped: List[Dict[str, Any]] = []
+
+    for item in routes:
+        path = str(item.get("path") or "")
+        methods = list(item.get("methods") or [])
+        required_scope, matched = _lookup_scope_mapping(path)
+        is_public = path in PUBLIC_PATHS
+
+        # Hide admin/internal endpoints unless explicitly requested and caller is allowed.
+        if required_scope == "memory.admin" and not is_public:
+            if not include_internal or not internal_allowed:
+                continue
+
+        cat_id, cat_name = _category_for_path(path)
+        if category and str(category).strip():
+            if str(category).strip().lower() != str(cat_id).lower():
+                continue
+
+        ep = {
+            "path": path,
+            "methods": methods,
+            "category": cat_id,
+            "auth_scope": required_scope,
+            "public": bool(is_public),
+            "missing_scope_mapping": (not matched),
+        }
+        if cat_id == "other":
+            ungrouped.append(ep)
+        else:
+            if cat_id not in cats:
+                cats[cat_id] = {"id": cat_id, "name": cat_name, "endpoints": []}
+            cats[cat_id]["endpoints"].append(ep)
+
+    # stable category ordering for clients
+    categories = list(cats.values())
+    categories.sort(key=lambda c: str(c.get("id") or ""))
+    for c in categories:
+        c["endpoints"].sort(key=lambda e: (e.get("path") or "", ",".join(e.get("methods") or [])))
+
+    from datetime import datetime, timezone
+
+    return {
+        "version": "1.0",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "service": {
+            "name": "memory",
+            "base_url": str(request.base_url).rstrip("/"),
+        },
+        "categories": categories,
+        "ungrouped": ungrouped,
     }
 
 
