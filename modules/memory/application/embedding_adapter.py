@@ -118,6 +118,7 @@ def _build_openai_sdk_embedder(
 
     model_name = model or "text-embedding-v2"
     base = (api_base or "").rstrip("/") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    is_openrouter = "openrouter.ai" in base or "openrouter" in base
     url = f"{base}/embeddings"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -126,14 +127,83 @@ def _build_openai_sdk_embedder(
     session = requests.Session()
     lock = threading.Lock()
 
+    # For OpenRouter, prefer direct HTTP to:
+    # - capture generation id headers (for cost lookup)
+    # - avoid SDK/provider compatibility issues
     client = None
-    if OpenAI is not None:
+    if not is_openrouter and OpenAI is not None:
         try:
             client = OpenAI(api_key=api_key, base_url=base)
         except Exception:
             client = None
             
-    def _extract_usage_from_data(data: Dict[str, Any], provider_k: str = "openai_compat") -> Optional[EmbeddingUsage]:
+    pricing_cache: Dict[str, Any] = {"ts": 0.0, "models": {}}
+
+    def _openrouter_estimate_cost_usd(tokens: int) -> Optional[float]:
+        """Best-effort cost estimation via OpenRouter /models pricing."""
+        try:
+            import time
+            import requests  # type: ignore
+        except Exception:
+            return None
+        if tokens <= 0:
+            return 0.0
+        try:
+            now = float(time.time())
+        except Exception:
+            now = 0.0
+        # refresh at most once per hour
+        if not pricing_cache["models"] or (now - float(pricing_cache.get("ts") or 0.0)) > 3600:
+            try:
+                resp = requests.get(f"{base}/models", headers={"Authorization": f"Bearer {api_key}"}, timeout=8)
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    items = data.get("data") if isinstance(data, dict) else None
+                    if isinstance(items, list):
+                        m: Dict[str, Any] = {}
+                        for it in items:
+                            if not isinstance(it, dict):
+                                continue
+                            mid = str(it.get("id") or "").strip()
+                            if not mid:
+                                continue
+                            m[mid] = it.get("pricing") or {}
+                        pricing_cache["models"] = m
+                        pricing_cache["ts"] = now
+            except Exception:
+                pass
+        pricing = (pricing_cache.get("models") or {}).get(str(model_name), {})
+        if not isinstance(pricing, dict):
+            return None
+        # OpenRouter pricing commonly uses USD-per-token strings.
+        token_price = (
+            pricing.get("prompt")
+            or pricing.get("input")
+            or pricing.get("prompt_token")
+            or pricing.get("input_token")
+        )
+        request_fee = pricing.get("request")
+        try:
+            per_tok = float(token_price) if token_price is not None else None
+        except Exception:
+            per_tok = None
+        try:
+            per_req = float(request_fee) if request_fee is not None else 0.0
+        except Exception:
+            per_req = 0.0
+        if per_tok is None:
+            return None
+        try:
+            return float(tokens) * per_tok + per_req
+        except Exception:
+            return None
+
+    def _extract_usage_from_data(
+        data: Dict[str, Any],
+        provider_k: str = "openai_compat",
+        *,
+        generation_id: Optional[str] = None,
+    ) -> Optional[EmbeddingUsage]:
         try:
             u = data.get("usage")
             if not u:
@@ -145,12 +215,58 @@ def _build_openai_sdk_embedder(
             else:
                 pt = int(getattr(u, "prompt_tokens", 0) or 0)
                 tt = int(getattr(u, "total_tokens", 0) or 0)
+            tokens = int(pt if pt > 0 else tt)
+            cost_usd: Optional[float] = None
+            src = "response"
+            if is_openrouter:
+                # 1) cost fields (if OpenRouter provided them directly)
+                raw_cost = (
+                    data.get("cost")
+                    or data.get("cost_usd")
+                    or data.get("total_cost")
+                    or data.get("total_cost_usd")
+                )
+                try:
+                    if raw_cost is not None:
+                        cost_usd = float(raw_cost)
+                except Exception:
+                    cost_usd = None
+                # 2) generation stats (preferred)
+                if cost_usd is None and generation_id:
+                    try:
+                        from modules.memory.application.llm_adapter import _fetch_openrouter_generation_stats
+
+                        stats = _fetch_openrouter_generation_stats(
+                            generation_id=str(generation_id),
+                            api_key=str(api_key),
+                            api_base=base,
+                        )
+                        if stats:
+                            cost_usd = stats.get("cost_usd")
+                            src = "openrouter_generation" if cost_usd is not None else src
+                            # prefer OpenRouter native token counts if present
+                            u2 = stats.get("usage") or {}
+                            try:
+                                total2 = int(u2.get("total_tokens") or 0)
+                                if total2 > 0:
+                                    tokens = total2
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                # 3) pricing estimation (fallback; still better than null)
+                if cost_usd is None:
+                    est = _openrouter_estimate_cost_usd(tokens)
+                    if est is not None:
+                        cost_usd = float(est)
+                        src = "estimation"
+
             return EmbeddingUsage(
-                provider=provider_k,
+                provider=("openrouter" if is_openrouter else provider_k),
                 model=model_name,
-                tokens=(pt if pt > 0 else tt), # fallback to total if prompt missing
-                cost_usd=None,
-                source="response"
+                tokens=tokens,
+                cost_usd=cost_usd,
+                source=src,  # type: ignore[arg-type]
             )
         except Exception:
             return None
@@ -163,7 +279,26 @@ def _build_openai_sdk_embedder(
                 return None, None
             data = resp.json()
             embedding = (data.get("data") or [{}])[0].get("embedding")
-            usage = _extract_usage_from_data(data, "openai_rest")
+            gen_id = None
+            try:
+                gen_id = data.get("id") if isinstance(data, dict) else None
+            except Exception:
+                gen_id = None
+            if not gen_id:
+                # OpenRouter may return generation id in headers for OpenAI-compatible endpoints
+                for hk in (
+                    "x-openrouter-generation-id",
+                    "x-openrouter-generation",
+                    "x-openrouter-id",
+                ):
+                    try:
+                        v = resp.headers.get(hk)
+                        if v:
+                            gen_id = str(v).strip()
+                            break
+                    except Exception:
+                        continue
+            usage = _extract_usage_from_data(data, "openai_rest", generation_id=(str(gen_id) if gen_id else None))
             if embedding:
                 vec = [float(v) for v in embedding]
                 return vec, usage

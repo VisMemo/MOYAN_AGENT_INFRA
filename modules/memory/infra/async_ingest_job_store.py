@@ -312,19 +312,14 @@ class AsyncIngestJobStore:
     ) -> Tuple["IngestJobRecord", bool]:
         """Create or retrieve an ingest job with commit_id idempotency.
 
-        Uses asyncio.Lock to serialize requests at Python level, plus
-        BEGIN IMMEDIATE transaction at SQLite level for double protection.
-        This ensures that concurrent requests with the same commit_id
-        will not create duplicate jobs.
+        Uses BEGIN IMMEDIATE transaction at SQLite level to ensure the
+        read-check and insert are atomic w.r.t. other writers.
         """
-        # Use lock to serialize create_job calls and avoid race conditions
-        # where multiple threads check commit_id before any inserts
-        async with self._get_create_lock():
-            return await asyncio.to_thread(
-                self._create_job_sync,
-                session_id, commit_id, tenant_id, api_key_id, request_id,
-                user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta, payload_raw,
-            )
+        return await asyncio.to_thread(
+            self._create_job_sync,
+            session_id, commit_id, tenant_id, api_key_id, request_id,
+            user_tokens, memory_domain, llm_policy, turns, base_turn_id, client_meta, payload_raw,
+        )
 
     def _get_job_sync(self, job_id: str) -> Optional["IngestJobRecord"]:
         """Synchronous get_job - runs in thread pool."""
