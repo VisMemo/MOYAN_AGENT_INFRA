@@ -34,7 +34,7 @@ python benchmark/scripts/e2e_http_benchmark.py \
 
 该脚本支持直接对云端 SaaS 服务进行压测。当 `--api-token` 以 `qbk_` 开头时，脚本会自动切换为 SaaS 模式：
 *   **API 路径**：自动使用短路径 `/ingest`, `/retrieval`。
-*   **Header**：自动使用 `x-api-key`，不发送 Tenant ID。
+*   **Header**：自动使用 `x-api-key`，并在提供 `--tenant` 时附带 `X-Tenant-ID`（可选）。
 *   **执行逻辑**：Ingest 后自动跳过显式 `execute` 步骤，改为轮询等待云端自动执行完成。
 
 **SaaS 运行示例**：

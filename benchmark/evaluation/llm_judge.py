@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -394,7 +395,10 @@ class LLMJudge:
         # Key validation relaxed for SaaS/External env scenarios. 
         # We assume the environment is properly configured even if we can't see the key here.
         if not self.config.get_api_key():
-            pass
+            logging.getLogger(__name__).warning(
+                "Judge backend '%s' API key not found in env; judge may fail at runtime.",
+                str(self.config.backend),
+            )
     
     def evaluate(
         self,

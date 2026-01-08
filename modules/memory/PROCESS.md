@@ -2337,3 +2337,24 @@
 
 - 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_job_dedup.py`
+
+---
+
+## 70. Improve：Wait 语义与可观测性补强 (2026-01-08)
+
+- 背景（Why）
+  - `wait=true` 超时后仍返回 `202`，需要显式标记避免客户端误解。
+  - `auto_execute` 关闭时允许 `wait=true` 会导致“永远等不到执行”的困惑。
+  - 后台 `create_task` 失败或 task 内部异常不应静默吞掉，需可观测。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `wait=true` 但未在超时内终态：返回 `202` 并在响应中标记 `wait_timed_out=true`，同时补充 `wait_*` 与 `auto_execute_enabled` 字段。
+    - `auto_execute` 关闭时：`wait=true` 返回 `400 auto_execute_disabled`。
+    - 后台 task 失败与异常：记录日志（包含 job_id）。
+    - 精简 `POST /ingest/jobs/execute` scope 判断逻辑。
+  - 文档同步：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 补充 `wait_timed_out`/`auto_execute_disabled` 行为说明。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_timeout_marks_timed_out modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_requires_auto_execute`

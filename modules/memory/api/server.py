@@ -2051,10 +2051,17 @@ async def ingest_dialog_v1(
     )
     accepted = len(turns) if created else 0
     deduped = 0 if created else len(turns)
+    wait_requested = bool(wait)
+    wait_eligible = wait_requested and len(turns) <= _INGEST_WAIT_TURNS_THRESHOLD
+    wait_timeout_ms_effective = (
+        int(wait_timeout_ms) if wait_timeout_ms is not None else _INGEST_WAIT_TIMEOUT_MS_DEFAULT
+    )
+    wait_effective = wait_eligible and wait_timeout_ms_effective > 0
+    wait_timed_out = False
     # Auto-execute in background (default), hiding internal execute step from external callers.
     if _INGEST_AUTO_EXECUTE_ENABLED and str(record.job_id or "").strip():
         try:
-            asyncio.create_task(
+            task = asyncio.create_task(
                 _run_ingest_job(
                     job_id=record.job_id,
                     tenant_id=str(record.tenant_id),
@@ -2065,29 +2072,53 @@ async def ingest_dialog_v1(
                     claim=True,
                 )
             )
-        except Exception:
-            pass
 
-    if bool(wait) and len(turns) <= _INGEST_WAIT_TURNS_THRESHOLD:
-        timeout_ms = int(wait_timeout_ms) if wait_timeout_ms is not None else _INGEST_WAIT_TIMEOUT_MS_DEFAULT
-        if timeout_ms > 0:
-            deadline = time.time() + (timeout_ms / 1000.0)
-            while time.time() < deadline:
-                cur = await ingest_store.get_job(record.job_id)
-                if cur is None:
-                    break
-                st = str(cur.status or "").upper()
-                if st in {"COMPLETED", "STAGE2_FAILED", "STAGE3_FAILED", "FAILED"}:
-                    return {
-                        "ok": True,
-                        "session_id": cur.session_id,
-                        "job_id": cur.job_id,
-                        "status": cur.status,
-                        "attempts": dict(cur.attempts or {}),
-                        "last_error": cur.last_error,
-                        "metrics": cur.metrics,
-                    }
-                await asyncio.sleep(max(0.05, _INGEST_WAIT_POLL_INTERVAL_MS / 1000.0))
+            def _log_task_done(t: "asyncio.Task[Any]") -> None:
+                try:
+                    exc = t.exception()
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to read background ingest task exception")
+                    return
+                if exc:
+                    logging.getLogger(__name__).error(
+                        "Background ingest job task failed (job_id=%s)", str(record.job_id), exc_info=exc
+                    )
+
+            task.add_done_callback(_log_task_done)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Failed to schedule ingest auto-execute task (job_id=%s)", str(record.job_id)
+            )
+
+    if wait_effective and not _INGEST_AUTO_EXECUTE_ENABLED:
+        raise HTTPException(status_code=400, detail="auto_execute_disabled")
+
+    if wait_effective:
+        deadline = time.time() + (wait_timeout_ms_effective / 1000.0)
+        while time.time() < deadline:
+            cur = await ingest_store.get_job(record.job_id)
+            if cur is None:
+                break
+            st = str(cur.status or "").upper()
+            if st in {"COMPLETED", "STAGE2_FAILED", "STAGE3_FAILED", "FAILED"}:
+                return {
+                    "ok": True,
+                    "session_id": cur.session_id,
+                    "job_id": cur.job_id,
+                    "status": cur.status,
+                    "attempts": dict(cur.attempts or {}),
+                    "last_error": cur.last_error,
+                    "metrics": cur.metrics,
+                }
+            await asyncio.sleep(max(0.05, _INGEST_WAIT_POLL_INTERVAL_MS / 1000.0))
+        wait_timed_out = True
+
+    # Refresh before returning 202 to avoid confusing "RECEIVED" responses after wait or fast completion.
+    cur = await ingest_store.get_job(record.job_id)
+    if cur is not None:
+        record = cur
 
     return JSONResponse(
         status_code=202,
@@ -2099,6 +2130,11 @@ async def ingest_dialog_v1(
             "deduped_turns": deduped,
             "status": record.status,
             "status_url": f"/ingest/jobs/{record.job_id}",
+            "wait_requested": wait_requested,
+            "wait_eligible": wait_eligible,
+            "wait_timeout_ms": (wait_timeout_ms_effective if wait_eligible else None),
+            "wait_timed_out": (bool(wait_timed_out) if wait_effective else False),
+            "auto_execute_enabled": bool(_INGEST_AUTO_EXECUTE_ENABLED),
         },
     )
 
@@ -2125,8 +2161,6 @@ async def ingest_job_execute(body: IngestExecuteBody, request: Request):
     # Internal-only compatibility endpoint; external clients should not call this.
     ctx = await _enforce_security(request, require_signature=True)
     scopes = list(ctx.get("scopes") or [])
-    if ctx.get("method") != "disabled" and not scopes:
-        raise HTTPException(status_code=403, detail="insufficient_scope")
     if ctx.get("method") != "disabled" and "memory.admin" not in scopes:
         raise HTTPException(status_code=403, detail="insufficient_scope")
     record = await ingest_store.get_job(str(body.job_id).strip())
