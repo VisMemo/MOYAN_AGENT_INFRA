@@ -921,7 +921,7 @@ class QdrantStore:
             spec = {
                 "vectors": {"size": int(size), "distance": (distance or "Cosine").capitalize()},
             }
-            r = self.session.put(url, json=spec, timeout=10)
+            r = self._request_sync("PUT", url, json=spec, timeout=10)
             # 200 ok or 409 already exists (qdrant returns 200 for idempotent create)
             if r.status_code >= 400 and r.status_code != 409:
                 raise RuntimeError(f"qdrant create collection {coll} failed: {r.status_code}")

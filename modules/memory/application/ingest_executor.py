@@ -23,6 +23,7 @@ class IngestExecutorConfig:
     shutdown_grace_s: int = 30
     recover_stale_s: int = 3600
     retry_delay_s: int = 60
+    max_retries: int = 3
 
 
 def _now_utc() -> datetime:
@@ -154,11 +155,25 @@ class IngestExecutor:
 
     async def _handle_timeout(self, record: IngestJobRecord) -> None:
         delay = max(1, int(self._cfg.retry_delay_s))
-        next_retry = (_now_utc() + timedelta(seconds=delay)).isoformat()
+        latest = await self._store.get_job(record.job_id)
+        attempts_src = latest.attempts if (latest is not None and latest.attempts is not None) else (record.attempts or {})
+        attempts = int(attempts_src.get("stage3", 0))
+        attempts = max(1, attempts)
+        max_retries = max(0, int(self._cfg.max_retries))
+        max_attempts = max(1, max_retries + 1)
         err = {"stage": "stage3", "code": "timeout", "message": "ingest_job_timeout"}
+        if attempts >= max_attempts:
+            await self._store.update_status(
+                record.job_id,
+                status="STAGE3_FAILED",
+                error=err,
+                next_retry_at="",
+            )
+            return
+        next_retry = (_now_utc() + timedelta(seconds=delay)).isoformat()
         await self._store.update_status(
             record.job_id,
-            status="STAGE3_FAILED",
+            status="RECEIVED",
             error=err,
             next_retry_at=next_retry,
         )
@@ -225,4 +240,3 @@ class IngestExecutor:
         if dt is None:
             return None
         return max(0.0, (dt - _now_utc()).total_seconds())
-

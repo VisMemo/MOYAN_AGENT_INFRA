@@ -1056,6 +1056,7 @@ _INGEST_EXECUTOR_CONFIG = IngestExecutorConfig(
     shutdown_grace_s=int(_ingest_exec.get("shutdown_grace_s", 30) or 30),
     recover_stale_s=int(_ingest_exec.get("recover_stale_s", 3600) or 3600),
     retry_delay_s=int(_ingest_exec.get("retry_delay_s", 60) or 60),
+    max_retries=int(_ingest_exec.get("max_retries", 3) or 3),
 )
 _INGEST_EXECUTOR_ENABLED = bool(_INGEST_EXECUTOR_CONFIG.enabled)
 HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
@@ -1080,6 +1081,7 @@ _MUTATION_PATHS = {
     "/graph/v0/admin/equiv/approve",
     "/graph/v0/admin/equiv/reject",
     "/graph/v0/admin/purge_source",
+    "/ingest",
     "/ingest/dialog/v1",
 }
 
