@@ -2358,3 +2358,22 @@
 
 - 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_timeout_marks_timed_out modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_requires_auto_execute`
+
+---
+
+## 71. Fix：Qdrant 写入一致性与代理干扰防护 (2026-01-08)
+
+- 背景（Why）
+  - 观察到 `vector_points_written>0` 但 Qdrant `points_count=0` 的现象，典型成因包括：
+    - Qdrant upsert 默认 `wait=false` 导致写入异步落盘，服务端过早返回“已完成”；
+    - 环境 HTTP 代理错误转发 localhost 请求，导致“写入成功”假象；
+    - 非预期 200 响应体（HTML/网关页）被当作成功处理。
+
+- 实现（What）
+  - `modules/memory/infra/qdrant_store.py`
+    - 默认忽略环境代理：`requests.Session.trust_env=False`。
+    - upsert 默认 `wait=true`（可用 `MEMORY_QDRANT_UPSERT_WAIT` 关闭）确保写入完成后再返回。
+    - 校验 upsert 响应 JSON `status=="ok"`，避免 200 但非 Qdrant 正常响应导致的“静默成功”。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py`
