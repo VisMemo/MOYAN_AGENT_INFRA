@@ -27,6 +27,10 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(srv, "_auth_settings", _auth_disabled_settings)
     db_path = tmp_path / "ingest_jobs.db"
     monkeypatch.setattr(srv, "ingest_store", AsyncIngestJobStore({"sqlite_path": str(db_path)}))
+    async def _enqueue_stub(_record):  # type: ignore[no-untyped-def]
+        return True
+
+    monkeypatch.setattr(srv, "_enqueue_ingest_job", _enqueue_stub)
 
     client = TestClient(srv.app)
     body = {
@@ -41,8 +45,8 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
         "cursor": {"base_turn_id": None},
         "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
-    res = client.post("/ingest/dialog/v1?wait=true&wait_timeout_ms=1000", headers={"X-Tenant-ID": "t1"}, json=body)
-    assert res.status_code in (200, 202)
+    res = client.post("/ingest/dialog/v1", headers={"X-Tenant-ID": "t1"}, json=body)
+    assert res.status_code == 202
     job_id = res.json().get("job_id")
     assert job_id
 
