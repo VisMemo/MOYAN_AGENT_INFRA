@@ -2321,3 +2321,19 @@
 
 - 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status`
+
+---
+
+## 69. Fix：防止 execute 触发重复执行 (2026-01-08)
+
+- 背景（Why）
+  - 自动执行开启后，遗留脚本/旧 worker 仍可能调用 `POST /ingest/jobs/execute`。
+  - 若 job 已在 `STAGE2_RUNNING/STAGE3_RUNNING`，重复触发会导致重复写入/指标翻倍或状态回退风险。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `_run_ingest_job` 执行前统一以 DB 原子状态转移（仅允许 `RECEIVED -> STAGE2_RUNNING`）作为“领取”机制。
+    - 当 job 不在 `RECEIVED`（含 running/terminal/failed）时直接 no-op，避免重复 runner。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_job_dedup.py`

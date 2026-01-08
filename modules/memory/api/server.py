@@ -1279,14 +1279,16 @@ async def _run_ingest_job(
         return
     if record.status == "COMPLETED":
         return
-    # Avoid duplicate concurrent runners unless forced.
-    if claim and str(record.status) in {"STAGE2_RUNNING", "STAGE3_RUNNING"}:
+    # Avoid duplicate concurrent runners. For both auto-execute and the (internal) execute endpoint, only
+    # a RECEIVED job may be claimed for running. This prevents status rollback / duplicate writes.
+    if str(record.status) in {"STAGE2_RUNNING", "STAGE3_RUNNING"}:
         return
-    if claim:
-        claimed = await ingest_store.try_transition_status(job_id, from_statuses=["RECEIVED"], to_status="STAGE2_RUNNING")
-        if not claimed:
-            return
-        await ingest_store.update_status(job_id, stage="stage2", attempt_inc=True)
+    if str(record.status) != "RECEIVED":
+        return
+    claimed = await ingest_store.try_transition_status(job_id, from_statuses=["RECEIVED"], to_status="STAGE2_RUNNING")
+    if not claimed:
+        return
+    await ingest_store.update_status(job_id, stage="stage2", attempt_inc=True)
 
     payload_data = payload or _parse_payload_raw(record.payload_raw)
     turns = list(record.turns or [])
@@ -1319,8 +1321,6 @@ async def _run_ingest_job(
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
         return
 
-    if not claim:
-        await ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
     llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
