@@ -30,6 +30,32 @@ python benchmark/scripts/e2e_http_benchmark.py \
   --timeout-seconds 600
 ```
 
+### 0.1 SaaS 模式适配 (Cloud Benchmark)
+
+该脚本支持直接对云端 SaaS 服务进行压测。当 `--api-token` 以 `qbk_` 开头时，脚本会自动切换为 SaaS 模式：
+*   **API 路径**：自动使用短路径 `/ingest`, `/retrieval`。
+*   **Header**：自动使用 `x-api-key`，不发送 Tenant ID。
+*   **执行逻辑**：Ingest 后自动跳过显式 `execute` 步骤，改为轮询等待云端自动执行完成。
+
+**SaaS 运行示例**：
+
+```bash
+# 确保环境中有 Judge 所需的 Key (如 OPENROUTER_API_KEY 或其他配置)
+export DASHSCOPE_API_KEY="sk-..."  # 视本地配置而定
+
+python benchmark/scripts/e2e_http_benchmark.py \
+  --base-url "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory" \
+  --api-token "qbk_874576a0933445908668b2e31b13abb3" \
+  --sample-id conv-26 \
+  --skip-session-write \
+  --with-answer \
+  --judge \
+  --concurrency 5 \
+  --run-tag "saas_test"
+```
+
+> **注意**: SaaS 模式下的 Judge 仍然是在**本地运行**的。请确保本地环境配置了 `memory.config.yaml` 中指定的评测模型 Provider (如 OpenRouter/Gemini) 所需的 API Key。脚本已放宽启动检查，但如果 Key 无效，Judge 可能会在运行时报错。
+
 ### 常用参数
 
 *   `--sample-id`: 指定测试样本，如 `conv-26`。用 `0` 跑所有样本。

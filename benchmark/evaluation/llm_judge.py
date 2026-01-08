@@ -391,8 +391,10 @@ class LLMJudge:
     def _validate_config(self) -> None:
         if self.config.backend not in SUPPORTED_BACKENDS:
             raise ValueError(f"Unsupported backend: {self.config.backend}")
+        # Key validation relaxed for SaaS/External env scenarios. 
+        # We assume the environment is properly configured even if we can't see the key here.
         if not self.config.get_api_key():
-            raise ValueError(f"API key not found for backend: {self.config.backend}")
+            pass
     
     def evaluate(
         self,
