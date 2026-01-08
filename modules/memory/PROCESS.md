@@ -2377,3 +2377,34 @@
 
 - 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py`
+
+---
+
+## 72. Refactor：Ingest 异步执行与队列化 (2026-01-09)
+
+- 背景（Why）
+  - SaaS 网关存在固定超时（约 30s），大 payload 会触发 504；Ingest 必须快速 ACK。
+  - 旧的 `create_task` fire-and-forget 存在阻塞与不可控问题，且 `wait=true` 语义需要退出。
+  - Stage3 写入链路包含同步 I/O（Qdrant/Neo4j/LLM/Embedding），需要避免阻塞主事件循环。
+
+- 实现（What）
+  - **IngestExecutor**（`modules/memory/application/ingest_executor.py`）：进程内队列 + worker pool，支持全局/租户并发限制、超时、重试、启动恢复与优雅停机。
+  - **/ingest 行为收敛**（`modules/memory/api/server.py`）：落库 → enqueue → 立即 `202 Accepted`；`wait=true` 取消（返回 `400 wait_not_supported`）；enqueue 失败返回 `503` 并标记 `ENQUEUE_FAILED`。
+  - **execute 端点内化**：`POST /ingest/jobs/execute` 改为入队，不再同步执行。
+  - **阻塞消除**：
+    - `QdrantStore` 的 HTTP 调用改为 `asyncio.to_thread`，embedding 调用也改为 to_thread。
+    - `Neo4jStore.upsert_graph_v0` 迁移为线程执行，避免阻塞主事件循环。
+    - `session_write` 的 fact_extractor 与 ingest Stage2 extractor 走 `asyncio.to_thread`。
+  - **配置更新**：`memory.ingest.executor.*` 取代 `auto_execute`（`memory.config.yaml` / `config/hydra/memory.yaml`）。
+  - **脚本对齐**：HTTP e2e 脚本与 benchmark 改为 ingest → poll，不再调用 execute。
+  - **文档同步**：`SDK使用说明.md`、`开发者API 说明文档.md` 更新为“永远 202 + 轮询”。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_executor.py \
+modules/memory/tests/unit/test_ingest_auto_execute.py \
+modules/memory/tests/unit/test_ingest_retrieval_endpoints.py \
+modules/memory/tests/unit/test_ingest_job_execute.py \
+modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py \
+modules/memory/tests/unit/test_qdrant_search_dedup_and_dims.py \
+modules/memory/tests/unit/test_qdrant_multimodal_search.py`
+  - 结果：**17 passed**

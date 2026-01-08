@@ -6,6 +6,7 @@ import requests
 import hashlib
 import logging
 import os
+import threading
 
 from modules.memory.contracts.memory_models import MemoryEntry
 from modules.memory.application.metrics import inc, observe_payload_items, observe_vector_size
@@ -38,6 +39,7 @@ class QdrantStore:
             {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"},
         )
         self.session = requests.Session()
+        self._session_lock = threading.Lock()
         # Never use environment proxies for local Qdrant by default. Proxying localhost is a common source
         # of "writes succeeded but points_count is 0" confusion (writes go to a proxy/other endpoint).
         try:
@@ -87,6 +89,20 @@ class QdrantStore:
             self._mod_weights = dict(((self.settings.get("search") or {}).get("modality_weights") or {}))
         except Exception:
             self._mod_weights = {}
+
+    def _request_sync(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        """Sync HTTP request guarded by a session lock (requests.Session is not thread-safe)."""
+        with self._session_lock:
+            fn = getattr(self.session, method.lower(), None)
+            if not callable(fn):
+                req = getattr(self.session, "request", None)
+                if callable(req):
+                    return req(method, url, **kwargs)
+                raise AttributeError(f"qdrant_session_missing_method: {method.lower()}")
+            return fn(url, **kwargs)
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        return await asyncio.to_thread(self._request_sync, method, url, **kwargs)
 
     # ---- Lifecycle management ----
     def close(self) -> None:
@@ -319,7 +335,7 @@ class QdrantStore:
                         bsz = int(emb_cfg.get("batch_size", 0) or 0) or None
                     except Exception:
                         bsz = None
-                    text_vecs = list(batch_fn(text_inputs, bsz=bsz))  # type: ignore[misc]
+                    text_vecs = list(await asyncio.to_thread(batch_fn, text_inputs, bsz=bsz))  # type: ignore[misc]
                 except Exception:
                     text_vecs = []
         # Index for mapped vectors
@@ -369,7 +385,7 @@ class QdrantStore:
                     if i in text_idx_to_vec:
                         vec = text_idx_to_vec[i]
                     else:
-                        vec = self.embed_text(e.contents[0])
+                        vec = await asyncio.to_thread(self.embed_text, e.contents[0])
                 try:
                     observe_vector_size("text", len(vec or []))
                 except Exception:
@@ -397,7 +413,7 @@ class QdrantStore:
                 if vec_ci is None:
                     # embed from contents if available
                     try:
-                        vec_ci = self.embed_clip_image(e.contents[0])
+                        vec_ci = await asyncio.to_thread(self.embed_clip_image, e.contents[0])
                     except Exception:
                         vec_ci = None
                 if vec_ci is not None:
@@ -421,7 +437,7 @@ class QdrantStore:
                 if e.vectors and isinstance(e.vectors.get("audio"), list):
                     vec = e.vectors.get("audio")  # type: ignore[assignment]
                 if vec is None:
-                    vec = self.embed_audio(e.contents[0])
+                    vec = await asyncio.to_thread(self.embed_audio, e.contents[0])
                 try:
                     observe_vector_size("audio", len(vec or []))
                 except Exception:
@@ -443,7 +459,7 @@ class QdrantStore:
             chunk_size = 512
             for i in range(0, len(pts), chunk_size):
                 chunk = pts[i : i + chunk_size]
-                resp = self.session.put(url, json={"points": chunk}, timeout=60)
+                resp = await self._request("PUT", url, json={"points": chunk}, timeout=60)
                 if resp.status_code >= 400:
                     try:
                         self._logger.error(
@@ -517,16 +533,16 @@ class QdrantStore:
             mods_req = ["text"]
 
         # Prepare per-modality search payloads
-        def _vec_for(mod: str) -> List[float]:
+        async def _vec_for(mod: str) -> List[float]:
             try:
                 if mod == "text":
-                    return self.embed_text(query)
+                    return await asyncio.to_thread(self.embed_text, query)
                 if mod == "image":
-                    return self.embed_image(query)
+                    return await asyncio.to_thread(self.embed_image, query)
                 if mod == "clip_image":
-                    return self.embed_clip_image(query)
+                    return await asyncio.to_thread(self.embed_clip_image, query)
                 if mod == "audio":
-                    return self.embed_audio(query)
+                    return await asyncio.to_thread(self.embed_audio, query)
             except Exception:
                 pass
             return []
@@ -575,7 +591,7 @@ class QdrantStore:
                 pass
             import time as _t
             t0_mod = _t.perf_counter()
-            vec = _vec_for(mod)
+            vec = await _vec_for(mod)
             payload: Dict[str, Any] = {
                 "vector": vec,
                 "limit": max(1, topk),
@@ -594,7 +610,7 @@ class QdrantStore:
             resp = None
             for i in range(attempts):
                 try:
-                    resp = self.session.post(url, json=payload, timeout=10)
+                    resp = await self._request("POST", url, json=payload, timeout=10)
                     if resp.status_code < 500:
                         self._cb_fail_count = 0
                         break
@@ -609,7 +625,7 @@ class QdrantStore:
                 except Exception:
                     pass
                 if i < attempts - 1:
-                    _t.sleep(min(backoff, self._backoff_max_ms / 1000.0))
+                    await asyncio.sleep(min(backoff, self._backoff_max_ms / 1000.0))
                     backoff = min(backoff * 2, self._backoff_max_ms / 1000.0)
             else:
                 if self._cb_fail_count >= max(1, self._cb_failure_threshold):
@@ -786,7 +802,7 @@ class QdrantStore:
                     payload["filter"] = built_filter
                 if next_page is not None:
                     payload["offset"] = next_page
-                r = self.session.post(url, json=payload, timeout=10)
+                r = await self._request("POST", url, json=payload, timeout=10)
                 if r.status_code >= 400:
                     try:
                         self._logger.warning(
@@ -858,7 +874,7 @@ class QdrantStore:
                     continue
                 body = {"payload": payload, "points": chunk}
                 try:
-                    resp = self.session.post(url, json=body, timeout=10)
+                    resp = await self._request("POST", url, json=body, timeout=10)
                     if resp.ok:
                         updated += len(chunk)
                     else:
@@ -870,7 +886,7 @@ class QdrantStore:
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:
             url = f"{self.base}/collections/{self.collections['text']}/points"
-            r = self.session.get(url, params={"ids": [entry_id]}, timeout=5)
+            r = await self._request("GET", url, params={"ids": [entry_id]}, timeout=5)
             if r.status_code >= 400:
                 return None
             data = r.json()
@@ -886,13 +902,13 @@ class QdrantStore:
 
     async def delete_ids(self, ids: List[str]) -> None:
         url = f"{self.base}/collections/{self.collections['text']}/points/delete"
-        self.session.post(url, json={"points": ids}, timeout=10)
+        await self._request("POST", url, json={"points": ids}, timeout=10)
         return None
 
     async def health(self) -> Dict[str, Any]:
         try:
             url = f"{self.base}/collections/{self.collections['text']}"
-            r = self.session.get(url, timeout=5)
+            r = await self._request("GET", url, timeout=5)
             return {"status": "ok" if r.status_code == 200 else "unknown", "endpoint": self.base}
         except Exception:
             return {"status": "unknown", "endpoint": self.base}
@@ -905,7 +921,7 @@ class QdrantStore:
             spec = {
                 "vectors": {"size": int(size), "distance": (distance or "Cosine").capitalize()},
             }
-            r = self.session.put(url, json=spec, timeout=10)
+            r = self._request_sync("PUT", url, json=spec, timeout=10)
             # 200 ok or 409 already exists (qdrant returns 200 for idempotent create)
             if r.status_code >= 400 and r.status_code != 409:
                 raise RuntimeError(f"qdrant create collection {coll} failed: {r.status_code}")

@@ -36,10 +36,11 @@ from modules.memory.application.config import (
     load_memory_config,
     get_ann_settings,
     get_api_topk_defaults,
-    get_ingest_auto_execute_settings,
+    get_ingest_executor_settings,
     get_graph_settings,
     get_search_weights,
 )
+from modules.memory.application.ingest_executor import IngestExecutor, IngestExecutorConfig
 from modules.memory.application.metrics import (
     get_metrics,
     as_prometheus_text,
@@ -59,7 +60,7 @@ from modules.memory.application.llm_adapter import (
     set_llm_usage_hook,
 )
 from modules.memory.application import runtime_config as rtconf
-from modules.memory.infra.async_ingest_job_store import AsyncIngestJobStore
+from modules.memory.infra.async_ingest_job_store import AsyncIngestJobStore, IngestJobRecord
 from modules.memory.application.turn_mark_extractor_dialog_v1 import (
     apply_turn_marks,
     build_turn_mark_extractor_v1_from_env,
@@ -1044,11 +1045,20 @@ _api_topk = get_api_topk_defaults(cfg)
 _API_DEFAULT_TOPK_SEARCH = int(_api_topk.get("search", 10))
 _API_DEFAULT_TOPK_RETRIEVAL = int(_api_topk.get("retrieval", 15))
 _API_DEFAULT_TOPK_GRAPH_SEARCH = int(_api_topk.get("graph_search", 10))
-_ingest_auto = get_ingest_auto_execute_settings(cfg)
-_INGEST_AUTO_EXECUTE_ENABLED = bool(_ingest_auto.get("enabled", True))
-_INGEST_WAIT_TIMEOUT_MS_DEFAULT = int(_ingest_auto.get("wait_timeout_ms", 30000) or 30000)
-_INGEST_WAIT_TURNS_THRESHOLD = int(_ingest_auto.get("wait_turns_threshold", 20) or 20)
-_INGEST_WAIT_POLL_INTERVAL_MS = int(_ingest_auto.get("poll_interval_ms", 500) or 500)
+_ingest_exec = get_ingest_executor_settings(cfg)
+_INGEST_EXECUTOR_CONFIG = IngestExecutorConfig(
+    enabled=bool(_ingest_exec.get("enabled", True)),
+    worker_count=int(_ingest_exec.get("worker_count", 2) or 2),
+    queue_maxsize=int(_ingest_exec.get("queue_maxsize", 0) or 0),
+    global_concurrency=int(_ingest_exec.get("global_concurrency", 2) or 2),
+    per_tenant_concurrency=int(_ingest_exec.get("per_tenant_concurrency", 1) or 1),
+    job_timeout_s=int(_ingest_exec.get("job_timeout_s", 300) or 300),
+    shutdown_grace_s=int(_ingest_exec.get("shutdown_grace_s", 30) or 30),
+    recover_stale_s=int(_ingest_exec.get("recover_stale_s", 3600) or 3600),
+    retry_delay_s=int(_ingest_exec.get("retry_delay_s", 60) or 60),
+    max_retries=int(_ingest_exec.get("max_retries", 3) or 3),
+)
+_INGEST_EXECUTOR_ENABLED = bool(_INGEST_EXECUTOR_CONFIG.enabled)
 HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
@@ -1071,6 +1081,7 @@ _MUTATION_PATHS = {
     "/graph/v0/admin/equiv/approve",
     "/graph/v0/admin/equiv/reject",
     "/graph/v0/admin/purge_source",
+    "/ingest",
     "/ingest/dialog/v1",
 }
 
@@ -1149,6 +1160,7 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
 
 _ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
 ingest_store = AsyncIngestJobStore({"sqlite_path": _ingest_db_path})
+_ingest_executor: Optional[IngestExecutor] = None
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
 _usage_wal_task: Optional[asyncio.Task] = None
@@ -1362,7 +1374,7 @@ async def _run_ingest_job(
                         )
                     )
                     try:
-                        raw_marks = extractor(list(turns))
+                        raw_marks = await asyncio.to_thread(extractor, list(turns))
                     finally:
                         reset_llm_usage_context(ctx_token)
                     marks = validate_and_normalize_marks(turns=turns, marks=raw_marks, strict=stage2_strict)
@@ -1491,11 +1503,25 @@ async def _run_ingest_job(
             },
         )
         _emit_usage_event(evt.model_dump())
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         err = {"stage": "stage3", "code": "server_error", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
 
         return
+
+
+async def _run_ingest_job_from_record(record: IngestJobRecord) -> None:
+    await _run_ingest_job(
+        job_id=str(record.job_id),
+        tenant_id=str(record.tenant_id),
+        user_tokens=list(record.user_tokens),
+        memory_domain=str(record.memory_domain),
+        llm_policy=str(record.llm_policy),
+        payload=None,
+        claim=True,
+    )
 
 
 # Lazy services (avoid import-time side effects)
@@ -1569,6 +1595,18 @@ async def lifespan(app: FastAPI):
                 _embedding_usage_hook_token = None
     except Exception:
         pass
+    try:
+        global _ingest_executor
+        if _INGEST_EXECUTOR_ENABLED:
+            if _ingest_executor is None:
+                _ingest_executor = IngestExecutor(
+                    store=ingest_store,
+                    run_job=_run_ingest_job_from_record,
+                    config=_INGEST_EXECUTOR_CONFIG,
+                )
+            await _ingest_executor.start()
+    except Exception:
+        logging.getLogger(__name__).exception("Failed to start ingest executor")
     yield
     if _llm_usage_hook_token is not None:
         reset_llm_usage_hook(_llm_usage_hook_token)
@@ -1587,6 +1625,8 @@ async def lifespan(app: FastAPI):
         _usage_wal_task.cancel()
         with suppress(asyncio.CancelledError):
             await _usage_wal_task
+    if _ingest_executor is not None:
+        await _ingest_executor.stop()
 
 
 app = FastAPI(title="MOYAN Memory Service", lifespan=lifespan)
@@ -1675,6 +1715,12 @@ class IngestDialogBody(BaseModel):
     cursor: Optional[IngestCursorBody] = None
     client_meta: Optional[Dict[str, Any]] = None
     llm_policy: str = "require"
+
+
+async def _enqueue_ingest_job(record: IngestJobRecord) -> bool:
+    if _ingest_executor is None:
+        return False
+    return await _ingest_executor.enqueue(record.job_id, tenant_id=str(record.tenant_id))
 
 
 class RetrievalDialogBody(BaseModel):
@@ -2028,12 +2074,6 @@ async def ingest_dialog_v1(
     if body.cursor is not None and str(body.cursor.base_turn_id or "").strip():
         base_turn_id = str(body.cursor.base_turn_id or "").strip()
     client_meta_payload = dict(client_meta or {})
-    payload_raw: Optional[str] = None
-    try:
-        raw_bytes = await _get_request_body_bytes(request)
-        payload_raw = raw_bytes.decode("utf-8")
-    except Exception:
-        payload_raw = None
 
     record, created = await ingest_store.create_job(
         session_id=str(session_id),
@@ -2047,73 +2087,30 @@ async def ingest_dialog_v1(
         client_meta=client_meta_payload,
         memory_domain=str(body.memory_domain or "dialog"),
         llm_policy=str(body.llm_policy or "require"),
-        payload_raw=payload_raw,
+        payload_raw=None,
     )
     accepted = len(turns) if created else 0
     deduped = 0 if created else len(turns)
-    wait_requested = bool(wait)
-    wait_eligible = wait_requested and len(turns) <= _INGEST_WAIT_TURNS_THRESHOLD
-    wait_timeout_ms_effective = (
-        int(wait_timeout_ms) if wait_timeout_ms is not None else _INGEST_WAIT_TIMEOUT_MS_DEFAULT
-    )
-    wait_effective = wait_eligible and wait_timeout_ms_effective > 0
-    wait_timed_out = False
-    # Auto-execute in background (default), hiding internal execute step from external callers.
-    if _INGEST_AUTO_EXECUTE_ENABLED and str(record.job_id or "").strip():
-        try:
-            task = asyncio.create_task(
-                _run_ingest_job(
-                    job_id=record.job_id,
-                    tenant_id=str(record.tenant_id),
-                    user_tokens=list(record.user_tokens),
-                    memory_domain=str(record.memory_domain),
-                    llm_policy=str(record.llm_policy),
-                    payload=_parse_payload_raw(record.payload_raw),
-                    claim=True,
-                )
-            )
+    if bool(wait):
+        raise HTTPException(status_code=400, detail="wait_not_supported")
 
-            def _log_task_done(t: "asyncio.Task[Any]") -> None:
-                try:
-                    exc = t.exception()
-                except asyncio.CancelledError:
-                    return
-                except Exception:
-                    logging.getLogger(__name__).exception("Failed to read background ingest task exception")
-                    return
-                if exc:
-                    logging.getLogger(__name__).error(
-                        "Background ingest job task failed (job_id=%s)", str(record.job_id), exc_info=exc
-                    )
-
-            task.add_done_callback(_log_task_done)
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "Failed to schedule ingest auto-execute task (job_id=%s)", str(record.job_id)
-            )
-
-    if wait_effective and not _INGEST_AUTO_EXECUTE_ENABLED:
-        raise HTTPException(status_code=400, detail="auto_execute_disabled")
-
-    if wait_effective:
-        deadline = time.time() + (wait_timeout_ms_effective / 1000.0)
-        while time.time() < deadline:
-            cur = await ingest_store.get_job(record.job_id)
-            if cur is None:
-                break
-            st = str(cur.status or "").upper()
-            if st in {"COMPLETED", "STAGE2_FAILED", "STAGE3_FAILED", "FAILED"}:
-                return {
-                    "ok": True,
-                    "session_id": cur.session_id,
-                    "job_id": cur.job_id,
-                    "status": cur.status,
-                    "attempts": dict(cur.attempts or {}),
-                    "last_error": cur.last_error,
-                    "metrics": cur.metrics,
-                }
-            await asyncio.sleep(max(0.05, _INGEST_WAIT_POLL_INTERVAL_MS / 1000.0))
-        wait_timed_out = True
+    enqueued = await _enqueue_ingest_job(record)
+    if not enqueued:
+        err = {"stage": "enqueue", "code": "enqueue_failed", "message": "ingest_executor_unavailable"}
+        await ingest_store.update_status(record.job_id, status="ENQUEUE_FAILED", error=err)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "session_id": record.session_id,
+                "job_id": record.job_id,
+                "accepted_turns": accepted,
+                "deduped_turns": deduped,
+                "status": "ENQUEUE_FAILED",
+                "status_url": f"/ingest/jobs/{record.job_id}",
+                "error": err,
+            },
+        )
 
     # Refresh before returning 202 to avoid confusing "RECEIVED" responses after wait or fast completion.
     cur = await ingest_store.get_job(record.job_id)
@@ -2130,11 +2127,7 @@ async def ingest_dialog_v1(
             "deduped_turns": deduped,
             "status": record.status,
             "status_url": f"/ingest/jobs/{record.job_id}",
-            "wait_requested": wait_requested,
-            "wait_eligible": wait_eligible,
-            "wait_timeout_ms": (wait_timeout_ms_effective if wait_eligible else None),
-            "wait_timed_out": (bool(wait_timed_out) if wait_effective else False),
-            "auto_execute_enabled": bool(_INGEST_AUTO_EXECUTE_ENABLED),
+            "enqueue": True,
         },
     )
 
@@ -2169,16 +2162,22 @@ async def ingest_job_execute(body: IngestExecuteBody, request: Request):
     tenant_id = str(ctx.get("tenant_id") or "")
     if tenant_id and str(record.tenant_id or "") != tenant_id:
         raise HTTPException(status_code=403, detail="forbidden")
-    payload = _parse_payload_raw(record.payload_raw)
-    await _run_ingest_job(
-        job_id=record.job_id,
-        tenant_id=str(record.tenant_id),
-        user_tokens=list(record.user_tokens),
-        memory_domain=str(record.memory_domain),
-        llm_policy=str(record.llm_policy),
-        payload=payload,
-        claim=False,
-    )
+    enqueued = await _enqueue_ingest_job(record)
+    if not enqueued:
+        err = {"stage": "enqueue", "code": "enqueue_failed", "message": "ingest_executor_unavailable"}
+        await ingest_store.update_status(record.job_id, status="ENQUEUE_FAILED", error=err)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "job_id": record.job_id,
+                "session_id": record.session_id,
+                "status": "ENQUEUE_FAILED",
+                "attempts": dict(record.attempts or {}),
+                "next_retry_at": record.next_retry_at,
+                "last_error": err,
+                "metrics": record.metrics,
+            },
+        )
     record = await ingest_store.get_job(record.job_id)
     if record is None:
         raise HTTPException(status_code=404, detail="job_not_found")
@@ -2190,6 +2189,7 @@ async def ingest_job_execute(body: IngestExecuteBody, request: Request):
         "next_retry_at": record.next_retry_at,
         "last_error": record.last_error,
         "metrics": record.metrics,
+        "enqueued": bool(enqueued),
     }
 
 

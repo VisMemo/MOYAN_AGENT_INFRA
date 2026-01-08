@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -507,7 +508,7 @@ async def session_write(
                 facts_skipped_reason = "llm_missing"
                 facts_raw = []
             else:
-                out = fact_extractor(list(turns_norm))
+                out = await asyncio.to_thread(fact_extractor, list(turns_norm))
                 if isinstance(out, dict) and isinstance(out.get("facts"), list):
                     facts_raw = list(out.get("facts") or [])
                 elif isinstance(out, list):

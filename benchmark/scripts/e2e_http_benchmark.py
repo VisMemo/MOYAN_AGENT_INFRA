@@ -3,7 +3,7 @@ from __future__ import annotations
 
 """E2E sanity run for LoCoMo using HTTP APIs (no SDK):
 
-- Write: POST /ingest/dialog/v1  -> POST /ingest/jobs/execute
+- Write: POST /ingest/dialog/v1  -> poll /ingest/jobs/{job_id}
 - Retrieve: POST /retrieval/dialog/v2
 
 This script intentionally reuses the same LoCoMo parsing + scoring/latency aggregation
@@ -258,7 +258,7 @@ def _task_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _render_report_md(aggregate: Dict[str, Any]) -> str:
     lines: List[str] = []
-    lines.append(f"# E2E Report: ingest+execute + retrieval ({aggregate.get('sample_id')})")
+    lines.append(f"# E2E Report: ingest+poll + retrieval ({aggregate.get('sample_id')})")
     lines.append("")
     lines.append("## Summary")
     lines.append(f"- sample_id: `{aggregate.get('sample_id')}`")
@@ -457,14 +457,6 @@ class MemoryHttpClient:
         self.signing_secret = str(signing_secret or "")
 
     def _headers(self, *, path: str, body: bytes) -> Dict[str, str]:
-        # SaaS mode detection
-        if self.api_token.startswith("qbk_"):
-            h: Dict[str, str] = {"Content-Type": "application/json", "x-api-key": self.api_token}
-            if self.tenant_id:
-                h["X-Tenant-ID"] = self.tenant_id
-            return h
-
-        # Self-hosted mode default
         h: Dict[str, str] = {"X-Tenant-ID": self.tenant_id, "Content-Type": "application/json"}
         if self.api_token:
             h[self.api_token_header] = self.api_token
@@ -475,7 +467,7 @@ class MemoryHttpClient:
         return h
 
     async def ingest_dialog_v1(self, client: httpx.AsyncClient, body_obj: Dict[str, Any]) -> Dict[str, Any]:
-        path = "/ingest" if self.api_token.startswith("qbk_") else "/ingest/dialog/v1"
+        path = "/ingest"
         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         r = await client.post(f"{self.base_url}{path}", content=body, headers=self._headers(path=path, body=body))
         r.raise_for_status()
@@ -491,17 +483,7 @@ class MemoryHttpClient:
 
     async def ingest_job_status(self, client: httpx.AsyncClient, job_id: str) -> Dict[str, Any]:
         path = f"/ingest/jobs/{str(job_id).strip()}"
-        
-        # SaaS mode: simple headers
-        if self.api_token.startswith("qbk_"):
-            h: Dict[str, str] = {"x-api-key": self.api_token}
-            if self.tenant_id:
-                h["X-Tenant-ID"] = self.tenant_id
-            r = await client.get(f"{self.base_url}{path}", headers=h)
-            r.raise_for_status()
-            return dict(r.json())
-            
-        # Self-hosted mode
+        # GET does not require signature in server; keep it unsigned to avoid body signing ambiguity.
         h: Dict[str, str] = {"X-Tenant-ID": self.tenant_id}
         if self.api_token:
             h[self.api_token_header] = self.api_token
@@ -510,7 +492,7 @@ class MemoryHttpClient:
         return dict(r.json())
 
     async def retrieval_dialog_v2(self, client: httpx.AsyncClient, body_obj: Dict[str, Any]) -> Dict[str, Any]:
-        path = "/retrieval" if self.api_token.startswith("qbk_") else "/retrieval/dialog/v2"
+        path = "/retrieval"
         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         r = await client.post(f"{self.base_url}{path}", content=body, headers=self._headers(path=path, body=body))
         r.raise_for_status()
@@ -536,31 +518,22 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
         api_token=str(args.api_token),
         signing_secret=str(args.signing_secret),
     )
-    
-    is_saas_mode = str(args.api_token).startswith("qbk_")
 
     write_latency_ms = 0.0
     if bool(args.skip_session_write):
-        print("↪ ingest+execute skipped (--skip-session-write)", flush=True)
+        print("↪ ingest skipped (--skip-session-write)", flush=True)
     else:
         turns = build_turns_for_session_write(sample)
         turns_payload_bytes = len(json.dumps(turns, ensure_ascii=False).encode("utf-8"))
         print(
             f"→ ingest: turns={len(turns)} approx_payload={turns_payload_bytes/1024:.1f}KiB "
-            f"session_id={session_id} commit_id={(str(args.commit_id) if args.commit_id else session_id)} "
-            f"mode={'SaaS' if is_saas_mode else 'Self-Hosted'}",
+            f"session_id={session_id} commit_id={(str(args.commit_id) if args.commit_id else session_id)}",
             flush=True,
         )
         t0 = time.perf_counter()
         base_timeout = httpx.Timeout(
             connect=float(args.connect_timeout_seconds),
             read=float(args.ingest_timeout_seconds),
-            write=float(args.write_timeout_seconds),
-            pool=float(args.pool_timeout_seconds),
-        )
-        exec_timeout = httpx.Timeout(
-            connect=float(args.connect_timeout_seconds),
-            read=float(args.execute_timeout_seconds),
             write=float(args.write_timeout_seconds),
             pool=float(args.pool_timeout_seconds),
         )
@@ -593,7 +566,6 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
             job_id = str(ingest_res.get("job_id") or "").strip()
             if not job_id:
                 raise RuntimeError(f"ingest missing job_id: {ingest_res}")
-            
             async def _poll_progress() -> Dict[str, Any]:
                 start = time.time()
                 deadline = start + float(args.poll_timeout_seconds)
@@ -645,7 +617,7 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                         v = metrics.get("vector_points_written")
                         a2 = attempts.get("stage2")
                         a3 = attempts.get("stage3")
-                        msg = f"… execute progress: {elapsed:.0f}s status={st}"
+                        msg = f"… ingest progress: {elapsed:.0f}s status={st}"
                         if kept is not None:
                             msg += f" kept={kept}"
                         if a2 is not None or a3 is not None:
@@ -660,52 +632,10 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                         return last
                     await asyncio.sleep(float(args.poll_interval_seconds))
 
-            if is_saas_mode:
-                 # SaaS mode: auto-execute, no manual step trigger
-                 exec_res = await _poll_progress()
-            else:
-                # Self-hosted mode: explicit execute trigger
-                exec_path = "/ingest/jobs/execute"
-                exec_body_obj = {"job_id": str(job_id)}
-                exec_body = json.dumps(exec_body_obj, ensure_ascii=False).encode("utf-8")
-                exec_headers = http_client._headers(path=exec_path, body=exec_body)
-
-                async def _do_execute() -> Dict[str, Any]:
-                    r = await hc.post(
-                        f"{http_client.base_url}{exec_path}",
-                        content=exec_body,
-                        headers=exec_headers,
-                        timeout=exec_timeout,
-                    )
-                    r.raise_for_status()
-                    return dict(r.json())
-
-                exec_task = asyncio.create_task(_do_execute())
-                poll_task = asyncio.create_task(_poll_progress())
-                try:
-                    done, pending = await asyncio.wait(
-                        {exec_task, poll_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if exec_task in done:
-                        exec_res = await exec_task
-                        poll_task.cancel()
-                    else:
-                        # poll reached terminal status first (or errored); cancel execute if still running
-                        exec_res = await poll_task
-                        exec_task.cancel()
-                except httpx.ReadTimeout:
-                    # In theory captured inside _do_execute; keep for safety.
-                    if not bool(args.poll_after_execute_timeout):
-                        raise
-                    print(
-                        f"⚠️ execute read timeout after {args.execute_timeout_seconds}s; continuing to poll job status...",
-                        flush=True,
-                    )
-                    exec_res = await _poll_progress()
+            exec_res = await _poll_progress()
         write_latency_ms = (time.perf_counter() - t0) * 1000.0
         print(
-            f"✓ ingest+execute: job_id={job_id} status={exec_res.get('status')} metrics={exec_res.get('metrics')}",
+            f"✓ ingest+poll: job_id={job_id} status={exec_res.get('status')} metrics={exec_res.get('metrics')}",
             flush=True,
         )
 
@@ -1096,7 +1026,7 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="E2E LoCoMo via HTTP ingest+execute + retrieval.")
+    p = argparse.ArgumentParser(description="E2E LoCoMo via HTTP ingest+poll + retrieval.")
     p.add_argument("--input", default="benchmark/data/locomo/raw/locomo10.json")
     p.add_argument(
         "--queries",
@@ -1124,7 +1054,7 @@ def main() -> int:
         "--execute-timeout-seconds",
         default=900,
         type=float,
-        help="Read timeout for /ingest/jobs/execute (seconds). conv-26 may need longer than default.",
+        help="(Deprecated) Read timeout for /ingest/jobs/execute (seconds). Ingest now auto-executes; polling is used instead.",
     )
     p.add_argument("--connect-timeout-seconds", default=10, type=float)
     p.add_argument("--write-timeout-seconds", default=60, type=float)
@@ -1136,7 +1066,7 @@ def main() -> int:
         "--execute-progress-every-seconds",
         default=10,
         type=float,
-        help="Print execute progress heartbeat every N seconds (0 disables heartbeat; still prints on changes).",
+        help="Print ingest progress heartbeat every N seconds (0 disables heartbeat; still prints on changes).",
     )
     p.add_argument("--api-token-header", default="X-API-Token")
     p.add_argument("--api-token", default="")
@@ -1154,7 +1084,7 @@ def main() -> int:
     p.add_argument(
         "--skip-session-write",
         action="store_true",
-        help="Skip ingest+execute; reuse existing DB state.",
+        help="Skip ingest; reuse existing DB state.",
     )
     p.add_argument("--backend", default="tkg", choices=["tkg", "memory"])
     p.add_argument("--tkg-explain", action="store_true", help="Enable TKG explain expansion (default off).")

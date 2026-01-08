@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Callable, Iterable
+import asyncio
 from datetime import datetime, timezone
 from modules.memory.contracts.memory_models import MemoryEntry, Edge
 from modules.memory.contracts.graph_models import (
@@ -208,6 +209,39 @@ class Neo4jStore:
 
     # ---- Graph v0.1 primitives ----
     async def upsert_graph_v0(
+        self,
+        *,
+        segments: List[MediaSegment],
+        evidences: List[GraphEvidence],
+        utterances: Optional[List[UtteranceEvidence]] = None,
+        entities: List[GraphEntity] = None,  # type: ignore[assignment]
+        events: List[GraphEvent] = None,  # type: ignore[assignment]
+        places: List[GraphPlace] = None,  # type: ignore[assignment]
+        time_slices: List[GraphTimeSlice] | None = None,
+        regions: List[SpatioTemporalRegion] | None = None,
+        states: List[GraphState] | None = None,
+        knowledge: List[GraphKnowledge] | None = None,
+        pending_equivs: List[Dict[str, Any]] | List[Any] | None = None,
+        edges: List[GraphEdge],
+    ) -> None:
+        await asyncio.to_thread(
+            self._upsert_graph_v0_sync,
+            segments=segments,
+            evidences=evidences,
+            utterances=utterances,
+            entities=entities,
+            events=events,
+            places=places,
+            time_slices=time_slices,
+            regions=regions,
+            states=states,
+            knowledge=knowledge,
+            pending_equivs=pending_equivs,
+            edges=edges,
+        )
+        return None
+
+    def _upsert_graph_v0_sync(
         self,
         *,
         segments: List[MediaSegment],

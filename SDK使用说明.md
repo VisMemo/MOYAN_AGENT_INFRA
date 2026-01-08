@@ -211,7 +211,7 @@ graph TD
 把 SDK 当成两个钩子（hooks）：
 
 1) **on_message（每次收到用户/AI/tool 消息）** → `session.append_turn(...)`  
-2) **on_session_close（窗口关闭/会话结束）** → `session.commit()` 并可选 `wait()`
+2) **on_session_close（窗口关闭/会话结束）** → `session.commit()`；如需确认写入完成，可调用 `handle.wait()` 轮询任务状态
 
 检索则是第三个钩子：
 
@@ -261,7 +261,7 @@ class MemoryHook:
         try:
             handle = self.session.commit()
             if handle.job_id:
-                # 可选：等待服务端处理完成（最长60秒）
+                # 可选：轮询任务完成（最长60秒）
                 handle.wait(timeout_s=60)
         except OmemClientError as e:
             print(f"Commit failed: {e}")
@@ -345,7 +345,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ## 7. 常见坑
 1.  **重复写入**: 进程重启后 SDK 不知道上次写到哪了。**解决**: `client.session(..., sync_cursor=True)`。
 2.  **漏写入**: 忘记 append `assistant` 的回复。
-3.  **Commit 异步性**: `commit()` 返回成功只代表"任务已接收"。如果紧接着就要检索刚写的内容，必须 `handle.wait()`。
+3.  **Commit 异步性**: `commit()` 返回成功只代表“任务已接收”。如需等待写入完成，请用 `handle.wait()`（内部轮询 `/ingest/jobs/{job_id}`）。
 
 ---
 
@@ -394,9 +394,9 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ```
 说明：
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
-- 默认行为：`POST /ingest/dialog/v1` 会创建 job 并自动触发执行（Stage2/Stage3），无需再调用 execute。
-- 可选同步等待：支持 `POST /ingest/dialog/v1?wait=true&wait_timeout_ms=30000`，小请求可在同一次 HTTP 返回终态；超过阈值或超时自动返回 `202 + job_id`（并在响应中标记 `wait_timed_out=true`）。当 `auto_execute` 关闭时，`wait=true` 会返回 `400 auto_execute_disabled`。
-- `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），对外不推荐使用。
+- `POST /ingest/dialog/v1` 始终快速返回 `202 Accepted`，仅表示“任务已接收”；Stage2/Stage3 在服务端异步执行。
+- `wait=true` 同步等待语义已取消（会返回 `400 wait_not_supported`）。如需确认完成，请轮询 `GET /ingest/jobs/{job_id}`（SDK 的 `handle.wait()` 已封装）。
+- `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），仅用于手动触发入队，不对外推荐。
 
 ## 10. 状态接口
 **GET /ingest/jobs/{job_id}**

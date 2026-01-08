@@ -248,28 +248,47 @@ def get_api_topk_defaults(cfg: Dict[str, Any]) -> Dict[str, int]:
     return defaults
 
 
-def get_ingest_auto_execute_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Auto-execute ingest job settings.
+def get_ingest_executor_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Ingest executor settings.
 
-    YAML keys under memory.ingest.auto_execute:
+    YAML keys under memory.ingest.executor:
       - enabled: bool (default true)
-      - wait_timeout_ms: int (default 30000)
-      - wait_turns_threshold: int (default 20; larger requests auto-degrade to async)
-      - poll_interval_ms: int (default 500)
+      - worker_count: int (default 2)
+      - queue_maxsize: int (default 0 = unbounded)
+      - global_concurrency: int (default 2)
+      - per_tenant_concurrency: int (default 1)
+      - job_timeout_s: int (default 300)
+      - shutdown_grace_s: int (default 30)
+      - recover_stale_s: int (default 3600)
+      - retry_delay_s: int (default 60)
     """
 
     out: Dict[str, Any] = {
         "enabled": True,
-        "wait_timeout_ms": 30000,
-        "wait_turns_threshold": 20,
-        "poll_interval_ms": 500,
+        "worker_count": 2,
+        "queue_maxsize": 0,
+        "global_concurrency": 2,
+        "per_tenant_concurrency": 1,
+        "job_timeout_s": 300,
+        "shutdown_grace_s": 30,
+        "recover_stale_s": 3600,
+        "retry_delay_s": 60,
     }
     try:
-        node = cfg.get("memory", {}).get("ingest", {}).get("auto_execute", {})
+        node = cfg.get("memory", {}).get("ingest", {}).get("executor", {})
         if isinstance(node, dict):
             if node.get("enabled") is not None:
                 out["enabled"] = bool(node.get("enabled"))
-            for k in ["wait_timeout_ms", "wait_turns_threshold", "poll_interval_ms"]:
+            for k in [
+                "worker_count",
+                "queue_maxsize",
+                "global_concurrency",
+                "per_tenant_concurrency",
+                "job_timeout_s",
+                "shutdown_grace_s",
+                "recover_stale_s",
+                "retry_delay_s",
+            ]:
                 if node.get(k) is None:
                     continue
                 try:
@@ -278,13 +297,26 @@ def get_ingest_auto_execute_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     continue
     except Exception:
         return out
-    if int(out.get("wait_timeout_ms") or 0) <= 0:
-        out["wait_timeout_ms"] = 30000
-    if int(out.get("wait_turns_threshold") or 0) <= 0:
-        out["wait_turns_threshold"] = 20
-    if int(out.get("poll_interval_ms") or 0) <= 0:
-        out["poll_interval_ms"] = 500
+    if int(out.get("worker_count") or 0) <= 0:
+        out["worker_count"] = 2
+    if int(out.get("global_concurrency") or 0) <= 0:
+        out["global_concurrency"] = 2
+    if int(out.get("per_tenant_concurrency") or 0) <= 0:
+        out["per_tenant_concurrency"] = 1
+    if int(out.get("job_timeout_s") or 0) <= 0:
+        out["job_timeout_s"] = 300
+    if int(out.get("shutdown_grace_s") or 0) <= 0:
+        out["shutdown_grace_s"] = 30
+    if int(out.get("recover_stale_s") or 0) < 0:
+        out["recover_stale_s"] = 0
+    if int(out.get("retry_delay_s") or 0) <= 0:
+        out["retry_delay_s"] = 60
     return out
+
+
+def get_ingest_auto_execute_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Backward-compatible alias for ingest executor settings."""
+    return get_ingest_executor_settings(cfg)
 
 def get_llm_multimodal_mapping(cfg: Dict[str, Any]) -> str:
     """Return the multimodal mapping strategy for LLM messages.

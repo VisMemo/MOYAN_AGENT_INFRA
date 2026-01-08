@@ -49,11 +49,11 @@ def test_ingest_job_execute_runs_job(monkeypatch, tmp_path) -> None:
 
     called: List[Dict[str, Any]] = []
 
-    async def _fake_run(**kwargs):
-        called.append(dict(kwargs))
-        await srv.ingest_store.update_status(kwargs["job_id"], status="COMPLETED")
+    async def _enqueue_stub(_record):  # type: ignore[no-untyped-def]
+        called.append({"job_id": _record.job_id})
+        return True
 
-    monkeypatch.setattr(srv, "_run_ingest_job", _fake_run)
+    monkeypatch.setattr(srv, "_enqueue_ingest_job", _enqueue_stub)
 
     record, _created = _create_job(srv.ingest_store, [{"turn_id": "t1", "role": "user", "text": "hi"}])
 
@@ -66,5 +66,5 @@ def test_ingest_job_execute_runs_job(monkeypatch, tmp_path) -> None:
     assert res.status_code == 200
     payload = res.json()
     assert payload["job_id"] == record.job_id
-    assert payload["status"] == "COMPLETED"
+    assert payload.get("enqueued") is True
     assert called
