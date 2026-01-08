@@ -2297,3 +2297,27 @@
 
 - 验证（Test）
   - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
+
+---
+
+## 68. Feat：Ingest 即执行（Auto-Execute + 可选 Wait）(2026-01-08)
+
+- 目标（Goal）
+  - 对外 API：`POST /ingest(/dialog/v1)` 一次调用完成 “入库 + 自动触发执行”，不再要求外部显式调用 execute。
+  - 提供 `wait=true` 以便小请求/调试场景同步等待终态；大请求或超时自动降级为异步（返回 `202 + job_id`）。
+  - 保留 `GET /ingest/jobs/{job_id}` 作为轮询/观测入口；`POST /ingest/jobs/execute` 收敛为内部兼容接口（admin/signed）。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `POST /ingest(/dialog/v1)` 增加 `wait`/`wait_timeout_ms`，默认返回 `202` 并在后台 `create_task` 自动执行。
+    - `_run_ingest_job` 增加 `claim` 参数，自动执行路径使用 DB 原子转移避免重复 runner。
+    - `POST /ingest/jobs/execute` 提升为 `memory.admin` 且拒绝无-scope token（internal-only）。
+  - `modules/memory/infra/async_ingest_job_store.py`
+    - 新增 `try_transition_status()`，用于原子状态转移（防止并发重复执行）。
+  - `modules/memory/application/config.py` / `modules/memory/config/memory.config.yaml`
+    - 新增 `memory.ingest.auto_execute.*` 配置（enabled/wait_timeout_ms/wait_turns_threshold/poll_interval_ms）。
+  - 文档更新：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 同步更新：Ingest 自动执行与 Wait 语义、execute 端点对外废弃说明。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status`

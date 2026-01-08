@@ -133,6 +133,12 @@ memory:
       search: 10
       retrieval: 15
       graph_search: 10
+  ingest:
+    auto_execute:
+      enabled: true
+      wait_timeout_ms: 30000
+      wait_turns_threshold: 20
+      poll_interval_ms: 500
   search:
     character_expansion:
       enabled: true               # 在查询文本中识别 character:名字 或 <character_名字> 并自动按角色过滤

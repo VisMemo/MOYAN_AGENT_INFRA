@@ -394,7 +394,9 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ```
 说明：
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
-- 外部队列消费模式：`POST /ingest/dialog/v1` 仅创建 job；worker 需调用 `POST /ingest/jobs/execute` 执行 Stage2/Stage3。
+- 默认行为：`POST /ingest/dialog/v1` 会创建 job 并自动触发执行（Stage2/Stage3），无需再调用 execute。
+- 可选同步等待：支持 `POST /ingest/dialog/v1?wait=true&wait_timeout_ms=30000`，小请求可在同一次 HTTP 返回终态；超过阈值或超时自动返回 `202 + job_id`。
+- `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），对外不推荐使用。
 
 ## 10. 状态接口
 **GET /ingest/jobs/{job_id}**

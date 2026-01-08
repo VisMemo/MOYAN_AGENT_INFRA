@@ -80,6 +80,12 @@ memory:
       search: 10
       retrieval: 15
       graph_search: 10
+  ingest:
+    auto_execute:
+      enabled: true
+      wait_timeout_ms: 30000
+      wait_turns_threshold: 20
+      poll_interval_ms: 500
   search:
     character_expansion:
       enabled: true
