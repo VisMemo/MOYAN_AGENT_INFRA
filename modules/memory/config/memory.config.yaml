@@ -86,8 +86,8 @@ memory:
       model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
     # QA 回答生成 LLM
     qa:
-      provider: openrouter
-      model: x-ai/grok-4.1-fast  # via OpenRouter (requires OPENROUTER_API_KEY)
+      provider: dashscope
+      model: qwen-flash
     # Judge 评测 LLM
     judge:
       provider: openrouter
@@ -126,13 +126,20 @@ memory:
       work: 0.1
 
   # ---- Search / Graph expansion / Cache / Rerank ----
+  api:
+    # 高层 API（/search, /retrieval/dialog/v2, /graph/v1/search）的默认返回条数。
+    # 注意：这不是 ANN 的召回候选数量（见 memory.search.ann.default_topk），两者语义不同。
+    topk_defaults:
+      search: 10
+      retrieval: 15
+      graph_search: 10
   search:
     character_expansion:
       enabled: true               # 在查询文本中识别 character:名字 或 <character_名字> 并自动按角色过滤
       max_variants: 100           # 预留：未来用于按标签变体（face/voice）展开的上限
       aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
     ann:
-      default_topk: 10                  # 默认召回数量
+      default_topk: 10               # ANN 召回候选数量（seed topk），不是高层 API 的返回 topk
       threshold: 0.1                 # 召回阈值（默认 0.45；查询未指定时生效）
       # 默认模态（未在 filters.modality 指定时生效）：
       # - 设置 default_modalities: [text, image, audio] 显式指定

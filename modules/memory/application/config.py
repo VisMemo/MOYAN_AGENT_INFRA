@@ -215,6 +215,38 @@ def get_ann_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         return {"default_modalities": None, "default_all_modalities": False}
 
+
+def get_api_topk_defaults(cfg: Dict[str, Any]) -> Dict[str, int]:
+    """Default topk for high-level API responses.
+
+    YAML keys under memory.api.topk_defaults:
+      - search: int (default for POST /search when topk omitted)
+      - retrieval: int (default for POST /retrieval/dialog/v2 when topk omitted)
+      - graph_search: int (default for POST /graph/v1/search when topk omitted)
+
+    Note: This is NOT the ANN seed/candidate topk (`memory.search.ann.default_topk`).
+    """
+
+    defaults = {"search": 10, "retrieval": 15, "graph_search": 10}
+    try:
+        raw = cfg.get("memory", {}).get("api", {}).get("topk_defaults", {})
+        if isinstance(raw, dict):
+            for k in list(defaults.keys()):
+                if raw.get(k) is None:
+                    continue
+                try:
+                    defaults[k] = int(raw.get(k))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    for k, v in list(defaults.items()):
+        if v <= 0:
+            defaults[k] = 10 if k != "retrieval" else 15
+        if defaults[k] > SEARCH_TOPK_HARD_LIMIT:
+            defaults[k] = SEARCH_TOPK_HARD_LIMIT
+    return defaults
+
 def get_llm_multimodal_mapping(cfg: Dict[str, Any]) -> str:
     """Return the multimodal mapping strategy for LLM messages.
 

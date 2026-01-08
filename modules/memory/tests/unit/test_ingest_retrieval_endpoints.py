@@ -93,6 +93,38 @@ def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:
     assert called["task"] == "L1"
 
 
+def test_retrieval_dialog_v2_default_topk_comes_from_config(monkeypatch) -> None:
+    from modules.memory.api import server as srv
+
+    called: Dict[str, Any] = {}
+
+    async def _retrieval_stub(_store, **kwargs):
+        called.update(kwargs)
+        return {"evidence": [{"id": "e1"}], "debug": {"executed_calls": []}}
+
+    monkeypatch.setattr(srv, "_auth_settings", _auth_disabled_settings)
+    monkeypatch.setattr(srv, "retrieval", _retrieval_stub)
+
+    client = TestClient(srv.app)
+    body = {
+        "query": "who am i",
+        "user_tokens": ["u:1"],
+        "memory_domain": "dialog",
+        "run_id": "sess-1",
+        "strategy": "dialog_v2",
+        "debug": True,
+        "with_answer": False,
+        "task": "L1",
+        "backend": "tkg",
+        "tkg_explain": True,
+        "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
+    }
+    res = client.post("/retrieval/dialog/v2", headers={"X-Tenant-ID": "t1"}, json=body)
+    assert res.status_code == 200
+    # default topk is configured in modules/memory/config/memory.config.yaml (memory.api.topk_defaults.retrieval)
+    assert called["topk"] == 15
+
+
 def test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter(monkeypatch) -> None:
     from modules.memory.api import server as srv
 

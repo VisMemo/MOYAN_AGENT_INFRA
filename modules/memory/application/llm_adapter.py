@@ -365,6 +365,7 @@ def _litellm_adapter(
     model: str,
     api_base: Optional[str] = None,
     api_key: Optional[str] = None,
+    custom_llm_provider: Optional[str] = None,
 ) -> Optional[LLMAdapter]:
     """Build an adapter using LiteLLM to unify providers.
 
@@ -392,6 +393,8 @@ def _litellm_adapter(
                 params["api_base"] = api_base
             if api_key:
                 params["api_key"] = api_key
+            if custom_llm_provider:
+                params["custom_llm_provider"] = custom_llm_provider
             if response_format is not None:
                 params["response_format"] = response_format
             try:
@@ -887,13 +890,21 @@ def build_llm_from_env() -> Optional[LLMAdapter]:
         return _litellm_adapter(model=model2)
 
     # Specific providers via env keys (heuristic)
-    # OpenRouter: follow LiteLLM's model naming convention `openrouter/<provider_or_model>`
+    # OpenRouter: prefer direct HTTP adapter (LiteLLM routing has had compatibility issues for some deployments)
     if os.getenv("OPENROUTER_API_KEY"):
-        m = os.getenv("OPENROUTER_MODEL", "gpt-4o-mini")
-        # auto-prefix if not already namespaced
-        if not str(m).startswith("openrouter/"):
-            m = f"openrouter/{m}"
-        return _litellm_adapter(model=m, api_key=os.getenv("OPENROUTER_API_KEY"))
+        m = str(os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini") or "").strip()
+        if not m:
+            m = "openai/gpt-4o-mini"
+        # If user gave a bare model name (e.g. "gpt-4o-mini"), assume OpenAI namespace.
+        if "/" not in m:
+            m = f"openai/{m}"
+        key2 = str(os.getenv("OPENROUTER_API_KEY") or "").strip()
+        adapter = _openrouter_http_adapter(model=m, api_key=key2, api_base=os.getenv("OPENROUTER_BASE_URL"))
+        if adapter is not None:
+            return adapter
+        # Last-resort fallback: LiteLLM routing
+        m2 = m if m.startswith("openrouter/") else f"openrouter/{m}"
+        return _litellm_adapter(model=m2, api_key=key2)
     # OpenAI
     if os.getenv("OPENAI_API_KEY"):
         m = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
@@ -1081,6 +1092,7 @@ def build_llm_from_byok(
             model=mdl,
             api_base=base_url or "https://api.deepseek.com",
             api_key=key,
+            custom_llm_provider="deepseek",
         )
 
     if prov in {"moonshot", "kimi"}:

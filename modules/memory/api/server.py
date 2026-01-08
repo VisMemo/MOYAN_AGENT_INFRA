@@ -32,8 +32,10 @@ from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
 from modules.memory.application.config import (
+    SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
     get_ann_settings,
+    get_api_topk_defaults,
     get_graph_settings,
     get_search_weights,
 )
@@ -920,6 +922,31 @@ def _resolve_llm_adapter_from_client_meta(
     return None, "platform", "missing"
 
 
+def _normalize_ingest_turns(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalize ingest turns for job execution.
+
+    Stage2 turn marks require `turn_id` and `text` fields. Some clients send
+    only {role, content}; normalize to a stable shape.
+    """
+    out: List[Dict[str, Any]] = []
+    idx = 0
+    for t in turns or []:
+        if not isinstance(t, dict):
+            continue
+        idx += 1
+        d = dict(t)
+        tid = str(d.get("turn_id") or "").strip()
+        if not tid:
+            d["turn_id"] = f"t{idx:04d}"
+        text = d.get("text")
+        if not isinstance(text, str) or not text.strip():
+            content = d.get("content")
+            if isinstance(content, str) and content.strip():
+                d["text"] = content
+        out.append(d)
+    return out
+
+
 def _missing_core_requirements(missing: List[str], *, target: str) -> JSONResponse:
     return JSONResponse(
         status_code=400,
@@ -1012,6 +1039,10 @@ cb_cfg = reliability_cfg.get("circuit_breaker", {}) if isinstance(reliability_cf
 _cb_failure_threshold = _as_int(cb_cfg.get("failure_threshold"), HIGH_COST_FAILURE_THRESHOLD)
 _cb_cooldown_seconds = _as_int(cb_cfg.get("cooldown_seconds"), HIGH_COST_COOLDOWN_SECONDS)
 HIGH_COST_TIMEOUT = float(API_LIMITS.get("high_cost_timeout_seconds", HIGH_COST_TIMEOUT_FALLBACK))
+_api_topk = get_api_topk_defaults(cfg)
+_API_DEFAULT_TOPK_SEARCH = int(_api_topk.get("search", 10))
+_API_DEFAULT_TOPK_RETRIEVAL = int(_api_topk.get("retrieval", 15))
+_API_DEFAULT_TOPK_GRAPH_SEARCH = int(_api_topk.get("graph_search", 10))
 HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
@@ -1261,6 +1292,7 @@ async def _run_ingest_job(
         payload_llm = payload_data.get("llm_policy")
         if payload_llm:
             llm_policy = str(payload_llm)
+    turns = _normalize_ingest_turns(turns)
 
     # Guardrails: never block on an invalid/corrupted job payload.
     if not user_tokens:
@@ -1387,6 +1419,21 @@ async def _run_ingest_job(
             )
         finally:
             reset_llm_usage_context(ctx_token)
+        status_val = str(res.get("status") or "") if isinstance(res, dict) else ""
+        if status_val and status_val not in ("ok", "skipped_existing"):
+            trace = res.get("trace") if isinstance(res, dict) else {}
+            err_msg = ""
+            try:
+                err_msg = str((trace or {}).get("error") or "")[:200]
+            except Exception:
+                err_msg = ""
+            err = {
+                "stage": "stage3",
+                "code": "session_write_failed",
+                "message": (err_msg or f"session_write status={status_val}")[:200],
+            }
+            await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
+            return
         trace = res.get("trace") if isinstance(res, dict) else {}
         graph_ids = trace.get("graph_ids", {}) if isinstance(trace, dict) else {}
         event_ids = list(graph_ids.get("event_ids") or []) if isinstance(graph_ids, dict) else []
@@ -1547,7 +1594,7 @@ async def enforce_api_limits(request: Request, call_next):
 
 class SearchBody(BaseModel):
     query: str
-    topk: int = 10
+    topk: Optional[int] = None
     expand_graph: bool = True
     graph_backend: str = "memory"  # memory|tkg (optional; default keeps userspace stable)
     threshold: Optional[float] = None
@@ -1620,7 +1667,7 @@ class RetrievalDialogBody(BaseModel):
     memory_domain: str = "dialog"
     run_id: Optional[str] = None
     strategy: str = "dialog_v2"
-    topk: int = 30
+    topk: Optional[int] = None
     debug: bool = False
     with_answer: bool = False
     task: str = "GENERAL"
@@ -1689,6 +1736,11 @@ async def search(body: SearchBody, request: Request):
     gate = _gate_high_cost("search")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_SEARCH
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_SEARCH
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     filters = SearchFilters.model_validate(body.filters) if body.filters else None
     # If tenant_id is not provided in filters, allow X-Tenant-ID header to fill it (useful for TKG graph backend).
     try:
@@ -1702,7 +1754,7 @@ async def search(body: SearchBody, request: Request):
         res = await asyncio.wait_for(
             svc.search(
                 body.query,
-                topk=body.topk,
+                topk=topk,
                 filters=filters,
                 expand_graph=body.expand_graph,
                 graph_backend=body.graph_backend,
@@ -1819,6 +1871,11 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     gate = _gate_high_cost("retrieval")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_RETRIEVAL
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_RETRIEVAL
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -1871,7 +1928,7 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
                 user_tokens=list(user_tokens),
                 query=query,
                 strategy=str(body.strategy or "dialog_v2"),
-                topk=int(body.topk),
+                topk=topk,
                 memory_domain=str(body.memory_domain or "dialog"),
                 user_match="all",
                 run_id=(str(body.run_id) if body.run_id else None),
@@ -1938,7 +1995,7 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
     if not user_tokens:
         missing.append("user_tokens")
-    turns = list(body.turns or [])
+    turns = _normalize_ingest_turns(list(body.turns or []))
     if not turns:
         missing.append("turns")
     client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
@@ -2562,7 +2619,7 @@ class GraphUpsertBody(GraphUpsertRequest):
 
 class GraphSearchV1Body(BaseModel):
     query: str
-    topk: int = 10
+    topk: Optional[int] = None
     source_id: Optional[str] = None
     include_evidence: bool = True
 
@@ -2574,13 +2631,18 @@ async def graph_search_v1(body: GraphSearchV1Body, request: Request):
     gate = _gate_high_cost("graph_search")
     if gate:
         return gate
+    topk = int(body.topk) if body.topk is not None else _API_DEFAULT_TOPK_GRAPH_SEARCH
+    if topk <= 0:
+        topk = _API_DEFAULT_TOPK_GRAPH_SEARCH
+    if topk > SEARCH_TOPK_HARD_LIMIT:
+        topk = SEARCH_TOPK_HARD_LIMIT
     started = time.perf_counter()
     try:
         res = await asyncio.wait_for(
             graph_svc.search_events_v1(
                 tenant_id=tenant_id,
                 query=body.query,
-                topk=body.topk,
+                topk=topk,
                 source_id=body.source_id,
                 include_evidence=body.include_evidence,
             ),
