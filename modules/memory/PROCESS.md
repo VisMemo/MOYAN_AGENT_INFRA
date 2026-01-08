@@ -2297,3 +2297,83 @@
 
 - 验证（Test）
   - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
+
+---
+
+## 68. Feat：Ingest 即执行（Auto-Execute + 可选 Wait）(2026-01-08)
+
+- 目标（Goal）
+  - 对外 API：`POST /ingest(/dialog/v1)` 一次调用完成 “入库 + 自动触发执行”，不再要求外部显式调用 execute。
+  - 提供 `wait=true` 以便小请求/调试场景同步等待终态；大请求或超时自动降级为异步（返回 `202 + job_id`）。
+  - 保留 `GET /ingest/jobs/{job_id}` 作为轮询/观测入口；`POST /ingest/jobs/execute` 收敛为内部兼容接口（admin/signed）。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `POST /ingest(/dialog/v1)` 增加 `wait`/`wait_timeout_ms`，默认返回 `202` 并在后台 `create_task` 自动执行。
+    - `_run_ingest_job` 增加 `claim` 参数，自动执行路径使用 DB 原子转移避免重复 runner。
+    - `POST /ingest/jobs/execute` 提升为 `memory.admin` 且拒绝无-scope token（internal-only）。
+  - `modules/memory/infra/async_ingest_job_store.py`
+    - 新增 `try_transition_status()`，用于原子状态转移（防止并发重复执行）。
+  - `modules/memory/application/config.py` / `modules/memory/config/memory.config.yaml`
+    - 新增 `memory.ingest.auto_execute.*` 配置（enabled/wait_timeout_ms/wait_turns_threshold/poll_interval_ms）。
+  - 文档更新：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 同步更新：Ingest 自动执行与 Wait 语义、execute 端点对外废弃说明。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status`
+
+---
+
+## 69. Fix：防止 execute 触发重复执行 (2026-01-08)
+
+- 背景（Why）
+  - 自动执行开启后，遗留脚本/旧 worker 仍可能调用 `POST /ingest/jobs/execute`。
+  - 若 job 已在 `STAGE2_RUNNING/STAGE3_RUNNING`，重复触发会导致重复写入/指标翻倍或状态回退风险。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `_run_ingest_job` 执行前统一以 DB 原子状态转移（仅允许 `RECEIVED -> STAGE2_RUNNING`）作为“领取”机制。
+    - 当 job 不在 `RECEIVED`（含 running/terminal/failed）时直接 no-op，避免重复 runner。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_job_dedup.py`
+
+---
+
+## 70. Improve：Wait 语义与可观测性补强 (2026-01-08)
+
+- 背景（Why）
+  - `wait=true` 超时后仍返回 `202`，需要显式标记避免客户端误解。
+  - `auto_execute` 关闭时允许 `wait=true` 会导致“永远等不到执行”的困惑。
+  - 后台 `create_task` 失败或 task 内部异常不应静默吞掉，需可观测。
+
+- 实现（What）
+  - `modules/memory/api/server.py`
+    - `wait=true` 但未在超时内终态：返回 `202` 并在响应中标记 `wait_timed_out=true`，同时补充 `wait_*` 与 `auto_execute_enabled` 字段。
+    - `auto_execute` 关闭时：`wait=true` 返回 `400 auto_execute_disabled`。
+    - 后台 task 失败与异常：记录日志（包含 job_id）。
+    - 精简 `POST /ingest/jobs/execute` scope 判断逻辑。
+  - 文档同步：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 补充 `wait_timed_out`/`auto_execute_disabled` 行为说明。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_timeout_marks_timed_out modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_requires_auto_execute`
+
+---
+
+## 71. Fix：Qdrant 写入一致性与代理干扰防护 (2026-01-08)
+
+- 背景（Why）
+  - 观察到 `vector_points_written>0` 但 Qdrant `points_count=0` 的现象，典型成因包括：
+    - Qdrant upsert 默认 `wait=false` 导致写入异步落盘，服务端过早返回“已完成”；
+    - 环境 HTTP 代理错误转发 localhost 请求，导致“写入成功”假象；
+    - 非预期 200 响应体（HTML/网关页）被当作成功处理。
+
+- 实现（What）
+  - `modules/memory/infra/qdrant_store.py`
+    - 默认忽略环境代理：`requests.Session.trust_env=False`。
+    - upsert 默认 `wait=true`（可用 `MEMORY_QDRANT_UPSERT_WAIT` 关闭）确保写入完成后再返回。
+    - 校验 upsert 响应 JSON `status=="ok"`，避免 200 但非 Qdrant 正常响应导致的“静默成功”。
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py`

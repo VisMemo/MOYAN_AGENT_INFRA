@@ -41,15 +41,15 @@ def test_ingest_dialog_v1_creates_job_and_status(monkeypatch, tmp_path) -> None:
         "cursor": {"base_turn_id": None},
         "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
-    res = client.post("/ingest/dialog/v1", headers={"X-Tenant-ID": "t1"}, json=body)
-    assert res.status_code == 200
+    res = client.post("/ingest/dialog/v1?wait=true&wait_timeout_ms=1000", headers={"X-Tenant-ID": "t1"}, json=body)
+    assert res.status_code in (200, 202)
     job_id = res.json().get("job_id")
     assert job_id
 
     job = client.get(f"/ingest/jobs/{job_id}", headers={"X-Tenant-ID": "t1"})
     assert job.status_code == 200
     payload = job.json()
-    assert payload["status"] == "RECEIVED"
+    assert payload["status"] in {"RECEIVED", "STAGE2_RUNNING", "STAGE3_RUNNING", "COMPLETED"}
     assert payload["session_id"] == "sess-1"
 
     sess = client.get("/ingest/sessions/sess-1", headers={"X-Tenant-ID": "t1"})

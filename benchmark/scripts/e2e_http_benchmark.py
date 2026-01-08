@@ -457,6 +457,14 @@ class MemoryHttpClient:
         self.signing_secret = str(signing_secret or "")
 
     def _headers(self, *, path: str, body: bytes) -> Dict[str, str]:
+        # SaaS mode detection
+        if self.api_token.startswith("qbk_"):
+            h: Dict[str, str] = {"Content-Type": "application/json", "x-api-key": self.api_token}
+            if self.tenant_id:
+                h["X-Tenant-ID"] = self.tenant_id
+            return h
+
+        # Self-hosted mode default
         h: Dict[str, str] = {"X-Tenant-ID": self.tenant_id, "Content-Type": "application/json"}
         if self.api_token:
             h[self.api_token_header] = self.api_token
@@ -467,7 +475,7 @@ class MemoryHttpClient:
         return h
 
     async def ingest_dialog_v1(self, client: httpx.AsyncClient, body_obj: Dict[str, Any]) -> Dict[str, Any]:
-        path = "/ingest/dialog/v1"
+        path = "/ingest" if self.api_token.startswith("qbk_") else "/ingest/dialog/v1"
         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         r = await client.post(f"{self.base_url}{path}", content=body, headers=self._headers(path=path, body=body))
         r.raise_for_status()
@@ -483,7 +491,17 @@ class MemoryHttpClient:
 
     async def ingest_job_status(self, client: httpx.AsyncClient, job_id: str) -> Dict[str, Any]:
         path = f"/ingest/jobs/{str(job_id).strip()}"
-        # GET does not require signature in server; keep it unsigned to avoid body signing ambiguity.
+        
+        # SaaS mode: simple headers
+        if self.api_token.startswith("qbk_"):
+            h: Dict[str, str] = {"x-api-key": self.api_token}
+            if self.tenant_id:
+                h["X-Tenant-ID"] = self.tenant_id
+            r = await client.get(f"{self.base_url}{path}", headers=h)
+            r.raise_for_status()
+            return dict(r.json())
+            
+        # Self-hosted mode
         h: Dict[str, str] = {"X-Tenant-ID": self.tenant_id}
         if self.api_token:
             h[self.api_token_header] = self.api_token
@@ -492,7 +510,7 @@ class MemoryHttpClient:
         return dict(r.json())
 
     async def retrieval_dialog_v2(self, client: httpx.AsyncClient, body_obj: Dict[str, Any]) -> Dict[str, Any]:
-        path = "/retrieval/dialog/v2"
+        path = "/retrieval" if self.api_token.startswith("qbk_") else "/retrieval/dialog/v2"
         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         r = await client.post(f"{self.base_url}{path}", content=body, headers=self._headers(path=path, body=body))
         r.raise_for_status()
@@ -518,6 +536,8 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
         api_token=str(args.api_token),
         signing_secret=str(args.signing_secret),
     )
+    
+    is_saas_mode = str(args.api_token).startswith("qbk_")
 
     write_latency_ms = 0.0
     if bool(args.skip_session_write):
@@ -527,7 +547,8 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
         turns_payload_bytes = len(json.dumps(turns, ensure_ascii=False).encode("utf-8"))
         print(
             f"→ ingest: turns={len(turns)} approx_payload={turns_payload_bytes/1024:.1f}KiB "
-            f"session_id={session_id} commit_id={(str(args.commit_id) if args.commit_id else session_id)}",
+            f"session_id={session_id} commit_id={(str(args.commit_id) if args.commit_id else session_id)} "
+            f"mode={'SaaS' if is_saas_mode else 'Self-Hosted'}",
             flush=True,
         )
         t0 = time.perf_counter()
@@ -572,21 +593,7 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
             job_id = str(ingest_res.get("job_id") or "").strip()
             if not job_id:
                 raise RuntimeError(f"ingest missing job_id: {ingest_res}")
-            exec_path = "/ingest/jobs/execute"
-            exec_body_obj = {"job_id": str(job_id)}
-            exec_body = json.dumps(exec_body_obj, ensure_ascii=False).encode("utf-8")
-            exec_headers = http_client._headers(path=exec_path, body=exec_body)
-
-            async def _do_execute() -> Dict[str, Any]:
-                r = await hc.post(
-                    f"{http_client.base_url}{exec_path}",
-                    content=exec_body,
-                    headers=exec_headers,
-                    timeout=exec_timeout,
-                )
-                r.raise_for_status()
-                return dict(r.json())
-
+            
             async def _poll_progress() -> Dict[str, Any]:
                 start = time.time()
                 deadline = start + float(args.poll_timeout_seconds)
@@ -653,29 +660,49 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                         return last
                     await asyncio.sleep(float(args.poll_interval_seconds))
 
-            exec_task = asyncio.create_task(_do_execute())
-            poll_task = asyncio.create_task(_poll_progress())
-            try:
-                done, pending = await asyncio.wait(
-                    {exec_task, poll_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if exec_task in done:
-                    exec_res = await exec_task
-                    poll_task.cancel()
-                else:
-                    # poll reached terminal status first (or errored); cancel execute if still running
-                    exec_res = await poll_task
-                    exec_task.cancel()
-            except httpx.ReadTimeout:
-                # In theory captured inside _do_execute; keep for safety.
-                if not bool(args.poll_after_execute_timeout):
-                    raise
-                print(
-                    f"⚠️ execute read timeout after {args.execute_timeout_seconds}s; continuing to poll job status...",
-                    flush=True,
-                )
-                exec_res = await _poll_progress()
+            if is_saas_mode:
+                 # SaaS mode: auto-execute, no manual step trigger
+                 exec_res = await _poll_progress()
+            else:
+                # Self-hosted mode: explicit execute trigger
+                exec_path = "/ingest/jobs/execute"
+                exec_body_obj = {"job_id": str(job_id)}
+                exec_body = json.dumps(exec_body_obj, ensure_ascii=False).encode("utf-8")
+                exec_headers = http_client._headers(path=exec_path, body=exec_body)
+
+                async def _do_execute() -> Dict[str, Any]:
+                    r = await hc.post(
+                        f"{http_client.base_url}{exec_path}",
+                        content=exec_body,
+                        headers=exec_headers,
+                        timeout=exec_timeout,
+                    )
+                    r.raise_for_status()
+                    return dict(r.json())
+
+                exec_task = asyncio.create_task(_do_execute())
+                poll_task = asyncio.create_task(_poll_progress())
+                try:
+                    done, pending = await asyncio.wait(
+                        {exec_task, poll_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if exec_task in done:
+                        exec_res = await exec_task
+                        poll_task.cancel()
+                    else:
+                        # poll reached terminal status first (or errored); cancel execute if still running
+                        exec_res = await poll_task
+                        exec_task.cancel()
+                except httpx.ReadTimeout:
+                    # In theory captured inside _do_execute; keep for safety.
+                    if not bool(args.poll_after_execute_timeout):
+                        raise
+                    print(
+                        f"⚠️ execute read timeout after {args.execute_timeout_seconds}s; continuing to poll job status...",
+                        flush=True,
+                    )
+                    exec_res = await _poll_progress()
         write_latency_ms = (time.perf_counter() - t0) * 1000.0
         print(
             f"✓ ingest+execute: job_id={job_id} status={exec_res.get('status')} metrics={exec_res.get('metrics')}",

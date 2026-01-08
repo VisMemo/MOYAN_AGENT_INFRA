@@ -5,6 +5,7 @@ import asyncio
 import requests
 import hashlib
 import logging
+import os
 
 from modules.memory.contracts.memory_models import MemoryEntry
 from modules.memory.application.metrics import inc, observe_payload_items, observe_vector_size
@@ -37,6 +38,12 @@ class QdrantStore:
             {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"},
         )
         self.session = requests.Session()
+        # Never use environment proxies for local Qdrant by default. Proxying localhost is a common source
+        # of "writes succeeded but points_count is 0" confusion (writes go to a proxy/other endpoint).
+        try:
+            self.session.trust_env = False
+        except Exception:
+            pass
         self._closed: bool = False
         if self.api_key:
             self.session.headers.update({"api-key": self.api_key})
@@ -64,6 +71,17 @@ class QdrantStore:
         self._cb_fail_count = 0
         self._cb_open_until = 0.0
         self._logger = logging.getLogger(__name__)
+        # Qdrant upsert is async by default (wait=false). When service reports "COMPLETED", callers expect
+        # points to be queryable immediately; default to wait=true for correctness.
+        try:
+            self._upsert_wait = str(os.getenv("MEMORY_QDRANT_UPSERT_WAIT", "true")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        except Exception:
+            self._upsert_wait = True
         # modality score weights (optional), e.g., {"text":1.0,"clip_image":0.8,"image":0.5}
         try:
             self._mod_weights = dict(((self.settings.get("search") or {}).get("modality_weights") or {}))
@@ -420,7 +438,8 @@ class QdrantStore:
             coll = self.collections.get(kind)
             if not coll:
                 continue
-            url = f"{self.base}/collections/{coll}/points"
+            wait_qs = "?wait=true" if getattr(self, "_upsert_wait", True) else ""
+            url = f"{self.base}/collections/{coll}/points{wait_qs}"
             chunk_size = 512
             for i in range(0, len(pts), chunk_size):
                 chunk = pts[i : i + chunk_size]
@@ -464,6 +483,21 @@ class QdrantStore:
                     raise RuntimeError(
                         f"qdrant_upsert_failed: modality={kind} collection={coll} status={resp.status_code} body={body}"
                     )
+                # Validate response shape to avoid false positives (e.g., proxy returns HTML with 200).
+                try:
+                    if hasattr(resp, "json"):
+                        data = resp.json()
+                        st = str((data or {}).get("status") or "").strip().lower() if isinstance(data, dict) else ""
+                        if st and st != "ok":
+                            body = resp.text[:500] if getattr(resp, "text", None) else str(data)[:500]
+                            raise RuntimeError(
+                                f"qdrant_upsert_unexpected_status: modality={kind} collection={coll} status={st} body={body}"
+                            )
+                except Exception as e:
+                    body = resp.text[:500] if getattr(resp, "text", None) else str(e)[:500]
+                    raise RuntimeError(
+                        f"qdrant_upsert_unexpected_response: modality={kind} collection={coll} body={body}"
+                    ) from e
         return None
 
     async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:

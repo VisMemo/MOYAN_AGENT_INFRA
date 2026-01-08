@@ -98,7 +98,6 @@ Memory Server (Service Root)
 │
 ├── 🤖 4. Agent SDK 专用 (Agent Integration)
 │   ├── POST /ingest/dialog/v1      (会话提交)
-│   ├── POST /ingest/jobs/execute   (内部执行器：worker 消费后触发)
 │   ├── GET  /ingest/jobs/{id}      (任务状态)
 │   └── POST /retrieval/dialog/v2   (会话检索)
 │
@@ -626,7 +625,9 @@ Turn 契约（推荐）：
 - `client_meta.import_mode=true` 表示历史导入/回放，服务端会标记 `time_quality=imported` 并跳过 skew 判定。
 - `commit_id` 重复提交会直接返回旧 job（`accepted_turns=0`）。
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
-- 外部队列消费模式：`POST /ingest/dialog/v1` 仅创建 job；worker 需调用 `POST /ingest/jobs/execute` 执行 Stage2/Stage3。
+- 默认行为：`POST /ingest/dialog/v1` 创建 job 后会自动触发执行（Stage2/Stage3），无需再调用 execute。
+- 可选同步等待：支持 `POST /ingest/dialog/v1?wait=true&wait_timeout_ms=30000`，小请求可在同一次 HTTP 返回终态；超过阈值或超时自动返回 `202 + job_id`（并在响应中标记 `wait_timed_out=true`）。当 `auto_execute` 关闭时，`wait=true` 会返回 `400 auto_execute_disabled`。
+- `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），对外不推荐使用。
 
 ### 5.3 写入任务状态（GET `/ingest/jobs/{job_id}`）
 

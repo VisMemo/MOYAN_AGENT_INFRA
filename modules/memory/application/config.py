@@ -247,6 +247,45 @@ def get_api_topk_defaults(cfg: Dict[str, Any]) -> Dict[str, int]:
             defaults[k] = SEARCH_TOPK_HARD_LIMIT
     return defaults
 
+
+def get_ingest_auto_execute_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Auto-execute ingest job settings.
+
+    YAML keys under memory.ingest.auto_execute:
+      - enabled: bool (default true)
+      - wait_timeout_ms: int (default 30000)
+      - wait_turns_threshold: int (default 20; larger requests auto-degrade to async)
+      - poll_interval_ms: int (default 500)
+    """
+
+    out: Dict[str, Any] = {
+        "enabled": True,
+        "wait_timeout_ms": 30000,
+        "wait_turns_threshold": 20,
+        "poll_interval_ms": 500,
+    }
+    try:
+        node = cfg.get("memory", {}).get("ingest", {}).get("auto_execute", {})
+        if isinstance(node, dict):
+            if node.get("enabled") is not None:
+                out["enabled"] = bool(node.get("enabled"))
+            for k in ["wait_timeout_ms", "wait_turns_threshold", "poll_interval_ms"]:
+                if node.get(k) is None:
+                    continue
+                try:
+                    out[k] = int(node.get(k))
+                except Exception:
+                    continue
+    except Exception:
+        return out
+    if int(out.get("wait_timeout_ms") or 0) <= 0:
+        out["wait_timeout_ms"] = 30000
+    if int(out.get("wait_turns_threshold") or 0) <= 0:
+        out["wait_turns_threshold"] = 20
+    if int(out.get("poll_interval_ms") or 0) <= 0:
+        out["poll_interval_ms"] = 500
+    return out
+
 def get_llm_multimodal_mapping(cfg: Dict[str, Any]) -> str:
     """Return the multimodal mapping strategy for LLM messages.
 

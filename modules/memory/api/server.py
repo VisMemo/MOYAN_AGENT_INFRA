@@ -36,6 +36,7 @@ from modules.memory.application.config import (
     load_memory_config,
     get_ann_settings,
     get_api_topk_defaults,
+    get_ingest_auto_execute_settings,
     get_graph_settings,
     get_search_weights,
 )
@@ -91,7 +92,7 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/api/list": "memory.read",
     "/ingest": "memory.write",
     "/ingest/dialog/v1": "memory.write",
-    "/ingest/jobs/execute": "memory.write",
+    "/ingest/jobs/execute": "memory.admin",
     "/ingest/jobs/": "memory.read",
     "/ingest/sessions/": "memory.read",
     "/retrieval": "memory.read",
@@ -1043,6 +1044,11 @@ _api_topk = get_api_topk_defaults(cfg)
 _API_DEFAULT_TOPK_SEARCH = int(_api_topk.get("search", 10))
 _API_DEFAULT_TOPK_RETRIEVAL = int(_api_topk.get("retrieval", 15))
 _API_DEFAULT_TOPK_GRAPH_SEARCH = int(_api_topk.get("graph_search", 10))
+_ingest_auto = get_ingest_auto_execute_settings(cfg)
+_INGEST_AUTO_EXECUTE_ENABLED = bool(_ingest_auto.get("enabled", True))
+_INGEST_WAIT_TIMEOUT_MS_DEFAULT = int(_ingest_auto.get("wait_timeout_ms", 30000) or 30000)
+_INGEST_WAIT_TURNS_THRESHOLD = int(_ingest_auto.get("wait_turns_threshold", 20) or 20)
+_INGEST_WAIT_POLL_INTERVAL_MS = int(_ingest_auto.get("poll_interval_ms", 500) or 500)
 HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "timeline_summary": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
@@ -1265,6 +1271,7 @@ async def _run_ingest_job(
     memory_domain: str,
     llm_policy: str,
     payload: Optional[Dict[str, Any]] = None,
+    claim: bool = True,
 ) -> None:
     # Use asyncio.to_thread to prevent SQLite blocking the event loop
     record = await ingest_store.get_job(job_id)
@@ -1272,6 +1279,16 @@ async def _run_ingest_job(
         return
     if record.status == "COMPLETED":
         return
+    # Avoid duplicate concurrent runners. For both auto-execute and the (internal) execute endpoint, only
+    # a RECEIVED job may be claimed for running. This prevents status rollback / duplicate writes.
+    if str(record.status) in {"STAGE2_RUNNING", "STAGE3_RUNNING"}:
+        return
+    if str(record.status) != "RECEIVED":
+        return
+    claimed = await ingest_store.try_transition_status(job_id, from_statuses=["RECEIVED"], to_status="STAGE2_RUNNING")
+    if not claimed:
+        return
+    await ingest_store.update_status(job_id, stage="stage2", attempt_inc=True)
 
     payload_data = payload or _parse_payload_raw(record.payload_raw)
     turns = list(record.turns or [])
@@ -1304,7 +1321,6 @@ async def _run_ingest_job(
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
         return
 
-    await ingest_store.update_status(job_id, status="STAGE2_RUNNING", stage="stage2", attempt_inc=True)
     marks = list(record.stage2_marks or [])
     pin_intents = list(record.stage2_pin_intents or [])
     llm_adapter, llm_route, llm_status = _resolve_llm_adapter_from_client_meta(client_meta)
@@ -1980,7 +1996,12 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
 
 @app.post("/ingest")  # Short path alias for SaaS gateway compatibility
 @app.post("/ingest/dialog/v1")  # Full versioned path for direct access
-async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
+async def ingest_dialog_v1(
+    body: IngestDialogBody,
+    request: Request,
+    wait: bool = Query(False),
+    wait_timeout_ms: Optional[int] = Query(None),
+):
     ctx = await _enforce_security(request, require_signature=True)
     tenant_id = str(ctx.get("tenant_id") or "")
     if not tenant_id:
@@ -2030,14 +2051,92 @@ async def ingest_dialog_v1(body: IngestDialogBody, request: Request):
     )
     accepted = len(turns) if created else 0
     deduped = 0 if created else len(turns)
-    return {
-        "ok": True,
-        "session_id": record.session_id,
-        "job_id": record.job_id,
-        "accepted_turns": accepted,
-        "deduped_turns": deduped,
-        "status": record.status,
-    }
+    wait_requested = bool(wait)
+    wait_eligible = wait_requested and len(turns) <= _INGEST_WAIT_TURNS_THRESHOLD
+    wait_timeout_ms_effective = (
+        int(wait_timeout_ms) if wait_timeout_ms is not None else _INGEST_WAIT_TIMEOUT_MS_DEFAULT
+    )
+    wait_effective = wait_eligible and wait_timeout_ms_effective > 0
+    wait_timed_out = False
+    # Auto-execute in background (default), hiding internal execute step from external callers.
+    if _INGEST_AUTO_EXECUTE_ENABLED and str(record.job_id or "").strip():
+        try:
+            task = asyncio.create_task(
+                _run_ingest_job(
+                    job_id=record.job_id,
+                    tenant_id=str(record.tenant_id),
+                    user_tokens=list(record.user_tokens),
+                    memory_domain=str(record.memory_domain),
+                    llm_policy=str(record.llm_policy),
+                    payload=_parse_payload_raw(record.payload_raw),
+                    claim=True,
+                )
+            )
+
+            def _log_task_done(t: "asyncio.Task[Any]") -> None:
+                try:
+                    exc = t.exception()
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to read background ingest task exception")
+                    return
+                if exc:
+                    logging.getLogger(__name__).error(
+                        "Background ingest job task failed (job_id=%s)", str(record.job_id), exc_info=exc
+                    )
+
+            task.add_done_callback(_log_task_done)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Failed to schedule ingest auto-execute task (job_id=%s)", str(record.job_id)
+            )
+
+    if wait_effective and not _INGEST_AUTO_EXECUTE_ENABLED:
+        raise HTTPException(status_code=400, detail="auto_execute_disabled")
+
+    if wait_effective:
+        deadline = time.time() + (wait_timeout_ms_effective / 1000.0)
+        while time.time() < deadline:
+            cur = await ingest_store.get_job(record.job_id)
+            if cur is None:
+                break
+            st = str(cur.status or "").upper()
+            if st in {"COMPLETED", "STAGE2_FAILED", "STAGE3_FAILED", "FAILED"}:
+                return {
+                    "ok": True,
+                    "session_id": cur.session_id,
+                    "job_id": cur.job_id,
+                    "status": cur.status,
+                    "attempts": dict(cur.attempts or {}),
+                    "last_error": cur.last_error,
+                    "metrics": cur.metrics,
+                }
+            await asyncio.sleep(max(0.05, _INGEST_WAIT_POLL_INTERVAL_MS / 1000.0))
+        wait_timed_out = True
+
+    # Refresh before returning 202 to avoid confusing "RECEIVED" responses after wait or fast completion.
+    cur = await ingest_store.get_job(record.job_id)
+    if cur is not None:
+        record = cur
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "session_id": record.session_id,
+            "job_id": record.job_id,
+            "accepted_turns": accepted,
+            "deduped_turns": deduped,
+            "status": record.status,
+            "status_url": f"/ingest/jobs/{record.job_id}",
+            "wait_requested": wait_requested,
+            "wait_eligible": wait_eligible,
+            "wait_timeout_ms": (wait_timeout_ms_effective if wait_eligible else None),
+            "wait_timed_out": (bool(wait_timed_out) if wait_effective else False),
+            "auto_execute_enabled": bool(_INGEST_AUTO_EXECUTE_ENABLED),
+        },
+    )
 
 
 @app.get("/ingest/jobs/{job_id}")
@@ -2059,7 +2158,11 @@ async def ingest_job_status(job_id: str, request: Request):
 
 @app.post("/ingest/jobs/execute")
 async def ingest_job_execute(body: IngestExecuteBody, request: Request):
+    # Internal-only compatibility endpoint; external clients should not call this.
     ctx = await _enforce_security(request, require_signature=True)
+    scopes = list(ctx.get("scopes") or [])
+    if ctx.get("method") != "disabled" and "memory.admin" not in scopes:
+        raise HTTPException(status_code=403, detail="insufficient_scope")
     record = await ingest_store.get_job(str(body.job_id).strip())
     if record is None:
         raise HTTPException(status_code=404, detail="job_not_found")
@@ -2074,6 +2177,7 @@ async def ingest_job_execute(body: IngestExecuteBody, request: Request):
         memory_domain=str(record.memory_domain),
         llm_policy=str(record.llm_policy),
         payload=payload,
+        claim=False,
     )
     record = await ingest_store.get_job(record.job_id)
     if record is None:

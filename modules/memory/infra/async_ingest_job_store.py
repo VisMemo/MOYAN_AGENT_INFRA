@@ -429,6 +429,47 @@ class AsyncIngestJobStore:
             job_id, status, stage, error, next_retry_at, metrics_patch, attempt_inc,
         )
 
+    def _try_transition_status_sync(self, job_id: str, from_statuses: List[str], to_status: str) -> bool:
+        if not from_statuses:
+            return False
+        conn = self._get_conn_sync()
+        try:
+            qs = ",".join("?" for _ in from_statuses)
+            now = _now_iso()
+            cur = conn.execute(
+                f"UPDATE ingest_jobs SET status=?, updated_at=? WHERE job_id=? AND status IN ({qs})",
+                (str(to_status), now, str(job_id), *[str(s) for s in from_statuses]),
+            )
+            if int(getattr(cur, "rowcount", 0) or 0) <= 0:
+                conn.rollback()
+                return False
+            # Keep ingest_session_state latest_status in sync.
+            cursor = conn.execute(
+                "SELECT session_id, cursor_committed FROM ingest_jobs WHERE job_id=?",
+                (str(job_id),),
+            )
+            row = cursor.fetchone()
+            if row:
+                conn.execute(
+                    """INSERT OR REPLACE INTO ingest_session_state(session_id, latest_job_id, latest_status, cursor_committed)
+                       VALUES (?,?,?,?)""",
+                    (str(row[0]), str(job_id), str(to_status), row[1]),
+                )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    async def try_transition_status(self, job_id: str, *, from_statuses: List[str], to_status: str) -> bool:
+        """Atomically transition job status when current status matches.
+
+        Used to prevent duplicate concurrent execution (e.g., auto-execute scheduling).
+        """
+        return await asyncio.to_thread(self._try_transition_status_sync, job_id, from_statuses, to_status)
+
     def _update_stage2_sync(
         self,
         job_id: str,
