@@ -2408,3 +2408,19 @@ modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py \
 modules/memory/tests/unit/test_qdrant_search_dedup_and_dims.py \
 modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - 结果：**17 passed**
+
+---
+
+## 73. Patch：Smoke 脚本 Stage3 抽取开关语义修正 (2026-01-09)
+
+- 背景（Why）
+  - `e2e_remote_ingest_retrieval_smoke.py` 之前无条件发送 `client_meta.stage3_extract=false`（因为 CLI 仅 `--stage3-extract` 且默认 false），会导致 Stage3 抽取被误关，进而“看起来 Stage3 很快/不做抽取”。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`
+    - `stage3_extract` 改为 tri-state：未设置则不下发该字段，交由服务端默认行为决定；
+    - 增加 `--stage3-no-extract` 明确关闭抽取；
+    - `client_meta` 构造改为仅在显式设置时注入 `stage3_extract`。
+
+- 验证（Test）
+  - `python -m py_compile modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`

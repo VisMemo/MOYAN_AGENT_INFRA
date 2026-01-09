@@ -9,7 +9,20 @@ from __future__ import annotations
 This script intentionally reuses the same LoCoMo parsing + scoring/latency aggregation
 as `e2e_dialog_conv26_session_write_and_retrieval.py`, but swaps the call layer to HTTP.
 """
-
+"""
+http_proxy="" https_proxy="" all_proxy="" 
+python3 benchmark/scripts/e2e_http_benchmark.py \
+  --base-url "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory" \
+  --api-token-header "x-api-key" \
+  --api-token "qbk_18458222dc63469fb9742d95eee6dc37" \
+  --tenant "" \
+  --sample-id "conv-30" \
+  --with-answer \
+  --judge \
+  --concurrency 5 \
+  --log-every 1 \
+  --run-tag "saas_e2e_queue_convXX"
+"""
 import argparse
 import sys
 import re
@@ -1110,9 +1123,36 @@ def main() -> int:
     p.add_argument("--byok-api-key", default="")
     p.add_argument("--byok-base-url", default="")
 
+    def _parse_bool_arg(val: object) -> bool:  # type: ignore[no-untyped-def]
+        if isinstance(val, bool):
+            return bool(val)
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "y", "on"):
+            return True
+        if s in ("0", "false", "no", "n", "off", ""):
+            return False
+        return bool(s)
+
     # Stage toggles (client_meta)
-    p.add_argument("--stage2-enabled", default=None, type=lambda s: str(s).lower() in ("1", "true", "yes"))
-    p.add_argument("--stage3-extract", default=None, type=lambda s: str(s).lower() in ("1", "true", "yes"))
+    # Server defaults:
+    # - stage2_enabled: OFF unless client_meta.stage2_enabled=true or env MEMORY_STAGE2_ENABLED=true
+    # - stage3_extract: ON unless client_meta.stage3_extract is explicitly set to false
+    p.add_argument(
+        "--stage2-enabled",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_arg,
+        help="Set client_meta.stage2_enabled (omit value => true; unset => server default).",
+    )
+    p.add_argument(
+        "--stage3-extract",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_arg,
+        help="Set client_meta.stage3_extract (omit value => true; unset => server default).",
+    )
 
     # retrieval loop
     p.add_argument("--topk", default=None, type=int)
