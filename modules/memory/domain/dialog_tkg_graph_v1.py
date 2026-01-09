@@ -66,6 +66,10 @@ def build_dialog_graph_upsert_v1(
     if not user_tokens:
         raise ValueError("user_tokens is required")
 
+    user_scope = [str(x).strip() for x in user_tokens if str(x).strip()]
+    domain_scope = str(memory_domain)
+    tenant_scope = str(tenant_id)
+
     interval = max(1, int(turn_interval_seconds))
     time_origin = "logical"
     source = "dialog_session_write_v1"
@@ -583,6 +587,30 @@ def build_dialog_graph_upsert_v1(
             time_origin=time_origin,
         )
     )
+
+    # Apply scope metadata (tenant/user/domain) to all nodes/edges for isolation.
+    def _apply_scope_meta(items: List[Any]) -> None:
+        for it in items:
+            try:
+                it.tenant_id = tenant_scope
+            except Exception:
+                pass
+            try:
+                it.user_id = list(user_scope)
+            except Exception:
+                pass
+            try:
+                it.memory_domain = domain_scope
+            except Exception:
+                pass
+
+    _apply_scope_meta([segment])
+    _apply_scope_meta(utterances)
+    _apply_scope_meta(entities)
+    _apply_scope_meta(events)
+    _apply_scope_meta([ts])
+    _apply_scope_meta(knowledge)
+    _apply_scope_meta(edges)
 
     req = GraphUpsertRequest(
         segments=[segment],

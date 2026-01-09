@@ -66,6 +66,52 @@ def test_graph_service_rejects_mixed_tenant():
     assert False, "expected GraphValidationError for mixed tenant_id"
 
 
+def test_graph_service_rejects_mixed_user_scope():
+    svc = GraphService(Neo4jStore({}))
+    req = GraphUpsertRequest(
+        segments=[
+            MediaSegment(
+                id="s1",
+                tenant_id="t",
+                source_id="src",
+                t_media_start=0.0,
+                t_media_end=1.0,
+                user_id=["u1"],
+                memory_domain="d",
+            )
+        ],
+        entities=[Entity(id="en1", tenant_id="t", type="PERSON", user_id=["u2"], memory_domain="d")],
+    )
+    try:
+        asyncio.run(svc.upsert(req))
+    except GraphValidationError:
+        return
+    assert False, "expected GraphValidationError for mixed user_id scope"
+
+
+def test_graph_service_rejects_mixed_domain_scope():
+    svc = GraphService(Neo4jStore({}))
+    req = GraphUpsertRequest(
+        segments=[
+            MediaSegment(
+                id="s1",
+                tenant_id="t",
+                source_id="src",
+                t_media_start=0.0,
+                t_media_end=1.0,
+                user_id=["u1"],
+                memory_domain="d1",
+            )
+        ],
+        entities=[Entity(id="en1", tenant_id="t", type="PERSON", user_id=["u1"], memory_domain="d2")],
+    )
+    try:
+        asyncio.run(svc.upsert(req))
+    except GraphValidationError:
+        return
+    assert False, "expected GraphValidationError for mixed memory_domain scope"
+
+
 def test_upsert_graph_v0_merges_nodes_and_edges():
     calls: List[Dict[str, Any]] = []
     store = Neo4jStore({})

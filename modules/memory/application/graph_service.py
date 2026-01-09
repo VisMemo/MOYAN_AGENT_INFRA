@@ -243,6 +243,7 @@ class GraphService:
     # --- write paths ---
     async def upsert(self, req: GraphUpsertRequest) -> None:
         self._ensure_same_tenant(req)
+        self._ensure_same_scope(req)
         self._validate_segments(req.segments)
         self._validate_time_slices(req.time_slices)
         enriched = self._apply_ttl_defaults(req)
@@ -891,6 +892,55 @@ class GraphService:
         base = tenants[0]
         if any(t != base for t in tenants):
             raise GraphValidationError("tenant_id must be identical across all nodes/edges in one request")
+
+    def _ensure_same_scope(self, req: GraphUpsertRequest) -> None:
+        """Enforce user/domain isolation within a single upsert request when provided.
+
+        If user_id / memory_domain are absent across the request (e.g., legacy tests),
+        skip the check to remain backward compatible. When present, all non-empty values
+        must be identical to avoid cross-user/domain merges within one upsert.
+        """
+
+        def _norm_user_ids(vals: Optional[Iterable[str]]) -> Optional[tuple[str, ...]]:
+            if vals is None:
+                return None
+            norm = tuple(sorted({str(v).strip() for v in vals if str(v).strip()}))
+            return norm if norm else None
+
+        user_scopes: list[tuple[str, ...]] = []
+        domains: list[str] = []
+        for seq in (
+            req.segments,
+            req.evidences,
+            getattr(req, "utterances", []),
+            req.entities,
+            req.events,
+            req.places,
+            req.time_slices,
+            getattr(req, "regions", []),
+            getattr(req, "states", []),
+            getattr(req, "knowledge", []),
+            getattr(req, "pending_equivs", []),
+            req.edges,
+        ):
+            for item in seq:
+                uid = _norm_user_ids(getattr(item, "user_id", None))
+                if uid is not None:
+                    user_scopes.append(uid)
+                domain = str(getattr(item, "memory_domain", "") or "").strip()
+                if domain:
+                    domains.append(domain)
+
+        if not user_scopes and not domains:
+            return
+        if user_scopes:
+            base_user = user_scopes[0]
+            if any(u != base_user for u in user_scopes):
+                raise GraphValidationError("user_id must be identical across all nodes/edges in one request")
+        if domains:
+            base_domain = domains[0]
+            if any(d != base_domain for d in domains):
+                raise GraphValidationError("memory_domain must be identical across all nodes/edges in one request")
 
     def _validate_segments(self, segments: Iterable[MediaSegment]) -> None:
         for seg in segments:
