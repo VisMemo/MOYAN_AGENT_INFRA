@@ -37,6 +37,18 @@
   - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
 
+### P1：ingest 幂等键加入租户隔离（2026-01-10）
+- **范围**：`modules/memory/infra/async_ingest_job_store.py` 新增租户维度的 `ingest_commit_index_v2`，查找/插入/清理全部带上 `tenant_id`，并对 legacy index 做一次性回填。
+- **决策（Why）**：避免不同租户在相同 `session_id+commit_id` 下被误判为重复写入，导致跨租户数据污染或空数据检索。
+- **实现（What/How）**：引入 `(tenant_id, session_id, commit_id)` 主键表，legacy 入口回退时强制 tenant 匹配；清理路径同步删除 v1/v2 索引。
+- **验证（Test）**：`pytest modules/memory/tests/unit/test_ingest_job_store_tenant_dedup.py -q`
+
+### P1：Ingest 队列并发默认值调优（2026-01-10）
+- **范围**：`modules/memory/application/config.py` 默认值；`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`。
+- **决策（Why）**：默认并发过低（global=2, per_tenant=1, worker=2），批量写入时吞吐受限。
+- **实现（What/How）**：默认提升为 `worker_count=10`、`global_concurrency=10`、`per_tenant_concurrency=3`，队列仍无限；配置文件同步更新为基准值，可在部署时覆盖。
+- **验证（Test）**：未额外添加；依赖现有 ingest executor 单测（见条目 72）。
+
 ### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
 - **范围**：
   - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
@@ -2408,3 +2420,19 @@ modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py \
 modules/memory/tests/unit/test_qdrant_search_dedup_and_dims.py \
 modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - 结果：**17 passed**
+
+---
+
+## 73. Patch：Smoke 脚本 Stage3 抽取开关语义修正 (2026-01-09)
+
+- 背景（Why）
+  - `e2e_remote_ingest_retrieval_smoke.py` 之前无条件发送 `client_meta.stage3_extract=false`（因为 CLI 仅 `--stage3-extract` 且默认 false），会导致 Stage3 抽取被误关，进而“看起来 Stage3 很快/不做抽取”。
+
+- 实现（What）
+  - `modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`
+    - `stage3_extract` 改为 tri-state：未设置则不下发该字段，交由服务端默认行为决定；
+    - 增加 `--stage3-no-extract` 明确关闭抽取；
+    - `client_meta` 构造改为仅在显式设置时注入 `stage3_extract`。
+
+- 验证（Test）
+  - `python -m py_compile modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`

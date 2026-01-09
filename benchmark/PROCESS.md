@@ -59,3 +59,17 @@
   - `retrieval_latency_ms / qa_latency_ms / adapter_total_latency_ms`
   - 另外单独计 `judge_latency_ms`（二元 Judge 调用耗时）
 - 新增回归测试 `benchmark/tests/test_latency_metrics.py` 验证 runner 能采集并输出拆分指标。
+
+## Cycle 2026-01-09 — e2e_http_benchmark Stage2/Stage3 开关易用性修正
+
+目标：避免 benchmark runner 误把 Stage3 抽取关闭（或误读默认行为），导致 ingest 性能与写入行为不可比。
+
+已完成：
+- `benchmark/scripts/e2e_http_benchmark.py` 的 stage toggles 改为 tri-state：
+  - 不传 `--stage2-enabled/--stage3-extract` → 不下发该字段，使用服务端默认；
+  - 传 `--stage2-enabled` 或 `--stage3-extract`（不带值）→ 等价 true；
+  - 传 `--stage2-enabled false` / `--stage3-extract false` → 显式覆盖。
+- CLI 帮助信息补齐服务端默认语义说明。
+
+测试：
+- `python -m py_compile benchmark/scripts/e2e_http_benchmark.py`
