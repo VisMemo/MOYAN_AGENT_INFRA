@@ -149,6 +149,17 @@ class AsyncIngestJobStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ingest_commit_index_v2 (
+                    tenant_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    commit_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, session_id, commit_id)
+                )
+                """
+            )
             conn.commit()
             # Add columns if missing
             cursor = conn.execute("PRAGMA table_info(ingest_jobs)")
@@ -163,6 +174,31 @@ class AsyncIngestJobStore:
                 if col not in existing:
                     conn.execute(f"ALTER TABLE ingest_jobs ADD COLUMN {col} {col_type}")
             conn.commit()
+            # Best-effort backfill legacy commit index into tenant-scoped v2.
+            try:
+                cur = conn.execute("SELECT 1 FROM ingest_commit_index_v2 LIMIT 1")
+                has_v2 = cur.fetchone() is not None
+            except Exception:
+                has_v2 = False
+            if not has_v2:
+                try:
+                    cur = conn.execute(
+                        """
+                        SELECT j.tenant_id, idx.session_id, idx.commit_id, idx.job_id
+                        FROM ingest_commit_index AS idx
+                        JOIN ingest_jobs AS j ON j.job_id = idx.job_id
+                        WHERE j.tenant_id IS NOT NULL
+                        """
+                    )
+                    rows = cur.fetchall()
+                    if rows:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO ingest_commit_index_v2(tenant_id, session_id, commit_id, job_id) VALUES (?,?,?,?)",
+                            rows,
+                        )
+                        conn.commit()
+                except Exception:
+                    conn.rollback()
             self._schema_initialized = True
         finally:
             conn.close()
@@ -225,25 +261,39 @@ class AsyncIngestJobStore:
             # Check for existing job with same commit_id (within transaction)
             if cid:
                 cursor = conn.execute(
-                    "SELECT job_id FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
-                    (sid, cid),
+                    "SELECT job_id FROM ingest_commit_index_v2 WHERE tenant_id=? AND session_id=? AND commit_id=?",
+                    (str(tenant_id), sid, cid),
                 )
                 row = cursor.fetchone()
+                if row is None:
+                    # Legacy index without tenant isolation (fallback; guarded by tenant check below)
+                    cursor = conn.execute(
+                        "SELECT job_id FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
+                        (sid, cid),
+                    )
+                    row = cursor.fetchone()
                 if row:
                     existing_job = self._get_job_sync_internal(conn, str(row[0]))
                     if existing_job is not None:
-                        # Never let a corrupted/empty job permanently block a commit_id.
-                        # If existing payload is unusable, drop it and allow a new job to be created.
-                        if existing_job.status != "COMPLETED" and not _payload_has_core(existing_job):
-                            conn.execute("DELETE FROM ingest_jobs WHERE job_id=?", (str(existing_job.job_id),))
-                            conn.execute(
-                                "DELETE FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
-                                (sid, cid),
-                            )
+                        if str(existing_job.tenant_id or "") != str(tenant_id):
                             existing_job = None
-                        else:
-                            conn.rollback()
-                            return existing_job, False
+                        if existing_job is not None:
+                            # Never let a corrupted/empty job permanently block a commit_id.
+                            # If existing payload is unusable, drop it and allow a new job to be created.
+                            if existing_job.status != "COMPLETED" and not _payload_has_core(existing_job):
+                                conn.execute("DELETE FROM ingest_jobs WHERE job_id=?", (str(existing_job.job_id),))
+                                conn.execute(
+                                    "DELETE FROM ingest_commit_index_v2 WHERE tenant_id=? AND session_id=? AND commit_id=?",
+                                    (str(tenant_id), sid, cid),
+                                )
+                                conn.execute(
+                                    "DELETE FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
+                                    (sid, cid),
+                                )
+                                existing_job = None
+                            else:
+                                conn.rollback()
+                                return existing_job, False
 
             job_id = f"job_{uuid.uuid4().hex[:12]}"
             now = _now_iso()
@@ -278,8 +328,8 @@ class AsyncIngestJobStore:
             self._upsert_job_sync_internal(conn, record)
             if cid:
                 conn.execute(
-                    "INSERT OR REPLACE INTO ingest_commit_index(session_id, commit_id, job_id) VALUES (?,?,?)",
-                    (sid, cid, job_id),
+                    "INSERT OR REPLACE INTO ingest_commit_index_v2(tenant_id, session_id, commit_id, job_id) VALUES (?,?,?,?)",
+                    (str(tenant_id), sid, cid, job_id),
                 )
             conn.execute(
                 """INSERT OR REPLACE INTO ingest_session_state(session_id, latest_job_id, latest_status, cursor_committed)
@@ -540,18 +590,22 @@ class AsyncIngestJobStore:
         try:
             qs = ",".join("?" for _ in statuses)
             cursor = conn.execute(
-                f"SELECT job_id, session_id, commit_id, next_retry_at, updated_at FROM ingest_jobs WHERE status IN ({qs})",
+                f"SELECT job_id, session_id, commit_id, tenant_id, next_retry_at, updated_at FROM ingest_jobs WHERE status IN ({qs})",
                 tuple(statuses),
             )
             rows = cursor.fetchall()
             purged = 0
-            for job_id, session_id, commit_id, next_retry_at, updated_at in rows:
+            for job_id, session_id, commit_id, tenant_id, next_retry_at, updated_at in rows:
                 if older_than_iso and str(updated_at or "") >= str(older_than_iso):
                     continue
                 if require_no_retry and str(next_retry_at or "").strip():
                     continue
                 conn.execute("DELETE FROM ingest_jobs WHERE job_id=?", (str(job_id),))
                 if commit_id:
+                    conn.execute(
+                        "DELETE FROM ingest_commit_index_v2 WHERE tenant_id=? AND session_id=? AND commit_id=?",
+                        (str(tenant_id), str(session_id), str(commit_id)),
+                    )
                     conn.execute(
                         "DELETE FROM ingest_commit_index WHERE session_id=? AND commit_id=?",
                         (str(session_id), str(commit_id)),

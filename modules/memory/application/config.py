@@ -265,10 +265,10 @@ def get_ingest_executor_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {
         "enabled": True,
-        "worker_count": 2,
+        "worker_count": 10,
         "queue_maxsize": 0,
-        "global_concurrency": 2,
-        "per_tenant_concurrency": 1,
+        "global_concurrency": 10,
+        "per_tenant_concurrency": 3,
         "job_timeout_s": 300,
         "shutdown_grace_s": 30,
         "recover_stale_s": 3600,
