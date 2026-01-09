@@ -197,8 +197,21 @@ class AsyncIngestJobStore:
                             rows,
                         )
                         conn.commit()
+                        self._logger.info(
+                            "async_ingest_job_store: commit_index_v2 backfilled from legacy index",
+                            extra={"rows_backfilled": len(rows)},
+                        )
+                    else:
+                        self._logger.info(
+                            "async_ingest_job_store: commit_index_v2 backfill found no legacy rows",
+                            extra={},
+                        )
                 except Exception:
                     conn.rollback()
+                    self._logger.warning(
+                        "async_ingest_job_store: commit_index_v2 backfill failed",
+                        exc_info=True,
+                    )
             self._schema_initialized = True
         finally:
             conn.close()
