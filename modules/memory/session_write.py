@@ -738,13 +738,20 @@ async def session_write(
                 deleted_fact_ids += 1
             trace["overwrite_deleted_fact_ids"] = deleted_fact_ids
 
+        # Use "completed_no_llm" status when LLM extraction was skipped due to missing config.
+        # This allows re-processing when LLM becomes available (marker check at line 439
+        # only skips status="completed", so "completed_no_llm" will pass through).
+        marker_status_final = "completed"
+        if facts_skipped_reason == "llm_missing":
+            marker_status_final = "completed_no_llm"
+
         marker_done = _make_marker_entry(
             marker_id=marker_id,
             tenant_id=str(tenant_id),
             user_tokens=user_tokens_norm,
             memory_domain=str(memory_domain),
             session_id=str(session_id),
-            status="completed",
+            status=marker_status_final,
             overwrite_existing=overwrite_existing,
             event_ids=event_ids,
             timeslice_ids=timeslice_ids,
