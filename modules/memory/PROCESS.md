@@ -20,6 +20,23 @@
 
 ## 1. 已完成里程碑
 
+### P1：Session Marker 'completed_no_llm' 状态修复（2026-01-11）
+- **范围**：
+  - `modules/memory/session_write.py`：当 LLM 配置缺失时设置 marker status 为 `completed_no_llm` 而非 `completed`。
+  - `modules/memory/tests/unit/test_session_write_llm_missing_marker.py`：新增 3 个单测验证新 marker 状态行为。
+  - `scripts/reset_session_markers.py`：新增管理脚本用于重置旧 marker。
+- **决策（Why）**：
+  - 在 BYOK 更新前写入的 session（无 LLM 配置）被标记为 `completed`，导致后续重新写入被跳过（marker check 只跳过 `status='completed'`）。
+  - Entity 抽取永远无法在这些 session 上执行，即使后来配置了 LLM。
+- **实现（What/How）**：
+  - 当 `facts_skipped_reason == 'llm_missing'` 时，将 marker status 设为 `completed_no_llm`。
+  - Marker check（line 439）只跳过 `status='completed'`，因此 `completed_no_llm` 可以通过并触发重新处理。
+  - 管理脚本支持批量重置旧 marker（默认同时重置 `completed` 和 `completed_no_llm` 状态的 marker）。
+- **验证（Test）**：
+  - `pytest modules/memory/tests/unit/test_session_write_llm_missing_marker.py -v`（3 passed）
+  - `pytest modules/memory/tests/unit/test_session_write_llm_required.py modules/memory/tests/unit/test_session_write_api.py -v`（5 passed，无回归）
+- **PR**：https://github.com/VisMemo/MOYAN_AGENT_INFRA/pull/33
+
 ### P1：请求级 BYOK 路由（client_meta LLM 配置）（2026-01-07）
 - **范围**：
   - `modules/memory/api/server.py`：新增 `client_meta` 解析与 LLM 路由；Stage2/Stage3/with_answer 接入 BYOK adapter；usage 事件补充 byok_route/resolver_status。
