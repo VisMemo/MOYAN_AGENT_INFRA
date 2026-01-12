@@ -6,6 +6,7 @@ to avoid blocking. This eliminates lock contention between operations.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -67,6 +68,7 @@ class AsyncIngestJobStore:
         cfg = settings or {}
         path = cfg.get("sqlite_path") or "modules/memory/outputs/ingest_jobs.db"
         self._path = str(path)
+        self._logger = logging.getLogger(__name__)
         if self._path != ":memory:":
             base_dir = os.path.dirname(os.path.abspath(self._path))
             if base_dir and not os.path.exists(base_dir):

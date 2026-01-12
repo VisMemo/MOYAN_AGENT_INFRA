@@ -136,5 +136,7 @@ Thumbs.db
 *.pth
 *.bin
 *.safetensors
+*.ckpt
 models/
+**/models/
 
