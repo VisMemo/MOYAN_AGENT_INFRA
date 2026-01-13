@@ -2453,3 +2453,33 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - 验证（Test）
   - `python -m py_compile modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`
+
+---
+
+## 74. Feature：PostgreSQL Backend for AsyncIngestJobStore (2026-01-13)
+
+- 背景（Why）
+  - mem 服务使用 StatefulSet + PVC 存储 SQLite 数据库，导致无法水平扩展。
+  - 为实现无状态部署（Deployment），需要将 SQLite 迁移到外部 PostgreSQL。
+  - Sealos 环境已提供 PostgreSQL 服务 (`test-db-postgresql`)。
+
+- 实现（What）
+  - **新增依赖**：`asyncpg>=0.29.0` (pyproject.toml)
+  - **PgIngestJobStore** (`modules/memory/infra/pg_ingest_job_store.py`)
+    - 完整实现 AsyncIngestJobStore 接口的 9 个异步方法
+    - 使用 asyncpg 连接池，支持配置 `pool_min/pool_max`
+    - 自动初始化 schema（3 张表：`ingest_jobs`, `ingest_session_state`, `ingest_commit_index_v2`）
+    - `PgIngestJobStoreSettings` 支持从环境变量加载配置
+  - **Store Factory** (`modules/memory/api/server.py:1162-1182`)
+    - `_create_ingest_store()` 根据 `MEMORY_STORE_BACKEND` 环境变量选择后端
+    - `postgresql` → `PgIngestJobStore`
+    - `sqlite`（默认）→ `AsyncIngestJobStore`
+  - **配置项**：
+    - `MEMORY_STORE_BACKEND=postgresql|sqlite`
+    - `MEMORY_PG_HOST`, `MEMORY_PG_PORT`, `MEMORY_PG_USER`, `MEMORY_PG_PASSWORD`, `MEMORY_PG_DATABASE`
+    - `MEMORY_PG_POOL_MIN`, `MEMORY_PG_POOL_MAX`
+
+- 验证（Test）
+  - `PYTHONPATH="" pytest -v modules/memory/tests/unit/test_pg_ingest_job_store.py`
+  - 结果：**6 passed, 3 skipped**（集成测试需要 PostgreSQL 连接）
+

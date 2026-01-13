@@ -61,6 +61,7 @@ from modules.memory.application.llm_adapter import (
 )
 from modules.memory.application import runtime_config as rtconf
 from modules.memory.infra.async_ingest_job_store import AsyncIngestJobStore, IngestJobRecord
+from modules.memory.infra.pg_ingest_job_store import PgIngestJobStore, PgIngestJobStoreSettings
 from modules.memory.application.turn_mark_extractor_dialog_v1 import (
     apply_turn_marks,
     build_turn_mark_extractor_v1_from_env,
@@ -1158,8 +1159,27 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
     breaker.record_failure()
 
 
-_ingest_db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
-ingest_store = AsyncIngestJobStore({"sqlite_path": _ingest_db_path})
+def _create_ingest_store():
+    """Factory function to create ingest store based on backend configuration.
+
+    Supports SQLite (default) and PostgreSQL backends.
+    Set MEMORY_STORE_BACKEND=postgresql to use PostgreSQL.
+    """
+    backend = os.getenv("MEMORY_STORE_BACKEND", "sqlite").lower().strip()
+
+    if backend == "postgresql":
+        settings = PgIngestJobStoreSettings.from_env()
+        logging.getLogger(__name__).info(
+            f"Using PostgreSQL ingest store: {settings.host}:{settings.port}/{settings.database}"
+        )
+        return PgIngestJobStore(settings)
+    else:
+        db_path = os.getenv("MEMORY_INGEST_JOB_DB_PATH", "").strip() or "modules/memory/outputs/ingest_jobs.db"
+        logging.getLogger(__name__).info(f"Using SQLite ingest store: {db_path}")
+        return AsyncIngestJobStore({"sqlite_path": db_path})
+
+
+ingest_store = _create_ingest_store()
 _ingest_executor: Optional[IngestExecutor] = None
 _usage_wal: Optional[UsageWAL] = None
 _usage_wal_stop: Optional[asyncio.Event] = None
