@@ -224,7 +224,9 @@ class PgIngestJobStore:
     ) -> Tuple[IngestJobRecord, bool]:
         """Create or retrieve an ingest job with commit_id idempotency.
 
-        Uses PostgreSQL transaction with SELECT FOR UPDATE to ensure atomicity.
+        Uses atomic INSERT ... ON CONFLICT DO NOTHING on commit_index_v2 as
+        the concurrency gatekeeper. This ensures only one job is created per
+        (tenant_id, session_id, commit_id) tuple even under concurrent requests.
         """
         sid = str(session_id or "").strip()
         if not sid:
@@ -232,37 +234,62 @@ class PgIngestJobStore:
         cid = str(commit_id or "").strip() or None
 
         pool = await self._get_pool()
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        now = datetime.now(timezone.utc)
+        cursor_val = _max_turn_id(turns) or (str(base_turn_id).strip() if base_turn_id else None)
 
         async with pool.acquire() as conn:
             async with conn.transaction():
-                # Check for existing job with same commit_id
+                # For commit_id idempotency: use atomic INSERT ... ON CONFLICT DO NOTHING
+                # to claim the slot. Only the winner proceeds to create the job.
                 if cid:
-                    row = await conn.fetchrow(
+                    # Try to atomically claim the commit_id slot
+                    result = await conn.execute(
                         """
-                        SELECT job_id FROM ingest_commit_index_v2
-                        WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3
+                        INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (tenant_id, session_id, commit_id) DO NOTHING
                         """,
-                        str(tenant_id), sid, cid
+                        str(tenant_id), sid, cid, job_id
                     )
-                    if row:
-                        existing = await self._get_job_internal(conn, str(row["job_id"]))
-                        if existing is not None and str(existing.tenant_id) == str(tenant_id):
-                            # Check if payload is usable
-                            if existing.status != "COMPLETED" and not self._payload_has_core(existing):
-                                # Drop corrupted job
-                                await conn.execute("DELETE FROM ingest_jobs WHERE job_id = $1", existing.job_id)
-                                await conn.execute(
-                                    "DELETE FROM ingest_commit_index_v2 WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3",
-                                    str(tenant_id), sid, cid
-                                )
-                            else:
-                                return existing, False
+                    # Check if we won the race (INSERT 0 1 = success, INSERT 0 0 = conflict)
+                    rows_inserted = int(result.split()[-1]) if result else 0
 
-                # Create new job
-                job_id = f"job_{uuid.uuid4().hex[:12]}"
-                now = datetime.now(timezone.utc)
-                cursor_val = _max_turn_id(turns) or (str(base_turn_id).strip() if base_turn_id else None)
+                    if rows_inserted == 0:
+                        # Lost the race - fetch the existing job
+                        existing_row = await conn.fetchrow(
+                            """
+                            SELECT job_id FROM ingest_commit_index_v2
+                            WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3
+                            """,
+                            str(tenant_id), sid, cid
+                        )
+                        if existing_row:
+                            existing = await self._get_job_internal(conn, str(existing_row["job_id"]))
+                            if existing is not None and str(existing.tenant_id) == str(tenant_id):
+                                # Check if payload is usable (corrupted job recovery)
+                                if existing.status != "COMPLETED" and not self._payload_has_core(existing):
+                                    # Drop corrupted job and retry recursively
+                                    await conn.execute("DELETE FROM ingest_jobs WHERE job_id = $1", existing.job_id)
+                                    await conn.execute(
+                                        "DELETE FROM ingest_commit_index_v2 WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3",
+                                        str(tenant_id), sid, cid
+                                    )
+                                    # Retry after cleanup (transaction will commit the deletes)
+                                else:
+                                    return existing, False
+                        # If we get here after cleanup, fall through to create job
+                        # Re-claim the slot after cleanup
+                        await conn.execute(
+                            """
+                            INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
+                            VALUES ($1, $2, $3, $4)
+                            ON CONFLICT (tenant_id, session_id, commit_id) DO NOTHING
+                            """,
+                            str(tenant_id), sid, cid, job_id
+                        )
 
+                # Create the job record
                 await conn.execute(
                     """
                     INSERT INTO ingest_jobs (
@@ -287,16 +314,7 @@ class PgIngestJobStore:
                     str(payload_raw) if payload_raw is not None else None,
                 )
 
-                if cid:
-                    await conn.execute(
-                        """
-                        INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
-                        VALUES ($1, $2, $3, $4)
-                        ON CONFLICT (tenant_id, session_id, commit_id) DO UPDATE SET job_id = $4
-                        """,
-                        str(tenant_id), sid, cid, job_id
-                    )
-
+                # Update session state
                 await conn.execute(
                     """
                     INSERT INTO ingest_session_state (session_id, latest_job_id, latest_status, cursor_committed)
