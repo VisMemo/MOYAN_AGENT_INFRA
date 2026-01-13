@@ -302,14 +302,14 @@ class PgIngestJobStore:
                     job_id, sid, cid, str(tenant_id),
                     str(api_key_id).strip() if api_key_id else None,
                     str(request_id).strip() if request_id else None,
-                    json.dumps(list(user_tokens)),
+                    list(user_tokens),  # asyncpg handles JSONB natively
                     str(memory_domain), str(llm_policy), "RECEIVED",
-                    json.dumps({"stage2": 0, "stage3": 0}),
+                    {"stage2": 0, "stage3": 0},
                     None, None,
-                    json.dumps({"archived_turns": len(turns), "kept_turns": None, "graph_nodes_written": 0, "vector_points_written": 0}),
+                    {"archived_turns": len(turns), "kept_turns": None, "graph_nodes_written": 0, "vector_points_written": 0},
                     now, now, cursor_val,
-                    json.dumps(list(turns)),
-                    json.dumps(dict(client_meta or {})) if client_meta else None,
+                    list(turns),
+                    dict(client_meta or {}) if client_meta else None,
                     None, None,
                     str(payload_raw) if payload_raw is not None else None,
                 )
@@ -458,10 +458,10 @@ class PgIngestJobStore:
                     WHERE job_id = $1
                     """,
                     str(job_id), new_status,
-                    json.dumps(new_attempts),
-                    json.dumps(new_error) if new_error else None,
+                    new_attempts,  # asyncpg handles JSONB natively
+                    new_error if new_error else None,
                     retry_ts,
-                    json.dumps(new_metrics),
+                    new_metrics,
                     datetime.now(timezone.utc),
                 )
 
@@ -546,9 +546,9 @@ class PgIngestJobStore:
                 WHERE job_id = $1
                 """,
                 str(job_id),
-                json.dumps(list(marks or [])),
-                json.dumps(list(pin_intents or [])),
-                json.dumps(new_metrics),
+                list(marks or []),  # asyncpg handles JSONB natively
+                list(pin_intents or []),
+                new_metrics,
                 datetime.now(timezone.utc),
             )
 
