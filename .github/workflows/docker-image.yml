@@ -120,3 +120,47 @@ jobs:
           echo "**Usage:** Both services use the same image with different entrypoints:" >> $GITHUB_STEP_SUMMARY
           echo "- Memory API: \`/app/entrypoint.sh\` (default)" >> $GITHUB_STEP_SUMMARY
           echo "- Memorization Agent: \`/app/entrypoint-agent.sh\`" >> $GITHUB_STEP_SUMMARY
+
+  # ---------------------------------------------------------------------------
+  # Deploy to Sealos Production
+  # ---------------------------------------------------------------------------
+  # Requires manual approval via GitHub Environment protection rules.
+  # Set up: Settings → Environments → production → Required reviewers
+  # ---------------------------------------------------------------------------
+  deploy-to-sealos:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: production  # Triggers approval workflow
+    
+    steps:
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'latest'
+        
+      - name: Deploy to Sealos
+        env:
+          KUBECONFIG_DATA: ${{ secrets.SEALOS_KUBECONFIG }}
+        run: |
+          echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+          
+          echo "🚀 Triggering rolling restart of mem StatefulSet..."
+          kubectl --kubeconfig=/tmp/kubeconfig rollout restart statefulset/mem -n ns-0dx5f7ib
+          
+          echo "⏳ Waiting for rollout to complete..."
+          kubectl --kubeconfig=/tmp/kubeconfig rollout status statefulset/mem -n ns-0dx5f7ib --timeout=600s
+          
+          echo "✅ Deployment complete!"
+          kubectl --kubeconfig=/tmp/kubeconfig get pods -n ns-0dx5f7ib -l app=mem
+          
+          # Cleanup
+          rm /tmp/kubeconfig
+
+      - name: Deployment Summary
+        run: |
+          echo "## 🚀 Deployed to Sealos Production" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Namespace:** \`ns-0dx5f7ib\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Service:** \`mem\` (StatefulSet)" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`ghcr.io/vismemo/moyan-memory:latest\`" >> $GITHUB_STEP_SUMMARY
