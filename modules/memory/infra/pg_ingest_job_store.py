@@ -269,25 +269,63 @@ class PgIngestJobStore:
                             if existing is not None and str(existing.tenant_id) == str(tenant_id):
                                 # Check if payload is usable (corrupted job recovery)
                                 if existing.status != "COMPLETED" and not self._payload_has_core(existing):
-                                    # Drop corrupted job and retry recursively
+                                    # Drop corrupted job and retry
                                     await conn.execute("DELETE FROM ingest_jobs WHERE job_id = $1", existing.job_id)
                                     await conn.execute(
                                         "DELETE FROM ingest_commit_index_v2 WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3",
                                         str(tenant_id), sid, cid
                                     )
-                                    # Retry after cleanup (transaction will commit the deletes)
+                                    # Re-claim the slot after cleanup - MUST verify success
+                                    reclaim_result = await conn.execute(
+                                        """
+                                        INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
+                                        VALUES ($1, $2, $3, $4)
+                                        ON CONFLICT (tenant_id, session_id, commit_id) DO NOTHING
+                                        """,
+                                        str(tenant_id), sid, cid, job_id
+                                    )
+                                    reclaim_rows = int(reclaim_result.split()[-1]) if reclaim_result else 0
+                                    if reclaim_rows == 0:
+                                        # Another request claimed it during cleanup - return their job
+                                        winner_row = await conn.fetchrow(
+                                            """
+                                            SELECT job_id FROM ingest_commit_index_v2
+                                            WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3
+                                            """,
+                                            str(tenant_id), sid, cid
+                                        )
+                                        if winner_row:
+                                            winner_job = await self._get_job_internal(conn, str(winner_row["job_id"]))
+                                            if winner_job is not None:
+                                                return winner_job, False
+                                        # Edge case: winner disappeared, fall through to create
+                                    # Successfully re-claimed, proceed to create job below
                                 else:
                                     return existing, False
-                        # If we get here after cleanup, fall through to create job
-                        # Re-claim the slot after cleanup
-                        await conn.execute(
-                            """
-                            INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
-                            VALUES ($1, $2, $3, $4)
-                            ON CONFLICT (tenant_id, session_id, commit_id) DO NOTHING
-                            """,
-                            str(tenant_id), sid, cid, job_id
-                        )
+                        # If we get here with no existing_row, the slot is free - try to claim it
+                        if not existing_row:
+                            retry_result = await conn.execute(
+                                """
+                                INSERT INTO ingest_commit_index_v2 (tenant_id, session_id, commit_id, job_id)
+                                VALUES ($1, $2, $3, $4)
+                                ON CONFLICT (tenant_id, session_id, commit_id) DO NOTHING
+                                """,
+                                str(tenant_id), sid, cid, job_id
+                            )
+                            retry_rows = int(retry_result.split()[-1]) if retry_result else 0
+                            if retry_rows == 0:
+                                # Someone else claimed it - fetch and return their job
+                                final_row = await conn.fetchrow(
+                                    """
+                                    SELECT job_id FROM ingest_commit_index_v2
+                                    WHERE tenant_id = $1 AND session_id = $2 AND commit_id = $3
+                                    """,
+                                    str(tenant_id), sid, cid
+                                )
+                                if final_row:
+                                    final_job = await self._get_job_internal(conn, str(final_row["job_id"]))
+                                    if final_job is not None:
+                                        return final_job, False
 
                 # Create the job record
                 await conn.execute(
