@@ -163,6 +163,12 @@ class PgIngestJobStore:
         def _safe_list(val: Any) -> list:
             if val is None:
                 return []
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except Exception:
+                    return []
             if isinstance(val, list):
                 return val
             return []
@@ -170,6 +176,12 @@ class PgIngestJobStore:
         def _safe_dict(val: Any) -> dict:
             if val is None:
                 return {}
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    return parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    return {}
             if isinstance(val, dict):
                 return val
             return {}
