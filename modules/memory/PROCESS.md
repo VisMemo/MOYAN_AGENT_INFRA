@@ -66,6 +66,12 @@
 - **实现（What/How）**：默认提升为 `worker_count=10`、`global_concurrency=10`、`per_tenant_concurrency=3`，队列仍无限；配置文件同步更新为基准值，可在部署时覆盖。
 - **验证（Test）**：未额外添加；依赖现有 ingest executor 单测（见条目 72）。
 
+### P1：PG ingest job 读取 JSON 兼容修复（2026-01-14）
+- **范围**：`modules/memory/infra/pg_ingest_job_store.py`，`modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py`。
+- **决策（Why）**：asyncpg 返回 JSONB 为字符串时，_row_to_record 会将 turns/attempts/last_error 等字段清空，导致 Stage3 判定 turns 为空直接失败且错误信息丢失。
+- **实现（What/How）**：_safe_list/_safe_dict 在遇到 str 时尝试 json.loads，保持 list/dict；新增单测覆盖 str JSON 解析。
+- **验证（Test）**：`pytest modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py -q`
+
 ### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
 - **范围**：
   - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
@@ -2482,4 +2488,3 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 - 验证（Test）
   - `PYTHONPATH="" pytest -v modules/memory/tests/unit/test_pg_ingest_job_store.py`
   - 结果：**6 passed, 3 skipped**（集成测试需要 PostgreSQL 连接）
-
