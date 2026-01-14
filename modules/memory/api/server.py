@@ -1332,9 +1332,6 @@ async def _run_ingest_job(
         payload_meta = payload_data.get("client_meta")
         if isinstance(payload_meta, dict):
             client_meta = dict(payload_meta)
-        payload_tokens = payload_data.get("user_tokens")
-        if isinstance(payload_tokens, list) and payload_tokens:
-            user_tokens = [str(x).strip() for x in payload_tokens if str(x).strip()]
         payload_domain = payload_data.get("memory_domain")
         if payload_domain:
             memory_domain = str(payload_domain)
@@ -1344,6 +1341,11 @@ async def _run_ingest_job(
     turns = _normalize_ingest_turns(turns)
 
     # Guardrails: never block on an invalid/corrupted job payload.
+    # user_tokens comes from record.user_tokens (populated by api-dev BFF in SaaS mode),
+    # NOT from payload_raw (which is the original SDK request). In SaaS, if user_tokens
+    # is empty, derive from tenant_id as fallback.
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
     if not user_tokens:
         err = {"stage": "stage3", "code": "invalid_job_payload", "message": "user_tokens must be non-empty"}
         await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
@@ -1965,7 +1967,13 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     query = str(body.query or "").strip()
     if not query:
         missing.append("query")
+    # SaaS: isolation is guaranteed by tenant_id; user_tokens are optional and
+    # primarily for self-hosted / advanced deployments. If the caller does not
+    # provide user_tokens, derive a stable value from tenant_id so that
+    # retrieval can still scope correctly.
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
     if not user_tokens:
         missing.append("user_tokens")
     client_meta = dict(body.client_meta) if isinstance(body.client_meta, dict) else None
@@ -2079,9 +2087,13 @@ async def ingest_dialog_v1(
         session_id = fallback
     if not session_id:
         missing.append("session_id")
+    # In SaaS mode, isolation is guaranteed by tenant_id derived from the API key.
+    # user_tokens remain supported for backward compatibility / self-hosted mode,
+    # but are no longer required for SaaS: we can safely derive a stable token
+    # from tenant_id when none is provided.
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
-    if not user_tokens:
-        missing.append("user_tokens")
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
     turns = _normalize_ingest_turns(list(body.turns or []))
     if not turns:
         missing.append("turns")

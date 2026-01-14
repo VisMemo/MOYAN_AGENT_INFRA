@@ -106,8 +106,21 @@ def _build_usage_summary(
     )
 
 
-def _normalize_user_tokens(user_tokens: Sequence[str]) -> List[str]:
+def _normalize_user_tokens(user_tokens: Sequence[str], tenant_id: str = None) -> List[str]:
+    """
+    Normalize and validate user_tokens.
+
+    In SaaS mode, isolation is guaranteed by tenant_id derived from the API key.
+    We therefore treat user_tokens as optional and derive a stable value from
+    tenant_id when the caller does not provide explicit tokens.
+
+    Self-hosted deployments may still choose to supply explicit user_tokens to
+    implement per-user isolation within a tenant; in that case we simply
+    normalize the provided values.
+    """
     out = [str(x).strip() for x in (user_tokens or []) if str(x).strip()]
+    if not out and tenant_id:
+        out = [f"u:{tenant_id}"]
     if not out:
         raise ValueError("user_tokens must be non-empty")
     return list(sorted(dict.fromkeys(out)))
@@ -311,7 +324,7 @@ async def retrieval(
     if not q:
         raise ValueError("query is required")
 
-    user_tokens_norm = _normalize_user_tokens(user_tokens)
+    user_tokens_norm = _normalize_user_tokens(user_tokens, tenant_id=str(tenant_id))
     user_match_norm = "all" if str(user_match or "all").lower() != "any" else "any"
 
     executed_calls: List[Dict[str, Any]] = []
