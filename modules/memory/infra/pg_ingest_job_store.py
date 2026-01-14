@@ -49,7 +49,7 @@ class PgIngestJobStoreSettings:
             port=int(os.getenv("MEMORY_PG_PORT", "5432")),
             user=os.getenv("MEMORY_PG_USER", "postgres"),
             password=os.getenv("MEMORY_PG_PASSWORD", ""),
-            database=os.getenv("MEMORY_PG_DATABASE", "memory"),
+            database=os.getenv("MEMORY_PG_DATABASE", "postgres"),
             pool_min=int(os.getenv("MEMORY_PG_POOL_MIN", "2")),
             pool_max=int(os.getenv("MEMORY_PG_POOL_MAX", "10")),
         )
@@ -335,19 +335,19 @@ class PgIngestJobStore:
                         user_tokens, memory_domain, llm_policy, status, attempts,
                         next_retry_at, last_error, metrics, created_at, updated_at,
                         cursor_committed, turns, client_meta, stage2_marks, stage2_pin_intents, payload_raw
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17, $18::jsonb, $19::jsonb, $20, $21, $22)
                     """,
                     job_id, sid, cid, str(tenant_id),
                     str(api_key_id).strip() if api_key_id else None,
                     str(request_id).strip() if request_id else None,
-                    list(user_tokens),  # asyncpg handles JSONB natively
+                    json.dumps(list(user_tokens)),  # Explicit JSON serialization for JSONB
                     str(memory_domain), str(llm_policy), "RECEIVED",
-                    {"stage2": 0, "stage3": 0},
+                    json.dumps({"stage2": 0, "stage3": 0}),
                     None, None,
-                    {"archived_turns": len(turns), "kept_turns": None, "graph_nodes_written": 0, "vector_points_written": 0},
+                    json.dumps({"archived_turns": len(turns), "kept_turns": None, "graph_nodes_written": 0, "vector_points_written": 0}),
                     now, now, cursor_val,
-                    list(turns),
-                    dict(client_meta or {}) if client_meta else None,
+                    json.dumps(list(turns)),
+                    json.dumps(dict(client_meta or {})) if client_meta else None,
                     None, None,
                     str(payload_raw) if payload_raw is not None else None,
                 )
@@ -488,18 +488,18 @@ class PgIngestJobStore:
                     """
                     UPDATE ingest_jobs SET
                         status = $2,
-                        attempts = $3,
-                        last_error = $4,
+                        attempts = $3::jsonb,
+                        last_error = $4::jsonb,
                         next_retry_at = $5,
-                        metrics = $6,
+                        metrics = $6::jsonb,
                         updated_at = $7
                     WHERE job_id = $1
                     """,
                     str(job_id), new_status,
-                    new_attempts,  # asyncpg handles JSONB natively
-                    new_error if new_error else None,
+                    json.dumps(new_attempts),  # Explicit JSON serialization for JSONB
+                    json.dumps(new_error) if new_error else None,
                     retry_ts,
-                    new_metrics,
+                    json.dumps(new_metrics),
                     datetime.now(timezone.utc),
                 )
 
@@ -577,16 +577,16 @@ class PgIngestJobStore:
             await conn.execute(
                 """
                 UPDATE ingest_jobs SET
-                    stage2_marks = $2,
-                    stage2_pin_intents = $3,
-                    metrics = $4,
+                    stage2_marks = $2::jsonb,
+                    stage2_pin_intents = $3::jsonb,
+                    metrics = $4::jsonb,
                     updated_at = $5
                 WHERE job_id = $1
                 """,
                 str(job_id),
-                list(marks or []),  # asyncpg handles JSONB natively
-                list(pin_intents or []),
-                new_metrics,
+                json.dumps(list(marks or [])),  # Explicit JSON serialization for JSONB
+                json.dumps(list(pin_intents or [])),
+                json.dumps(new_metrics),
                 datetime.now(timezone.utc),
             )
 
