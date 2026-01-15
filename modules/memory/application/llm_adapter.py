@@ -45,6 +45,35 @@ except Exception:
     pass
 
 
+import threading
+
+# Global rate limiter for LLM calls to prevent overwhelming API
+# Default: 2 concurrent calls. Override via MEMORY_LLM_MAX_CONCURRENT env var.
+def _parse_llm_max_concurrent() -> int:
+    """Parse and validate MEMORY_LLM_MAX_CONCURRENT env var.
+    
+    Returns:
+        Validated concurrency limit (minimum 1, default 2).
+        Falls back to default on any parsing error to prevent service failure.
+    """
+    default = 2
+    raw = os.environ.get("MEMORY_LLM_MAX_CONCURRENT", str(default))
+    if not raw or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+        # Enforce minimum of 1 to prevent Semaphore(0) deadlock
+        if value < 1:
+            return default
+        return value
+    except (ValueError, TypeError):
+        # Invalid value (non-integer, None, etc.) - fallback to default
+        return default
+
+_LLM_MAX_CONCURRENT = _parse_llm_max_concurrent()
+_LLM_SEMAPHORE = threading.Semaphore(_LLM_MAX_CONCURRENT)
+
+
 class LLMAdapter:
     def __init__(self, fn: Callable[[List[Dict[str, Any]], Optional[Dict[str, Any]]], str], *, kind: str = "unknown") -> None:
         self._fn = fn
@@ -52,7 +81,9 @@ class LLMAdapter:
         self.kind = kind
 
     def generate(self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
-        return self._fn(messages, response_format)
+        # Rate limit LLM calls to prevent API overload
+        with _LLM_SEMAPHORE:
+            return self._fn(messages, response_format)
 
     def generate_with_usage(
         self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None
@@ -63,25 +94,27 @@ class LLMAdapter:
         def _capture(payload: Dict[str, Any]) -> None:
             captured.append(payload)
 
-        # Hook into the contextvar
-        token = _LLM_USAGE_HOOK.set(_capture)
-        try:
-            content = self._fn(messages, response_format)
-            usage_obj = None
-            if captured:
-                # Assuming the last event is the one (or the only one)
-                last = captured[-1]
-                usage_obj = LLMUsage(
-                    provider=str(last.get("provider") or "unknown"),
-                    model=str(last.get("model") or "unknown"),
-                    prompt_tokens=int(last.get("prompt_tokens") or 0),
-                    completion_tokens=int(last.get("completion_tokens") or 0),
-                    total_tokens=int(last.get("total_tokens") or 0),
-                    cost_usd=None,
-                )
-            return content, usage_obj
-        finally:
-            _LLM_USAGE_HOOK.reset(token)
+        # Rate limit LLM calls to prevent API overload
+        with _LLM_SEMAPHORE:
+            # Hook into the contextvar
+            token = _LLM_USAGE_HOOK.set(_capture)
+            try:
+                content = self._fn(messages, response_format)
+                usage_obj = None
+                if captured:
+                    # Assuming the last event is the one (or the only one)
+                    last = captured[-1]
+                    usage_obj = LLMUsage(
+                        provider=str(last.get("provider") or "unknown"),
+                        model=str(last.get("model") or "unknown"),
+                        prompt_tokens=int(last.get("prompt_tokens") or 0),
+                        completion_tokens=int(last.get("completion_tokens") or 0),
+                        total_tokens=int(last.get("total_tokens") or 0),
+                        cost_usd=None,
+                    )
+                return content, usage_obj
+            finally:
+                _LLM_USAGE_HOOK.reset(token)
 
 
 class LLMUsageContext:
