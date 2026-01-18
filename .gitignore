@@ -67,6 +67,7 @@ config.local.*
 
 # Ingest outputs
 modules/memory/outputs/ingest_jobs.db
+benchmark/outputs/
 
 # pytest
 .pytest_cache/
