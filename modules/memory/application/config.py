@@ -216,6 +216,61 @@ def get_ann_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         return {"default_modalities": None, "default_all_modalities": False}
 
 
+def get_dialog_event_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract dialog event extraction/alignment settings."""
+    defaults = {
+        "alignment_top_k": 3,
+        "alignment_min_score": 0.35,
+        "alignment_embed_batch_size": 128,
+        "alignment_embed_concurrency": 8,
+        "min_event_confidence": 0.4,
+        "max_events_per_session": 0,
+        "supported_by_topk": 5,
+        "ttl_mapped": 0,
+        "ttl_weak": "7d",
+        "ttl_unmapped": "discard",
+        "segment_max_turns": 120,
+        "event_extract_concurrency": 8,
+        "fact_extract_concurrency": 4,
+    }
+    try:
+        dlg = cfg.get("memory", {}).get("dialog", {}) or {}
+        align = dlg.get("event_alignment", {}) or {}
+        gate = dlg.get("event_gate", {}) or {}
+        ttl = dlg.get("event_ttl", {}) or {}
+        seg = dlg.get("event_segmentation", {}) or {}
+        out = dict(defaults)
+        if align.get("top_k") is not None:
+            out["alignment_top_k"] = int(align.get("top_k"))
+        if align.get("min_score") is not None:
+            out["alignment_min_score"] = float(align.get("min_score"))
+        if align.get("embed_batch_size") is not None:
+            out["alignment_embed_batch_size"] = int(align.get("embed_batch_size"))
+        if align.get("embed_concurrency") is not None:
+            out["alignment_embed_concurrency"] = int(align.get("embed_concurrency"))
+        if gate.get("min_event_confidence") is not None:
+            out["min_event_confidence"] = float(gate.get("min_event_confidence"))
+        if gate.get("max_events_per_session") is not None:
+            out["max_events_per_session"] = int(gate.get("max_events_per_session"))
+        if dlg.get("event_supported_by_topk") is not None:
+            out["supported_by_topk"] = int(dlg.get("event_supported_by_topk"))
+        if ttl.get("mapped") is not None:
+            out["ttl_mapped"] = ttl.get("mapped")
+        if ttl.get("weak") is not None:
+            out["ttl_weak"] = ttl.get("weak")
+        if ttl.get("unmapped") is not None:
+            out["ttl_unmapped"] = ttl.get("unmapped")
+        if seg.get("max_turns") is not None:
+            out["segment_max_turns"] = int(seg.get("max_turns"))
+        if dlg.get("event_extract_concurrency") is not None:
+            out["event_extract_concurrency"] = int(dlg.get("event_extract_concurrency"))
+        if dlg.get("fact_extract_concurrency") is not None:
+            out["fact_extract_concurrency"] = int(dlg.get("fact_extract_concurrency"))
+        return out
+    except Exception:
+        return dict(defaults)
+
+
 def get_api_topk_defaults(cfg: Dict[str, Any]) -> Dict[str, int]:
     """Default topk for high-level API responses.
 
@@ -269,7 +324,7 @@ def get_ingest_executor_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "queue_maxsize": 0,
         "global_concurrency": 10,
         "per_tenant_concurrency": 3,
-        "job_timeout_s": 300,
+        "job_timeout_s": 900,
         "shutdown_grace_s": 30,
         "recover_stale_s": 3600,
         "retry_delay_s": 60,
@@ -304,7 +359,7 @@ def get_ingest_executor_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if int(out.get("per_tenant_concurrency") or 0) <= 0:
         out["per_tenant_concurrency"] = 1
     if int(out.get("job_timeout_s") or 0) <= 0:
-        out["job_timeout_s"] = 300
+        out["job_timeout_s"] = 900
     if int(out.get("shutdown_grace_s") or 0) <= 0:
         out["shutdown_grace_s"] = 30
     if int(out.get("recover_stale_s") or 0) < 0:

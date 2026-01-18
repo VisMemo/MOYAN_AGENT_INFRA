@@ -14,7 +14,7 @@ from modules.memory.contracts.graph_models import (
     TimeSlice,
     UtteranceEvidence,
 )
-from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid, make_event_id
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,7 @@ def build_dialog_graph_upsert_v1(
     turns: Sequence[Dict[str, Any]],
     memory_domain: str = "dialog",
     facts_raw: Optional[Sequence[Dict[str, Any]]] = None,
+    events_raw: Optional[Sequence[Dict[str, Any]]] = None,
     turn_marks_by_index: Optional[Dict[int, Dict[str, Any]]] = None,
     reference_time_iso: Optional[str] = None,
     turn_interval_seconds: int = 60,
@@ -103,7 +104,7 @@ def build_dialog_graph_upsert_v1(
 
     ts_id = generate_uuid("tkg.dialog.timeslice", f"{tenant_id}|{session_id}")
 
-    # Build events/utterances/entities + edges.
+    # Build utterances/entities + edges.
     entities_by_speaker: Dict[str, str] = {}
     entities: List[Entity] = []
     utterances: List[UtteranceEvidence] = []
@@ -139,7 +140,6 @@ def build_dialog_graph_upsert_v1(
         entities.append(ent)
         return ent_id, ent
 
-    prev_event_id: Optional[str] = None
     event_ids: List[str] = []
     utterance_ids: List[str] = []
     marks_by_index = dict(turn_marks_by_index or {})
@@ -200,9 +200,6 @@ def build_dialog_graph_upsert_v1(
             )
         )
 
-        ev_id = generate_uuid("tkg.dialog.event", f"{tenant_id}|{session_id}|{idx}")
-        event_ids.append(ev_id)
-
         t_abs = _try_parse_iso_dt(t.get("timestamp_iso"))
         if t_abs is None and ref_dt is not None:
             t_abs = ref_dt + timedelta(seconds=(idx - 1) * interval)
@@ -210,68 +207,14 @@ def build_dialog_graph_upsert_v1(
             first_abs = first_abs or t_abs
             last_abs = t_abs
 
-        # Keep summary short and stable.
-        summary = raw_text if len(raw_text) <= 200 else raw_text[:197] + "..."
-        events.append(
-            Event(
-                id=ev_id,
-                tenant_id=str(tenant_id),
-                summary=summary,
-                t_abs_start=t_abs,
-                t_abs_end=t_abs,
-                source=source,
-                time_origin=time_origin,
-                provenance={"source": source},
-                importance=_mark_importance(mark),
-                ttl=_mark_ttl(mark),
-                forgetting_policy=_mark_forget_policy(mark),
-            )
-        )
-
-        # TimeSlice covers all events in this session.
+        # Segment contains utterance
         edges.append(
             GraphEdge(
                 tenant_id=str(tenant_id),
-                src_id=ts_id,
-                dst_id=ev_id,
-                rel_type="COVERS_EVENT",
-                src_type="TimeSlice",
-                dst_type="Event",
-                confidence=1.0,
-                weight=1.0,
-                layer="fact",
-                kind="observed",
-                source=source,
-                time_origin=time_origin,
-            )
-        )
-
-        # Segment anchor (optional but helpful for source_id queries).
-        edges.append(
-            GraphEdge(
-                tenant_id=str(tenant_id),
-                src_id=ev_id,
-                dst_id=seg_id,
-                rel_type="SUMMARIZES",
-                src_type="Event",
-                dst_type="MediaSegment",
-                confidence=1.0,
-                weight=1.0,
-                layer="fact",
-                kind="observed",
-                source=source,
-                time_origin=time_origin,
-            )
-        )
-
-        # Evidence chain: Event -> UtteranceEvidence
-        edges.append(
-            GraphEdge(
-                tenant_id=str(tenant_id),
-                src_id=ev_id,
+                src_id=seg_id,
                 dst_id=utt_id,
-                rel_type="SUPPORTED_BY",
-                src_type="Event",
+                rel_type="CONTAINS_EVIDENCE",
+                src_type="MediaSegment",
                 dst_type="UtteranceEvidence",
                 confidence=1.0,
                 weight=1.0,
@@ -282,14 +225,14 @@ def build_dialog_graph_upsert_v1(
             )
         )
 
-        # Segment contains utterance
+        # TimeSlice contains utterance (time anchor)
         edges.append(
             GraphEdge(
                 tenant_id=str(tenant_id),
-                src_id=seg_id,
+                src_id=ts_id,
                 dst_id=utt_id,
-                rel_type="CONTAINS_EVIDENCE",
-                src_type="MediaSegment",
+                rel_type="TEMPORALLY_CONTAINS",
+                src_type="TimeSlice",
                 dst_type="UtteranceEvidence",
                 confidence=1.0,
                 weight=1.0,
@@ -320,15 +263,171 @@ def build_dialog_graph_upsert_v1(
             )
         )
 
-        # Event -> Speaker entity
+    def _build_turn_index_map() -> Dict[str, int]:
+        mapping: Dict[str, int] = {}
+        for idx, t in enumerate(turns, start=1):
+            candidates: List[str] = []
+            dia_id = str(t.get("dia_id") or "").strip()
+            if dia_id:
+                candidates.append(dia_id)
+                if ":" in dia_id:
+                    candidates.append(dia_id.replace(":", "_"))
+            turn_id = str(t.get("turn_id") or "").strip()
+            if turn_id:
+                candidates.append(turn_id)
+            candidates.append(f"t{idx}")
+            for cid in candidates:
+                if cid and cid not in mapping:
+                    mapping[cid] = idx
+        return mapping
+
+    turn_index_by_id = _build_turn_index_map()
+
+    # Build abstract events (session/topic-level) from events_raw.
+    def _parse_turn_index_from_source_id(value: object) -> Optional[int]:
+        if value is None:
+            return None
+        if isinstance(value, int):
+            return int(value) if value > 0 else None
+        s = str(value).strip()
+        if not s:
+            return None
+        mapped = turn_index_by_id.get(s)
+        if mapped is not None:
+            return mapped
+        if s.startswith("t") and s[1:].isdigit():
+            try:
+                n = int(s[1:])
+                return n if n > 0 else None
+            except Exception:
+                return None
+        if ":" in s:
+            try:
+                tail = s.split(":")[-1]
+                n = int(tail)
+                return n if n > 0 else None
+            except Exception:
+                return None
+        if "_" in s:
+            try:
+                tail = s.split("_")[-1]
+                n = int(tail)
+                return n if n > 0 else None
+            except Exception:
+                return None
+        try:
+            n = int(s)
+            return n if n > 0 else None
+        except Exception:
+            return None
+
+    def _logical_event_id_from_turn(turn_index: int) -> Optional[str]:
+        if turn_index < 1 or turn_index > len(turns):
+            return None
+        t = turns[turn_index - 1]
+        dia_id = str(t.get("dia_id") or "").strip()
+        if dia_id:
+            return make_event_id(str(session_id), dia_id)
+        return f"{session_id}_t{turn_index}"
+
+    turn_to_event_ids: Dict[int, List[str]] = {}
+    event_order: List[Tuple[str, Optional[int], Optional[datetime], Optional[datetime], List[int]]] = []
+    for ev_idx, ev in enumerate(list(events_raw or []), start=1):
+        if not isinstance(ev, dict):
+            continue
+        summary = str(ev.get("summary") or "").strip()
+        if not summary:
+            continue
+        full_turn_ids = list(ev.get("source_turn_ids") or [])
+        source_turn_ids = list(ev.get("supported_turn_ids") or full_turn_ids)
+        turn_indices = []
+        for stid in source_turn_ids:
+            tidx = _parse_turn_index_from_source_id(stid)
+            if tidx is not None and 1 <= tidx <= len(turns):
+                turn_indices.append(tidx)
+        if not turn_indices:
+            continue
+        turn_indices = list(sorted(dict.fromkeys(turn_indices)))
+
+        ev_id = generate_uuid("tkg.dialog.event", f"{tenant_id}|{session_id}|event|{ev_idx}")
+        event_ids.append(ev_id)
+
+        t_abs_start: Optional[datetime] = None
+        t_abs_end: Optional[datetime] = None
+        for tidx in turn_indices:
+            t = turns[tidx - 1]
+            t_abs = _try_parse_iso_dt(t.get("timestamp_iso"))
+            if t_abs is None and ref_dt is not None:
+                t_abs = ref_dt + timedelta(seconds=(tidx - 1) * interval)
+            if t_abs is None:
+                continue
+            if t_abs_start is None or t_abs < t_abs_start:
+                t_abs_start = t_abs
+            if t_abs_end is None or t_abs > t_abs_end:
+                t_abs_end = t_abs
+
+        logical_event_id = _logical_event_id_from_turn(turn_indices[0]) if turn_indices else None
+        try:
+            ev_conf = float(ev.get("event_confidence")) if ev.get("event_confidence") is not None else None
+        except Exception:
+            ev_conf = None
+        try:
+            evd_conf = float(ev.get("evidence_confidence")) if ev.get("evidence_confidence") is not None else None
+        except Exception:
+            evd_conf = None
+        ttl_val = ev.get("ttl_seconds") if ev.get("ttl_seconds") is not None else ev.get("ttl")
+        ttl_val = float(ttl_val) if isinstance(ttl_val, (int, float)) else None
+
+        events.append(
+            Event(
+                id=ev_id,
+                tenant_id=str(tenant_id),
+                summary=(summary if len(summary) <= 200 else summary[:197] + "..."),
+                desc=str(ev.get("desc") or "").strip() or None,
+                t_abs_start=t_abs_start,
+                t_abs_end=t_abs_end,
+                source=source,
+                time_origin=time_origin,
+                provenance={"source": source},
+                importance=ev_conf,
+                ttl=ttl_val,
+                forgetting_policy=str(ev.get("forgetting_policy") or ev.get("forget_policy") or "") or None,
+                logical_event_id=logical_event_id,
+                source_turn_ids=[str(x) for x in full_turn_ids if str(x).strip()],
+                evidence_status=str(ev.get("evidence_status") or "").strip() or None,
+                evidence_confidence=evd_conf,
+                event_confidence=ev_conf,
+                evidence_count=int(ev.get("evidence_count") or len(full_turn_ids)),
+                topic_id=str(ev.get("topic_id") or "").strip() or None,
+                event_type=str(ev.get("event_type") or "").strip() or None,
+            )
+        )
+
+        # TimeSlice covers all events in this session.
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ts_id,
+                dst_id=ev_id,
+                rel_type="COVERS_EVENT",
+                src_type="TimeSlice",
+                dst_type="Event",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
         edges.append(
             GraphEdge(
                 tenant_id=str(tenant_id),
                 src_id=ev_id,
-                dst_id=ent_id,
-                rel_type="INVOLVES",
+                dst_id=ts_id,
+                rel_type="OCCURS_AT",
                 src_type="Event",
-                dst_type="Entity",
+                dst_type="TimeSlice",
                 confidence=1.0,
                 weight=1.0,
                 layer="fact",
@@ -338,12 +437,112 @@ def build_dialog_graph_upsert_v1(
             )
         )
 
-        if prev_event_id is not None:
+        # Segment anchor (optional but helpful for source_id queries).
+        edges.append(
+            GraphEdge(
+                tenant_id=str(tenant_id),
+                src_id=ev_id,
+                dst_id=seg_id,
+                rel_type="SUMMARIZES",
+                src_type="Event",
+                dst_type="MediaSegment",
+                confidence=1.0,
+                weight=1.0,
+                layer="fact",
+                kind="observed",
+                source=source,
+                time_origin=time_origin,
+            )
+        )
+
+        # Evidence chain: Event -> UtteranceEvidence
+        for tidx in turn_indices:
+            utt_id = utterance_ids[tidx - 1]
             edges.append(
                 GraphEdge(
                     tenant_id=str(tenant_id),
-                    src_id=prev_event_id,
-                    dst_id=ev_id,
+                    src_id=ev_id,
+                    dst_id=utt_id,
+                    rel_type="SUPPORTED_BY",
+                    src_type="Event",
+                    dst_type="UtteranceEvidence",
+                    confidence=evd_conf if evd_conf is not None else 1.0,
+                    weight=1.0,
+                    layer="fact",
+                    kind="observed",
+                    source=source,
+                    time_origin=time_origin,
+                )
+            )
+            turn_to_event_ids.setdefault(tidx, []).append(ev_id)
+
+        # Event -> Speaker entity (from supporting turns)
+        involved_speakers: List[str] = []
+        for tidx in turn_indices:
+            try:
+                speaker_raw = turns[tidx - 1].get("speaker") or turns[tidx - 1].get("role") or "Unknown"
+            except Exception:
+                speaker_raw = "Unknown"
+            speaker = str(speaker_raw or "Unknown").strip() or "Unknown"
+            if speaker not in involved_speakers:
+                involved_speakers.append(speaker)
+        for speaker in involved_speakers:
+            ent_id = entities_by_speaker.get(speaker) or _stable_speaker_entity_id(
+                tenant_id=str(tenant_id),
+                memory_domain=str(memory_domain),
+                user_tokens=list(user_tokens),
+                speaker=speaker,
+            )
+            if speaker not in entities_by_speaker:
+                entities_by_speaker[speaker] = ent_id
+                entities.append(
+                    Entity(
+                        id=ent_id,
+                        tenant_id=str(tenant_id),
+                        type="PERSON",
+                        name=str(speaker),
+                        cluster_label=str(speaker),
+                        manual_name=str(speaker),
+                        time_origin=time_origin,
+                        provenance={"source": source},
+                    )
+                )
+            edges.append(
+                GraphEdge(
+                    tenant_id=str(tenant_id),
+                    src_id=ev_id,
+                    dst_id=ent_id,
+                    rel_type="INVOLVES",
+                    src_type="Event",
+                    dst_type="Entity",
+                    confidence=1.0,
+                    weight=1.0,
+                    layer="fact",
+                    kind="observed",
+                    source=source,
+                    time_origin=time_origin,
+                )
+            )
+
+        event_order.append((ev_id, min(turn_indices) if turn_indices else None, t_abs_start, t_abs_end, turn_indices))
+
+    # NEXT_EVENT uses event order (by earliest turn index or absolute time when available)
+    if event_order:
+        def _order_key(item: Tuple[str, Optional[int], Optional[datetime], Optional[datetime], List[int]]):
+            _, min_turn, t_start, _, _ = item
+            if t_start is not None:
+                return (0, t_start, min_turn or 0)
+            return (1, min_turn or 0, 0)
+
+        ordered = sorted(event_order, key=_order_key)
+        for i in range(len(ordered) - 1):
+            a = ordered[i][0]
+            b = ordered[i + 1][0]
+            edges.append(
+                GraphEdge(
+                    tenant_id=str(tenant_id),
+                    src_id=a,
+                    dst_id=b,
                     rel_type="NEXT_EVENT",
                     src_type="Event",
                     dst_type="Event",
@@ -355,7 +554,6 @@ def build_dialog_graph_upsert_v1(
                     time_origin=time_origin,
                 )
             )
-        prev_event_id = ev_id
 
     # Cognition layer: facts -> Knowledge nodes with evidence links.
     # This is the "认知层入口": extracted facts must be traceable back to specific turns/events.
@@ -368,6 +566,9 @@ def build_dialog_graph_upsert_v1(
             s = str(v).strip()
             if not s:
                 return None
+            mapped = turn_index_by_id.get(s)
+            if mapped is not None:
+                return mapped
             if s.startswith("t") and s[1:].isdigit():
                 try:
                     n = int(s[1:])
@@ -470,27 +671,27 @@ def build_dialog_graph_upsert_v1(
                 turn_i = _turn_index_from_source_turn_id(stid)
                 if turn_i is None:
                     continue
-                if turn_i < 1 or turn_i > len(utterance_ids) or turn_i > len(event_ids):
+                if turn_i < 1 or turn_i > len(utterance_ids):
                     continue
-                ev_id = event_ids[turn_i - 1]
                 utt_id = utterance_ids[turn_i - 1]
-                # Fact derived from event
-                edges.append(
-                    GraphEdge(
-                        tenant_id=str(tenant_id),
-                        src_id=fact_id,
-                        dst_id=ev_id,
-                        rel_type="DERIVED_FROM",
-                        src_type="Knowledge",
-                        dst_type="Event",
-                        confidence=1.0,
-                        weight=1.0,
-                        layer="semantic",
-                        kind="derived",
-                        source="dialog_fact_extractor_v1",
-                        time_origin=time_origin,
+                for ev_id in turn_to_event_ids.get(turn_i, []):
+                    # Fact derived from event
+                    edges.append(
+                        GraphEdge(
+                            tenant_id=str(tenant_id),
+                            src_id=fact_id,
+                            dst_id=ev_id,
+                            rel_type="DERIVED_FROM",
+                            src_type="Knowledge",
+                            dst_type="Event",
+                            confidence=1.0,
+                            weight=1.0,
+                            layer="semantic",
+                            kind="derived",
+                            source="dialog_fact_extractor_v1",
+                            time_origin=time_origin,
+                        )
                     )
-                )
                 # Fact supported by utterance
                 edges.append(
                     GraphEdge(

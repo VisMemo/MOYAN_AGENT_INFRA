@@ -22,7 +22,7 @@ def test_session_write_llm_missing_best_effort_sets_completed_no_llm_marker(monk
     async def _run() -> None:
         # Mock LLM extractor to return None (simulating missing LLM config)
         monkeypatch.setattr(
-            "modules.memory.application.knowledge_extractor_dialog_tkg_v1.build_dialog_tkg_knowledge_extractor_v1_from_env",
+            "modules.memory.application.dialog_tkg_unified_extractor_v1.build_dialog_tkg_unified_extractor_v1_from_env",
             lambda session_id, reference_time_iso=None, adapter=None: None,
         )
 
@@ -73,11 +73,11 @@ def test_session_write_reprocesses_completed_no_llm_marker(monkeypatch) -> None:
                 return None  # First call: no LLM
             # Second call: return a working extractor
             def extractor(turns):
-                return {"facts": [{"summary": "User likes sci-fi movies", "involves": ["User"]}]}
+                return {"events": [], "knowledge": [{"statement": "User likes sci-fi movies", "source_turn_ids": ["D1:1"]}]}
             return extractor
 
         monkeypatch.setattr(
-            "modules.memory.application.knowledge_extractor_dialog_tkg_v1.build_dialog_tkg_knowledge_extractor_v1_from_env",
+            "modules.memory.application.dialog_tkg_unified_extractor_v1.build_dialog_tkg_unified_extractor_v1_from_env",
             mock_extractor_first_none,
         )
 
@@ -130,11 +130,11 @@ def test_session_write_skips_completed_marker_as_before(monkeypatch) -> None:
         # Mock LLM extractor to always return a working extractor
         def mock_extractor(session_id, reference_time_iso=None, adapter=None):
             def extractor(turns):
-                return {"facts": [{"summary": "User likes sci-fi movies", "involves": ["User"]}]}
+                return {"events": [], "knowledge": [{"statement": "User likes sci-fi movies", "source_turn_ids": ["D1:1"]}]}
             return extractor
 
         monkeypatch.setattr(
-            "modules.memory.application.knowledge_extractor_dialog_tkg_v1.build_dialog_tkg_knowledge_extractor_v1_from_env",
+            "modules.memory.application.dialog_tkg_unified_extractor_v1.build_dialog_tkg_unified_extractor_v1_from_env",
             mock_extractor,
         )
 

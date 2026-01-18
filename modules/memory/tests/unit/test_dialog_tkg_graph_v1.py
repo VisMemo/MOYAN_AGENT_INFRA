@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from modules.memory.domain.dialog_tkg_graph_v1 import build_dialog_graph_upsert_v1
+from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
 
 
 def test_dialog_graph_upsert_v1_builds_minimal_tkg_structure() -> None:
@@ -8,12 +9,22 @@ def test_dialog_graph_upsert_v1_builds_minimal_tkg_structure() -> None:
         {"speaker": "User", "text": "I like sci-fi movies.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
         {"speaker": "Assistant", "text": "Got it.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
     ]
+    events = [
+        {
+            "summary": "User expresses preference for sci-fi movies",
+            "event_type": "Atomic",
+            "source_turn_ids": ["t1"],
+            "evidence_status": "mapped",
+            "event_confidence": 0.8,
+        }
+    ]
     build = build_dialog_graph_upsert_v1(
         tenant_id="t",
         session_id="sess-1",
         user_tokens=["u:alice"],
         turns=turns,
         memory_domain="dialog",
+        events_raw=events,
         reference_time_iso="2025-01-01T00:00:00+00:00",
         turn_interval_seconds=60,
     )
@@ -21,16 +32,16 @@ def test_dialog_graph_upsert_v1_builds_minimal_tkg_structure() -> None:
     req = build.request
     assert len(req.segments) == 1
     assert len(req.time_slices) == 1
-    assert len(req.events) == 2
+    assert len(req.events) == 1
     assert len(req.utterances) == 2
     assert len(req.entities) == 2
 
     rels = [e.rel_type for e in req.edges]
     assert "COVERS_EVENT" in rels
-    assert "NEXT_EVENT" in rels
     assert "SUPPORTED_BY" in rels
     assert "SPOKEN_BY" in rels
     assert "INVOLVES" in rels
+    assert "TEMPORALLY_CONTAINS" in rels
 
     # All nodes/edges carry tenant_id for in-process validation.
     assert req.segments[0].tenant_id == "t"
@@ -45,6 +56,15 @@ def test_dialog_graph_upsert_v1_includes_knowledge_from_facts() -> None:
     turns = [
         {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
         {"dia_id": "D1:2", "speaker": "Assistant", "text": "Got it.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
+    ]
+    events = [
+        {
+            "summary": "User likes sci-fi movies",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+            "event_confidence": 0.8,
+        }
     ]
     facts = [
         {
@@ -65,6 +85,7 @@ def test_dialog_graph_upsert_v1_includes_knowledge_from_facts() -> None:
         turns=turns,
         memory_domain="dialog",
         facts_raw=facts,
+        events_raw=events,
         reference_time_iso="2025-01-01T00:00:00+00:00",
         turn_interval_seconds=60,
     )
@@ -74,3 +95,57 @@ def test_dialog_graph_upsert_v1_includes_knowledge_from_facts() -> None:
     assert any(e.rel_type == "DERIVED_FROM" and e.src_type == "Knowledge" and e.dst_type == "Event" for e in req.edges)
     assert any(e.rel_type == "STATED_BY" and e.src_type == "Knowledge" and e.dst_type == "Entity" for e in req.edges)
     assert any(e.rel_type == "CONTAINS" and e.src_type == "TimeSlice" and e.dst_type == "Knowledge" for e in req.edges)
+
+
+def test_dialog_graph_upsert_v1_maps_multi_session_turn_ids() -> None:
+    turns = [
+        {"dia_id": "D1:1", "speaker": "User", "text": "alpha"},
+        {"dia_id": "D1:2", "speaker": "Assistant", "text": "beta"},
+        {"dia_id": "D2:1", "speaker": "User", "text": "gamma"},
+        {"dia_id": "D2:2", "speaker": "Assistant", "text": "delta"},
+    ]
+    events = [
+        {
+            "summary": "Second session starts",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D2:1"],
+            "evidence_status": "mapped",
+        }
+    ]
+    facts = [
+        {
+            "op": "ADD",
+            "type": "fact",
+            "statement": "Gamma was mentioned",
+            "source_sample_id": "sess-multi",
+            "source_turn_ids": ["D2:1"],
+        }
+    ]
+    build = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-multi",
+        user_tokens=["u:alice"],
+        turns=turns,
+        memory_domain="dialog",
+        events_raw=events,
+        facts_raw=facts,
+        reference_time_iso="2025-01-01T00:00:00+00:00",
+        turn_interval_seconds=60,
+    )
+
+    expected_utt_id = generate_uuid("tkg.dialog.utterance", "t|sess-multi|3")
+    edges = build.request.edges
+    assert any(
+        e.rel_type == "SUPPORTED_BY"
+        and e.src_type == "Event"
+        and e.dst_type == "UtteranceEvidence"
+        and e.dst_id == expected_utt_id
+        for e in edges
+    )
+    assert any(
+        e.rel_type == "SUPPORTED_BY"
+        and e.src_type == "Knowledge"
+        and e.dst_type == "UtteranceEvidence"
+        and e.dst_id == expected_utt_id
+        for e in edges
+    )

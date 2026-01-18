@@ -745,6 +745,7 @@ LIMIT $limit
                 hits.append(
                     {
                         "event_id": props.get("id"),
+                        "logical_event_id": props.get("logical_event_id"),
                         "summary": props.get("summary"),
                         "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
                         "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),

@@ -535,6 +535,8 @@ def _build_client_meta(args: argparse.Namespace, *, user_id: str) -> Dict[str, A
         meta["stage2_enabled"] = bool(args.stage2_enabled)
     if args.stage3_extract is not None:
         meta["stage3_extract"] = bool(args.stage3_extract)
+    if getattr(args, "overwrite_existing", False):
+        meta["overwrite_existing"] = True
     return meta
 
 

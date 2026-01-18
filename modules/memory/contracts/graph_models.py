@@ -140,9 +140,17 @@ class Knowledge(Provenanced):
 class Event(Provenanced):
     id: str
     summary: str
+    desc: Optional[str] = None
     t_abs_start: Optional[datetime] = None
     t_abs_end: Optional[datetime] = None
     source: Optional[str] = None
+    logical_event_id: Optional[str] = None
+    source_turn_ids: Optional[List[str]] = None
+    evidence_status: Optional[str] = None
+    evidence_confidence: Optional[float] = None
+    event_confidence: Optional[float] = None
+    evidence_count: Optional[int] = None
+    topic_id: Optional[str] = None
     # P0-2: VLM structured output fields
     event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
     action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"

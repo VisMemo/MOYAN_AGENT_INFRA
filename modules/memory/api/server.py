@@ -1368,6 +1368,7 @@ async def _run_ingest_job(
     stage2_enabled = bool(stage2_enabled)
     stage2_skip_llm = bool(client_meta.get("stage2_skip_llm")) if client_meta.get("stage2_skip_llm") is not None else False
     stage3_extract = bool(client_meta.get("stage3_extract")) if client_meta.get("stage3_extract") is not None else True
+    overwrite_existing = bool(client_meta.get("overwrite_existing")) if client_meta.get("overwrite_existing") is not None else False
     if not marks:
         if not stage2_enabled or stage2_skip_llm:
             marks = default_marks_keep_all(turns)
@@ -1424,20 +1425,20 @@ async def _run_ingest_job(
     )
     try:
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
-        fact_extractor_override = None
+        tkg_extractor_override = None
         if llm_adapter is not None:
             try:
-                from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import (
-                    build_dialog_tkg_knowledge_extractor_v1_from_env,
+                from modules.memory.application.dialog_tkg_unified_extractor_v1 import (
+                    build_dialog_tkg_unified_extractor_v1_from_env,
                 )
 
-                fact_extractor_override = build_dialog_tkg_knowledge_extractor_v1_from_env(
+                tkg_extractor_override = build_dialog_tkg_unified_extractor_v1_from_env(
                     session_id=str(record.session_id),
                     reference_time_iso=None,
                     adapter=llm_adapter,
                 )
             except Exception:
-                fact_extractor_override = None
+                tkg_extractor_override = None
         ctx_token = set_llm_usage_context(
             LLMUsageContext(
                 tenant_id=str(record.tenant_id),
@@ -1463,9 +1464,10 @@ async def _run_ingest_job(
                 llm_policy=str(llm_policy),
                 extra_facts=list(extra_facts),
                 turn_marks=list(marks),
-                fact_extractor=fact_extractor_override,
+                tkg_extractor=tkg_extractor_override,
                 extract=bool(stage3_extract),
                 write_facts=bool(stage3_extract),
+                overwrite_existing=bool(overwrite_existing),
             )
         finally:
             reset_llm_usage_context(ctx_token)

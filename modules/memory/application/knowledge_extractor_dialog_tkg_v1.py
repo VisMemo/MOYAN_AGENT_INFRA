@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import os
 
 from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_env, build_llm_from_config
+from modules.memory.application.config import load_memory_config, get_dialog_event_settings
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 
@@ -206,12 +208,10 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
         all_items: List[Dict[str, Any]] = []
         seen: set[tuple[str, tuple[str, ...]]] = set()
 
-        for i in range(0, len(sess_indices), max_sessions):
-            chunk_indices = sess_indices[i : i + max_sessions]
-            chunk_turns: List[Dict[str, Any]] = []
-            for idx in chunk_indices:
-                chunk_turns.extend(list(sess_turns.get(idx, [])))
+        settings = get_dialog_event_settings(load_memory_config())
+        concurrency = max(1, int(settings.get("fact_extract_concurrency", 1)))
 
+        def _run_chunk(chunk_indices: List[int], chunk_turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             ctx = build_dialogue_context(
                 session_id=str(session_id),
                 turns=chunk_turns,
@@ -263,7 +263,37 @@ def build_dialog_tkg_knowledge_extractor_v1_from_env(
                     )
                 except Exception:
                     pass
-            for it in items:
+            return list(items)
+
+        chunks: List[Tuple[List[int], List[Dict[str, Any]]]] = []
+        for i in range(0, len(sess_indices), max_sessions):
+            chunk_indices = sess_indices[i : i + max_sessions]
+            chunk_turns: List[Dict[str, Any]] = []
+            for idx in chunk_indices:
+                chunk_turns.extend(list(sess_turns.get(idx, [])))
+            chunks.append((list(chunk_indices), list(chunk_turns)))
+
+        if concurrency <= 1 or len(chunks) <= 1:
+            for chunk_indices, chunk_turns in chunks:
+                items = _run_chunk(chunk_indices, chunk_turns)
+                for it in items:
+                    stmt = str(it.get("statement") or "").strip()
+                    stids = tuple(str(x).strip() for x in (it.get("source_turn_ids") or []) if str(x).strip())
+                    if not stmt or not stids:
+                        continue
+                    key = (stmt, stids)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    all_items.append(dict(it))
+        else:
+            collected: List[Dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=concurrency) as ex:
+                futures = {ex.submit(_run_chunk, idxs, ts): idxs for idxs, ts in chunks}
+                for future in as_completed(futures):
+                    items = future.result()
+                    collected.extend(items)
+            for it in collected:
                 stmt = str(it.get("statement") or "").strip()
                 stids = tuple(str(x).strip() for x in (it.get("source_turn_ids") or []) if str(x).strip())
                 if not stmt or not stids:

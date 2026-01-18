@@ -12,12 +12,22 @@ def test_dialog_tkg_utterance_index_builds_entries_with_mapping_ids() -> None:
         {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
         {"dia_id": "D1:2", "speaker": "Assistant", "text": "Got it.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
     ]
+    events = [
+        {
+            "summary": "User expresses preference for sci-fi",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1", "D1:2"],
+            "evidence_status": "mapped",
+            "event_confidence": 0.8,
+        }
+    ]
     g = build_dialog_graph_upsert_v1(
         tenant_id="t",
         session_id="sess-idx",
         user_tokens=["u:alice"],
         turns=turns,
         memory_domain="dialog",
+        events_raw=events,
         reference_time_iso="2025-01-01T00:00:00+00:00",
         turn_interval_seconds=60,
     )
@@ -41,4 +51,3 @@ def test_dialog_tkg_utterance_index_builds_entries_with_mapping_ids() -> None:
     assert e0.metadata.get("tkg_timeslice_id") == g.graph_ids["timeslice_id"]
     assert e0.metadata.get("tkg_segment_id") == g.graph_ids["segment_id"]
     assert e0.metadata.get("dedup_skip") is True
-

@@ -260,3 +260,48 @@ def test_retrieval_dialog_v2_merges_logical_and_tkg_event_ids_across_routes() ->
         assert any(call.get("event_id") == "tkg-ev-1" for call in store.calls if call.get("api") == "graph_explain_event_evidence")
 
     asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_returns_unmapped_utterance_evidence() -> None:
+    async def _run() -> None:
+        class _UnmappedStore(_StubStoreV2):
+            async def graph_search_v1(self, *, tenant_id: str, query: str, topk: int = 10, source_id=None, include_evidence: bool = True) -> dict:  # type: ignore[override]
+                return {"items": []}
+
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="u1",
+                                score=0.9,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Utterance only evidence"],
+                                    metadata={"tkg_utterance_id": "utt-1"},
+                                ),
+                            )
+                        ]
+                    )
+                return SearchResult(hits=[])
+
+        store = _UnmappedStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about unmapped evidence",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+        )
+
+        evidence_details = res.get("evidence_details") or []
+        assert any(item.get("unmapped_to_event") is True for item in evidence_details)
+
+    asyncio.run(_run())

@@ -58,6 +58,25 @@ memory:
       required: true
       mapping_strategy: none
 
+  dialog:
+    event_alignment:
+      top_k: 3
+      min_score: 0.35
+      embed_batch_size: 128
+      embed_concurrency: 8
+    event_gate:
+      min_event_confidence: 0.4
+      max_events_per_session: 0
+    event_supported_by_topk: 5
+    event_extract_concurrency: 8
+    fact_extract_concurrency: 4
+    event_ttl:
+      mapped: 0
+      weak: "7d"
+      unmapped: "discard"
+    event_segmentation:
+      max_turns: 120
+
   governance:
     ttl:
       episodic_default_seconds: 86400
@@ -87,7 +106,7 @@ memory:
       queue_maxsize: 0
       global_concurrency: 10
       per_tenant_concurrency: 3
-      job_timeout_s: 300
+      job_timeout_s: 900
       shutdown_grace_s: 30
       recover_stale_s: 3600
       retry_delay_s: 60
@@ -109,7 +128,7 @@ memory:
     graph:
       expand: true
       max_hops: 3
-      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE]
+      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE, SUPPORTED_BY, TEMPORALLY_CONTAINS, INVOLVES]
       min_weight: 1.0
       neighbor_cap_per_seed: 10
       hop1_boost: 1.0

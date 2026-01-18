@@ -6,6 +6,7 @@
 - **证据层（Perception）按 turn 写入**：每一轮对话对应一组 UtteranceEvidence / MediaSegment / TimeSlice 等证据节点，保留原始文本/媒资与时间对齐。
 - **事件层（Cognition）从 Session/话题段抽取 Event**：Event 表达承诺、决策、计划、事实陈述等高阶语义，不再把 turn 本身视作 Event；一个 Event 可覆盖多个 turn，反之亦可。
 - **知识层（Knowledge/Fact）在事件之上聚合**：形成长期可检索的事实记忆，并通过证据层保持可回放的 provenance。
+- **统一抽取**：事件与知识在一次 LLM 调用中同时产出（单次抽取全构建）。
 
 ---
 
@@ -41,8 +42,8 @@
 在证据层稳定写入后，我们在 **Cognition / 实体事件层** 抽取 Event：
 
 - 抽取单元：
-  - 以 **整段会话（Session）或话题段（topic segment）** 为窗口，运行对话事件抽取器
-    （例如：`dialog_tkg_event_extractor_v1`），
+  - 以 **整段会话（Session）或分段块（max_turns）** 为窗口，运行统一抽取器
+    （`dialog_tkg_unified_extractor_v1`），一次输出 **events + knowledge**；
   - 为每个相对独立的抽象语义事件创建 `Event{Atomic/Process/Composite, t_media_*, t_abs_*?, scene, summary, desc}`。
 
 - Event 与证据的关系：
@@ -78,7 +79,7 @@
 3) 将事件标记为 `evidence_status=weak`，下游 TTL/权重降级；
 4) 若仍无法对齐，事件视为 `unmapped`（可丢弃或短 TTL 冷存）。
 
-#### 1.3.3 事件抽取输出 Schema（强约束，唯一施工标准）
+#### 1.3.3 统一抽取输出 Schema（events + knowledge，唯一施工标准）
 **输入给模型时必须显式提供“可选 turn_id 列表”**，模型只能从列表中选择：
 
 允许的 turn_id 规范（任一格式均可）：
@@ -86,7 +87,7 @@
 - `D1:3` / `D1_3`（dialogue id）
 - `3`（纯数字 turn index）
 
-**事件输出 JSON 结构**（字段含义与约束如下）：
+**统一输出 JSON 结构**（字段含义与约束如下）：
 
 ```json
 {
@@ -104,6 +105,27 @@
       "time_hint": "optional free text time hint or null",
       "topic_id": "optional short label"
     }
+  ],
+  "knowledge": [
+    {
+      "statement": "Concise statement (include ABSOLUTE dates when relevant)",
+      "fact_type": "fact|preference|task|rule",
+      "speaker": "ActualName|Both|Unknown",
+      "importance": "low|medium|high",
+      "status": "open|done|cancelled|n/a",
+      "scope": "permanent|until_changed|temporary",
+      "source_turn_ids": ["D1:3", "D1:4"],
+      "mentions": ["Alice", "Bob"],
+      "temporal_grounding": [
+        {
+          "text": "original time expression",
+          "reference_time": "session date YYYY-MM-DD",
+          "estimated": "calculated absolute date YYYY-MM-DD",
+          "confidence": "high|medium|low"
+        }
+      ],
+      "rationale": "Optional short rationale"
+    }
   ]
 }
 ```
@@ -112,6 +134,8 @@
 - `summary` 必填；空串视为无效事件。
 - `event_type` 必填（Atomic/Process/Composite 三选一）。
 - `source_turn_ids` 必须是输入给模型的合法 ID 子集。
+- `knowledge.statement` 必填；`knowledge.source_turn_ids` 不能为空且必须合法。
+- 若 `knowledge` 含任何时间表达，`temporal_grounding` 必须非空且包含 reference_time + estimated + confidence。
 - `evidence_status` 必填：
   - `mapped`：`source_turn_ids` 非空。
   - `weak`：`source_turn_ids` 非空，但对齐可信度不足。
@@ -160,23 +184,26 @@ def repair_event_alignment(event, turns, vec_search):
 - `weak`：缩短 TTL 或降权；可限制 `SUPPORTED_BY` 数量。
 - `unmapped`：默认丢弃；若保留，必须短 TTL 且不可进入 NEXT_EVENT 序列。
 
-#### 1.3.5 事件抽取 Prompt 模板（强约束，必须使用）
+#### 1.3.5 统一抽取 Prompt 模板（强约束，必须使用）
 
 **System Prompt（固定）**
 ```text
-You are an information extraction system.
-Task: extract high-value semantic events from a full dialogue session.
+You are a specialized Temporal Knowledge Graph extraction system.
+Task: extract BOTH semantic events and long-term knowledge from the dialogue segment.
 Rules:
 1) Event != turn. Do not create an event per turn.
-2) Only output events with clear semantic value: commitments, decisions, plans, facts, state changes.
-3) You must attach evidence using source_turn_ids from the provided list.
-4) If you cannot align evidence, set evidence_status=unmapped and leave source_turn_ids empty.
-5) Output strict JSON. No extra text.
+2) Only output high-value events: commitments, decisions, plans, facts, state changes.
+3) Each output item MUST be grounded by evidence using source_turn_ids from the allowed list.
+4) If an event cannot be aligned, set evidence_status=unmapped and leave source_turn_ids empty.
+5) Knowledge items MUST include non-empty source_turn_ids; otherwise omit them.
+6) Output strict JSON. No extra text.
 ```
 
 **User Prompt（动态）**
 ```text
-Session ID: {{session_id}}
+Sample ID: {{session_id}}
+Session Index: {{session_idx}}
+Reference Time: {{reference_time}}
 Allowed turn_ids (you must choose from this list only):
 {{turn_id_list}}
 
@@ -198,6 +225,20 @@ Return JSON with schema:
       "participants": ["..."],
       "time_hint": "...",
       "topic_id": "..."
+    }
+  ],
+  "knowledge": [
+    {
+      "statement": "...",
+      "fact_type": "fact|preference|task|rule",
+      "speaker": "ActualName|Both|Unknown",
+      "importance": "low|medium|high",
+      "status": "open|done|cancelled|n/a",
+      "scope": "permanent|until_changed|temporary",
+      "source_turn_ids": ["..."],
+      "mentions": ["..."],
+      "temporal_grounding": [],
+      "rationale": "..."
     }
   ]
 }
@@ -264,16 +305,15 @@ D2:3 User: My new address is near Jing'an Temple.
 }
 ```
 
-#### 1.3.7 话题切分（长 Session 必须）
-当 session 过长（建议 > 80 turns 或 > 12k tokens），必须先做话题切分，再对每段抽事件：
+#### 1.3.7 长 Session 分段（max_turns）
+当 session 过长（建议 > 120 turns 或 > 12k tokens），必须先做分段，再对每段做统一抽取：
 
-**话题切分输出 Schema**
+**分段输出 Schema（内部结构，非对外接口）**
 ```json
 {
   "segments": [
     {
-      "topic_id": "string",
-      "summary": "string",
+      "session_idx": 1,
       "turn_id_range": ["D1:3", "D1:12"]
     }
   ]
@@ -282,17 +322,23 @@ D2:3 User: My new address is near Jing'an Temple.
 
 **强约束**
 - `turn_id_range` 必须来自输入 turn_id 列表，且为连续区间。
-- `topic_id` 必须短小稳定（<= 24 chars），用于事件归类与去重。
+- 不做显式话题切分；仅按 session 边界 + max_turns 切块。
 
 **执行顺序**
-1) 话题切分 → 2) 每段事件抽取 → 3) 证据对齐修复 → 4) 写图。
+1) 分段切分 → 2) 每段统一抽取 → 3) 证据对齐修复 → 4) 写图。
 
-### 1.4 知识层：从事件与证据中抽取 Facts/Knowledge
+补充执行细则：
+- **分段必须保持 session 边界**：先按 `session_idx` 分组，再在每个 session 内按 `max_turns` 切块。
+- **并行抽取**：每个 session/分段可并发调用（受并发上限控制），但结果需按 segment_index 稳定排序合并。
+- **对齐 embedding 批量化**：证据对齐阶段按 segment 聚合 turns / event queries，使用批量 embedding 降低请求次数。
+- **对齐 embedding 并发上限**：通过配置限制同时进行的 embedding 批量调用，避免供应商限流。
 
-在 Event 抽取完成后，我们在 **Knowledge/Fact 层** 进行长期记忆写入：
+### 1.4 知识层：统一抽取 Facts/Knowledge
+
+统一抽取器在同一次调用中输出 `knowledge` 列表，写入 **Knowledge/Fact 层**：
 
 - 抽取过程：
-  - 使用 `dialog_tkg_knowledge_extractor_v1` 对整段会话或事件窗口进行处理；
+  - 使用 `dialog_tkg_unified_extractor_v1` 对分段会话进行处理；
   - 为每条抽取出的事实创建 `Knowledge/Fact{schema_version, buckets_meta, data}` 节点。
 
 - 与事件/证据的关系（遵循终极图谱 Schema）：
@@ -451,7 +497,7 @@ D2:3 User: My new address is near Jing'an Temple.
   - OCCURS_AT 使用参与证据的时间范围推导；INVOLVES 依据抽取到的实体填充。
   - Session 不入图作为节点；仅保留 `TimeSlice(kind=dialog_session)` 与 `MediaSegment(modality=text)` 作为锚点。
   - 事件必须输出 `source_turn_ids/evidence_status/evidence_confidence/event_confidence`；缺失则触发对齐修复或丢弃。
-- **知识抽取（dialog_tkg_knowledge_extractor_v1）**：
+- **知识抽取（dialog_tkg_unified_extractor_v1 的 knowledge 输出）**：
   - DESCRIBES 指向 Event/Entity；SUPPORTED_BY 指向 UtteranceEvidence/Segment；source_turn_ids 保留审计。
 
 ### 5.2 检索链路改造点（retrieval dialog v2 五路）
@@ -504,20 +550,19 @@ D2:3 User: My new address is near Jing'an Temple.
   - 扩展 Event 模型：新增 `evidence_status/evidence_confidence/event_confidence/evidence_count/topic_id`（全部可选字段）。
   - 目的：事件治理与 TTL 策略有结构化落点。
 
-- `modules/memory/application/prompts/dialog_tkg_event_extractor_system_prompt_v1.txt`  
-  - 新增事件抽取 System Prompt（强约束 + JSON 输出）。
+- `modules/memory/application/prompts/dialog_tkg_unified_extractor_system_prompt_v1.txt`  
+  - 统一抽取 System Prompt（事件 + 知识 + 严格 JSON 输出）。
 
-- `modules/memory/application/event_extractor_dialog_tkg_v1.py`（新增）  
-  - 事件抽取入口：按本文件 1.3.3/1.3.5/1.3.7 规范产出结构化事件。
-  - 包含：话题切分（长 session）、事件抽取、合法 turn_id 校验。
+- `modules/memory/application/dialog_tkg_unified_extractor_v1.py`（新增）  
+  - 统一抽取入口：按本文件 1.3.3/1.3.5/1.3.7 规范产出 events + knowledge。
+  - 包含：session 边界分段（max_turns）、并发抽取、合法 turn_id 校验、事件证据对齐修复（批量 embedding + 并发限流）。
 
 - `modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`  
-  - 保持现有 facts 抽取；可选接入事件 extractor 的 trace hook（仅追踪，不混用产出）。
+  - 保留为 benchmark 对齐/对照参考，不再作为主流程入口。
 
 - `modules/memory/session_write.py`  
-  - 新增事件抽取阶段：在 facts 之前或并行（建议在 graph build 前完成）。
-  - 将事件结果传入图构建；对于 `unmapped` 事件按策略丢弃或短 TTL 冷存。
-  - trace 中记录 mapped/weak/unmapped 计数。
+  - 改为统一抽取入口：单次调用产出 events + knowledge，再写图/向量。
+  - 对 `unmapped` 事件按策略丢弃或短 TTL 冷存；trace 中记录 mapped/weak/unmapped 计数。
 
 - `modules/memory/domain/dialog_tkg_graph_v1.py`  
   - 重构：不再“每 turn 一个 Event”。  
@@ -535,7 +580,7 @@ D2:3 User: My new address is near Jing'an Temple.
 
 - `modules/memory/application/config.py` + `modules/memory/config/memory.config.yaml`  
   - 增加事件抽取与治理配置项（阈值/TTL/对齐策略）。  
-  - 示例：`memory.dialog.event_alignment.top_k`, `memory.dialog.event_alignment.min_score`, `memory.dialog.event_ttl.{mapped,weak,unmapped}`。
+- 示例：`memory.dialog.event_alignment.top_k`, `memory.dialog.event_alignment.min_score`, `memory.dialog.event_alignment.embed_batch_size`, `memory.dialog.event_ttl.{mapped,weak,unmapped}`。
 
 ### 7.2 图谱关系与字段映射
 - `Event.evidence_status` 决定 TTL 与是否进入 NEXT_EVENT。  
@@ -549,10 +594,14 @@ D2:3 User: My new address is near Jing'an Temple.
   理由：保守起步，优先减少噪声。
 - `memory.dialog.event_alignment.min_score = 0.35`  
   理由：对齐阈值下限，低于此值易误绑。
+- `memory.dialog.event_alignment.embed_batch_size = 128`  
+  理由：对齐阶段 turn/query embedding 批量化，减少网络请求次数。
+- `memory.dialog.event_alignment.embed_concurrency = 8`  
+  理由：embedding 并发上限，与抽取并发保持一致，减少排队等待。
 - `memory.dialog.event_gate.min_event_confidence = 0.4`  
   理由：初期放宽准入，后续可逐步收紧。
-- `memory.dialog.event_gate.max_events_per_session = 20`  
-  理由：防止长会话事件爆炸。
+- `memory.dialog.event_gate.max_events_per_session = 0`  
+  理由：不设上限，避免截断真实事件（0 表示不限制）。
 - `memory.dialog.event_supported_by_topk = 5`  
   理由：SUPPORTED_BY 证据上限，避免关系过饱和。
 - `memory.dialog.event_ttl.mapped = 0`  
@@ -570,11 +619,8 @@ D2:3 User: My new address is near Jing'an Temple.
 ## 8. 验收测试清单（能让结果一目了然）
 
 ### 8.1 单元测试（必须）
-- `modules/memory/tests/unit/test_dialog_tkg_event_extractor_schema.py`  
-  - 断言输出严格满足 Schema（枚举/必填/turn_id 合法性）。
-
-- `modules/memory/tests/unit/test_dialog_tkg_event_extractor_prompt_alignment.py`  
-  - 断言 System Prompt 与文档一致，防漂移。
+- `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`  
+  - 断言统一抽取 prompt 加载、解析与分段逻辑正确。
 
 - `modules/memory/tests/unit/test_dialog_tkg_graph_v1_event_mapping.py`  
   - 断言：Event 数量来自 extractor，不随 turn 数变化。  
