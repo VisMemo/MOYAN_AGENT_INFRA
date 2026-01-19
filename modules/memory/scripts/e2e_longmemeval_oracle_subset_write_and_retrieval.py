@@ -350,7 +350,7 @@ async def run_ingest(
         extract_trace: List[Dict[str, Any]] = []
         extracted_facts: List[Dict[str, Any]] = []
         extra_facts: Optional[List[Dict[str, Any]]] = None
-        fact_extractor = None
+        tkg_extractor = None
 
         if bool(reuse_facts_from_artifacts):
             facts, trace = _load_reuse_facts(str(it.question_id))
@@ -360,14 +360,14 @@ async def run_ingest(
 
         if bool(extract):
             try:
-                from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import (
-                    build_dialog_tkg_knowledge_extractor_v1_from_env,
+                from modules.memory.application.dialog_tkg_unified_extractor_v1 import (
+                    build_dialog_tkg_unified_extractor_v1_from_env,
                 )
 
                 def _trace_hook(payload: Dict[str, Any]) -> None:
                     extract_trace.append(dict(payload))
 
-                base_extractor = build_dialog_tkg_knowledge_extractor_v1_from_env(
+                base_extractor = build_dialog_tkg_unified_extractor_v1_from_env(
                     session_id=str(it.question_id),
                     reference_time_iso=str(reference_time_iso),
                     trace_hook=_trace_hook,
@@ -375,12 +375,16 @@ async def run_ingest(
                 )
                 if base_extractor is not None:
 
-                    def _extractor(turns_in: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                    def _extractor(turns_in: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
                         nonlocal extracted_facts
-                        extracted_facts = list(base_extractor(list(turns_in)))
-                        return list(extracted_facts)
+                        payload = base_extractor(list(turns_in))
+                        if isinstance(payload, dict):
+                            extracted_facts = list(payload.get("knowledge") or [])
+                        else:
+                            extracted_facts = []
+                        return {"events": list(payload.get("events") or []) if isinstance(payload, dict) else [], "knowledge": list(extracted_facts)}
 
-                    fact_extractor = _extractor
+                    tkg_extractor = _extractor
             except Exception as exc:
                 extract_trace.append({"stage": "extractor_build_error", "error": f"{type(exc).__name__}: {str(exc)[:240]}"})
 
@@ -399,7 +403,7 @@ async def run_ingest(
                 extract=bool(extract),
                 llm_policy=str(llm_policy),
                 graph_policy=str(graph_policy),
-                fact_extractor=fact_extractor,
+                tkg_extractor=tkg_extractor,
                 reference_time_iso=str(reference_time_iso),
                 extra_facts=extra_facts,
             )

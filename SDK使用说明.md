@@ -174,6 +174,8 @@ graph TD
     class Stage2,Stage3,Mixer,Reranker,WR_Graph,WR_Vector,RD_Graph,RD_Vector server
 ```
 
+补充：Stage3 采用**统一抽取**（事件 + 知识同一次 LLM 输出），按 session 边界 + max_turns 分段并发，降低长会话阻塞与延迟。
+
 ## 目录
 - **第一部分：Agent 集成与使用**
     - 1. 核心概念：turn / session / append / commit / retrieve
@@ -382,6 +384,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
     "client_tz": "Asia/Shanghai",
     "client_clock_source": "device",
     "import_mode": false,
+    "overwrite_existing": false,
     "llm_mode": "byok|platform",
     "llm_provider": "openai|anthropic|azure|...",
     "llm_model": "gpt-4o-mini|claude-3.5-sonnet|...",
@@ -394,6 +397,7 @@ SDK 的设计哲学是 **"Fail Loudly"**（明确报错），但在 Agent 中你
 ```
 说明：
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
+- `client_meta.overwrite_existing=true` 可强制覆盖同 `session_id` 的历史写入，便于重跑与纠错；建议配合新的 `commit_id` 使用。
 - `POST /ingest/dialog/v1` 始终快速返回 `202 Accepted`，仅表示“任务已接收”；Stage2/Stage3 在服务端异步执行。
 - `wait=true` 同步等待语义已取消（会返回 `400 wait_not_supported`）。如需确认完成，请轮询 `GET /ingest/jobs/{job_id}`（SDK 的 `handle.wait()` 已封装）。
 - `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），仅用于手动触发入队，不对外推荐。
@@ -477,6 +481,38 @@ Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, 
 - `client_meta.llm_*` 传入时，`with_answer=true` 将优先走请求中的 LLM 配置；未提供则走平台默认配置。
 - `usage` 为请求级回执（聚合统计），`debug=true` 时可能包含 `usage.details`。
 - 若底层为 OpenRouter，会使用 `/api/v1/generation` 拉取真实 cost，回填 `usage.cost_usd`。
+- 若仅命中证据且未能回链 Event，`evidence_details` 将返回 `unmapped_to_event=true`，此类条目可能没有 `event_id`，但仍可用于回放/QA。
+
+**`evidence_details` 字段（dialog_v2 完整说明）**：
+- `event_id`：逻辑事件 ID（对标 benchmark）；未映射时可能为 `null`。
+- `tkg_event_id`：TKG 事件 ID（存在则用于 explain）。
+- `score`：融合后的最终分数。
+- `source`：主来源（如 `event_search` / `fact_search` / `reference_trace` / `event_search_graph` / `event_search_utterance_vec` / `utterance_search_unmapped`）。
+- `text`：证据文本（短摘要或原句片段）。
+- `timestamp`：证据时间（ISO 字符串）。
+- `_base_score`：主路召回得分（未开启时可能为 `null`）。
+- `_recency_score`：时间新鲜度加权（未开启时可能为 `null`）。
+- `_multi_bonus`：多路命中加成（0~4）。
+- `sources`：命中的路由集合（如 `["graph","vec","knowledge"]`）。
+- `route_scores`：各路得分明细 `{graph, vec, knowledge, entity, time}`。
+- `tkg_explain`：当 `tkg_explain=true` 时返回图解释 bundle（含 `event/entities/places/timeslices/evidences/utterances/knowledge`）。
+- `unmapped_to_event`：仅“未映射证据”返回 `true`。
+- `evidence_id`/`utterance_id`：未映射证据的原始索引 ID（可回放）。
+
+**未映射证据示例**（仅在 `event_id/tkg_event_id` 缺失时出现）：
+```json
+{
+  "event_id": null,
+  "tkg_event_id": null,
+  "score": 0.72,
+  "source": "utterance_search_unmapped",
+  "text": "……",
+  "timestamp": "2025-01-01T10:00:00Z",
+  "unmapped_to_event": true,
+  "evidence_id": "utt-1",
+  "utterance_id": "utt-1"
+}
+```
 
 ## 12. curl 示例
 可以直接复制验证：

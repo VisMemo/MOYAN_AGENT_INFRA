@@ -592,7 +592,7 @@ graph LR
 | `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn 契约） |
 | `commit_id` | `string \| null` | 否 | `null` | 幂等 key；重复提交返回同一 job |
 | `cursor.base_turn_id` | `string \| null` | 否 | `null` | 客户端已提交到的 turn 位置 |
-| `client_meta` | `object \| null` | 否 | `null` | `client_tz/client_clock_source/import_mode/llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url` |
+| `client_meta` | `object \| null` | 否 | `null` | `client_tz/client_clock_source/import_mode/overwrite_existing/llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url` |
 | `llm_policy` | `string` | 否 | `require` | `require \| best_effort` |
 
 Turn 契约（推荐）：
@@ -625,6 +625,7 @@ Turn 契约（推荐）：
 - `client_meta.import_mode=true` 表示历史导入/回放，服务端会标记 `time_quality=imported` 并跳过 skew 判定。
 - `commit_id` 重复提交会直接返回旧 job（`accepted_turns=0`）。
 - `client_meta.llm_*` 传入时，服务端优先使用请求中的 LLM 配置（视为 BYOK）；未提供则走平台默认配置。
+- `client_meta.overwrite_existing=true` 将强制覆盖同 `session_id` 的历史写入，适用于重跑/纠错；建议配合新的 `commit_id`。
 - 默认行为：`POST /ingest/dialog/v1` 始终快速返回 `202 Accepted`，仅表示“任务已接收”；Stage2/Stage3 在服务端异步执行。
 - `wait=true` 同步等待语义已取消（会返回 `400 wait_not_supported`）。如需确认完成，请轮询 `GET /ingest/jobs/{job_id}`。
 - `POST /ingest/jobs/execute` 为内部兼容接口（仅 admin/signed），仅用于手动触发入队，不对外推荐使用。
@@ -713,6 +714,22 @@ Turn 契约（推荐）：
 }
 ```
 
+**`evidence_details` 字段（dialog_v2 完整说明）**：
+- `event_id`：逻辑事件 ID（对标 benchmark）；未映射时可能为 `null`。
+- `tkg_event_id`：TKG 事件 ID（存在则用于 explain）。
+- `score`：融合后的最终分数。
+- `source`：主来源（如 `event_search` / `fact_search` / `reference_trace` / `event_search_graph` / `event_search_utterance_vec` / `utterance_search_unmapped`）。
+- `text`：证据文本（短摘要或原句片段）。
+- `timestamp`：证据时间（ISO 字符串）。
+- `_base_score`：主路召回得分（未开启时可能为 `null`）。
+- `_recency_score`：时间新鲜度加权（未开启时可能为 `null`）。
+- `_multi_bonus`：多路命中加成（0~4）。
+- `sources`：命中的路由集合（如 `["graph","vec","knowledge"]`）。
+- `route_scores`：各路得分明细 `{graph, vec, knowledge, entity, time}`。
+- `tkg_explain`：当 `tkg_explain=true` 时返回图解释 bundle（含 `event/entities/places/timeslices/evidences/utterances/knowledge`）。
+- `unmapped_to_event`：仅“未映射证据”返回 `true`。
+- `evidence_id`/`utterance_id`：未映射证据的原始索引 ID（可回放）。
+
 BYOK 行为（基于 `client_meta`）：
 - 如果 `client_meta.llm_*` 能解析出 LLM 配置（`llm_provider/llm_model/llm_api_key`），本次请求优先使用该配置（视为 BYOK 路径），`llm_mode` 仅作来源标记。
 - 若 `client_meta` 缺省或配置不完整/解析失败，则回落平台默认配置（环境变量/配置文件）。
@@ -720,6 +737,9 @@ BYOK 行为（基于 `client_meta`）：
 Usage 回执：
 - 默认返回 `usage`（请求级聚合），`debug=true` 时可能包含更详细的 `usage.details`。
 - OpenRouter 计费：当底层为 OpenRouter 时，会使用 `/api/v1/generation` 获取真实 token 与 cost 并回填到 `usage.cost_usd`。
+
+补充说明：
+- 若仅命中证据且未能回链 Event，`evidence_details` 将返回 `unmapped_to_event=true`，此类条目可能没有 `event_id`，但仍可用于回放/QA。
 
 ### 5.6 检索（POST `/search`）
 
@@ -1034,7 +1054,7 @@ POST body（`ModalityWeightsBody`）：
 | `turns` | `object[]` | 是 | - | turn 列表（见下方 Turn Schema） |
 | `commit_id` | `string \| null` | 否 | `null` | 幂等键（同 `session_id` 下重复提交会返回同一个 `job_id`） |
 | `cursor` | `{base_turn_id?: string\|null} \| null` | 否 | `null` | 游标对齐（增量场景建议填“上次已提交的最后一个 turn_id”） |
-| `client_meta` | `object \| null` | 否 | `null` | 客户端控制参数/元信息（含 `llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url`） |
+| `client_meta` | `object \| null` | 否 | `null` | 客户端控制参数/元信息（含 `overwrite_existing/llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url`） |
 | `llm_policy` | `string` | 否 | `require` | LLM 策略：`require` 表示缺 LLM 则 job 失败/重试 |
 
 Turn Schema（最小可用）：
@@ -1228,6 +1248,8 @@ graph TD
     style TKG fill:#e8f5e9
     style Vec fill:#e8f5e9
 ```
+
+补充：Stage3 的 LLM 抽取采用**统一抽取**（事件 + 知识同一次输出），按 session 边界 + max_turns 分段并发，减少阻塞与超时风险。
 
 
 ### 9.1 你应该在什么时候调用

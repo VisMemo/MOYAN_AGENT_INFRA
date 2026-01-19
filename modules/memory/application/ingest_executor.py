@@ -19,7 +19,7 @@ class IngestExecutorConfig:
     queue_maxsize: int = 0
     global_concurrency: int = 2
     per_tenant_concurrency: int = 1
-    job_timeout_s: int = 300
+    job_timeout_s: int = 900
     shutdown_grace_s: int = 30
     recover_stale_s: int = 3600
     retry_delay_s: int = 60

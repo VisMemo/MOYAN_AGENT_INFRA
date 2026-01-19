@@ -61,9 +61,9 @@ def test_session_write_graph_upsert_best_effort_calls_graph_upsert() -> None:
         assert r["trace"]["graph_upsert_status"] == "ok"
         assert len(store.graph_reqs) == 1
         req = store.graph_reqs[0]
-        assert len(req.events) >= 1
+        assert len(req.events) == 0
         assert len(req.utterances) >= 1
-        assert any(e.rel_type == "SUPPORTED_BY" for e in req.edges)
+        assert any(e.rel_type == "CONTAINS_EVIDENCE" for e in req.edges)
 
     asyncio.run(_run())
 

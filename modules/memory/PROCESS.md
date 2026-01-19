@@ -2488,3 +2488,292 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 - 验证（Test）
   - `PYTHONPATH="" pytest -v modules/memory/tests/unit/test_pg_ingest_job_store.py`
   - 结果：**6 passed, 3 skipped**（集成测试需要 PostgreSQL 连接）
+
+
+---
+
+## 75. Feature：Dialog TKG 事件抽取与证据对齐（2026-01-18）
+
+- 背景（Why）
+  - 现有写入将 turn 直接物化为 Event，语义层噪声大、事件数量爆炸，且“证据/事件/事实”层次不清。
+  - 需要落实“turn=证据、event=抽象语义”的写入/检索规范，并保证回链与可解释性。
+
+- 实现（What）
+  - 事件抽取模块：`modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - 新增 Event 抽取与对齐修复逻辑（会话级抽取 + 证据对齐兜底）。
+    - 分段逻辑修正为“先按 session 边界，再按 max_turns 切分”；并发抽取可配置。
+  - 新增 Prompt：`modules/memory/application/prompts/dialog_tkg_event_extractor_system_prompt_v1.txt`。
+  - 写入链路：`modules/memory/session_write.py`
+    - 接入事件抽取器（可注入/可退化），并按 `evidence_status`/`event_confidence` 应用门控与 TTL。
+  - 图构建：`modules/memory/domain/dialog_tkg_graph_v1.py`
+    - Event 不再按 turn 生成；从事件抽取结果物化 Event。
+    - 事件与证据通过 `SUPPORTED_BY` 对齐；新增 `TEMPORALLY_CONTAINS` 边锚定 Utterance。
+  - 向量索引：`modules/memory/domain/dialog_tkg_vector_index_v1.py`
+    - Utterance 索引允许无事件映射；仅在单事件对齐时写入 `tkg_event_id`。
+  - 检索回链：`modules/memory/retrieval.py`
+    - Utterance 命中无事件时返回 evidence，并标注 `unmapped_to_event=true`。
+  - 配置新增：`modules/memory/config/memory.config.yaml` + `modules/memory/config/hydra/memory.yaml`
+    - 增加 `memory.dialog.*` 事件抽取/对齐/TTL/裁剪参数。
+    - 图白名单扩展支持 `SUPPORTED_BY/TEMPORALLY_CONTAINS/INVOLVES`。
+  - SDK/API 文档同步：
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
+
+- 验证（Test）
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+    modules/memory/tests/unit/test_dialog_tkg_graph_v1.py \
+    modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py \
+    modules/memory/tests/unit/test_retrieval_dialog_v2.py \
+    modules/memory/tests/unit/test_dialog_tkg_event_extractor_basics.py \
+    modules/memory/tests/integration/test_session_write_event_pipeline.py`
+  - 结果：**12 passed**
+
+
+---
+
+## 76. Feature：Dialog TKG 统一抽取（Events + Knowledge 同次输出）（2026-01-19）
+
+- 背景（Why）
+  - 事件/知识分两次 LLM 调用导致延迟叠加与超时风险；session 过长时阻塞更明显。
+  - 需要把 event + knowledge 统一为单次抽取，配合 session 边界分段与并发降低延迟。
+
+- 实现（What）
+  - 新增统一抽取器：`modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 单次输出 `events + knowledge`，支持 session 边界分段 + max_turns 切块 + 并发抽取。
+    - 内置事件证据对齐修复（weak/unmapped 兜底）。
+  - 新增 Prompt：`modules/memory/application/prompts/dialog_tkg_unified_extractor_system_prompt_v1.txt`。
+  - 写入链路：`modules/memory/session_write.py`
+    - 切换为统一抽取入口，仅一次 LLM 调用链产出 events+knowledge。
+  - 异步服务：`modules/memory/api/server.py`
+    - Stage3 改用统一抽取器（BYOK 适配）。
+  - 测试与脚本更新：
+    - `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`（新增）
+    - session_write 相关单测与集成测更新为 tkg_extractor。
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
+
+- 验证（Test）
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+    modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
+    modules/memory/tests/integration/test_session_write_event_pipeline.py \
+    modules/memory/tests/unit/test_session_write_api.py \
+    modules/memory/tests/unit/test_session_write_llm_required.py \
+    modules/memory/tests/unit/test_session_write_llm_missing_marker.py`
+  - 结果：**12 passed**
+
+
+---
+
+## 77. Config：提升统一抽取并发与 Stage3 超时（2026-01-19）
+
+- 背景（Why）
+  - 长会话 Stage3 易超时；统一抽取并发上限偏低导致波次过多。
+
+- 实现（What）
+  - 并发上限提升：
+    - `memory.dialog.event_extract_concurrency: 8`
+    - 配置文件：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+    - 默认值同步：`modules/memory/application/config.py`
+  - Stage3 超时提升：
+    - `memory.ingest.executor.job_timeout_s: 900`
+    - 配置文件：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+    - 默认值同步：`modules/memory/application/config.py`
+    - 执行器默认值：`modules/memory/application/ingest_executor.py`
+
+- 验证（Test）
+  - 未新增用例（配置调整）；沿用既有 ingest executor 单测。
+
+
+---
+
+## 78. Perf：证据对齐 Embedding 批量化与并发上限（2026-01-19）
+
+- 背景（Why）
+  - 证据对齐阶段对每个 turn 逐条 embedding，导致大量串行请求与 Stage3 堵塞。
+  - 需要引入批量 embedding 与并发上限，减少请求次数并稳定吞吐。
+
+- 实现（What）
+  - 批量对齐：`modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 证据对齐改为批量 embedding（turns + event queries），空事件直接跳过对齐。
+    - 增加 `alignment_embed_batch_size` / `alignment_embed_concurrency` 参数读取与并发信号量。
+  - Embedding 适配：`modules/memory/application/embedding_adapter.py`
+    - OpenAI 兼容 embedding 支持批量 HTTP 请求（list input）。
+    - Session 改为 thread-local，移除全局锁以释放并发。
+    - 缓存包装保留 `encode_batch` 能力，确保上层能调用批量接口。
+  - 配置补齐：
+    - `memory.dialog.event_alignment.embed_batch_size: 128`
+    - `memory.dialog.event_alignment.embed_concurrency: 8`
+    - 覆盖：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`、默认值 `modules/memory/application/config.py`
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
+
+- 验证（Test）
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+    modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`
+  - 结果：**4 passed**
+
+
+---
+
+## 79. Fix：Ingest overwrite_existing 透传（2026-01-19）
+
+- 背景（Why）
+  - e2e 重跑时 `--overwrite-existing` 未生效，Stage3 命中旧 marker 直接跳过，导致 graph/vector 不更新。
+
+- 实现（What）
+  - 请求透传：`MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`
+    - `--overwrite-existing` 下发到 `client_meta.overwrite_existing=true`。
+  - Stage3 透传：`modules/memory/api/server.py`
+    - 从 `client_meta.overwrite_existing` 读取并传入 `session_write(..., overwrite_existing=...)`。
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
+  - 单测新增：
+    - `modules/memory/tests/unit/test_ingest_job_overwrite_existing.py`
+
+- 验证（Test）
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+    modules/memory/tests/unit/test_ingest_job_overwrite_existing.py`
+  - 结果：**1 skipped**（fastapi 未安装）
+
+
+---
+
+## 80. Config：取消事件上限截断（2026-01-19）
+
+- 背景（Why）
+  - 全局 `max_events_per_session` 截断会丢失后续 session 的真实事件，覆盖面不足。
+
+- 实现（What）
+  - 默认与配置统一为“不截断”：
+    - `memory.dialog.event_gate.max_events_per_session: 0`（0 表示无限制）
+    - 覆盖：`modules/memory/application/config.py`、`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
+  - 单测新增：
+    - `modules/memory/tests/unit/test_dialog_event_settings_defaults.py`
+
+- 验证（Test）
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+    modules/memory/tests/unit/test_dialog_event_settings_defaults.py`
+  - 结果：**1 passed**
+
+
+---
+
+## 81. TKG 回链修复 + overwrite 图清理 + reference time 稳定（2026-01-19）
+
+- 背景（Why）
+  - 多 session 输入时，`D2:1` 这类 turn_id 被解析成 `1`，导致事件/知识证据回链错位。
+  - `overwrite_existing` 仅清理旧 fact 向量，图侧事件/边残留，召回可能污染。
+  - 统一抽取在无 session 时间时每段使用 `datetime.now()`，并发分段会造成 reference time 不一致。
+
+- 实现（What）
+  - 回链修复：
+    - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 建立 `{turn_id/dia_id -> index}` 映射，优先按字典定位；数字尾部仅作为兜底。
+  - overwrite 图清理：
+    - `modules/memory/session_write.py`
+    - `overwrite_existing && write_events` 时调用 `purge_source(source_id="dialog::{session_id}")`，确保图与向量一致。
+  - reference time 稳定：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - extractor 构建时一次性确定 fallback reference time，并用于所有分段上下文。
+  - 单测新增：
+    - `modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
+    - `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`
+    - `modules/memory/tests/unit/test_session_write_api.py`
+
+- 验证（Test）
+  - `pytest -q \
+    MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_dialog_tkg_graph_v1.py \
+    MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
+    MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_session_write_api.py`
+  - 结果：**13 passed**
+
+
+---
+
+## 82. E2E 验证：conv-30 端到端写入 + 检索（2026-01-19）
+
+- 背景（Why）
+  - 在回链/overwrite/reference_time 修复后，进行一次端到端验证。
+
+- 验证（Test）
+  - `MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`（conv-30，含 ingest+retrieval+judge）
+  - 关键指标：
+    - Stage3 完成约 61s
+    - `graph_nodes_written=71`
+    - `vector_points_written=522`
+    - Judge accuracy：**0.864**（results 105）
+  - 输出目录：
+    - `MOYAN_AGENT_INFRA/benchmark/outputs/run_034_20260119_012115_conv-30/`
+
+---
+
+## 83. 统一抽取稳健性与覆盖提升（事件置信度/多事件回链/并发安全）（2026-01-19）
+
+- 背景（Why）
+  - Review 指出：事件置信度缺失会被静默丢弃、overwrite 清理存在一致性风险、`max_events_per_session` 全局截断、multi‑event 回链缺失、并发 LLM 调用线程安全隐患。
+
+- 实现（What）
+  - 事件置信度缺失不再归零：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - 缺失/空值保持为 `None`，不触发 `min_event_confidence` 丢弃。
+  - 按 session 截断事件数：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - `max_events_per_session` 从“全局截断”改为“按 session 计数”。
+  - 并发安全：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - extractor 内部改为线程本地 LLM adapter，避免多线程共享潜在非线程安全对象。
+  - multi‑event 回链增强：
+    - `modules/memory/domain/dialog_tkg_vector_index_v1.py`
+    - `modules/memory/retrieval.py`
+    - utterance metadata 写入 `tkg_event_ids`（多事件）；检索端支持多事件映射回链。
+  - overwrite 一致性策略调整：
+    - `modules/memory/session_write.py`
+    - 仅当 graph store 支持 `upsert_graph_v0` 时，overwrite 自动提升为 `graph_policy=require`，避免图失败导致 vector‑only 状态。
+
+- 验证（Test）
+  - `pytest -q \
+    modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
+    modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py \
+    modules/memory/tests/unit/test_retrieval_dialog_v2.py \
+    modules/memory/tests/unit/test_session_write_api.py`
+  - 结果：**21 passed**
+
+---
+
+## 84. 统一抽取正则修复与覆盖写入失败兜底（2026-01-19）
+
+- 背景（Why）
+  - PR Review 指出统一抽取中的参考时间解析正则失效；覆盖写入时 purge 成功但 graph upsert 失败会导致图空洞。
+
+- 实现（What）
+  - 修复参考时间解析正则：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 使用正确的 `\d` 捕获，确保 `hh:mm am/pm on Month day, year` 能解析。
+  - 覆盖写入失败兜底：
+    - `modules/memory/session_write.py`
+    - 若 purge 已成功而 graph upsert 失败，强制失败并触发重试，避免静默空洞。
+
+- 验证（Test）
+  - 未新增测试（修复点局部且已有相关单测覆盖）。
+
+---
+
+## 85. 逻辑事件 ID 冲突规避（2026-01-19）
+
+- 背景（Why）
+  - 同一 turn 抽取多事件时，使用首个 turn 生成 `logical_event_id` 会冲突并导致检索合并。
+
+- 实现（What）
+  - 仅在“单 turn 且该 turn 只对应一个事件”时设置 `logical_event_id`，避免多事件合并：
+    - `modules/memory/domain/dialog_tkg_graph_v1.py`
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`

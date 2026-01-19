@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from modules.memory.contracts.memory_models import MemoryEntry, SearchFilters
 from modules.memory.contracts.graph_models import GraphUpsertRequest
+from modules.memory.application.config import load_memory_config, get_dialog_event_settings, get_graph_settings
 from modules.memory.ports.memory_port import MemoryPort
 from modules.memory.domain.dialog_text_pipeline_v1 import (
     generate_uuid,
@@ -14,7 +15,7 @@ from modules.memory.domain.dialog_text_pipeline_v1 import (
 )
 
 
-FactExtractor = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
+UnifiedExtractor = Callable[[List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]]]
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,82 @@ def _merge_forget_policy(policies: Sequence[Optional[str]]) -> Optional[str]:
     if vals:
         return "temporary"
     return None
+
+
+def _parse_ttl_seconds(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    if s in {"discard", "drop", "none"}:
+        return None
+    if s.isdigit():
+        return int(s)
+    unit = s[-1]
+    try:
+        num = float(s[:-1])
+    except Exception:
+        return None
+    if unit == "s":
+        return int(num)
+    if unit == "m":
+        return int(num * 60)
+    if unit == "h":
+        return int(num * 3600)
+    if unit == "d":
+        return int(num * 86400)
+    return None
+
+
+def _apply_event_policy(
+    events_raw: Sequence[Dict[str, Any]],
+    *,
+    settings: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], Dict[str, int]]:
+    out: List[Dict[str, Any]] = []
+    stats = {"mapped": 0, "weak": 0, "unmapped": 0, "dropped": 0}
+    min_conf = float(settings.get("min_event_confidence", 0.4))
+    ttl_mapped = settings.get("ttl_mapped", 0)
+    ttl_weak = settings.get("ttl_weak", "7d")
+    ttl_unmapped = settings.get("ttl_unmapped", "discard")
+    supported_by_topk = int(settings.get("supported_by_topk", 5))
+    for ev in events_raw or []:
+        if not isinstance(ev, dict):
+            continue
+        status = str(ev.get("evidence_status") or "").strip().lower() or "mapped"
+        if status not in {"mapped", "weak", "unmapped"}:
+            status = "mapped"
+        ev_conf = None
+        try:
+            ev_conf = float(ev.get("event_confidence")) if ev.get("event_confidence") is not None else None
+        except Exception:
+            ev_conf = None
+        if ev_conf is not None and ev_conf < min_conf:
+            stats["dropped"] += 1
+            continue
+        if status == "unmapped":
+            stats["unmapped"] += 1
+            if str(ttl_unmapped).strip().lower() in {"discard", "drop"}:
+                stats["dropped"] += 1
+                continue
+        elif status == "weak":
+            stats["weak"] += 1
+        else:
+            stats["mapped"] += 1
+        ttl_val = ttl_mapped if status == "mapped" else ttl_weak if status == "weak" else ttl_unmapped
+        ttl_seconds = _parse_ttl_seconds(ttl_val)
+        if ttl_seconds is not None:
+            ev["ttl_seconds"] = ttl_seconds
+        src_ids = list(ev.get("source_turn_ids") or [])
+        if supported_by_topk > 0 and len(src_ids) > supported_by_topk:
+            ev["supported_turn_ids"] = src_ids[:supported_by_topk]
+        else:
+            ev["supported_turn_ids"] = list(src_ids)
+        out.append(ev)
+    return out, stats
 
 
 def _apply_marks_to_facts(
@@ -350,13 +427,13 @@ async def session_write(
     graph_upsert: bool = True,
     graph_policy: str = "best_effort",  # require | best_effort
     llm_policy: str = "require",  # require | best_effort
-    fact_extractor: Optional[FactExtractor] = None,
+    tkg_extractor: Optional[UnifiedExtractor] = None,
     reference_time_iso: Optional[str] = None,
     turn_interval_seconds: int = 60,
     extra_facts: Optional[Sequence[Dict[str, Any]]] = None,
     turn_marks: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Dialogue session ingestion (TKG-first): turns -> Knowledge (LLM) -> TKG graph + vector indexes.
+    """Dialogue session ingestion (TKG-first): turns -> unified LLM extraction (events + knowledge) -> TKG graph + vector indexes.
 
     Key properties:
     - session_id idempotency via session_marker
@@ -476,58 +553,84 @@ async def session_write(
     )
 
     try:
+        graph_policy_norm = str(graph_policy or "best_effort").lower()
+        if overwrite_existing and write_events:
+            graph_store = getattr(store, "graph", None)
+            if callable(getattr(graph_store, "upsert_graph_v0", None)):
+                graph_policy_norm = "require"
+        trace["graph_policy_effective"] = graph_policy_norm
         await store.write([marker_in_progress], links=None, upsert=True)
     except Exception as e:
         # Marker is best-effort; do not block the main write.
         trace["marker_write_in_progress_error"] = str(e)[:200]
 
     try:
-        # 4) Build Knowledge/Facts (LLM extraction; required by default via llm_policy="require")
+        # 4) Unified TKG extraction (events + knowledge) via single LLM call series.
         facts_raw: List[Dict[str, Any]] = []
+        events_raw: List[Dict[str, Any]] = []
         facts_skipped_reason: Optional[str] = None
-        if extract and write_facts:
-            if fact_extractor is None:
-                # Default extractor (BYOK/platform-managed) aligned with benchmark v2 TKG knowledge prompt/schema.
+        events_skipped_reason: Optional[str] = None
+        event_stats: Dict[str, int] = {}
+
+        if not extract:
+            facts_skipped_reason = "extract_disabled"
+            events_skipped_reason = "extract_disabled"
+        elif not write_facts and not write_events:
+            facts_skipped_reason = "write_facts_disabled"
+            events_skipped_reason = "write_events_disabled"
+        else:
+            if tkg_extractor is None:
                 try:
-                    from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import (
-                        build_dialog_tkg_knowledge_extractor_v1_from_env,
+                    from modules.memory.application.dialog_tkg_unified_extractor_v1 import (
+                        build_dialog_tkg_unified_extractor_v1_from_env,
                     )
 
-                    fact_extractor = build_dialog_tkg_knowledge_extractor_v1_from_env(
+                    tkg_extractor = build_dialog_tkg_unified_extractor_v1_from_env(
                         session_id=str(session_id),
                         reference_time_iso=reference_time_iso,
                     )
-                    if fact_extractor is not None:
-                        trace["fact_extractor"] = "dialog_tkg_knowledge_from_env"
+                    if tkg_extractor is not None:
+                        trace["tkg_extractor"] = "dialog_tkg_unified_from_env"
                 except Exception:
-                    fact_extractor = None
+                    tkg_extractor = None
 
-            if fact_extractor is None:
+            if tkg_extractor is None:
                 if str(llm_policy or "best_effort").lower() == "require":
-                    raise RuntimeError("LLM TKG knowledge extractor is not configured (llm_policy=require).")
+                    raise RuntimeError("LLM TKG unified extractor is not configured (llm_policy=require).")
                 facts_skipped_reason = "llm_missing"
-                facts_raw = []
+                events_skipped_reason = "llm_missing"
             else:
-                out = await asyncio.to_thread(fact_extractor, list(turns_norm))
-                if isinstance(out, dict) and isinstance(out.get("facts"), list):
-                    facts_raw = list(out.get("facts") or [])
-                elif isinstance(out, list):
-                    facts_raw = list(out)
+                out = await asyncio.to_thread(tkg_extractor, list(turns_norm))
+                if isinstance(out, dict):
+                    if write_events:
+                        events_raw = list(out.get("events") or [])
+                    if write_facts:
+                        facts_raw = list(out.get("knowledge") or [])
                 else:
                     facts_raw = []
-        else:
-            facts_raw = []
-            if not extract:
-                facts_skipped_reason = "extract_disabled"
-            elif not write_facts:
-                facts_skipped_reason = "write_facts_disabled"
+                    events_raw = []
+
+                if not write_facts:
+                    facts_skipped_reason = "write_facts_disabled"
+                if not write_events:
+                    events_skipped_reason = "write_events_disabled"
+
         if facts_skipped_reason:
             trace["facts_skipped_reason"] = facts_skipped_reason
+        if events_skipped_reason:
+            trace["events_skipped_reason"] = events_skipped_reason
 
         if extra_facts:
             facts_raw.extend([dict(x) for x in extra_facts if isinstance(x, dict)])
         if marks_by_index:
             facts_raw = _apply_marks_to_facts(facts_raw, marks_by_index)
+
+        if events_raw:
+            settings = get_dialog_event_settings(load_memory_config())
+            events_raw, event_stats = _apply_event_policy(events_raw, settings=settings)
+            trace["events_count"] = len(events_raw)
+            if event_stats:
+                trace["event_stats"] = dict(event_stats)
 
         # 4.5) Prepare TKG graph build + utterance vector index entries (pure; no I/O).
         # Note: we upsert the graph BEFORE vector writes to avoid leaving a "vector-only" partial state
@@ -547,6 +650,7 @@ async def session_write(
                     turns=list(turns_norm),
                     memory_domain=str(memory_domain),
                     facts_raw=list(facts_raw),
+                    events_raw=list(events_raw),
                     turn_marks_by_index=marks_by_index if marks_by_index else None,
                     reference_time_iso=reference_time_iso,
                     turn_interval_seconds=int(turn_interval_seconds),
@@ -593,6 +697,7 @@ async def session_write(
         # 4.6) Upsert TKG graph first (graph is the primary truth source).
         graph_status = "skipped"
         graph_error: Optional[str] = None
+        purge_success = False
         if graph_upsert:
             try:
                 graph_fn = getattr(store, "graph_upsert_v0", None)
@@ -607,12 +712,45 @@ async def session_write(
                             turns=list(turns_norm),
                             memory_domain=str(memory_domain),
                             facts_raw=list(facts_raw),
+                            events_raw=list(events_raw),
                             turn_marks_by_index=marks_by_index if marks_by_index else None,
                             reference_time_iso=reference_time_iso,
                             turn_interval_seconds=int(turn_interval_seconds),
                         )
                         if publish_supported:
                             _set_graph_published(tkg_build.request, False)
+                    if overwrite_existing and write_events:
+                        purge_status = "skipped"
+                        purge_error: Optional[str] = None
+                        try:
+                            graph_store = getattr(store, "graph", None)
+                            if graph_store is None:
+                                purge_status = "unsupported"
+                                if graph_policy_norm == "require":
+                                    raise RuntimeError("graph store not available for purge_source")
+                            else:
+                                from modules.memory.application.graph_service import GraphService
+
+                                cfg = load_memory_config()
+                                gating = get_graph_settings(cfg)
+                                purge_res = await GraphService(graph_store, gating=gating).purge_source(
+                                    tenant_id=str(tenant_id),
+                                    source_id=f"dialog::{str(session_id)}",
+                                    delete_orphans=False,
+                                )
+                                trace["graph_overwrite_purge"] = purge_res
+                                purge_status = "ok"
+                                purge_success = True
+                        except Exception as pe:
+                            purge_status = "failed"
+                            purge_error = f"{type(pe).__name__}: {str(pe)[:240]}"
+                            if graph_policy_norm == "require":
+                                trace["graph_overwrite_purge_status"] = purge_status
+                                trace["graph_overwrite_purge_error"] = purge_error
+                                raise
+                        trace["graph_overwrite_purge_status"] = purge_status
+                        if purge_error:
+                            trace["graph_overwrite_purge_error"] = purge_error
                     await graph_fn(tkg_build.request)
                     graph_status = "ok"
                     trace["graph_ids"] = tkg_build.graph_ids
@@ -620,7 +758,7 @@ async def session_write(
                         trace["tkg_vector_index_ids"] = list(tkg_index_ids)
                 else:
                     graph_status = "unsupported"
-                    if str(graph_policy or "best_effort").lower() == "require":
+                    if graph_policy_norm == "require":
                         raise RuntimeError("graph_upsert_v0 not supported by this store")
             except Exception as ge:
                 if isinstance(ge, NotImplementedError):
@@ -628,7 +766,12 @@ async def session_write(
                 else:
                     graph_status = "failed"
                 graph_error = f"{type(ge).__name__}: {str(ge)[:240]}"
-                if str(graph_policy or "best_effort").lower() == "require":
+                if purge_success:
+                    trace["graph_upsert_purged_then_failed"] = True
+                    trace["graph_upsert_status"] = graph_status
+                    trace["graph_upsert_error"] = graph_error
+                    raise
+                if graph_policy_norm == "require":
                     trace["graph_upsert_status"] = graph_status
                     trace["graph_upsert_error"] = graph_error
                     raise

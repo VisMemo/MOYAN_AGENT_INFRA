@@ -56,6 +56,83 @@ from modules.memory.application.config import load_memory_config
 from modules.memory.domain.dialog_text_pipeline_v1 import parse_datetime as _parse_datetime
 
 
+def _build_raw_llm_prompt(question: str, task: str, evidence_details: List[Dict[str, Any]]) -> str:
+    """Reconstruct the exact raw prompt sent to LLM.
+    
+    This mirrors modules/memory/application/qa_dialog_v1.py:build_qa_user_prompt()
+    exactly, showing what the LLM actually receives.
+    """
+    QA_EVIDENCE_LIMIT = 30
+    q = str(question or "").strip()
+    
+    if not evidence_details:
+        return (
+            f"Question: {q}\n\n"
+            "No evidence was retrieved. Answer that there is insufficient information."
+        )
+    
+    lines: List[str] = []
+    for idx, e in enumerate(evidence_details[:QA_EVIDENCE_LIMIT], 1):
+        eid = e.get("event_id") or e.get("tkg_event_id") or f"e{idx}"
+        ts = e.get("timestamp")
+        text = str(e.get("text") or "")
+        source = e.get("source", "unknown")
+        if source == "fact_search":
+            entry_type = "Fact"
+        elif source == "reference_trace":
+            entry_type = "Reference"
+        else:
+            entry_type = "Event"
+        if text:
+            lines.append(f"[{idx}] ({entry_type}) id={eid}, ts={ts}\n    {text}")
+    
+    ev_text = "\n".join(lines)
+    return (
+        f"Question: {q}\n"
+        f"Task type: {task}\n\n"
+        "Evidence from memory (Fact=summarized memory, Event=original dialogue):\n"
+        f"{ev_text}\n\n"
+        "Based on the evidence above, provide the best answer. Focus on facts and details mentioned."
+    )
+
+
+def _reconstruct_llm_context(question: str, task: str, evidence_details: List[Dict[str, Any]]) -> str:
+    """Reconstruct the context/prompt that would be sent to the LLM.
+    
+    This mirrors modules/memory/application/qa_dialog_v1.py:build_qa_user_prompt()
+    to show exactly what the LLM sees.
+    """
+    if not evidence_details:
+        return (
+            f"Question: {question}\n\n"
+            "No evidence was retrieved. Answer that there is insufficient information."
+        )
+    
+    lines: List[str] = []
+    for idx, e in enumerate(evidence_details[:30], 1):  # QA_EVIDENCE_LIMIT = 30
+        eid = e.get("event_id") or e.get("tkg_event_id") or f"e{idx}"
+        ts = e.get("timestamp")
+        text = str(e.get("text") or "")
+        source = e.get("source", "unknown")
+        if source == "fact_search":
+            entry_type = "Fact"
+        elif source == "reference_trace":
+            entry_type = "Reference"
+        else:
+            entry_type = "Event"
+        if text:
+            lines.append(f"[{idx}] ({entry_type}) id={eid}, ts={ts}\n    {text}")
+    
+    ev_text = "\n".join(lines)
+    return (
+        f"Question: {question}\n"
+        f"Task type: {task}\n\n"
+        "Evidence from memory (Fact=summarized memory, Event=original dialogue):\n"
+        f"{ev_text}\n\n"
+        "Based on the evidence above, provide the best answer. Focus on facts and details mentioned."
+    )
+
+
 @dataclass(frozen=True)
 class LocomoQuery:
     query_id: str
@@ -458,6 +535,8 @@ def _build_client_meta(args: argparse.Namespace, *, user_id: str) -> Dict[str, A
         meta["stage2_enabled"] = bool(args.stage2_enabled)
     if args.stage3_extract is not None:
         meta["stage3_extract"] = bool(args.stage3_extract)
+    if getattr(args, "overwrite_existing", False):
+        meta["overwrite_existing"] = True
     return meta
 
 
@@ -677,7 +756,13 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"results_{session_id}.jsonl"
+    full_response_path = out_dir / f"full_responses_{session_id}.jsonl" if bool(args.save_full_response) else None
+    llm_prompts_path = out_dir / f"llm_prompts_{session_id}.md" if bool(args.save_full_response) else None
     print(f"✓ writing results to {out_path}", flush=True)
+    if full_response_path:
+        print(f"✓ saving full responses to {full_response_path}", flush=True)
+    if llm_prompts_path:
+        print(f"✓ saving raw LLM prompts to {llm_prompts_path}", flush=True)
 
     results_rows: List[Dict[str, Any]] = []
     retrieval_wall_ms: List[float] = []
@@ -815,6 +900,8 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                 "answer": res.get("answer", ""),
                 "evidence": list(res.get("evidence") or []),
                 "debug": res.get("debug") or {},
+                # Include context field for better observability
+                "context": res.get("context") or res.get("retrieved_context") or None,
             }
             if isinstance(res.get("usage"), dict):
                 row["usage"] = res.get("usage")
@@ -891,6 +978,33 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
 
                 results_rows.append(row)
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                # Save full API response if enabled
+                if full_response_path is not None and res is not None:
+                    full_entry = {
+                        "query_id": q.query_id,
+                        "task": q.task,
+                        "question": q.text,
+                        "full_response": res,
+                    }
+                    with full_response_path.open("a", encoding="utf-8") as fr:
+                        fr.write(json.dumps(full_entry, ensure_ascii=False) + "\n")
+                    
+                    # Write raw LLM prompt to Markdown file
+                    if llm_prompts_path is not None:
+                        evidence_details = res.get("evidence_details") or []
+                        raw_prompt = _build_raw_llm_prompt(q.text, q.task, evidence_details)
+                        answer = res.get("answer", "")
+                        
+                        with llm_prompts_path.open("a", encoding="utf-8") as fp:
+                            fp.write(f"# Query: {q.query_id} ({q.task})\n\n")
+                            fp.write("## Raw Prompt Sent to LLM\n\n")
+                            fp.write("```\n")
+                            fp.write(raw_prompt)
+                            fp.write("\n```\n\n")
+                            fp.write("## LLM Answer\n\n")
+                            fp.write(f"{answer}\n\n")
+                            fp.write("---\n\n")
+                
                 completed += 1
                 _maybe_print_progress(total_ms=total_ms)
 
@@ -1164,6 +1278,7 @@ def main() -> int:
     p.add_argument("--query-retries", default=2, type=int, help="Retry count per retrieval query on transient network errors.")
     p.add_argument("--retry-backoff-seconds", default=1.0, type=float, help="Base backoff seconds between query retries.")
     p.add_argument("--fail-fast", action="store_true", help="Abort the run on first retrieval query failure.")
+    p.add_argument("--save-full-response", action="store_true", help="Save full retrieval API responses to a separate JSONL file for debugging.")
 
     args = p.parse_args()
 

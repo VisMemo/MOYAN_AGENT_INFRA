@@ -126,6 +126,62 @@ def test_retrieval_dialog_v2_dynamic_fill_keeps_graph_hits_and_fills_with_vec() 
     asyncio.run(_run())
 
 
+def test_retrieval_dialog_v2_vec_supports_multi_event_ids() -> None:
+    async def _run() -> None:
+        class _StubStore:
+            async def graph_search_v1(self, *, tenant_id: str, query: str, topk: int = 10, source_id=None, include_evidence: bool = True) -> dict:  # type: ignore[override]
+                return {"items": []}
+
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    hits = [
+                        Hit(
+                            id="u1",
+                            score=0.9,
+                            entry=MemoryEntry(
+                                kind="semantic",
+                                modality="text",
+                                contents=["Utterance A"],
+                                metadata={"tkg_event_ids": ["e10", "e11"]},
+                            ),
+                        )
+                    ]
+                    return SearchResult(hits=hits)
+                return SearchResult(hits=[])
+
+            async def graph_explain_event_evidence(self, *, tenant_id: str, event_id: str) -> dict:  # type: ignore[override]
+                return {}
+
+            async def graph_list_events(self, *, tenant_id: str, entity_id: str | None = None, limit: int = 100, **kwargs) -> list[dict]:  # type: ignore[override]
+                return []
+
+            async def graph_resolve_entities(self, *, tenant_id: str, name: str, entity_type: str | None = None, limit: int = 20) -> list[dict]:  # type: ignore[override]
+                return []
+
+            async def graph_list_timeslices_range(self, *, tenant_id: str, start_iso: str | None, end_iso: str | None, kind: str | None = None, limit: int = 200) -> list[dict]:  # type: ignore[override]
+                return []
+
+        store = _StubStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="What happened",
+            strategy="dialog_v2",
+            candidate_k=2,
+            topk=2,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+        )
+        evidence = res["evidence"]
+        assert "e10" in evidence
+        assert "e11" in evidence
+
+    asyncio.run(_run())
+
+
 def test_retrieval_dialog_v2_entity_and_time_routes_add_candidates() -> None:
     async def _run() -> None:
         class _EntityTimeStore(_StubStoreV2):
@@ -258,5 +314,50 @@ def test_retrieval_dialog_v2_merges_logical_and_tkg_event_ids_across_routes() ->
         assert explain_calls, "expected explain to run"
         # The store call records the raw graph event id.
         assert any(call.get("event_id") == "tkg-ev-1" for call in store.calls if call.get("api") == "graph_explain_event_evidence")
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_returns_unmapped_utterance_evidence() -> None:
+    async def _run() -> None:
+        class _UnmappedStore(_StubStoreV2):
+            async def graph_search_v1(self, *, tenant_id: str, query: str, topk: int = 10, source_id=None, include_evidence: bool = True) -> dict:  # type: ignore[override]
+                return {"items": []}
+
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="u1",
+                                score=0.9,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Utterance only evidence"],
+                                    metadata={"tkg_utterance_id": "utt-1"},
+                                ),
+                            )
+                        ]
+                    )
+                return SearchResult(hits=[])
+
+        store = _UnmappedStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about unmapped evidence",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+        )
+
+        evidence_details = res.get("evidence_details") or []
+        assert any(item.get("unmapped_to_event") is True for item in evidence_details)
 
     asyncio.run(_run())

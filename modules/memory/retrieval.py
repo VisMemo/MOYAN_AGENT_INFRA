@@ -1413,6 +1413,7 @@ async def _retrieval_dialog_v2(
     executed_calls: List[Dict[str, Any]] = []
 
     candidates: Dict[str, Dict[str, Any]] = {}
+    unmapped_evidence: List[Dict[str, Any]] = []
     # Canonicalization maps to merge the same underlying Event across routes.
     # - logical_event_id: benchmark-compatible id (e.g., conv-26_D1_3)
     # - tkg_event_id: TKG graph node id (UUID-like)
@@ -1580,6 +1581,7 @@ async def _retrieval_dialog_v2(
                 score = float(item.get("score") or 0.0)
                 summary = item.get("summary") or (item.get("event") or {}).get("summary")
                 ts = item.get("t_abs_start")
+                logical_id = str(item.get("logical_event_id") or "").strip() or None
                 _touch_candidate(
                     eid,
                     route="E_graph",
@@ -1588,6 +1590,7 @@ async def _retrieval_dialog_v2(
                     timestamp=str(ts) if ts else None,
                     reason=str(item.get("matched") or "graph_search"),
                     tkg_event_id=eid,
+                    logical_event_id=logical_id,
                 )
                 e_graph_ids.append(eid)
         except Exception as exc:
@@ -1626,23 +1629,60 @@ async def _retrieval_dialog_v2(
             md = dict(hit.entry.metadata or {})
             tkg_eid = str(md.get("tkg_event_id") or "").strip() or None
             logical_eid = str(md.get("event_id") or "").strip() or None
-            if not tkg_eid and not logical_eid:
-                continue
+            extra_ids = md.get("tkg_event_ids")
+            tkg_ids: List[str] = []
             if tkg_eid:
-                e_vec_unique.add(tkg_eid)
+                tkg_ids.append(tkg_eid)
+            if isinstance(extra_ids, (list, tuple)):
+                for item in extra_ids:
+                    val = str(item or "").strip()
+                    if val:
+                        tkg_ids.append(val)
+            if tkg_ids:
+                tkg_ids = list(dict.fromkeys(tkg_ids))
             text = hit.entry.contents[0] if hit.entry.contents else None
             ts = md.get("timestamp") or md.get("timestamp_iso") or md.get("created_at")
-            _touch_candidate(
-                (logical_eid or tkg_eid or ""),
-                route="E_vec",
-                score=float(hit.score or 0.0),
-                text=str(text) if text else None,
-                timestamp=str(ts) if ts else None,
-                reason="utterance_index",
-                extras={"utterance_id": getattr(hit, "id", None)},
-                logical_event_id=logical_eid,
-                tkg_event_id=tkg_eid,
-            )
+            if not tkg_ids and not logical_eid:
+                unmapped_evidence.append(
+                    {
+                        "event_id": None,
+                        "tkg_event_id": None,
+                        "score": float(hit.score or 0.0),
+                        "source": "utterance_search_unmapped",
+                        "text": str(text) if text else "",
+                        "timestamp": str(ts) if ts else None,
+                        "unmapped_to_event": True,
+                        "evidence_id": md.get("tkg_utterance_id") or getattr(hit, "id", None),
+                        "utterance_id": md.get("tkg_utterance_id"),
+                    }
+                )
+                continue
+            if tkg_ids:
+                for tid in tkg_ids:
+                    e_vec_unique.add(tid)
+                    _touch_candidate(
+                        tid if (len(tkg_ids) > 1 or not logical_eid) else (logical_eid or tid),
+                        route="E_vec",
+                        score=float(hit.score or 0.0),
+                        text=str(text) if text else None,
+                        timestamp=str(ts) if ts else None,
+                        reason="utterance_index",
+                        extras={"utterance_id": getattr(hit, "id", None)},
+                        logical_event_id=(logical_eid if len(tkg_ids) == 1 else None),
+                        tkg_event_id=tid,
+                    )
+            else:
+                _touch_candidate(
+                    logical_eid or "",
+                    route="E_vec",
+                    score=float(hit.score or 0.0),
+                    text=str(text) if text else None,
+                    timestamp=str(ts) if ts else None,
+                    reason="utterance_index",
+                    extras={"utterance_id": getattr(hit, "id", None)},
+                    logical_event_id=logical_eid,
+                    tkg_event_id=None,
+                )
     except Exception as exc:
         e_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
     executed_calls.append(
@@ -1979,6 +2019,11 @@ async def _retrieval_dialog_v2(
         if "tkg_explain" in c:
             item["tkg_explain"] = c.get("tkg_explain")
         evidence_items.append(item)
+
+    if unmapped_evidence and len(evidence_items) < int(topk):
+        unmapped_sorted = sorted(unmapped_evidence, key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        remaining = max(0, int(topk) - len(evidence_items))
+        evidence_items.extend(unmapped_sorted[:remaining])
 
     evidence_ids = [h.get("event_id") for h in evidence_items if h.get("event_id")]
     out: Dict[str, Any] = {

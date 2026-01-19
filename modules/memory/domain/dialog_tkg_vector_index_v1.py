@@ -42,14 +42,30 @@ def build_dialog_tkg_utterance_index_entries_v1(
         raise ValueError("user_tokens is required")
 
     utterance_ids = list((graph_build.graph_ids or {}).get("utterance_ids") or [])
-    event_ids = list((graph_build.graph_ids or {}).get("event_ids") or [])
     seg_id = str((graph_build.graph_ids or {}).get("segment_id") or "").strip() or None
     ts_id = str((graph_build.graph_ids or {}).get("timeslice_id") or "").strip() or None
 
     if len(utterance_ids) != len(list(turns)):
         raise ValueError("graph_build.utterance_ids length mismatch with turns")
-    if len(event_ids) != len(list(turns)):
-        raise ValueError("graph_build.event_ids length mismatch with turns")
+
+    # Build mapping from utterance -> event via graph edges (SUPPORTED_BY)
+    utt_to_events: Dict[str, List[str]] = {}
+    try:
+        edges = list(getattr(graph_build.request, "edges", []) or [])
+        for e in edges:
+            if str(getattr(e, "rel_type", "")).upper() != "SUPPORTED_BY":
+                continue
+            src_type = str(getattr(e, "src_type", "") or "")
+            dst_type = str(getattr(e, "dst_type", "") or "")
+            if src_type != "Event" or dst_type != "UtteranceEvidence":
+                continue
+            src_id = str(getattr(e, "src_id", "") or "").strip()
+            dst_id = str(getattr(e, "dst_id", "") or "").strip()
+            if not src_id or not dst_id:
+                continue
+            utt_to_events.setdefault(dst_id, []).append(src_id)
+    except Exception:
+        utt_to_events = {}
 
     entries: List[MemoryEntry] = []
     index_ids: List[str] = []
@@ -62,7 +78,8 @@ def build_dialog_tkg_utterance_index_entries_v1(
         dia_id = str(t.get("dia_id") or "").strip() or None
 
         utt_id = str(utterance_ids[idx - 1])
-        ev_id = str(event_ids[idx - 1])
+        ev_ids = list(dict.fromkeys(utt_to_events.get(utt_id, []) or []))
+        ev_id = ev_ids[0] if len(ev_ids) == 1 else None
         entry_id = generate_uuid("memory.tkg.dialog.utterance_index", f"{tenant_id}|{session_id}|{idx}")
         index_ids.append(entry_id)
 
@@ -79,8 +96,11 @@ def build_dialog_tkg_utterance_index_entries_v1(
             "node_type": "tkg_utterance_index",
             "dedup_skip": True,
             "tkg_utterance_id": utt_id,
-            "tkg_event_id": ev_id,
         }
+        if ev_ids:
+            md["tkg_event_ids"] = list(ev_ids)
+        if ev_id:
+            md["tkg_event_id"] = ev_id
         if logical_event_id:
             # Keep benchmark-compatible logical id for evaluation and clients.
             md["event_id"] = logical_event_id

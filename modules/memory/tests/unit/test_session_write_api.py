@@ -19,18 +19,21 @@ def test_session_write_idempotent_skip_existing_marker() -> None:
         svc = MemoryService(vec, graph, audit)
 
         def extractor(_turns):
-            return [
-                {
-                    "op": "ADD",
-                    "type": "fact",
-                    "statement": "User likes sci-fi movies.",
-                    "scope": "permanent",
-                    "status": "n/a",
-                    "importance": "medium",
-                    "source_sample_id": "sess-1",
-                    "source_turn_ids": ["D1:1"],
-                }
-            ]
+            return {
+                "events": [],
+                "knowledge": [
+                    {
+                        "op": "ADD",
+                        "type": "fact",
+                        "statement": "User likes sci-fi movies.",
+                        "scope": "permanent",
+                        "status": "n/a",
+                        "importance": "medium",
+                        "source_sample_id": "sess-1",
+                        "source_turn_ids": ["D1:1"],
+                    }
+                ],
+            }
 
         turns = [
             {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies."},
@@ -43,7 +46,7 @@ def test_session_write_idempotent_skip_existing_marker() -> None:
             user_tokens=["u:alice"],
             session_id="sess-1",
             turns=turns,
-            fact_extractor=extractor,
+            tkg_extractor=extractor,
             overwrite_existing=False,
         )
         assert r1["status"] == "ok"
@@ -56,11 +59,62 @@ def test_session_write_idempotent_skip_existing_marker() -> None:
             user_tokens=["u:alice"],
             session_id="sess-1",
             turns=turns,
-            fact_extractor=extractor,
+            tkg_extractor=extractor,
             overwrite_existing=False,
         )
         assert r2["status"] == "skipped_existing"
         assert len(vec.dump()) == n1
+
+    asyncio.run(_run())
+
+
+def test_session_write_overwrite_existing_purges_graph() -> None:
+    async def _run() -> None:
+        class _GraphWithPurge(InMemGraphStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = []
+
+            async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> dict:  # type: ignore[override]
+                self.calls.append(("purge", tenant_id, source_id))
+                return {"events": 0}
+
+            async def upsert_graph_v0(self, **_kwargs) -> None:  # type: ignore[override]
+                self.calls.append(("upsert",))
+
+        vec = InMemVectorStore()
+        graph = _GraphWithPurge()
+        audit = AuditStore()
+        svc = MemoryService(vec, graph, audit)
+
+        def extractor(_turns):
+            return {
+                "events": [
+                    {
+                        "summary": "User mentions a fact",
+                        "event_type": "Atomic",
+                        "source_turn_ids": ["D1:1"],
+                        "evidence_status": "mapped",
+                    }
+                ],
+                "knowledge": [],
+            }
+
+        turns = [{"dia_id": "D1:1", "speaker": "User", "text": "Hello"}]
+        r = await session_write(
+            svc,
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            session_id="sess-ovr",
+            turns=turns,
+            tkg_extractor=extractor,
+            overwrite_existing=True,
+        )
+        assert r["status"] == "ok"
+        assert graph.calls
+        assert graph.calls[0][:2] == ("purge", "t")
+        assert graph.calls[0][2] == "dialog::sess-ovr"
+        assert any(call[0] == "upsert" for call in graph.calls)
 
     asyncio.run(_run())
 
@@ -73,42 +127,48 @@ def test_session_write_overwrite_existing_replaces_facts() -> None:
         svc = MemoryService(vec, graph, audit)
 
         def extractor_v1(_turns):
-            return [
-                {
-                    "op": "ADD",
-                    "type": "fact",
-                    "statement": "User likes sci-fi movies.",
-                    "scope": "permanent",
-                    "status": "n/a",
-                    "importance": "medium",
-                    "source_sample_id": "sess-2",
-                    "source_turn_ids": ["D1:1"],
-                },
-                {
-                    "op": "ADD",
-                    "type": "task",
-                    "statement": "User will watch Dune tomorrow.",
-                    "scope": "temporary",
-                    "status": "open",
-                    "importance": "low",
-                    "source_sample_id": "sess-2",
-                    "source_turn_ids": ["D1:2"],
-                },
-            ]
+            return {
+                "events": [],
+                "knowledge": [
+                    {
+                        "op": "ADD",
+                        "type": "fact",
+                        "statement": "User likes sci-fi movies.",
+                        "scope": "permanent",
+                        "status": "n/a",
+                        "importance": "medium",
+                        "source_sample_id": "sess-2",
+                        "source_turn_ids": ["D1:1"],
+                    },
+                    {
+                        "op": "ADD",
+                        "type": "task",
+                        "statement": "User will watch Dune tomorrow.",
+                        "scope": "temporary",
+                        "status": "open",
+                        "importance": "low",
+                        "source_sample_id": "sess-2",
+                        "source_turn_ids": ["D1:2"],
+                    },
+                ],
+            }
 
         def extractor_v2(_turns):
-            return [
-                {
-                    "op": "ADD",
-                    "type": "preference",
-                    "statement": "User prefers fantasy movies.",
-                    "scope": "until_changed",
-                    "status": "n/a",
-                    "importance": "high",
-                    "source_sample_id": "sess-2",
-                    "source_turn_ids": ["D1:1"],
-                }
-            ]
+            return {
+                "events": [],
+                "knowledge": [
+                    {
+                        "op": "ADD",
+                        "type": "preference",
+                        "statement": "User prefers fantasy movies.",
+                        "scope": "until_changed",
+                        "status": "n/a",
+                        "importance": "high",
+                        "source_sample_id": "sess-2",
+                        "source_turn_ids": ["D1:1"],
+                    }
+                ],
+            }
 
         turns = [
             {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies."},
@@ -121,7 +181,7 @@ def test_session_write_overwrite_existing_replaces_facts() -> None:
             user_tokens=["u:alice"],
             session_id="sess-2",
             turns=turns,
-            fact_extractor=extractor_v1,
+            tkg_extractor=extractor_v1,
             overwrite_existing=False,
         )
 
@@ -140,7 +200,7 @@ def test_session_write_overwrite_existing_replaces_facts() -> None:
             user_tokens=["u:alice"],
             session_id="sess-2",
             turns=turns,
-            fact_extractor=extractor_v2,
+            tkg_extractor=extractor_v2,
             overwrite_existing=True,
         )
         assert r2["status"] == "ok"
@@ -161,6 +221,49 @@ def test_session_write_overwrite_existing_replaces_facts() -> None:
     asyncio.run(_run())
 
 
+def test_session_write_overwrite_existing_requires_graph_success() -> None:
+    async def _run() -> None:
+        class _FailGraph(InMemGraphStore):
+            async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> dict:  # type: ignore[override]
+                return {"events": 0}
+
+            async def upsert_graph_v0(self, **_kwargs) -> None:  # type: ignore[override]
+                raise RuntimeError("graph down")
+
+        vec = InMemVectorStore()
+        graph = _FailGraph()
+        audit = AuditStore()
+        svc = MemoryService(vec, graph, audit)
+
+        def extractor(_turns):
+            return {
+                "events": [
+                    {
+                        "summary": "User mentions a fact",
+                        "event_type": "Atomic",
+                        "source_turn_ids": ["D1:1"],
+                        "evidence_status": "mapped",
+                    }
+                ],
+                "knowledge": [],
+            }
+
+        turns = [{"dia_id": "D1:1", "speaker": "User", "text": "Hello"}]
+        res = await session_write(
+            svc,
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            session_id="sess-ovr-fail",
+            turns=turns,
+            tkg_extractor=extractor,
+            overwrite_existing=True,
+            graph_policy="best_effort",
+        )
+        assert res["status"] == "failed"
+
+    asyncio.run(_run())
+
+
 def test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id() -> None:
     async def _run() -> None:
         vec = InMemVectorStore()
@@ -169,18 +272,21 @@ def test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id(
         svc = MemoryService(vec, graph, audit)
 
         def extractor_missing_sample_id(_turns):
-            return [
-                {
-                    "op": "ADD",
-                    "type": "fact",
-                    "statement": "User likes sci-fi movies.",
-                    "scope": "permanent",
-                    "status": "n/a",
-                    "importance": "medium",
-                    # Intentionally no sample_id/source_sample_id.
-                    "source_turn_ids": ["D1:1"],
-                }
-            ]
+            return {
+                "events": [],
+                "knowledge": [
+                    {
+                        "op": "ADD",
+                        "type": "fact",
+                        "statement": "User likes sci-fi movies.",
+                        "scope": "permanent",
+                        "status": "n/a",
+                        "importance": "medium",
+                        # Intentionally no sample_id/source_sample_id.
+                        "source_turn_ids": ["D1:1"],
+                    }
+                ],
+            }
 
         turns = [
             {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies."},
@@ -193,7 +299,7 @@ def test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id(
             user_tokens=["u:alice"],
             session_id="sess-no-sample-1",
             turns=turns,
-            fact_extractor=extractor_missing_sample_id,
+            tkg_extractor=extractor_missing_sample_id,
         )
         assert r1["status"] == "ok"
         fact1 = next(e for e in vec.dump().values() if str(e.metadata.get("node_type") or "") == "fact")
@@ -205,7 +311,7 @@ def test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id(
             user_tokens=["u:alice"],
             session_id="sess-no-sample-2",
             turns=turns,
-            fact_extractor=extractor_missing_sample_id,
+            tkg_extractor=extractor_missing_sample_id,
         )
         facts = [e for e in vec.dump().values() if str(e.metadata.get("node_type") or "") == "fact"]
         ids = {f.id for f in facts}

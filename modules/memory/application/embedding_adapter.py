@@ -124,8 +124,14 @@ def _build_openai_sdk_embedder(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    session = requests.Session()
-    lock = threading.Lock()
+    session_local = threading.local()
+
+    def _get_session() -> requests.Session:
+        sess = getattr(session_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            session_local.session = sess
+        return sess
 
     # For OpenRouter, prefer direct HTTP to:
     # - capture generation id headers (for cost lookup)
@@ -273,8 +279,8 @@ def _build_openai_sdk_embedder(
 
     def _post_full(payload: Dict[str, Any]) -> Tuple[Optional[List[float]], Optional[EmbeddingUsage]]:
         try:
-            with lock:
-                resp = session.post(url, headers=headers, json=payload, timeout=30)
+            session = _get_session()
+            resp = session.post(url, headers=headers, json=payload, timeout=30)
             if resp.status_code != 200:
                 return None, None
             data = resp.json()
@@ -305,6 +311,27 @@ def _build_openai_sdk_embedder(
         except Exception:
             return None, None
         return None, None
+
+    def _post_batch(payload: Dict[str, Any]) -> Optional[List[List[float]]]:
+        try:
+            session = _get_session()
+            resp = session.post(url, headers=headers, json=payload, timeout=30)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                return None
+            vecs: List[List[float]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                emb = item.get("embedding")
+                if emb:
+                    vecs.append([float(v) for v in emb])
+            return vecs or None
+        except Exception:
+            return None
 
     def _embed_with_usage(text: str) -> Tuple[List[float], Optional[EmbeddingUsage]]:
         payload: Dict[str, Any] = {"model": model_name, "input": text}
@@ -373,9 +400,6 @@ def _build_openai_sdk_embedder(
         # Minimal implementation: just delegate to original logic.
         if not texts:
             return []
-        if client is None:
-            return [_embed(t) for t in texts]
-
         out: List[List[float]] = []
         try:
             b = int(bsz or 32)
@@ -384,6 +408,31 @@ def _build_openai_sdk_embedder(
         b = max(1, b)
         if "dashscope.aliyuncs.com" in base:
             b = min(b, 10)
+
+        if client is None:
+            for i in range(0, len(texts), b):
+                chunk = texts[i : i + b]
+                payload: Dict[str, Any] = {"model": model_name, "input": chunk}
+                if dim and dim > 0:
+                    payload["dimensions"] = dim
+                vecs = _post_batch(payload)
+                if not vecs or len(vecs) < len(chunk):
+                    for s in chunk:
+                        out.append(_embed(s))
+                    continue
+                if len(vecs) > len(chunk):
+                    vecs = vecs[: len(chunk)]
+                for vec in vecs:
+                    if len(vec) > dim:
+                        vec = vec[:dim]
+                    elif len(vec) < dim:
+                        vec = vec + [0.0] * (dim - len(vec))
+                    out.append(vec)
+            if len(out) < len(texts):
+                out.extend([[0.0] * dim for _ in range(len(texts) - len(out))])
+            elif len(out) > len(texts):
+                out = out[: len(texts)]
+            return out
 
         for i in range(0, len(texts), b):
             chunk = texts[i : i + b]
@@ -734,6 +783,8 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
     from functools import lru_cache
 
     def _wrap_cache(fn: Callable[[str], List[float]]) -> Callable[[str], List[float]]:
+        encode_batch = getattr(fn, "encode_batch", None)
+        embed_with_usage = getattr(fn, "embed_with_usage", None)
         try:
             @lru_cache(maxsize=4096)
             def _cached(s: str) -> tuple:
@@ -748,6 +799,16 @@ def build_embedding_from_settings(settings: Optional[Dict[str, Any]] = None) -> 
             def _embed(s: str) -> List[float]:
                 return list(_cached(s))
 
+            if callable(encode_batch):
+                try:
+                    setattr(_embed, "encode_batch", encode_batch)
+                except Exception:
+                    pass
+            if callable(embed_with_usage):
+                try:
+                    setattr(_embed, "embed_with_usage", embed_with_usage)
+                except Exception:
+                    pass
             return _embed
         except Exception:
             return fn

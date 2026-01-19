@@ -103,6 +103,26 @@ memory:
       required: true
       mapping_strategy: generic_image_url
 
+  # ---- Dialog Event Extraction ----
+  dialog:
+    event_alignment:
+      top_k: 3
+      min_score: 0.35
+      embed_batch_size: 128
+      embed_concurrency: 8
+    event_gate:
+      min_event_confidence: 0.4
+      max_events_per_session: 0
+    event_supported_by_topk: 5
+    event_extract_concurrency: 8
+    fact_extract_concurrency: 4
+    event_ttl:
+      mapped: 0
+      weak: "7d"
+      unmapped: "discard"
+    event_segmentation:
+      max_turns: 120
+
   # ---- Governance (importance/ttl/pinned) ----
   # 说明：记忆治理参数。ttl控制过期；importance为重要性；pinned为固定不回收规则。
   governance:
@@ -140,7 +160,7 @@ memory:
       queue_maxsize: 0
       global_concurrency: 10
       per_tenant_concurrency: 3
-      job_timeout_s: 300
+      job_timeout_s: 900
       shutdown_grace_s: 30
       recover_stale_s: 3600
       retry_delay_s: 60
@@ -166,7 +186,7 @@ memory:
     graph:
       expand: true                      # 是否进行图邻域展开
       max_hops: 3                       # 展开跳数（优化后提升到3跳）
-      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE]  # 允许的关系类型
+      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE, SUPPORTED_BY, TEMPORALLY_CONTAINS, INVOLVES]  # 允许的关系类型
       min_weight: 1.0                   # 最小边权（预留）
       neighbor_cap_per_seed: 10          # 每个种子节点的邻居数量上限（优化后调整）
       hop1_boost: 1.0                   # 1跳关系加权（路径分数）
