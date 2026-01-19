@@ -2745,3 +2745,21 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
     modules/memory/tests/unit/test_retrieval_dialog_v2.py \
     modules/memory/tests/unit/test_session_write_api.py`
   - 结果：**21 passed**
+
+---
+
+## 84. 统一抽取正则修复与覆盖写入失败兜底（2026-01-19）
+
+- 背景（Why）
+  - PR Review 指出统一抽取中的参考时间解析正则失效；覆盖写入时 purge 成功但 graph upsert 失败会导致图空洞。
+
+- 实现（What）
+  - 修复参考时间解析正则：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 使用正确的 `\d` 捕获，确保 `hh:mm am/pm on Month day, year` 能解析。
+  - 覆盖写入失败兜底：
+    - `modules/memory/session_write.py`
+    - 若 purge 已成功而 graph upsert 失败，强制失败并触发重试，避免静默空洞。
+
+- 验证（Test）
+  - 未新增测试（修复点局部且已有相关单测覆盖）。

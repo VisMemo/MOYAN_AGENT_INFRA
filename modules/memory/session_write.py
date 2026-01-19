@@ -697,6 +697,7 @@ async def session_write(
         # 4.6) Upsert TKG graph first (graph is the primary truth source).
         graph_status = "skipped"
         graph_error: Optional[str] = None
+        purge_success = False
         if graph_upsert:
             try:
                 graph_fn = getattr(store, "graph_upsert_v0", None)
@@ -739,6 +740,7 @@ async def session_write(
                                 )
                                 trace["graph_overwrite_purge"] = purge_res
                                 purge_status = "ok"
+                                purge_success = True
                         except Exception as pe:
                             purge_status = "failed"
                             purge_error = f"{type(pe).__name__}: {str(pe)[:240]}"
@@ -764,6 +766,11 @@ async def session_write(
                 else:
                     graph_status = "failed"
                 graph_error = f"{type(ge).__name__}: {str(ge)[:240]}"
+                if purge_success:
+                    trace["graph_upsert_purged_then_failed"] = True
+                    trace["graph_upsert_status"] = graph_status
+                    trace["graph_upsert_error"] = graph_error
+                    raise
                 if graph_policy_norm == "require":
                     trace["graph_upsert_status"] = graph_status
                     trace["graph_upsert_error"] = graph_error

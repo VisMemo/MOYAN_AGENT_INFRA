@@ -67,7 +67,7 @@ def _normalize_reference_time(dt_str: str) -> str:
         return ""
     try:
         match = re.match(
-            r"(\\d+):(\\d+)\\s*(am|pm)\\s+on\\s+(\\d+)\\s+(\\w+),?\\s*(\\d{4})",
+            r"(\d+):(\d+)\s*(am|pm)\s+on\s+(\d+)\s+(\w+),?\s*(\d{4})",
             dt_str.strip(),
             re.I,
         )
