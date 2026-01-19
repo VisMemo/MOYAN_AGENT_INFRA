@@ -171,6 +171,22 @@ def _clamp01(value: Any) -> float:
     return v
 
 
+def _clamp01_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        v = float(value)
+    except Exception:
+        return None
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
+
 def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Optional[Dict[str, Any]]:
     summary = str(event.get("summary") or "").strip()
     if not summary:
@@ -187,8 +203,8 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         status = "mapped" if turn_ids else "unmapped"
     if not turn_ids:
         status = "unmapped"
-    ev_conf = _clamp01(event.get("event_confidence"))
-    evd_conf = _clamp01(event.get("evidence_confidence"))
+    ev_conf = _clamp01_or_none(event.get("event_confidence"))
+    evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
     time_hint = str(event.get("time_hint") or "").strip() or None
@@ -428,6 +444,19 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
     if adapter is None:
         return None
 
+    adapter_local = threading.local()
+    adapter_local.adapter = adapter
+
+    def _get_adapter() -> LLMAdapter:
+        cached = getattr(adapter_local, "adapter", None)
+        if cached is not None:
+            return cached
+        fresh = build_llm_from_config("extract")
+        if fresh is None:
+            fresh = build_llm_from_env()
+        adapter_local.adapter = fresh or adapter
+        return adapter_local.adapter
+
     fallback_reference_time_iso = str(reference_time_iso or "").strip()
     if not fallback_reference_time_iso:
         fallback_reference_time_iso = datetime.now().isoformat()
@@ -466,7 +495,8 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                 )
             except Exception:
                 pass
-        raw = adapter.generate(
+        local_adapter = _get_adapter()
+        raw = local_adapter.generate(
             [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": ctx},
@@ -521,11 +551,21 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
 
         all_events: List[Dict[str, Any]] = []
         all_knowledge: List[Dict[str, Any]] = []
+        per_session_counts: Dict[int, int] = {}
+        max_events = int(settings.get("max_events_per_session", 0))
         concurrency = max(1, int(settings.get("event_extract_concurrency", 1)))
 
         if concurrency <= 1 or len(segments) <= 1:
             for seg_idx, (sess_idx, seg_turns) in enumerate(segments, start=1):
                 evs, kns = _extract_segment(seg_idx, sess_idx, list(seg_turns))
+                if max_events > 0:
+                    count = per_session_counts.get(sess_idx, 0)
+                    remaining = max(0, max_events - count)
+                    if remaining <= 0:
+                        evs = []
+                    else:
+                        evs = list(evs[:remaining])
+                        per_session_counts[sess_idx] = count + len(evs)
                 all_events.extend(evs)
                 all_knowledge.extend(kns)
         else:
@@ -540,13 +580,17 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                     results[seg_idx] = future.result()
             for seg_idx in sorted(results.keys()):
                 evs, kns = results[seg_idx]
+                sess_idx = segments[seg_idx - 1][0]
+                if max_events > 0:
+                    count = per_session_counts.get(sess_idx, 0)
+                    remaining = max(0, max_events - count)
+                    if remaining <= 0:
+                        evs = []
+                    else:
+                        evs = list(evs[:remaining])
+                        per_session_counts[sess_idx] = count + len(evs)
                 all_events.extend(evs)
                 all_knowledge.extend(kns)
-
-        if all_events:
-            max_events = int(settings.get("max_events_per_session", 20))
-            if max_events > 0 and len(all_events) > max_events:
-                all_events = all_events[:max_events]
 
         if all_knowledge:
             dedup: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}

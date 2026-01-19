@@ -97,6 +97,8 @@ def build_dialog_tkg_utterance_index_entries_v1(
             "dedup_skip": True,
             "tkg_utterance_id": utt_id,
         }
+        if ev_ids:
+            md["tkg_event_ids"] = list(ev_ids)
         if ev_id:
             md["tkg_event_id"] = ev_id
         if logical_event_id:

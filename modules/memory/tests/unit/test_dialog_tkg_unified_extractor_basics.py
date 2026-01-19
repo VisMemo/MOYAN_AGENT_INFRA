@@ -22,6 +22,16 @@ def test_parse_unified_json() -> None:
     assert parsed["knowledge"][0]["statement"] == "B"
 
 
+def test_normalize_event_preserves_missing_confidence() -> None:
+    ev = unified_extractor._normalize_event(
+        {"summary": "A", "source_turn_ids": ["D1:1"]},
+        allowed_turn_ids={"D1:1"},
+    )
+    assert ev is not None
+    assert ev.get("event_confidence") is None
+    assert ev.get("evidence_confidence") is None
+
+
 def test_segment_turns_preserves_session_boundaries() -> None:
     turns = [
         {"dia_id": "D1:1", "session_idx": 1, "speaker": "User", "text": "Hi"},
@@ -129,3 +139,63 @@ def test_unified_extractor_uses_single_fallback_reference_time(monkeypatch) -> N
     assert len(ref_lines) == 2
     assert ref_lines[0] == ref_lines[1]
     assert _FakeDatetime.calls == 1
+
+
+def test_unified_extractor_applies_max_events_per_session(monkeypatch) -> None:
+    import ast
+    import json
+
+    class _FakeAdapter:
+        def generate(self, messages, response_format=None) -> str:  # type: ignore[override]
+            ctx = str(messages[-1].get("content") or "")
+            lines = ctx.splitlines()
+            allowed = []
+            for i, line in enumerate(lines):
+                if line.startswith("Allowed turn_ids"):
+                    if i + 1 < len(lines):
+                        allowed = ast.literal_eval(lines[i + 1])
+                    break
+            tid = allowed[0] if allowed else "t1"
+            return json.dumps(
+                {
+                    "events": [
+                        {
+                            "summary": f"evt {tid}",
+                            "source_turn_ids": [tid],
+                            "evidence_status": "mapped",
+                        }
+                    ],
+                    "knowledge": [],
+                }
+            )
+
+    monkeypatch.setattr(
+        unified_extractor,
+        "get_dialog_event_settings",
+        lambda _cfg: {
+            "segment_max_turns": 1,
+            "event_extract_concurrency": 1,
+            "alignment_min_score": 0.0,
+            "alignment_top_k": 1,
+            "max_events_per_session": 1,
+        },
+    )
+    monkeypatch.setattr(unified_extractor, "build_embedding_from_settings", lambda _cfg: lambda _t: [0.0])
+
+    extractor = unified_extractor.build_dialog_tkg_unified_extractor_v1_from_env(
+        session_id="sess-max",
+        adapter=_FakeAdapter(),
+    )
+    assert extractor is not None
+
+    turns = [
+        {"session_idx": 1, "speaker": "User", "text": "A"},
+        {"session_idx": 1, "speaker": "Assistant", "text": "B"},
+        {"session_idx": 2, "speaker": "User", "text": "C"},
+        {"session_idx": 2, "speaker": "Assistant", "text": "D"},
+    ]
+    out = extractor(turns)
+    events = out.get("events") or []
+    assert len(events) == 2
+    assert events[0]["source_turn_ids"] == ["t1"]
+    assert events[1]["source_turn_ids"] == ["t3"]

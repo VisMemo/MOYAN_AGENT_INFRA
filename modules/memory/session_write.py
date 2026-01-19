@@ -553,6 +553,12 @@ async def session_write(
     )
 
     try:
+        graph_policy_norm = str(graph_policy or "best_effort").lower()
+        if overwrite_existing and write_events:
+            graph_store = getattr(store, "graph", None)
+            if callable(getattr(graph_store, "upsert_graph_v0", None)):
+                graph_policy_norm = "require"
+        trace["graph_policy_effective"] = graph_policy_norm
         await store.write([marker_in_progress], links=None, upsert=True)
     except Exception as e:
         # Marker is best-effort; do not block the main write.
@@ -719,7 +725,7 @@ async def session_write(
                             graph_store = getattr(store, "graph", None)
                             if graph_store is None:
                                 purge_status = "unsupported"
-                                if str(graph_policy or "best_effort").lower() == "require":
+                                if graph_policy_norm == "require":
                                     raise RuntimeError("graph store not available for purge_source")
                             else:
                                 from modules.memory.application.graph_service import GraphService
@@ -736,7 +742,7 @@ async def session_write(
                         except Exception as pe:
                             purge_status = "failed"
                             purge_error = f"{type(pe).__name__}: {str(pe)[:240]}"
-                            if str(graph_policy or "best_effort").lower() == "require":
+                            if graph_policy_norm == "require":
                                 trace["graph_overwrite_purge_status"] = purge_status
                                 trace["graph_overwrite_purge_error"] = purge_error
                                 raise
@@ -750,7 +756,7 @@ async def session_write(
                         trace["tkg_vector_index_ids"] = list(tkg_index_ids)
                 else:
                     graph_status = "unsupported"
-                    if str(graph_policy or "best_effort").lower() == "require":
+                    if graph_policy_norm == "require":
                         raise RuntimeError("graph_upsert_v0 not supported by this store")
             except Exception as ge:
                 if isinstance(ge, NotImplementedError):
@@ -758,7 +764,7 @@ async def session_write(
                 else:
                     graph_status = "failed"
                 graph_error = f"{type(ge).__name__}: {str(ge)[:240]}"
-                if str(graph_policy or "best_effort").lower() == "require":
+                if graph_policy_norm == "require":
                     trace["graph_upsert_status"] = graph_status
                     trace["graph_upsert_error"] = graph_error
                     raise

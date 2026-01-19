@@ -2709,3 +2709,39 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
     - Judge accuracy：**0.864**（results 105）
   - 输出目录：
     - `MOYAN_AGENT_INFRA/benchmark/outputs/run_034_20260119_012115_conv-30/`
+
+---
+
+## 83. 统一抽取稳健性与覆盖提升（事件置信度/多事件回链/并发安全）（2026-01-19）
+
+- 背景（Why）
+  - Review 指出：事件置信度缺失会被静默丢弃、overwrite 清理存在一致性风险、`max_events_per_session` 全局截断、multi‑event 回链缺失、并发 LLM 调用线程安全隐患。
+
+- 实现（What）
+  - 事件置信度缺失不再归零：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - 缺失/空值保持为 `None`，不触发 `min_event_confidence` 丢弃。
+  - 按 session 截断事件数：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - `max_events_per_session` 从“全局截断”改为“按 session 计数”。
+  - 并发安全：
+    - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - extractor 内部改为线程本地 LLM adapter，避免多线程共享潜在非线程安全对象。
+  - multi‑event 回链增强：
+    - `modules/memory/domain/dialog_tkg_vector_index_v1.py`
+    - `modules/memory/retrieval.py`
+    - utterance metadata 写入 `tkg_event_ids`（多事件）；检索端支持多事件映射回链。
+  - overwrite 一致性策略调整：
+    - `modules/memory/session_write.py`
+    - 仅当 graph store 支持 `upsert_graph_v0` 时，overwrite 自动提升为 `graph_policy=require`，避免图失败导致 vector‑only 状态。
+
+- 验证（Test）
+  - `pytest -q \
+    modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
+    modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py \
+    modules/memory/tests/unit/test_retrieval_dialog_v2.py \
+    modules/memory/tests/unit/test_session_write_api.py`
+  - 结果：**21 passed**

@@ -221,6 +221,49 @@ def test_session_write_overwrite_existing_replaces_facts() -> None:
     asyncio.run(_run())
 
 
+def test_session_write_overwrite_existing_requires_graph_success() -> None:
+    async def _run() -> None:
+        class _FailGraph(InMemGraphStore):
+            async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> dict:  # type: ignore[override]
+                return {"events": 0}
+
+            async def upsert_graph_v0(self, **_kwargs) -> None:  # type: ignore[override]
+                raise RuntimeError("graph down")
+
+        vec = InMemVectorStore()
+        graph = _FailGraph()
+        audit = AuditStore()
+        svc = MemoryService(vec, graph, audit)
+
+        def extractor(_turns):
+            return {
+                "events": [
+                    {
+                        "summary": "User mentions a fact",
+                        "event_type": "Atomic",
+                        "source_turn_ids": ["D1:1"],
+                        "evidence_status": "mapped",
+                    }
+                ],
+                "knowledge": [],
+            }
+
+        turns = [{"dia_id": "D1:1", "speaker": "User", "text": "Hello"}]
+        res = await session_write(
+            svc,
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            session_id="sess-ovr-fail",
+            turns=turns,
+            tkg_extractor=extractor,
+            overwrite_existing=True,
+            graph_policy="best_effort",
+        )
+        assert res["status"] == "failed"
+
+    asyncio.run(_run())
+
+
 def test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id() -> None:
     async def _run() -> None:
         vec = InMemVectorStore()

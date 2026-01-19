@@ -40,6 +40,9 @@ def test_segment_turns_respects_session_boundaries() -> None:
     ]
     segments = event_extractor._segment_turns(turns, max_turns=2)
     assert len(segments) == 3
-    assert all(t.get("session_idx") == 1 for t in segments[0])
-    assert all(t.get("session_idx") == 1 for t in segments[1])
-    assert all(t.get("session_idx") == 2 for t in segments[2])
+    assert segments[0][0] == 1
+    assert all(t.get("session_idx") == 1 for t in segments[0][1])
+    assert segments[1][0] == 1
+    assert all(t.get("session_idx") == 1 for t in segments[1][1])
+    assert segments[2][0] == 2
+    assert all(t.get("session_idx") == 2 for t in segments[2][1])

@@ -5,6 +5,7 @@ import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 from modules.memory.application.config import load_memory_config, get_dialog_event_settings
 from modules.memory.application.embedding_adapter import build_embedding_from_settings
@@ -87,6 +88,22 @@ def _clamp01(value: Any) -> float:
     return v
 
 
+def _clamp01_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        v = float(value)
+    except Exception:
+        return None
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
+
 def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Optional[Dict[str, Any]]:
     summary = str(event.get("summary") or "").strip()
     if not summary:
@@ -103,8 +120,8 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         status = "mapped" if turn_ids else "unmapped"
     if not turn_ids:
         status = "unmapped"
-    ev_conf = _clamp01(event.get("event_confidence"))
-    evd_conf = _clamp01(event.get("evidence_confidence"))
+    ev_conf = _clamp01_or_none(event.get("event_confidence"))
+    evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
     time_hint = str(event.get("time_hint") or "").strip() or None
@@ -210,7 +227,7 @@ def _align_events_with_turns(
     return events
 
 
-def _segment_turns(turns: Sequence[Dict[str, Any]], *, max_turns: int) -> List[List[Dict[str, Any]]]:
+def _segment_turns(turns: Sequence[Dict[str, Any]], *, max_turns: int) -> List[Tuple[int, List[Dict[str, Any]]]]:
     if max_turns <= 0:
         return [list(turns or [])]
     turns_list = list(turns or [])
@@ -230,14 +247,14 @@ def _segment_turns(turns: Sequence[Dict[str, Any]], *, max_turns: int) -> List[L
             order.append(idx)
         grouped[idx].append(t)
 
-    segments: List[List[Dict[str, Any]]] = []
+    segments: List[Tuple[int, List[Dict[str, Any]]]] = []
     for idx in order:
         sess_turns = grouped.get(idx, [])
         if len(sess_turns) <= max_turns:
-            segments.append(sess_turns)
+            segments.append((idx, sess_turns))
             continue
         for i in range(0, len(sess_turns), max_turns):
-            segments.append(sess_turns[i : i + max_turns])
+            segments.append((idx, sess_turns[i : i + max_turns]))
     return segments
 
 
@@ -256,9 +273,22 @@ def build_dialog_tkg_event_extractor_v1_from_env(
     if adapter is None:
         return None
 
+    adapter_local = threading.local()
+    adapter_local.adapter = adapter
+
+    def _get_adapter() -> LLMAdapter:
+        cached = getattr(adapter_local, "adapter", None)
+        if cached is not None:
+            return cached
+        fresh = build_llm_from_config("extract")
+        if fresh is None:
+            fresh = build_llm_from_env()
+        adapter_local.adapter = fresh or adapter
+        return adapter_local.adapter
+
     settings = get_dialog_event_settings(load_memory_config())
 
-    def _extract_segment(seg_idx: int, seg_turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _extract_segment(seg_idx: int, sess_idx: int, seg_turns: List[Dict[str, Any]]) -> Tuple[int, List[Dict[str, Any]]]:
         ctx, turn_ids = build_event_context(session_id=session_id, turns=seg_turns)
         if trace_hook is not None:
             try:
@@ -273,7 +303,8 @@ def build_dialog_tkg_event_extractor_v1_from_env(
                 )
             except Exception:
                 pass
-        raw = adapter.generate(
+        local_adapter = _get_adapter()
+        raw = local_adapter.generate(
             [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": ctx},
@@ -288,39 +319,53 @@ def build_dialog_tkg_event_extractor_v1_from_env(
             if ev is None:
                 continue
             normalized.append(ev)
-        return _align_events_with_turns(
+        aligned = _align_events_with_turns(
             events=normalized,
             turns=seg_turns,
             turn_ids=turn_ids,
             min_score=float(settings.get("alignment_min_score", 0.35)),
             top_k=int(settings.get("alignment_top_k", 3)),
         )
+        return sess_idx, aligned
 
     def _extract(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         turns_list = list(turns or [])
         segments = _segment_turns(turns_list, max_turns=int(settings.get("segment_max_turns", 80)))
         all_events: List[Dict[str, Any]] = []
+        per_session_counts: Dict[int, int] = {}
+        max_events = int(settings.get("max_events_per_session", 0))
         concurrency = max(1, int(settings.get("event_extract_concurrency", 1)))
         if concurrency <= 1 or len(segments) <= 1:
-            for seg_idx, seg_turns in enumerate(segments, start=1):
-                all_events.extend(_extract_segment(seg_idx, list(seg_turns)))
+            for seg_idx, (sess_idx, seg_turns) in enumerate(segments, start=1):
+                _, events = _extract_segment(seg_idx, sess_idx, list(seg_turns))
+                if max_events > 0:
+                    count = per_session_counts.get(sess_idx, 0)
+                    remaining = max(0, max_events - count)
+                    if remaining <= 0:
+                        continue
+                    events = list(events[:remaining])
+                    per_session_counts[sess_idx] = count + len(events)
+                all_events.extend(events)
         else:
-            results: Dict[int, List[Dict[str, Any]]] = {}
+            results: Dict[int, Tuple[int, List[Dict[str, Any]]]] = {}
             with ThreadPoolExecutor(max_workers=concurrency) as ex:
                 futures = {
-                    ex.submit(_extract_segment, seg_idx, list(seg_turns)): seg_idx
-                    for seg_idx, seg_turns in enumerate(segments, start=1)
+                    ex.submit(_extract_segment, seg_idx, sess_idx, list(seg_turns)): seg_idx
+                    for seg_idx, (sess_idx, seg_turns) in enumerate(segments, start=1)
                 }
                 for future in as_completed(futures):
                     seg_idx = futures[future]
                     results[seg_idx] = future.result()
             for seg_idx in sorted(results.keys()):
-                all_events.extend(results[seg_idx])
-
-        if all_events:
-            max_events = int(settings.get("max_events_per_session", 20))
-            if max_events > 0 and len(all_events) > max_events:
-                all_events = all_events[:max_events]
+                sess_idx, events = results[seg_idx]
+                if max_events > 0:
+                    count = per_session_counts.get(sess_idx, 0)
+                    remaining = max(0, max_events - count)
+                    if remaining <= 0:
+                        continue
+                    events = list(events[:remaining])
+                    per_session_counts[sess_idx] = count + len(events)
+                all_events.extend(events)
         return all_events
 
     return _extract
