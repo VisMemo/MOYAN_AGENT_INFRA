@@ -2763,3 +2763,17 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - 验证（Test）
   - 未新增测试（修复点局部且已有相关单测覆盖）。
+
+---
+
+## 85. 逻辑事件 ID 冲突规避（2026-01-19）
+
+- 背景（Why）
+  - 同一 turn 抽取多事件时，使用首个 turn 生成 `logical_event_id` 会冲突并导致检索合并。
+
+- 实现（What）
+  - 仅在“单 turn 且该 turn 只对应一个事件”时设置 `logical_event_id`，避免多事件合并：
+    - `modules/memory/domain/dialog_tkg_graph_v1.py`
+
+- 验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`

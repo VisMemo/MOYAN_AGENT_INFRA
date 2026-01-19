@@ -332,6 +332,8 @@ def build_dialog_graph_upsert_v1(
 
     turn_to_event_ids: Dict[int, List[str]] = {}
     event_order: List[Tuple[str, Optional[int], Optional[datetime], Optional[datetime], List[int]]] = []
+    event_inputs: List[Tuple[int, Dict[str, Any], List[int]]] = []
+    turn_event_counts: Dict[int, int] = {}
     for ev_idx, ev in enumerate(list(events_raw or []), start=1):
         if not isinstance(ev, dict):
             continue
@@ -348,7 +350,11 @@ def build_dialog_graph_upsert_v1(
         if not turn_indices:
             continue
         turn_indices = list(sorted(dict.fromkeys(turn_indices)))
+        for tidx in turn_indices:
+            turn_event_counts[tidx] = turn_event_counts.get(tidx, 0) + 1
+        event_inputs.append((ev_idx, ev, turn_indices))
 
+    for ev_idx, ev, turn_indices in event_inputs:
         ev_id = generate_uuid("tkg.dialog.event", f"{tenant_id}|{session_id}|event|{ev_idx}")
         event_ids.append(ev_id)
 
@@ -366,7 +372,9 @@ def build_dialog_graph_upsert_v1(
             if t_abs_end is None or t_abs > t_abs_end:
                 t_abs_end = t_abs
 
-        logical_event_id = _logical_event_id_from_turn(turn_indices[0]) if turn_indices else None
+        logical_event_id = None
+        if len(turn_indices) == 1 and turn_event_counts.get(turn_indices[0], 0) == 1:
+            logical_event_id = _logical_event_id_from_turn(turn_indices[0])
         try:
             ev_conf = float(ev.get("event_confidence")) if ev.get("event_confidence") is not None else None
         except Exception:

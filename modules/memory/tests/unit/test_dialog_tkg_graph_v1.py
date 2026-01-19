@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from modules.memory.domain.dialog_tkg_graph_v1 import build_dialog_graph_upsert_v1
-from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid, make_event_id
 
 
 def test_dialog_graph_upsert_v1_builds_minimal_tkg_structure() -> None:
@@ -149,3 +149,58 @@ def test_dialog_graph_upsert_v1_maps_multi_session_turn_ids() -> None:
         and e.dst_id == expected_utt_id
         for e in edges
     )
+
+
+def test_dialog_graph_upsert_v1_logical_event_id_single_turn_unique() -> None:
+    turns = [
+        {"dia_id": "D1:1", "speaker": "User", "text": "alpha"},
+        {"dia_id": "D1:2", "speaker": "Assistant", "text": "beta"},
+    ]
+    events = [
+        {
+            "summary": "User mentions alpha",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+        }
+    ]
+    build = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-logical",
+        user_tokens=["u:alice"],
+        turns=turns,
+        memory_domain="dialog",
+        events_raw=events,
+    )
+    assert len(build.request.events) == 1
+    assert build.request.events[0].logical_event_id == make_event_id("sess-logical", "D1:1")
+
+
+def test_dialog_graph_upsert_v1_logical_event_id_avoids_collision() -> None:
+    turns = [
+        {"dia_id": "D1:1", "speaker": "User", "text": "alpha"},
+    ]
+    events = [
+        {
+            "summary": "Alpha event A",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+        },
+        {
+            "summary": "Alpha event B",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+        },
+    ]
+    build = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-collision",
+        user_tokens=["u:alice"],
+        turns=turns,
+        memory_domain="dialog",
+        events_raw=events,
+    )
+    assert len(build.request.events) == 2
+    assert all(ev.logical_event_id is None for ev in build.request.events)
