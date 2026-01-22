@@ -8,7 +8,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict, TYPE_CHECKING
 import logging
 import time
 import hashlib
@@ -74,6 +74,8 @@ from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilt
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail, EmbeddingUsage
 from modules.memory.infra.qdrant_store import QdrantStore
+if TYPE_CHECKING:
+    from modules.memory.infra.milvus_store import MilvusStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.audit_store import AuditStore
@@ -325,17 +327,31 @@ def create_service() -> MemoryService:
     gcfg = cfg.get("memory", {}).get("graph_store", {})
     rcfg = cfg.get("memory", {}).get("reliability", {})
 
-    q_host = os.getenv("QDRANT_HOST") or vcfg.get("host", "127.0.0.1")
-    q_port = os.getenv("QDRANT_PORT") or vcfg.get("port", 6333)
-    q_api  = os.getenv("QDRANT_API_KEY") or vcfg.get("api_key", "")
-    qdr = QdrantStore({
-        "host": _resolve_env_like_str(q_host, "127.0.0.1"),
-        "port": _as_int(q_port, 6333),
-        "api_key": _resolve_env_like_str(q_api, ""),
-        "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
-        "embedding": vcfg.get("embedding", {}),
-        "reliability": rcfg,
-    })
+    vkind = str(vcfg.get("kind", "qdrant") or "qdrant").strip().lower()
+    vectors: Any
+    if vkind == "milvus":
+        m_host = os.getenv("MILVUS_HOST") or vcfg.get("host", "127.0.0.1")
+        m_port = os.getenv("MILVUS_PORT") or vcfg.get("port", 19530)
+        from modules.memory.infra.milvus_store import MilvusStore
+        vectors = MilvusStore({
+            "host": _resolve_env_like_str(m_host, "127.0.0.1"),
+            "port": _as_int(m_port, 19530),
+            "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
+            "embedding": vcfg.get("embedding", {}),
+            "reliability": rcfg,
+        })
+    else:
+        q_host = os.getenv("QDRANT_HOST") or vcfg.get("host", "127.0.0.1")
+        q_port = os.getenv("QDRANT_PORT") or vcfg.get("port", 6333)
+        q_api = os.getenv("QDRANT_API_KEY") or vcfg.get("api_key", "")
+        vectors = QdrantStore({
+            "host": _resolve_env_like_str(q_host, "127.0.0.1"),
+            "port": _as_int(q_port, 6333),
+            "api_key": _resolve_env_like_str(q_api, ""),
+            "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
+            "embedding": vcfg.get("embedding", {}),
+            "reliability": rcfg,
+        })
     n_uri_raw = os.getenv("NEO4J_URI") or gcfg.get("uri", "bolt://127.0.0.1:7687")
     n_uri_norm, uri_meta = _normalize_neo4j_uri(_resolve_env_like_str(n_uri_raw, "bolt://127.0.0.1:7687"))
     n_user = os.getenv("NEO4J_USER") or gcfg.get("user", "neo4j")
@@ -377,7 +393,7 @@ def create_service() -> MemoryService:
         except Exception:
             pass
             
-    return MemoryService(qdr, neo, audit, usage_wal=_usage_wal)
+    return MemoryService(vectors, neo, audit, usage_wal=_usage_wal)
 
 
 def _auth_settings() -> dict:

@@ -2777,3 +2777,18 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
+
+---
+
+## 86. Milvus vector store adapter (2026-01-22)
+
+- Why:
+  - Add a Milvus backend compatible with the existing Qdrant vector-store contract.
+
+- What:
+  - Added MilvusStore (pymilvus) with upsert/search/get/delete/ensure_collections.
+  - create_service now selects milvus when memory.vector_store.kind == "milvus".
+  - Documented MILVUS_HOST/MILVUS_PORT alongside Qdrant in memory.config.yaml.
+
+- Test:
+  - Not run (local environment missing pymilvus/uv).

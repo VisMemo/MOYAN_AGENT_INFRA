@@ -1,37 +1,37 @@
-memory:
+﻿memory:
   # ---- Vector store (Qdrant) ----
-  # 说明：向量数据库配置。host/port为服务地址；collections为各模态集合名称；
-  # embedding 用于当上游未提供向量时的兜底嵌入（可换成真实提供商）。
+  # 璇存槑锛氬悜閲忔暟鎹簱閰嶇疆銆俬ost/port涓烘湇鍔″湴鍧€锛沜ollections涓哄悇妯℃€侀泦鍚堝悕绉帮紱
+  # embedding 鐢ㄤ簬褰撲笂娓告湭鎻愪緵鍚戦噺鏃剁殑鍏滃簳宓屽叆锛堝彲鎹㈡垚鐪熷疄鎻愪緵鍟嗭級銆?
   vector_store:
-    kind: qdrant            # 后端类型：qdrant（默认）
-    host: ${QDRANT_HOST}    # Qdrant 主机名或IP
-    port: ${QDRANT_PORT}    # Qdrant 端口
-    collections:            # 各模态集合名（需与嵌入维度一致）
+    kind: qdrant            # backend type: qdrant|milvus (default qdrant)
+    host: ${QDRANT_HOST}    # Qdrant host; for Milvus use MILVUS_HOST
+    port: ${QDRANT_PORT}    # Qdrant port; for Milvus use MILVUS_PORT
+    collections:            # 鍚勬ā鎬侀泦鍚堝悕锛堥渶涓庡祵鍏ョ淮搴︿竴鑷达級
       text: memory_text
       image: memory_image
       audio: memory_audio
       clip_image: memory_clip_image
       face: memory_face
-    embedding:              # 嵌入提供商（上游未给向量时兜底）
-      provider: openrouter         # 使用 OpenRouter API
-      model: openai/text-embedding-3-small   # OpenAI 兼容模型
-      dim: 1536             # text-embedding-3-small 维度
-      normalize: true       # L2 归一化
-      batch_size: 32        # 文本嵌入批大小
-      distance: cosine      # 相似度度量：cosine/dot/euclid
-      image:                # 图像嵌入（占位，后续可替换为真实）
+    embedding:              # 宓屽叆鎻愪緵鍟嗭紙涓婃父鏈粰鍚戦噺鏃跺厹搴曪級
+      provider: openrouter         # 浣跨敤 OpenRouter API
+      model: openai/text-embedding-3-small   # OpenAI 鍏煎妯″瀷
+      dim: 1536             # text-embedding-3-small 缁村害
+      normalize: true       # L2 褰掍竴鍖?
+      batch_size: 32        # 鏂囨湰宓屽叆鎵瑰ぇ灏?
+      distance: cosine      # 鐩镐技搴﹀害閲忥細cosine/dot/euclid
+      image:                # 鍥惧儚宓屽叆锛堝崰浣嶏紝鍚庣画鍙浛鎹负鐪熷疄锛?
         provider: clip
         model: ViT-B/32
         dim: 512
-      clip_image:          # 文本可对齐的图像嵌入（OpenCLIP），默认启用
+      clip_image:          # 鏂囨湰鍙榻愮殑鍥惧儚宓屽叆锛圤penCLIP锛夛紝榛樿鍚敤
         provider: clip
         model: ViT-B/32
         dim: 512
-      audio:                # 音频嵌入（占位，后续可替换为真实）
+      audio:                # 闊抽宓屽叆锛堝崰浣嶏紝鍚庣画鍙浛鎹负鐪熷疄锛?
         provider: eres2net
         model: eres2netv2
         dim: 192
-      face:                 # 人脸身份空间维度（与 insightface 输出对齐）
+      face:                 # 浜鸿劯韬唤绌洪棿缁村害锛堜笌 insightface 杈撳嚭瀵归綈锛?
         dim: 512
     search:
       modality_weights:
@@ -39,64 +39,64 @@ memory:
         clip_image: 0.85
 
   # ---- Graph store (Neo4j) ----
-  # 说明：图数据库配置，用于实体/事件/关系查询与邻域展开。
+  # 璇存槑锛氬浘鏁版嵁搴撻厤缃紝鐢ㄤ簬瀹炰綋/浜嬩欢/鍏崇郴鏌ヨ涓庨偦鍩熷睍寮€銆?
   graph_store:
-    kind: neo4j             # 图后端类型：neo4j
-    uri: ${NEO4J_URI}       # 连接URI（如 bolt://127.0.0.1:7687）
-    user: ${NEO4J_USER}     # 用户名
-    password: ${NEO4J_PASSWORD}  # 密码
+    kind: neo4j             # 鍥惧悗绔被鍨嬶細neo4j
+    uri: ${NEO4J_URI}       # 杩炴帴URI锛堝 bolt://127.0.0.1:7687锛?
+    user: ${NEO4J_USER}     # 鐢ㄦ埛鍚?
+    password: ${NEO4J_PASSWORD}  # 瀵嗙爜
 
   # ---- LLM update-decider (mem0-style) ----
-  # 说明：是否启用基于LLM的“ADD/UPDATE/DELETE/NONE”记忆合并决策，异常时可回退启发式。
+  # 璇存槑锛氭槸鍚﹀惎鐢ㄥ熀浜嶭LM鐨勨€淎DD/UPDATE/DELETE/NONE鈥濊蹇嗗悎骞跺喅绛栵紝寮傚父鏃跺彲鍥為€€鍚彂寮忋€?
   decider:
-    enabled: true           # 是否启用LLM决策
-    provider: ${LLM_PROVIDER}  # 提供商（由环境变量指定）
-    timeout_ms: 8000        # LLM调用超时（毫秒）
-    fallback: heuristic     # LLM异常时回退：heuristic（启发式）
+    enabled: true           # 鏄惁鍚敤LLM鍐崇瓥
+    provider: ${LLM_PROVIDER}  # 鎻愪緵鍟嗭紙鐢辩幆澧冨彉閲忔寚瀹氾級
+    timeout_ms: 8000        # LLM璋冪敤瓒呮椂锛堟绉掞級
+    fallback: heuristic     # LLM寮傚父鏃跺洖閫€锛歨euristic锛堝惎鍙戝紡锛?
 
-  # ---- LLM（文本/多模态 选择）----
-  # 说明：.env 中可以配置多家 Provider 与多个 Key；此处只负责"选哪个 Provider 的哪个模型"。
-  # 文本与多模态可分别指定；多模态默认要求为"支持图像+文本"的模型。
+  # ---- LLM锛堟枃鏈?澶氭ā鎬?閫夋嫨锛?---
+  # 璇存槑锛?env 涓彲浠ラ厤缃瀹?Provider 涓庡涓?Key锛涙澶勫彧璐熻矗"閫夊摢涓?Provider 鐨勫摢涓ā鍨?銆?
+  # 鏂囨湰涓庡妯℃€佸彲鍒嗗埆鎸囧畾锛涘妯℃€侀粯璁よ姹備负"鏀寔鍥惧儚+鏂囨湰"鐨勬ā鍨嬨€?
   #
-  # 支持的 provider:
-  #   - sglang:       本地 SGLang 服务（推荐用于本地开发/私有部署）
+  # 鏀寔鐨?provider:
+  #   - sglang:       鏈湴 SGLang 鏈嶅姟锛堟帹鑽愮敤浜庢湰鍦板紑鍙?绉佹湁閮ㄧ讲锛?
   #   - openai:       OpenAI API
-  #   - openrouter:   OpenRouter 代理（访问多种模型）
-  #   - gemini:       Google Gemini（官方 SDK）
-  #   - qwen:         阿里通义千问
-  #   - glm:          智谱 GLM
-  #   - openai_compat: 任意 OpenAI 兼容 API（需配置 LLM_BASE_URL）
+  #   - openrouter:   OpenRouter 浠ｇ悊锛堣闂绉嶆ā鍨嬶級
+  #   - gemini:       Google Gemini锛堝畼鏂?SDK锛?
+  #   - qwen:         闃块噷閫氫箟鍗冮棶
+  #   - glm:          鏅鸿氨 GLM
+  #   - openai_compat: 浠绘剰 OpenAI 鍏煎 API锛堥渶閰嶇疆 LLM_BASE_URL锛?
   #
-  # 本地 SGLang 配置示例（启用时取消注释）：
+  # 鏈湴 SGLang 閰嶇疆绀轰緥锛堝惎鐢ㄦ椂鍙栨秷娉ㄩ噴锛夛細
   # llm:
   #   text:
   #     provider: sglang
-  #     model: Qwen/Qwen3-VL-2B-Instruct  # SGLang 服务的模型名
+  #     model: Qwen/Qwen3-VL-2B-Instruct  # SGLang 鏈嶅姟鐨勬ā鍨嬪悕
   #   multimodal:
   #     provider: sglang
   #     model: Qwen/Qwen3-VL-2B-Instruct
   #     required: true
   #     mapping_strategy: generic_image_url
-  # 并设置环境变量：SGLANG_BASE_URL=http://localhost:30000
+  # 骞惰缃幆澧冨彉閲忥細SGLANG_BASE_URL=http://localhost:30000
   #
   llm:
-    # 知识抽取 LLM（用于 TKG 知识抽取）
+    # 鐭ヨ瘑鎶藉彇 LLM锛堢敤浜?TKG 鐭ヨ瘑鎶藉彇锛?
     extract:
       provider: openrouter
       model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
-    # QA 回答生成 LLM
+    # QA 鍥炵瓟鐢熸垚 LLM
     qa:
       provider: dashscope
       model: qwen-flash
-    # Judge 评测 LLM
+    # Judge 璇勬祴 LLM
     judge:
       provider: openrouter
       model: google/gemini-2.5-flash-lite  # gemini-2.5-flash-lite via OpenRouter
-    # 文本 LLM（通用，fallback）
+    # 鏂囨湰 LLM锛堥€氱敤锛宖allback锛?
     text:
       provider: openrouter
       model: google/gemini-2.5-flash
-    # 多模态 LLM
+    # 澶氭ā鎬?LLM
     multimodal:
       provider: openrouter
       model: qwen/qwen3-vl-8b-instruct
@@ -124,20 +124,20 @@ memory:
       max_turns: 120
 
   # ---- Governance (importance/ttl/pinned) ----
-  # 说明：记忆治理参数。ttl控制过期；importance为重要性；pinned为固定不回收规则。
+  # 璇存槑锛氳蹇嗘不鐞嗗弬鏁般€倀tl鎺у埗杩囨湡锛沬mportance涓洪噸瑕佹€э紱pinned涓哄浐瀹氫笉鍥炴敹瑙勫垯銆?
   governance:
     ttl:
-      episodic_default_seconds: 86400   # 情节类默认TTL（秒）；0为长期保留
-      semantic_default_seconds: 0       # 语义类默认TTL（秒）；0为长期保留
+      episodic_default_seconds: 86400   # 鎯呰妭绫婚粯璁TL锛堢锛夛紱0涓洪暱鏈熶繚鐣?
+      semantic_default_seconds: 0       # 璇箟绫婚粯璁TL锛堢锛夛紱0涓洪暱鏈熶繚鐣?
     importance:
-      text_boost: 0.1                   # 文本条目重要性加权（启发式）
-      ctrl_boost: 0.1                   # 控制来源重要性加权（启发式）
+      text_boost: 0.1                   # 鏂囨湰鏉＄洰閲嶈鎬у姞鏉冿紙鍚彂寮忥級
+      ctrl_boost: 0.1                   # 鎺у埗鏉ユ簮閲嶈鎬у姞鏉冿紙鍚彂寮忥級
     pinned:
-      enabled: true                     # 是否启用固定记忆
-      rules: []                         # 固定规则（预留）
-    # 按域治理覆盖（可选）：
-    # - per_domain_ttl：覆盖该域条目的 TTL（支持 3600 / "30d" / "12h" / "15m" 等格式；0 表示长期保留）。
-    # - importance_overrides：对该域条目的重要性进行加法微调（如 +0.1），范围仍被限制在 [0,1]。
+      enabled: true                     # 鏄惁鍚敤鍥哄畾璁板繂
+      rules: []                         # 鍥哄畾瑙勫垯锛堥鐣欙級
+    # 鎸夊煙娌荤悊瑕嗙洊锛堝彲閫夛級锛?
+    # - per_domain_ttl锛氳鐩栬鍩熸潯鐩殑 TTL锛堟敮鎸?3600 / "30d" / "12h" / "15m" 绛夋牸寮忥紱0 琛ㄧず闀挎湡淇濈暀锛夈€?
+    # - importance_overrides锛氬璇ュ煙鏉＄洰鐨勯噸瑕佹€ц繘琛屽姞娉曞井璋冿紙濡?+0.1锛夛紝鑼冨洿浠嶈闄愬埗鍦?[0,1]銆?
     per_domain_ttl:
       work: "30d"
       home: "90d"
@@ -147,8 +147,8 @@ memory:
 
   # ---- Search / Graph expansion / Cache / Rerank ----
   api:
-    # 高层 API（/search, /retrieval/dialog/v2, /graph/v1/search）的默认返回条数。
-    # 注意：这不是 ANN 的召回候选数量（见 memory.search.ann.default_topk），两者语义不同。
+    # 楂樺眰 API锛?search, /retrieval/dialog/v2, /graph/v1/search锛夌殑榛樿杩斿洖鏉℃暟銆?
+    # 娉ㄦ剰锛氳繖涓嶆槸 ANN 鐨勫彫鍥炲€欓€夋暟閲忥紙瑙?memory.search.ann.default_topk锛夛紝涓よ€呰涔変笉鍚屻€?
     topk_defaults:
       search: 10
       retrieval: 15
@@ -166,108 +166,108 @@ memory:
       retry_delay_s: 60
   search:
     character_expansion:
-      enabled: true               # 在查询文本中识别 character:名字 或 <character_名字> 并自动按角色过滤
-      max_variants: 100           # 预留：未来用于按标签变体（face/voice）展开的上限
-      aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
+      enabled: true               # 鍦ㄦ煡璇㈡枃鏈腑璇嗗埆 character:鍚嶅瓧 鎴?<character_鍚嶅瓧> 骞惰嚜鍔ㄦ寜瑙掕壊杩囨护
+      max_variants: 100           # 棰勭暀锛氭湭鏉ョ敤浜庢寜鏍囩鍙樹綋锛坒ace/voice锛夊睍寮€鐨勪笂闄?
+      aggregation: max            # 棰勭暀锛氬鍙樹綋寰楀垎鑱氬悎绛栫暐锛歮ax|sum|mean
     ann:
-      default_topk: 10               # ANN 召回候选数量（seed topk），不是高层 API 的返回 topk
-      threshold: 0.1                 # 召回阈值（默认 0.45；查询未指定时生效）
-      # 默认模态（未在 filters.modality 指定时生效）：
-      # - 设置 default_modalities: [text, image, audio] 显式指定
-      # - 或设置 default_all_modalities: true 使用全部模态
-      # 二者同时存在时，以 default_modalities 优先
-      default_modalities: [text, clip_image]        # 默认文本+跨模态图像检索
+      default_topk: 10               # ANN 鍙洖鍊欓€夋暟閲忥紙seed topk锛夛紝涓嶆槸楂樺眰 API 鐨勮繑鍥?topk
+      threshold: 0.1                 # 鍙洖闃堝€硷紙榛樿 0.45锛涙煡璇㈡湭鎸囧畾鏃剁敓鏁堬級
+      # 榛樿妯℃€侊紙鏈湪 filters.modality 鎸囧畾鏃剁敓鏁堬級锛?
+      # - 璁剧疆 default_modalities: [text, image, audio] 鏄惧紡鎸囧畾
+      # - 鎴栬缃?default_all_modalities: true 浣跨敤鍏ㄩ儴妯℃€?
+      # 浜岃€呭悓鏃跺瓨鍦ㄦ椂锛屼互 default_modalities 浼樺厛
+      default_modalities: [text, clip_image]        # 榛樿鏂囨湰+璺ㄦā鎬佸浘鍍忔绱?
       default_all_modalities: false
     scoping:
-      default_scope: global            # 默认作用域：session|domain|user（优化后改为全局搜索）
-      user_match_mode: any             # user_id 匹配模式：any|all
-      require_user: false              # 是否强制需要 user_id（true 时无 user 直接空结果）
-      fallback_order: [global, session, domain, user]  # 回退顺序，按需调整
+      default_scope: global            # 榛樿浣滅敤鍩燂細session|domain|user锛堜紭鍖栧悗鏀逛负鍏ㄥ眬鎼滅储锛?
+      user_match_mode: any             # user_id 鍖归厤妯″紡锛歛ny|all
+      require_user: false              # 鏄惁寮哄埗闇€瑕?user_id锛坱rue 鏃舵棤 user 鐩存帴绌虹粨鏋滐級
+      fallback_order: [global, session, domain, user]  # 鍥為€€椤哄簭锛屾寜闇€璋冩暣
     graph:
-      expand: true                      # 是否进行图邻域展开
-      max_hops: 3                       # 展开跳数（优化后提升到3跳）
-      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE, SUPPORTED_BY, TEMPORALLY_CONTAINS, INVOLVES]  # 允许的关系类型
-      min_weight: 1.0                   # 最小边权（预留）
-      neighbor_cap_per_seed: 10          # 每个种子节点的邻居数量上限（优化后调整）
-      hop1_boost: 1.0                   # 1跳关系加权（路径分数）
-      hop2_boost: 0.5                   # 2跳关系加权（路径分数，弱于1跳）
-      restrict_to_user: true             # 启用用户隔离（确保同域内不跨用户扩散）
-      restrict_to_domain: true           # 默认限制在相同 memory_domain 内（有 domain 时）（优化后开启）
-      allow_cross_user: false           # 是否允许跨 user 扩展（诊断/管理场景）
-      allow_cross_domain: false         # 是否允许跨 domain 扩展（诊断/管理场景）
+      expand: true                      # 鏄惁杩涜鍥鹃偦鍩熷睍寮€
+      max_hops: 3                       # 灞曞紑璺虫暟锛堜紭鍖栧悗鎻愬崌鍒?璺筹級
+      rel_whitelist: [APPEARS_IN, SAID_BY, LOCATED_IN, DESCRIBES, TEMPORAL_NEXT, EQUIVALENCE, SUPPORTED_BY, TEMPORALLY_CONTAINS, INVOLVES]  # 鍏佽鐨勫叧绯荤被鍨?
+      min_weight: 1.0                   # 鏈€灏忚竟鏉冿紙棰勭暀锛?
+      neighbor_cap_per_seed: 10          # 姣忎釜绉嶅瓙鑺傜偣鐨勯偦灞呮暟閲忎笂闄愶紙浼樺寲鍚庤皟鏁达級
+      hop1_boost: 1.0                   # 1璺冲叧绯诲姞鏉冿紙璺緞鍒嗘暟锛?
+      hop2_boost: 0.5                   # 2璺冲叧绯诲姞鏉冿紙璺緞鍒嗘暟锛屽急浜?璺筹級
+      restrict_to_user: true             # 鍚敤鐢ㄦ埛闅旂锛堢‘淇濆悓鍩熷唴涓嶈法鐢ㄦ埛鎵╂暎锛?
+      restrict_to_domain: true           # 榛樿闄愬埗鍦ㄧ浉鍚?memory_domain 鍐咃紙鏈?domain 鏃讹級锛堜紭鍖栧悗寮€鍚級
+      allow_cross_user: false           # 鏄惁鍏佽璺?user 鎵╁睍锛堣瘖鏂?绠＄悊鍦烘櫙锛?
+      allow_cross_domain: false         # 鏄惁鍏佽璺?domain 鎵╁睍锛堣瘖鏂?绠＄悊鍦烘櫙锛?
     cache:
-      enabled: true                     # 搜索缓存开关（命中则直接返回）
-      ttl_seconds: 60                   # 缓存TTL（秒）
-      max_entries: 256                  # 最大条目数（LRU淘汰）
+      enabled: true                     # 鎼滅储缂撳瓨寮€鍏筹紙鍛戒腑鍒欑洿鎺ヨ繑鍥烇級
+      ttl_seconds: 60                   # 缂撳瓨TTL锛堢锛?
+      max_entries: 256                  # 鏈€澶ф潯鐩暟锛圠RU娣樻卑锛?
     sampling:
-      enabled: false                    # 是否启用搜索采样日志（默认关闭）
-      rate: 0.05                        # 采样比例（0..1），建议 1%-10%
+      enabled: false                    # 鏄惁鍚敤鎼滅储閲囨牱鏃ュ織锛堥粯璁ゅ叧闂級
+      rate: 0.05                        # 閲囨牱姣斾緥锛?..1锛夛紝寤鸿 1%-10%
     rerank:
-      # 🚀 推荐A配置：BM25主导型（基于实验结果优化）
-      # 实验结果：bm25-only达到P@1=0.8, MRR=0.829（vs vec-only的P@1=0.6, MRR=0.729）
-      # 优化日期：2025-11-02
-      # 预期提升：P@1从0.6→0.75-0.80 (+25-33%), MRR从0.729→0.80+ (+10%)
-      alpha_vector: 0.35                 # ⬇️ 向量分权重（从0.9降至0.35）
-      beta_bm25: 0.50                    # ⬆️ 文本匹配分权重（从0.15升至0.50，主导）
-      gamma_graph: 0.15                  # ⬆️ 图支持分权重（从0.1升至0.15）
-      delta_recency: 0.05                # ⬇️ 近期加权（从0.08降至0.05）
-      user_boost: 0.0                    # 同 user_id 交集加分（保持）
-      domain_boost: 0.15                 # 同 memory_domain 加分（保持）
-      session_boost: 0.0                 # 同 run_id 加分（保持）
-      # 说明：关键词型查询（如"dialogue scene"）更依赖精确匹配，BM25优势明显
-      # 向量在语义泛化场景仍发挥作用，但权重需降低避免引入噪音
-      # 详细分析见：modules/memory/config/optimized_search_weights.yaml
+      # 馃殌 鎺ㄨ崘A閰嶇疆锛欱M25涓诲鍨嬶紙鍩轰簬瀹為獙缁撴灉浼樺寲锛?
+      # 瀹為獙缁撴灉锛歜m25-only杈惧埌P@1=0.8, MRR=0.829锛坴s vec-only鐨凱@1=0.6, MRR=0.729锛?
+      # 浼樺寲鏃ユ湡锛?025-11-02
+      # 棰勬湡鎻愬崌锛歅@1浠?.6鈫?.75-0.80 (+25-33%), MRR浠?.729鈫?.80+ (+10%)
+      alpha_vector: 0.35                 # 猬囷笍 鍚戦噺鍒嗘潈閲嶏紙浠?.9闄嶈嚦0.35锛?
+      beta_bm25: 0.50                    # 猬嗭笍 鏂囨湰鍖归厤鍒嗘潈閲嶏紙浠?.15鍗囪嚦0.50锛屼富瀵硷級
+      gamma_graph: 0.15                  # 猬嗭笍 鍥炬敮鎸佸垎鏉冮噸锛堜粠0.1鍗囪嚦0.15锛?
+      delta_recency: 0.05                # 猬囷笍 杩戞湡鍔犳潈锛堜粠0.08闄嶈嚦0.05锛?
+      user_boost: 0.0                    # 鍚?user_id 浜ら泦鍔犲垎锛堜繚鎸侊級
+      domain_boost: 0.15                 # 鍚?memory_domain 鍔犲垎锛堜繚鎸侊級
+      session_boost: 0.0                 # 鍚?run_id 鍔犲垎锛堜繚鎸侊級
+      # 璇存槑锛氬叧閿瘝鍨嬫煡璇紙濡?dialogue scene"锛夋洿渚濊禆绮剧‘鍖归厤锛孊M25浼樺娍鏄庢樉
+      # 鍚戦噺鍦ㄨ涔夋硾鍖栧満鏅粛鍙戞尌浣滅敤锛屼絾鏉冮噸闇€闄嶄綆閬垮厤寮曞叆鍣煶
+      # 璇︾粏鍒嗘瀽瑙侊細modules/memory/config/optimized_search_weights.yaml
 
   # ---- Events ----
-  # 说明：是否在写入后发布 memory_ready 事件。
+  # 璇存槑锛氭槸鍚﹀湪鍐欏叆鍚庡彂甯?memory_ready 浜嬩欢銆?
   events:
     publish_memory_ready: true
 
-  # ---- API Minimal Auth (可选) ----
-  # 说明：用于保护写/更/删/连边等敏感操作；/health 与 /metrics_prom 始终开放。
+  # ---- API Minimal Auth (鍙€? ----
+  # 璇存槑锛氱敤浜庝繚鎶ゅ啓/鏇?鍒?杩炶竟绛夋晱鎰熸搷浣滐紱/health 涓?/metrics_prom 濮嬬粓寮€鏀俱€?
   api:
     auth:
-      enabled: false                 # 开启后需携带固定 Token
-      header: X-API-Token            # 请求头名称
-      token: ${MEMORY_API_TOKEN}     # Token（建议来自环境变量）
-      tenant_id: ${MEMORY_API_TENANT_ID}  # 单租户模式的租户标识（可选）
+      enabled: false                 # 寮€鍚悗闇€鎼哄甫鍥哄畾 Token
+      header: X-API-Token            # 璇锋眰澶村悕绉?
+      token: ${MEMORY_API_TOKEN}     # Token锛堝缓璁潵鑷幆澧冨彉閲忥級
+      tenant_id: ${MEMORY_API_TENANT_ID}  # 鍗曠鎴锋ā寮忕殑绉熸埛鏍囪瘑锛堝彲閫夛級
       jwt:
-        jwks_url: ${MEMORY_API_JWKS_URL}      # OIDC/OAuth2 JWKS 端点
+        jwks_url: ${MEMORY_API_JWKS_URL}      # OIDC/OAuth2 JWKS 绔偣
         audience: ${MEMORY_API_JWT_AUD}
         issuer: ${MEMORY_API_JWT_ISS}
         tenant_claim: tenant_id
         jwks_cache_seconds: 300
       signing:
-        required: false                   # 生产建议 true：写/删/连边等必须携带签名
+        required: false                   # 鐢熶骇寤鸿 true锛氬啓/鍒?杩炶竟绛夊繀椤绘惡甯︾鍚?
         header: X-Signature
         timestamp_header: X-Signature-Ts
         max_skew_seconds: 300
         default_secret: ${MEMORY_API_SIGNING_SECRET}
-        secrets: {}                       # 可选：每租户独立密钥 {tenant_id: secret}
+        secrets: {}                       # 鍙€夛細姣忕鎴风嫭绔嬪瘑閽?{tenant_id: secret}
     limits:
-      rate_limit_enabled: false          # 默认关闭速率限制，生产建议开启
-      requests_per_minute: 0             # 每租户每分钟请求数（0 表示不开启）
-      burst: 30                          # 允许的突发额度（令牌桶上限）
-      high_cost_timeout_seconds: 15      # 搜索/时间线等高开销路径的超时（秒）
-      max_request_bytes: 10485760        # 请求体大小上限（10MB），保护边界
+      rate_limit_enabled: false          # 榛樿鍏抽棴閫熺巼闄愬埗锛岀敓浜у缓璁紑鍚?
+      requests_per_minute: 0             # 姣忕鎴锋瘡鍒嗛挓璇锋眰鏁帮紙0 琛ㄧず涓嶅紑鍚級
+      burst: 30                          # 鍏佽鐨勭獊鍙戦搴︼紙浠ょ墝妗朵笂闄愶級
+      high_cost_timeout_seconds: 15      # 鎼滅储/鏃堕棿绾跨瓑楂樺紑閿€璺緞鐨勮秴鏃讹紙绉掞級
+      max_request_bytes: 10485760        # 璇锋眰浣撳ぇ灏忎笂闄愶紙10MB锛夛紝淇濇姢杈圭晫
     retrieval:
-      with_answer_enabled: true          # SaaS 公网建议 false（由网关/计划控制）
-      with_answer_scope: ""              # 可选：限制需额外 scope 才允许 with_answer
+      with_answer_enabled: true          # SaaS 鍏綉寤鸿 false锛堢敱缃戝叧/璁″垝鎺у埗锛?
+      with_answer_scope: ""              # 鍙€夛細闄愬埗闇€棰濆 scope 鎵嶅厑璁?with_answer
 
   # ---- Write batching ----
-  # 说明：写入批处理，累积到阈值后一次落库，削峰填谷。
+  # 璇存槑锛氬啓鍏ユ壒澶勭悊锛岀疮绉埌闃堝€煎悗涓€娆¤惤搴擄紝鍓婂嘲濉胺銆?
   write:
     batch:
-      enabled: false                    # 是否启用批处理
-      max_items: 50                     # 批次最大条目数（达到即自动flush）
+      enabled: false                    # 鏄惁鍚敤鎵瑰鐞?
+      max_items: 50                     # 鎵规鏈€澶ф潯鐩暟锛堣揪鍒板嵆鑷姩flush锛?
 
   # ---- Reliability / Retry / Circuit Breaker ----
-  # 说明：下游不稳定时的重试与熔断策略，提升整体稳定性。
+  # 璇存槑锛氫笅娓镐笉绋冲畾鏃剁殑閲嶈瘯涓庣啍鏂瓥鐣ワ紝鎻愬崌鏁翠綋绋冲畾鎬с€?
   reliability:
     retries:
-      max_attempts: 2                  # 单次请求最大重试次数（含首次共N次）
-      backoff_base_ms: 100             # 初始退避时长（毫秒，指数退避）
-      backoff_max_ms: 1000             # 最大退避时长（毫秒上限）
+      max_attempts: 2                  # 鍗曟璇锋眰鏈€澶ч噸璇曟鏁帮紙鍚娆″叡N娆★級
+      backoff_base_ms: 100             # 鍒濆閫€閬挎椂闀匡紙姣锛屾寚鏁伴€€閬匡級
+      backoff_max_ms: 1000             # 鏈€澶ч€€閬挎椂闀匡紙姣涓婇檺锛?
     circuit_breaker:
-      failure_threshold: 5             # 连续失败达到阈值后开启熔断
-      cooldown_seconds: 30             # 熔断后冷却时长，期间直接短路返回
+      failure_threshold: 5             # 杩炵画澶辫触杈惧埌闃堝€煎悗寮€鍚啍鏂?
+      cooldown_seconds: 30             # 鐔旀柇鍚庡喎鍗存椂闀匡紝鏈熼棿鐩存帴鐭矾杩斿洖

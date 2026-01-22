@@ -1,6 +1,6 @@
-memory:
+﻿memory:
   vector_store:
-    kind: qdrant
+    kind: qdrant  # qdrant|milvus
     host: ${oc.env:QDRANT_HOST,""}
     port: ${oc.env:QDRANT_PORT,6333}
     collections:
