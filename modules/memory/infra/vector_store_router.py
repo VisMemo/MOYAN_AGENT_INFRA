@@ -99,6 +99,20 @@ class VectorStoreRouter:
             return
         ctx["_route_logged"] = True
         try:
+            print(
+                "[vector.route]"
+                f" request_id={ctx.get('request_id')}"
+                f" time={ctx.get('request_time')}"
+                f" method={ctx.get('method')}"
+                f" path={ctx.get('path')}"
+                f" query={ctx.get('query')}"
+                f" content_length={ctx.get('content_length')}"
+                f" tenant_id={tenant_id}"
+                f" route={route}"
+            )
+        except Exception:
+            pass
+        try:
             self._logger.info(
                 "vector.route",
                 extra={
