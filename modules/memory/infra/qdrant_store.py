@@ -855,6 +855,32 @@ class QdrantStore:
                 pass
             return []
 
+    async def tenant_exists(self, tenant_id: str) -> bool | None:
+        """Return True if tenant has any points in Qdrant, False if none, None on error."""
+        try:
+            tid = str(tenant_id or "").strip()
+            if not tid:
+                return None
+            built_filter = self._build_filter({"tenant_id": tid})
+            if not built_filter:
+                return None
+            cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+            if not cols:
+                cols = ["memory_text", "memory_image", "memory_audio"]
+            for col in cols:
+                url = f"{self.base}/collections/{col}/points/count"
+                payload = {"filter": built_filter, "exact": True}
+                resp = await self._request("POST", url, json=payload, timeout=5)
+                if resp.status_code >= 400:
+                    return None
+                data = resp.json() or {}
+                count = int(((data.get("result") or {}).get("count") or 0))
+                if count > 0:
+                    return True
+            return False
+        except Exception:
+            return None
+
     async def set_published(self, ids: List[str], published: bool) -> int:
         if not ids:
             return 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hmac
 import json
 import os
@@ -74,6 +75,12 @@ from modules.memory.contracts.memory_models import MemoryEntry, Edge, SearchFilt
 from modules.memory.contracts.graph_models import GraphUpsertRequest, PendingEquiv
 from modules.memory.contracts.usage_models import UsageEvent, TokenUsageDetail, EmbeddingUsage
 from modules.memory.infra.qdrant_store import QdrantStore
+from modules.memory.infra.vector_store_router import (
+    clear_request_context,
+    set_request_context,
+    update_request_context,
+    VectorStoreRouter,
+)
 if TYPE_CHECKING:
     from modules.memory.infra.milvus_store import MilvusStore
 from modules.memory.infra.equiv_store import EquivStore
@@ -328,30 +335,38 @@ def create_service() -> MemoryService:
     rcfg = cfg.get("memory", {}).get("reliability", {})
 
     vkind = str(vcfg.get("kind", "qdrant") or "qdrant").strip().lower()
-    vectors: Any
-    if vkind == "milvus":
-        m_host = os.getenv("MILVUS_HOST") or vcfg.get("host", "127.0.0.1")
-        m_port = os.getenv("MILVUS_PORT") or vcfg.get("port", 19530)
+    q_host = os.getenv("QDRANT_HOST") or vcfg.get("host", "127.0.0.1")
+    q_port = os.getenv("QDRANT_PORT") or vcfg.get("port", 6333)
+    q_api = os.getenv("QDRANT_API_KEY") or vcfg.get("api_key", "")
+    qdr = QdrantStore({
+        "host": _resolve_env_like_str(q_host, "127.0.0.1"),
+        "port": _as_int(q_port, 6333),
+        "api_key": _resolve_env_like_str(q_api, ""),
+        "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
+        "embedding": vcfg.get("embedding", {}),
+        "reliability": rcfg,
+    })
+
+    milvus = None
+    m_host = os.getenv("MILVUS_HOST")
+    m_port = os.getenv("MILVUS_PORT")
+    if str(m_host or "").strip() and str(m_port or "").strip():
         from modules.memory.infra.milvus_store import MilvusStore
-        vectors = MilvusStore({
+        milvus = MilvusStore({
             "host": _resolve_env_like_str(m_host, "127.0.0.1"),
             "port": _as_int(m_port, 19530),
             "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
             "embedding": vcfg.get("embedding", {}),
             "reliability": rcfg,
         })
+
+    vectors: Any
+    if vkind == "milvus":
+        vectors = milvus or qdr
+    elif milvus is not None:
+        vectors = VectorStoreRouter(qdr, milvus)
     else:
-        q_host = os.getenv("QDRANT_HOST") or vcfg.get("host", "127.0.0.1")
-        q_port = os.getenv("QDRANT_PORT") or vcfg.get("port", 6333)
-        q_api = os.getenv("QDRANT_API_KEY") or vcfg.get("api_key", "")
-        vectors = QdrantStore({
-            "host": _resolve_env_like_str(q_host, "127.0.0.1"),
-            "port": _as_int(q_port, 6333),
-            "api_key": _resolve_env_like_str(q_api, ""),
-            "collections": vcfg.get("collections", {"text": "memory_text", "image": "memory_image", "audio": "memory_audio"}),
-            "embedding": vcfg.get("embedding", {}),
-            "reliability": rcfg,
-        })
+        vectors = qdr
     n_uri_raw = os.getenv("NEO4J_URI") or gcfg.get("uri", "bolt://127.0.0.1:7687")
     n_uri_norm, uri_meta = _normalize_neo4j_uri(_resolve_env_like_str(n_uri_raw, "bolt://127.0.0.1:7687"))
     n_user = os.getenv("NEO4J_USER") or gcfg.get("user", "neo4j")
@@ -819,6 +834,10 @@ async def _enforce_security(request: Request, *, require_signature: bool = False
     _check_scope(ctx, required_scope)
     if require_signature:
         await _require_signature(request, ctx)
+    try:
+        update_request_context(tenant_id=str(ctx.get("tenant_id") or ""))
+    except Exception:
+        pass
     return ctx
 
 
@@ -1675,16 +1694,29 @@ app = FastAPI(title="MOYAN Memory Service", lifespan=lifespan)
 @app.middleware("http")
 async def enforce_api_limits(request: Request, call_next):
     request_id = _ensure_request_id(request)
+    token = set_request_context(
+        {
+            "request_id": request_id,
+            "request_time": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "method": request.method,
+            "path": request.url.path,
+            "query": str(request.url.query or ""),
+            "content_length": _content_length(request),
+        }
+    )
     size_resp = await _ensure_request_size(request)
     if size_resp is not None:
         size_resp.headers["X-Request-ID"] = request_id
+        clear_request_context(token)
         return size_resp
     rate_resp = await _maybe_rate_limit(request)
     if rate_resp is not None:
         rate_resp.headers["X-Request-ID"] = request_id
+        clear_request_context(token)
         return rate_resp
     resp = await call_next(request)
     resp.headers["X-Request-ID"] = request_id
+    clear_request_context(token)
     return resp
 
 

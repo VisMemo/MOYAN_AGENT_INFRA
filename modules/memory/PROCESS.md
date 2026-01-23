@@ -2792,3 +2792,17 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - Not run (local environment missing pymilvus/uv).
+---
+
+## 87. Tenant-based vector store routing (2026-01-22)
+
+- Why:
+  - Allow online migration by routing per-tenant requests to Qdrant or Milvus without changing default config.
+
+- What:
+  - Added VectorStoreRouter with a temporary in-memory route table (tenant -> backend) and per-request routing logs.
+  - QdrantStore now exposes tenant_exists() using points/count for tenant probing.
+  - API request context is captured in middleware and used to log route decisions.
+
+- Test:
+  - Added unit tests: modules/memory/tests/unit/test_vector_store_router.py

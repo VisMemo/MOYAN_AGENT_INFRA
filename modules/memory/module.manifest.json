@@ -15,6 +15,7 @@
   ],
   "infra": [
     "infra/qdrant_store.py",
+    "infra/vector_store_router.py",
     "infra/milvus_store.py",
     "infra/neo4j_store.py",
     "infra/audit_store.py",

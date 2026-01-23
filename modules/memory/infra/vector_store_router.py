@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+import contextvars
+import logging
+import threading
+
+from modules.memory.contracts.memory_models import MemoryEntry
+
+_REQUEST_CTX: contextvars.ContextVar[Dict[str, Any] | None] = contextvars.ContextVar(
+    "memory_request_ctx",
+    default=None,
+)
+
+
+def set_request_context(ctx: Dict[str, Any]) -> contextvars.Token:
+    return _REQUEST_CTX.set(ctx)
+
+
+def clear_request_context(token: contextvars.Token) -> None:
+    _REQUEST_CTX.reset(token)
+
+
+def update_request_context(**kwargs: Any) -> None:
+    ctx = _REQUEST_CTX.get()
+    if not isinstance(ctx, dict):
+        return
+    ctx.update(kwargs)
+
+
+def _get_request_context() -> Optional[Dict[str, Any]]:
+    ctx = _REQUEST_CTX.get()
+    return ctx if isinstance(ctx, dict) else None
+
+
+class VectorStoreRouter:
+    """Route vector store calls based on tenant existence in Qdrant."""
+
+    def __init__(self, qdrant_store: Any, milvus_store: Any | None) -> None:
+        self._qdrant = qdrant_store
+        self._milvus = milvus_store
+        self._route_table: Dict[str, str] = {}
+        self._route_lock = threading.Lock()
+        self._logger = logging.getLogger(__name__)
+
+    def _resolve_tenant(self, tenant_id: Optional[str]) -> Optional[str]:
+        if tenant_id is None:
+            return None
+        tid = str(tenant_id).strip()
+        return tid or None
+
+    def _tenant_from_entries(self, entries: List[MemoryEntry]) -> Optional[str]:
+        for entry in entries or []:
+            try:
+                meta = entry.metadata or {}
+                tid = self._resolve_tenant(meta.get("tenant_id"))
+                if tid:
+                    return tid
+            except Exception:
+                continue
+        return None
+
+    def _tenant_from_filters(self, filters: Dict[str, Any]) -> Optional[str]:
+        try:
+            return self._resolve_tenant(filters.get("tenant_id"))
+        except Exception:
+            return None
+
+    async def _select_backend_async(self, tenant_id: Optional[str]) -> str:
+        if self._milvus is None:
+            return "qdrant"
+        tid = self._resolve_tenant(tenant_id)
+        if not tid:
+            return "qdrant"
+        with self._route_lock:
+            cached = self._route_table.get(tid)
+        if cached:
+            return cached
+        route = "milvus"
+        try:
+            exists = await self._qdrant.tenant_exists(tid)
+        except Exception:
+            exists = None
+        if exists is True:
+            route = "qdrant"
+        elif exists is False:
+            route = "milvus"
+        else:
+            route = "milvus"
+        with self._route_lock:
+            self._route_table[tid] = route
+        return route
+
+    def _log_route(self, tenant_id: Optional[str], route: str) -> None:
+        ctx = _get_request_context()
+        if not ctx:
+            return
+        if ctx.get("_route_logged"):
+            return
+        ctx["_route_logged"] = True
+        try:
+            self._logger.info(
+                "vector.route",
+                extra={
+                    "event": "vector.route",
+                    "module": "memory",
+                    "entity": "vector",
+                    "verb": "route",
+                    "status": "ok",
+                    "request_id": ctx.get("request_id"),
+                    "request_time": ctx.get("request_time"),
+                    "method": ctx.get("method"),
+                    "path": ctx.get("path"),
+                    "query": ctx.get("query"),
+                    "content_length": ctx.get("content_length"),
+                    "tenant_id": tenant_id,
+                    "route": route,
+                },
+            )
+        except Exception:
+            pass
+
+    async def upsert_vectors(self, entries: List[MemoryEntry]) -> None:
+        tenant_id = self._tenant_from_entries(entries)
+        if tenant_id is None:
+            ctx = _get_request_context() or {}
+            tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            await self._qdrant.upsert_vectors(entries)
+            return None
+        await self._milvus.upsert_vectors(entries)
+        return None
+
+    async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:
+        tenant_id = self._tenant_from_filters(filters or {})
+        if tenant_id is None:
+            ctx = _get_request_context() or {}
+            tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            return await self._qdrant.search_vectors(query, filters, topk, threshold)
+        return await self._milvus.search_vectors(query, filters, topk, threshold)
+
+    async def fetch_text_corpus(self, filters: Dict[str, Any], *, limit: int = 500) -> List[Dict[str, Any]]:
+        tenant_id = self._tenant_from_filters(filters or {})
+        if tenant_id is None:
+            ctx = _get_request_context() or {}
+            tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            return await self._qdrant.fetch_text_corpus(filters, limit=limit)
+        return await self._milvus.fetch_text_corpus(filters, limit=limit)
+
+    async def set_published(self, ids: List[str], published: bool) -> int:
+        ctx = _get_request_context() or {}
+        tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            return await self._qdrant.set_published(ids, published)
+        return await self._milvus.set_published(ids, published)
+
+    async def get(self, entry_id: str) -> MemoryEntry | None:
+        ctx = _get_request_context() or {}
+        tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            return await self._qdrant.get(entry_id)
+        return await self._milvus.get(entry_id)
+
+    async def delete_ids(self, ids: List[str]) -> None:
+        ctx = _get_request_context() or {}
+        tenant_id = self._resolve_tenant(ctx.get("tenant_id"))
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        if route == "qdrant":
+            await self._qdrant.delete_ids(ids)
+            return None
+        await self._milvus.delete_ids(ids)
+        return None
+
+    async def health(self) -> Dict[str, Any]:
+        status = {"qdrant": await self._qdrant.health()}
+        if self._milvus is not None:
+            status["milvus"] = await self._milvus.health()
+        return status
+
+    async def ensure_collections(self) -> None:
+        await self._qdrant.ensure_collections()
+        if self._milvus is not None:
+            await self._milvus.ensure_collections()
