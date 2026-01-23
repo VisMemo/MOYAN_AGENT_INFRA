@@ -2806,3 +2806,5 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - Added unit tests: modules/memory/tests/unit/test_vector_store_router.py
+- Update (2026-01-23):
+  - Worker-side ingest now sets request context for route logs (request_id/tenant_id/path).

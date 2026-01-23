@@ -1488,6 +1488,17 @@ async def _run_ingest_job(
                 resolver_status=llm_status,
             )
         )
+        route_token = set_request_context(
+            {
+                "request_id": str(record.request_id or record.job_id),
+                "request_time": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "method": "JOB",
+                "path": "/ingest/worker",
+                "query": "",
+                "content_length": len(record.payload_raw or b""),
+                "tenant_id": str(record.tenant_id),
+            }
+        )
         try:
             res = await session_write(
                 svc,
@@ -1505,6 +1516,7 @@ async def _run_ingest_job(
                 overwrite_existing=bool(overwrite_existing),
             )
         finally:
+            clear_request_context(route_token)
             reset_llm_usage_context(ctx_token)
         status_val = str(res.get("status") or "") if isinstance(res, dict) else ""
         if status_val and status_val not in ("ok", "skipped_existing"):

@@ -94,6 +94,20 @@ class VectorStoreRouter:
     def _log_route(self, tenant_id: Optional[str], route: str) -> None:
         ctx = _get_request_context()
         if not ctx:
+            try:
+                print(
+                    "[vector.route]"
+                    " request_id=unknown"
+                    " time=unknown"
+                    " method=unknown"
+                    " path=unknown"
+                    " query="
+                    " content_length=unknown"
+                    f" tenant_id={tenant_id}"
+                    f" route={route}"
+                )
+            except Exception:
+                pass
             return
         if ctx.get("_route_logged"):
             return
