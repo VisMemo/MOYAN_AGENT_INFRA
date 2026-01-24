@@ -10,18 +10,33 @@ class _StubStoreV2:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    async def graph_search_v1(self, *, tenant_id: str, query: str, topk: int = 10, source_id=None, include_evidence: bool = True) -> dict:  # type: ignore[override]
-        self.calls.append({"api": "graph_search_v1", "query": query, "topk": topk})
-        return {
-            "items": [
-                {"event_id": "e1", "score": 1.0, "summary": "Graph Event 1", "t_abs_start": "2025-01-01T00:00:00+00:00"},
-                {"event_id": "e2", "score": 0.9, "summary": "Graph Event 2", "t_abs_start": "2025-01-02T00:00:00+00:00"},
-            ]
-        }
-
     async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
         self.calls.append({"api": "search", "topk": topk, "filters": filters.model_dump(exclude_none=True) if filters else None})
         src = list((filters.source or []) if filters else [])
+        if src == ["tkg_dialog_event_index_v1"]:
+            hits = [
+                Hit(
+                    id="e1",
+                    score=0.95,
+                    entry=MemoryEntry(
+                        kind="semantic",
+                        modality="text",
+                        contents=["Graph Event 1 Fee details here"],
+                        metadata={"tkg_event_id": "e1", "event_id": "conv-1_D1_1", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
+                    ),
+                ),
+                Hit(
+                    id="e2",
+                    score=0.85,
+                    entry=MemoryEntry(
+                        kind="semantic",
+                        modality="text",
+                        contents=["Graph Event 2"],
+                        metadata={"tkg_event_id": "e2", "event_id": "conv-1_D1_2", "timestamp_iso": "2025-01-02T00:00:00+00:00"},
+                    ),
+                ),
+            ]
+            return SearchResult(hits=hits)
         if src == ["tkg_dialog_utterance_index_v1"]:
             hits = [
                 Hit(
@@ -113,14 +128,18 @@ def test_retrieval_dialog_v2_dynamic_fill_keeps_graph_hits_and_fills_with_vec() 
 
         evidence = res["evidence"]
         assert len(evidence) == 5
-        # graph hits must be retained
-        assert "e1" in evidence and "e2" in evidence
+        # event vector hits must be retained (logical ids preferred when present)
+        assert "conv-1_D1_1" in evidence and "conv-1_D1_2" in evidence
         # e3 should only appear once (dedup)
         assert evidence.count("e3") == 1
+        # e1 should include desc in evidence text
+        e1 = next(item for item in res["evidence_details"] if item.get("event_id") == "conv-1_D1_1")
+        assert "Graph Event 1" in (e1.get("text") or "")
+        assert "Fee details here" in (e1.get("text") or "")
 
         dbg = res.get("debug", {})
         apis = [c.get("api") for c in dbg.get("executed_calls", [])]
-        assert "event_search_graph" in apis
+        assert "event_search_event_vec" in apis
         assert "event_search_utterance_vec" in apis
 
     asyncio.run(_run())

@@ -596,7 +596,10 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
 
     tenant_id = str(args.tenant)
     session_id = str(sample_id)
-    user_id = f"{str(args.user_prefix).rstrip('_')}_{session_id}"
+    if str(getattr(args, "user_id", "") or "").strip():
+        user_id = str(args.user_id).strip()
+    else:
+        user_id = f"{str(args.user_prefix).rstrip('_')}_{session_id}"
 
     # Optional: chunk multi-session extraction to avoid context overflow (env only; affects platform LLM).
     if int(args.extract_sessions_per_call or 0) > 0:
@@ -824,7 +827,6 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                 "query": q.text,
                 "user_tokens": [user_id],
                 "memory_domain": str(args.memory_domain),
-                "run_id": session_id,
                 "strategy": "dialog_v2",
                 "debug": True,
                 "with_answer": bool(args.with_answer),
@@ -834,6 +836,8 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
                 "tkg_explain": bool(args.tkg_explain),
                 "client_meta": dict(client_meta),
             }
+            if not getattr(args, "no_run_id", False):
+                body_obj["run_id"] = session_id
             if args.topk is not None:
                 body_obj["topk"] = int(args.topk)
 
@@ -1202,6 +1206,7 @@ def main() -> int:
     # tenant/user
     p.add_argument("--tenant", default="locomo_bench")
     p.add_argument("--user-prefix", default="locomo_user")
+    p.add_argument("--user-id", default="", help="Override user_id (skip user-prefix+session_id).")
     p.add_argument("--memory-domain", default="dialog")
     p.add_argument("--memory-policy", default="user")
     p.add_argument("--commit-id", default="", help="Optional commit_id for ingest idempotency (defaults to session_id).")
@@ -1266,6 +1271,11 @@ def main() -> int:
         default=None,
         type=_parse_bool_arg,
         help="Set client_meta.stage3_extract (omit value => true; unset => server default).",
+    )
+    p.add_argument(
+        "--no-run-id",
+        action="store_true",
+        help="Do not pass run_id in retrieval (mixed-session within same tenant/user).",
     )
 
     # retrieval loop

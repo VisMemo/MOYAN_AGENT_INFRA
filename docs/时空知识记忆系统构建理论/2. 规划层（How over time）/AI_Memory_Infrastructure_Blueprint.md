@@ -338,9 +338,9 @@ RETURN e
               ┌─────────────────────┼─────────────────────┐
               ▼                     ▼                     ▼
     ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐
-    │   E_graph       │   │   E_vec         │   │   Route_E/T     │
-    │ /graph/v1/search│   │ Qdrant ANN      │   │ Entity/Time     │
-    │ (Fulltext)      │   │ (Semantic)      │   │ (Anchor)        │
+    │  E_event_vec    │   │   E_vec         │   │   Route_E/T     │
+    │ /search+source  │   │ Qdrant ANN      │   │ Entity/Time     │
+    │ (Event Vec)     │   │ (Semantic)      │   │ (Anchor)        │
     └────────┬────────┘   └────────┬────────┘   └────────┬────────┘
              │                     │                     │
              └─────────────────────┼─────────────────────┘
@@ -384,7 +384,7 @@ async def retrieval(
 ) -> Dict[str, Any]:
     """
     dialog_v2 策略：
-    1. E_graph: /graph/v1/search (Fulltext on Event.summary)
+    1. E_event_vec: /search (source=tkg_dialog_event_index_v1)
     2. E_vec: Qdrant ANN on utterance index
     3. Route_E: Entity 实体锚点
     4. Route_T: TimeSlice 时间片锚点
@@ -604,7 +604,6 @@ Answer → Event → Evidence → "你当时说的原话是..."
 | 版本 | 日期 | 变更 |
 |------|------|------|
 | v1.0 | 2024-12-26 | 初版：完整蓝图与五层检索策略 |
-
 
 
 

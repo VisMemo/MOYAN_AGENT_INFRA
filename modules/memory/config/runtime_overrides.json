@@ -18,7 +18,7 @@
     ],
     "max_hops": 2,
     "neighbor_cap_per_seed": 9,
-    "restrict_to_user": false,
+    "restrict_to_user": true,
     "restrict_to_domain": true
   },
   "scoping": {

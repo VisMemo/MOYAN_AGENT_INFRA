@@ -549,7 +549,7 @@ class QdrantStore:
 
         # Common filter building (safe for per-collection).
         # Default: hide internal index sources unless caller explicitly requests them via filters.source.
-        INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+        INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1", "tkg_dialog_event_index_v1"]
         eff_filters = dict(filters or {})
         try:
             src = eff_filters.get("source")
@@ -774,7 +774,7 @@ class QdrantStore:
             coll = self.collections.get("text")
             if not coll:
                 return []
-            INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+            INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1", "tkg_dialog_event_index_v1"]
             eff_filters = dict(filters or {})
             try:
                 src = eff_filters.get("source")

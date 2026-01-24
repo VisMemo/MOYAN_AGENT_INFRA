@@ -117,7 +117,8 @@
       aggregation: max
     ann:
       default_topk: 10
-      threshold: 0.1
+      threshold: null
+      relax_threshold_on_empty: true
       default_modalities: [text, clip_image]
       default_all_modalities: false
     scoping:

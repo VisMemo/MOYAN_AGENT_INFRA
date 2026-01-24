@@ -9,6 +9,7 @@ from modules.memory.domain.dialog_tkg_graph_v1 import DialogGraphBuildResult
 
 
 TKG_DIALOG_UTTERANCE_INDEX_SOURCE_V1 = "tkg_dialog_utterance_index_v1"
+TKG_DIALOG_EVENT_INDEX_SOURCE_V1 = "tkg_dialog_event_index_v1"
 
 
 @dataclass(frozen=True)
@@ -133,5 +134,6 @@ def build_dialog_tkg_utterance_index_entries_v1(
 __all__ = [
     "DialogTkgVectorIndexBuildResult",
     "TKG_DIALOG_UTTERANCE_INDEX_SOURCE_V1",
+    "TKG_DIALOG_EVENT_INDEX_SOURCE_V1",
     "build_dialog_tkg_utterance_index_entries_v1",
 ]

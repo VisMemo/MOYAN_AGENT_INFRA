@@ -7,6 +7,7 @@ import time
 import hashlib
 
 from modules.memory.contracts.memory_models import SearchFilters
+from modules.memory.domain.dialog_tkg_vector_index_v1 import TKG_DIALOG_EVENT_INDEX_SOURCE_V1
 from modules.memory.ports.memory_port import MemoryPort
 import uuid
 try:
@@ -179,7 +180,7 @@ def _extract_event_hits_v2(hits) -> List[Dict[str, Any]]:
 
 
 _DIALOG_V2_DEFAULT_WEIGHTS: Dict[str, float] = {
-    "graph": 1.1,
+    "event_vec": 1.1,
     "vec": 1.0,
     "knowledge": 1.2,
     "entity": 0.7,
@@ -294,7 +295,7 @@ async def retrieval(
     candidate_k: int = 50,
     seed_topn: int = 15,
     e_vec_oversample: int = 3,
-    graph_cap: int = 15,
+    graph_cap: int = 3,
     rrf_k: int = 60,
     qa_evidence_cap_l2: int = 12,
     qa_evidence_cap_l4: int = 12,
@@ -311,7 +312,7 @@ async def retrieval(
 
     Strategies:
     - `dialog_v1`: benchmark-aligned fixed 3-way search + fusion
-    - `dialog_v2`: Event-first parallel recall (graph + utterance index + entity/time routes) with dynamic fill
+    - `dialog_v2`: Event-first parallel recall (event_vec + utterance index + entity/time routes) with dynamic fill
     """
     total_start = time.perf_counter()
     strategy_norm = str(strategy or "").strip().lower()
@@ -1409,6 +1410,18 @@ async def _retrieval_dialog_v2(
                 weights[str(k)] = float(v)
             except Exception:
                 continue
+    # Backward-compatible alias: allow legacy "graph" weight to override event_vec.
+    if "event_vec" not in weights and "graph" in weights:
+        try:
+            weights["event_vec"] = float(weights.get("graph") or 0.0)
+        except Exception:
+            pass
+    if isinstance(dialog_v2_weights, dict) and "graph" in dialog_v2_weights and "event_vec" not in dialog_v2_weights:
+        try:
+            weights["event_vec"] = float(dialog_v2_weights.get("graph") or weights.get("event_vec") or 0.0)
+        except Exception:
+            pass
+    weights.pop("graph", None)
 
     executed_calls: List[Dict[str, Any]] = []
 
@@ -1420,13 +1433,13 @@ async def _retrieval_dialog_v2(
     canonical_by_tkg: Dict[str, str] = {}
     canonical_by_logical: Dict[str, str] = {}
     ROUTE_SCORE_KEY = {
-        "E_graph": "score_graph",
+        "E_event_vec": "score_event_vec",
         "E_vec": "score_vec",
         "K_vec": "score_k",
         "EN": "score_en",
         "T": "score_t",
     }
-    ROUTE_PRIORITY = {"E_graph": 5, "E_vec": 4, "K_vec": 3, "EN": 2, "T": 1}
+    ROUTE_PRIORITY = {"E_event_vec": 5, "E_vec": 4, "K_vec": 3, "EN": 2, "T": 1}
 
     def _touch_candidate(
         event_id: str,
@@ -1470,7 +1483,7 @@ async def _retrieval_dialog_v2(
                 dst["reasons"].extend(list(src.get("reasons") or []))
             except Exception:
                 pass
-            for k in ("score_graph", "score_vec", "score_k", "score_en", "score_t"):
+            for k in ("score_event_vec", "score_vec", "score_k", "score_en", "score_t"):
                 try:
                     dst[k] = max(float(dst.get(k) or 0.0), float(src.get(k) or 0.0))
                 except Exception:
@@ -1503,7 +1516,7 @@ async def _retrieval_dialog_v2(
                 "tkg_event_id": None,
                 "sources": set(),
                 "reasons": [],
-                "score_graph": 0.0,
+                "score_event_vec": 0.0,
                 "score_vec": 0.0,
                 "score_k": 0.0,
                 "score_en": 0.0,
@@ -1564,45 +1577,48 @@ async def _retrieval_dialog_v2(
         if logical_id:
             canonical_by_logical[logical_id] = canonical_id
 
-    # --- Route_E: Graph-first ---
-    e_graph_ids: List[str] = []
-    e_graph_error: Optional[str] = None
-    start_graph = time.perf_counter()
-    graph_fn = getattr(store, "graph_search_v1", None)
-    if callable(graph_fn):
-        try:
-            res = await graph_fn(tenant_id=tenant_id, query=q, topk=K, include_evidence=False)
-            items = res.get("items") if isinstance(res, dict) else res
-            items = list(items or [])
-            for item in items:
-                eid = str(item.get("event_id") or "").strip()
-                if not eid:
-                    continue
-                score = float(item.get("score") or 0.0)
-                summary = item.get("summary") or (item.get("event") or {}).get("summary")
-                ts = item.get("t_abs_start")
-                logical_id = str(item.get("logical_event_id") or "").strip() or None
-                _touch_candidate(
-                    eid,
-                    route="E_graph",
-                    score=score,
-                    text=str(summary) if summary else None,
-                    timestamp=str(ts) if ts else None,
-                    reason=str(item.get("matched") or "graph_search"),
-                    tkg_event_id=eid,
-                    logical_event_id=logical_id,
-                )
-                e_graph_ids.append(eid)
-        except Exception as exc:
-            e_graph_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-    else:
-        e_graph_error = "graph_search_v1_unavailable"
+    # --- Route_E: Event vector index (replaces graph fulltext search) ---
+    e_event_vec_ids: List[str] = []
+    e_event_vec_error: Optional[str] = None
+    start_event_vec = time.perf_counter()
+    try:
+        f_ev = SearchFilters(
+            tenant_id=str(tenant_id),
+            user_id=list(user_tokens_norm),
+            user_match=user_match_norm,  # type: ignore[arg-type]
+            memory_domain=str(memory_domain),
+            modality=["text"],
+            memory_type=["semantic"],
+            source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1],
+        )
+        res_ev = await store.search(q, topk=int(K), filters=f_ev, expand_graph=False)
+        for hit in res_ev.hits:
+            md = dict(hit.entry.metadata or {})
+            tkg_eid = str(md.get("tkg_event_id") or md.get("node_id") or "").strip() or None
+            logical_eid = str(md.get("event_id") or md.get("logical_event_id") or "").strip() or None
+            if not tkg_eid and not logical_eid:
+                continue
+            text = hit.entry.contents[0] if hit.entry.contents else None
+            ts = md.get("timestamp_iso") or md.get("t_start") or md.get("t_abs_start") or md.get("created_at")
+            _touch_candidate(
+                tkg_eid or logical_eid or "",
+                route="E_event_vec",
+                score=float(hit.score or 0.0),
+                text=str(text) if text else None,
+                timestamp=str(ts) if ts else None,
+                reason="event_index",
+                tkg_event_id=tkg_eid,
+                logical_event_id=logical_eid,
+            )
+            e_event_vec_ids.append(str(tkg_eid or logical_eid))
+    except Exception as exc:
+        e_event_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
     executed_calls.append(
         {
-            "api": "event_search_graph",
-            "count": len(list(dict.fromkeys(e_graph_ids))),
-            "latency_ms": (time.perf_counter() - start_graph) * 1000,
-            **({"error": e_graph_error} if e_graph_error else {}),
+            "api": "event_search_event_vec",
+            "count": len(list(dict.fromkeys(e_event_vec_ids))),
+            "latency_ms": (time.perf_counter() - start_event_vec) * 1000,
+            **({"error": e_event_vec_error} if e_event_vec_error else {}),
         }
     )
 
@@ -1884,7 +1900,7 @@ async def _retrieval_dialog_v2(
         return items
 
     route_lists = {
-        "graph": _ranked("score_graph"),
+        "event_vec": _ranked("score_event_vec"),
         "vec": _ranked("score_vec"),
         "knowledge": _ranked("score_k"),
         "entity": _ranked("score_en"),
@@ -1904,27 +1920,27 @@ async def _retrieval_dialog_v2(
         c["_recency_score"] = rec
         c["_base_score"] = float(c.get("_rrf_score") or 0.0) + float(weights.get("recency", 0.0)) * float(rec)
 
-    # --- Candidate selection (E_graph cap + dynamic fill) ---
-    e_graph_unique = []
-    if e_graph_ids:
-        seen_graph = set()
-        # order by score_graph desc
-        graph_sorted = sorted(
-            [canonical_by_tkg.get(eid, eid) for eid in e_graph_ids if canonical_by_tkg.get(eid, eid) in candidates],
-            key=lambda eid: float(candidates[str(eid)].get("score_graph") or 0.0),
+    # --- Candidate selection (E_event_vec cap + dynamic fill) ---
+    e_event_vec_unique = []
+    if e_event_vec_ids:
+        seen_event_vec = set()
+        # order by score_event_vec desc
+        event_sorted = sorted(
+            [canonical_by_tkg.get(eid, eid) for eid in e_event_vec_ids if canonical_by_tkg.get(eid, eid) in candidates],
+            key=lambda eid: float(candidates[str(eid)].get("score_event_vec") or 0.0),
             reverse=True,
         )
-        for eid in graph_sorted:
-            if eid in seen_graph:
+        for eid in event_sorted:
+            if eid in seen_event_vec:
                 continue
-            seen_graph.add(eid)
-            e_graph_unique.append(str(eid))
+            seen_event_vec.add(eid)
+            e_event_vec_unique.append(str(eid))
 
     selected: List[str] = []
     selected_set: set[str] = set()
     graph_cap = max(0, min(int(graph_cap), K))
-    if e_graph_unique and graph_cap > 0:
-        for eid in e_graph_unique[:graph_cap]:
+    if e_event_vec_unique and graph_cap > 0:
+        for eid in e_event_vec_unique[:graph_cap]:
             if eid in selected_set:
                 continue
             selected.append(eid)
@@ -2009,7 +2025,7 @@ async def _retrieval_dialog_v2(
             "_multi_bonus": c.get("_multi_bonus"),
             "sources": sorted(list(c.get("sources") or [])),
             "route_scores": {
-                "graph": c.get("score_graph", 0.0),
+                "event_vec": c.get("score_event_vec", 0.0),
                 "vec": c.get("score_vec", 0.0),
                 "knowledge": c.get("score_k", 0.0),
                 "entity": c.get("score_en", 0.0),

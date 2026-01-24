@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from modules.memory.contracts.memory_models import MemoryEntry, SearchFilters
@@ -339,6 +339,45 @@ def _normalize_turns(turns: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _fill_turn_timestamps(
+    turns: List[Dict[str, Any]],
+    *,
+    reference_time_iso: Optional[str],
+    turn_interval_seconds: int,
+) -> tuple[List[Dict[str, Any]], Optional[str]]:
+    interval = max(1, int(turn_interval_seconds or 60))
+    ref_dt = _parse_iso_dt(reference_time_iso)
+    if ref_dt is None:
+        for t in turns:
+            ref_dt = _parse_iso_dt(t.get("timestamp_iso"))
+            if ref_dt is not None:
+                break
+    if ref_dt is None:
+        ref_dt = datetime.now(timezone.utc)
+        reference_time_iso = ref_dt.isoformat()
+
+    for idx, t in enumerate(turns, start=1):
+        if not t.get("timestamp_iso"):
+            t["timestamp_iso"] = (ref_dt + timedelta(seconds=(idx - 1) * interval)).isoformat()
+
+    return turns, reference_time_iso
+
+
 def _marker_search_filters(
     *,
     tenant_id: str,
@@ -447,6 +486,11 @@ async def session_write(
         raise ValueError("session_id is required")
     user_tokens_norm = _normalize_user_tokens(user_tokens)
     turns_norm = _normalize_turns(turns)
+    turns_norm, reference_time_iso = _fill_turn_timestamps(
+        list(turns_norm),
+        reference_time_iso=reference_time_iso,
+        turn_interval_seconds=int(turn_interval_seconds),
+    )
     marks_by_index, marks_by_id = _build_turn_mark_maps(turns_norm, turn_marks)
 
     marker_id = _make_marker_id(

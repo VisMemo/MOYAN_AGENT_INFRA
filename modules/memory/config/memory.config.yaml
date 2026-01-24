@@ -171,7 +171,8 @@
       aggregation: max            # 棰勭暀锛氬鍙樹綋寰楀垎鑱氬悎绛栫暐锛歮ax|sum|mean
     ann:
       default_topk: 10               # ANN 鍙洖鍊欓€夋暟閲忥紙seed topk锛夛紝涓嶆槸楂樺眰 API 鐨勮繑鍥?topk
-      threshold: 0.1                 # 鍙洖闃堝€硷紙榛樿 0.45锛涙煡璇㈡湭鎸囧畾鏃剁敓鏁堬級
+      threshold: null                 # 鍙洖闃堝€硷紙榛樿 0.45锛៌មាន??）
+      relax_threshold_on_empty: true # 阈值导致空命中时允许回退无阈值
       # 榛樿妯℃€侊紙鏈湪 filters.modality 鎸囧畾鏃剁敓鏁堬級锛?
       # - 璁剧疆 default_modalities: [text, image, audio] 鏄惧紡鎸囧畾
       # - 鎴栬缃?default_all_modalities: true 浣跨敤鍏ㄩ儴妯℃€?
