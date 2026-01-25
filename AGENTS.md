@@ -111,6 +111,10 @@
       - (`local`,`user_mix`,`conv-30`) = 500
       - (`abtest_local`,`u:abtest`,`conv-26`) = 440
       - (`locomo_bench`,`locomo_user`,`conv-26`) = 420
+
+**待办记录**
+- 依赖漏洞：主分支存在 7 high / 23 moderate / 8 low，需要检查确认与处理策略。
+- 多租户 SaaS：设计 Qdrant 多 shard/多租户数据存储与隔离策略；Neo4j 同步隔离方案。
 - 构建与依赖:
   - 统一 `pyproject.toml` 管理工具与依赖；运行/开发/可选依赖分组。
   - 依赖治理: `pip-audit`/`bandit`/`deptry`/`uv` 或 constraints 文件控制版本与升级窗口。
