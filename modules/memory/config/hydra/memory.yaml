@@ -16,6 +16,7 @@
       dim: 768
       normalize: true
       batch_size: 32
+      embed_concurrency: 4
       distance: cosine
       image:
         provider: clip

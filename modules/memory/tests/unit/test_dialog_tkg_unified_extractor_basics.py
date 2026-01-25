@@ -105,6 +105,7 @@ def test_alignment_uses_batch_embedder() -> None:
         top_k=1,
         embed=embedder,
         batch_size=2,
+        embed_concurrency=2,
     )
     assert len(embedder.batch_calls) == 2
     assert out[0]["source_turn_ids"] == ["D1:1"]

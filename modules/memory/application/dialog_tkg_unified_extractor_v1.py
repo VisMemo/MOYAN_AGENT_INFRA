@@ -384,6 +384,7 @@ def _align_events_with_turns(
     embed: Optional[Callable[[str], List[float]]] = None,
     batch_size: Optional[int] = None,
     embed_sem: Optional[threading.Semaphore] = None,
+    embed_concurrency: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     if not events:
         return events
@@ -418,23 +419,65 @@ def _align_events_with_turns(
     def _encode_batch(texts: List[str]) -> List[List[float]]:
         if not texts:
             return []
+        try:
+            conc = int(embed_concurrency or 0)
+        except Exception:
+            conc = 0
+        if conc <= 0:
+            conc = 1
         encode_batch = getattr(embed, "encode_batch", None)
         if callable(encode_batch):
             out: List[List[float]] = []
             chunks = [texts[i : i + bsz] for i in range(0, len(texts), bsz)] if bsz > 0 else [texts]
-            for chunk in chunks:
-                def _call() -> List[List[float]]:
-                    try:
-                        return list(encode_batch(chunk, bsz=bsz))
-                    except TypeError:
-                        return list(encode_batch(chunk))
-                out.extend(_with_sem(_call))
+            if len(chunks) <= 1 or conc <= 1:
+                for chunk in chunks:
+                    def _call() -> List[List[float]]:
+                        try:
+                            return list(encode_batch(chunk, bsz=bsz))
+                        except TypeError:
+                            return list(encode_batch(chunk))
+                    out.extend(_with_sem(_call))
+                return out
+            # parallelize chunk embedding
+            results: Dict[int, List[List[float]]] = {}
+            with ThreadPoolExecutor(max_workers=conc) as ex:
+                futures = {}
+                for idx, chunk in enumerate(chunks):
+                    def _call_chunk(c=chunk) -> List[List[float]]:
+                        def _call() -> List[List[float]]:
+                            try:
+                                return list(encode_batch(c, bsz=bsz))
+                            except TypeError:
+                                return list(encode_batch(c))
+                        return _with_sem(_call)
+                    futures[ex.submit(_call_chunk)] = idx
+                for fut in as_completed(futures):
+                    idx = futures[fut]
+                    results[idx] = fut.result()
+            for idx in sorted(results.keys()):
+                out.extend(results[idx])
             return out
         out: List[List[float]] = []
-        for text in texts:
-            def _call_one() -> List[List[float]]:
-                return [list(embed(text))]
-            out.extend(_with_sem(_call_one))
+        if conc <= 1 or len(texts) <= 1:
+            for text in texts:
+                def _call_one() -> List[List[float]]:
+                    return [list(embed(text))]
+                out.extend(_with_sem(_call_one))
+            return out
+        results: Dict[int, List[float]] = {}
+        with ThreadPoolExecutor(max_workers=conc) as ex:
+            futures = {}
+            for idx, text in enumerate(texts):
+                def _call_one(t=text) -> List[float]:
+                    def _call() -> List[List[float]]:
+                        return [list(embed(t))]
+                    return _with_sem(_call)[0]
+                futures[ex.submit(_call_one)] = idx
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                results[idx] = fut.result()
+        for idx in sorted(results.keys()):
+            out.append(results[idx])
         return out
 
     turn_texts = []
@@ -718,6 +761,7 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
             embed=embed,
             batch_size=align_batch_size,
             embed_sem=embed_sem,
+            embed_concurrency=embed_conc,
         )
         return events_norm, knowledge_norm
 

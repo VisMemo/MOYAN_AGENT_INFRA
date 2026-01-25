@@ -56,7 +56,7 @@ def _parse_llm_max_concurrent() -> int:
         Validated concurrency limit (minimum 1, default 2).
         Falls back to default on any parsing error to prevent service failure.
     """
-    default = 2
+    default = 8
     raw = os.environ.get("MEMORY_LLM_MAX_CONCURRENT", str(default))
     if not raw or not raw.strip():
         return default

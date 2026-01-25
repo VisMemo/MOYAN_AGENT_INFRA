@@ -2860,3 +2860,19 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - `python -m pytest modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py modules/memory/tests/unit/test_qdrant_filter_exclude_sources.py`
+
+---
+
+## 91. Ingest concurrency improvements (LLM + embedding) (2026-01-25)
+
+- Why:
+  - Ingest speed was bottlenecked by conservative defaults and serial embedding batches.
+
+- What:
+  - Raised default LLM concurrency fallback from 2 → 8 (still bounded by `MEMORY_LLM_MAX_CONCURRENT`).
+  - Parallelized event alignment embedding batches inside unified extractor.
+  - Added embedding batch concurrency for vectorization (config: `memory.vector_store.embedding.embed_concurrency`).
+  - Updated config defaults for embed concurrency in YAML configs.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`

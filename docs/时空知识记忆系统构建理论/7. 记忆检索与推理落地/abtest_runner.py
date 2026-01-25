@@ -33,6 +33,7 @@ CONV26_SAMPLE = int(os.getenv("ABTEST_CONV26_SAMPLE", "60") or 60)
 CONV30_SAMPLE = int(os.getenv("ABTEST_CONV30_SAMPLE", "40") or 40)
 RANDOM_N = int(os.getenv("ABTEST_RANDOM_N", "30") or 30)
 FINE_N = int(os.getenv("ABTEST_FINE_N", "20") or 20)
+FINE_MODE = str(os.getenv("ABTEST_FINE", "")).strip().lower() in ("1", "true", "yes")
 
 LOCOMO_INPUT = ROOT / "benchmark" / "data" / "locomo" / "raw" / "locomo10.json"
 LOCOMO_QUERIES = ROOT / "benchmark" / "data" / "locomo" / "step1_events" / "conv-26" / "queries.jsonl"
@@ -428,22 +429,42 @@ async def main() -> None:
         return
 
     # coarse random search (multi-params)
-    thresholds = [None, 0.05, 0.1]
-    graph_caps = [0, 3, 5, 8, 15]
-    rrf_ks = [30, 60, 90]
-    weight_space = {
-        "event_vec": [0.3, 0.6, 0.9, 1.1, 1.3],
-        "vec": [0.6, 1.0, 1.4],
-        "knowledge": [0.6, 1.0, 1.4],
-        "entity": [0.3, 0.7, 1.0],
-        "time": [0.3, 0.7, 1.0],
-        "recency": [0.0, 0.1, 0.2, 0.35, 0.5],
-        "signal": [0.0, 0.2, 0.3, 0.4],
-        "multi": [0.0, 0.03, 0.06],
-    }
+    random_n = RANDOM_N
+    fine_n = FINE_N
+
+    if FINE_MODE:
+        thresholds = [0.05, 0.1, 0.15]
+        graph_caps = [3, 5, 8]
+        rrf_ks = [60, 90, 120]
+        weight_space = {
+            "event_vec": [0.4, 0.6, 0.8],
+            "vec": [0.4, 0.6, 0.8],
+            "knowledge": [0.8, 1.0, 1.2],
+            "entity": [0.2, 0.3, 0.4, 0.5],
+            "time": [0.2, 0.3, 0.4, 0.5],
+            "recency": [0.2, 0.35, 0.5],
+            "signal": [0.0, 0.1, 0.2],
+            "multi": [0.0, 0.03, 0.06],
+        }
+        if random_n < fine_n:
+            random_n = fine_n
+    else:
+        thresholds = [None, 0.05, 0.1]
+        graph_caps = [0, 3, 5, 8, 15]
+        rrf_ks = [30, 60, 90]
+        weight_space = {
+            "event_vec": [0.3, 0.6, 0.9, 1.1, 1.3],
+            "vec": [0.6, 1.0, 1.4],
+            "knowledge": [0.6, 1.0, 1.4],
+            "entity": [0.3, 0.7, 1.0],
+            "time": [0.3, 0.7, 1.0],
+            "recency": [0.0, 0.1, 0.2, 0.35, 0.5],
+            "signal": [0.0, 0.2, 0.3, 0.4],
+            "multi": [0.0, 0.03, 0.06],
+        }
     rnd = random.Random(SAMPLE_SEED)
     presets = []
-    for _ in range(max(1, RANDOM_N)):
+    for _ in range(max(1, random_n)):
         w = {k: rnd.choice(v) for k, v in weight_space.items()}
         presets.append(w)
 
@@ -471,7 +492,7 @@ async def main() -> None:
             },
         }
     )
-    for _ in range(max(1, RANDOM_N)):
+    for _ in range(max(1, random_n)):
         combos.append(
             {
                 "threshold": rnd.choice(thresholds),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import math
 import hashlib
@@ -408,40 +409,61 @@ def _build_openai_sdk_embedder(
         b = max(1, b)
         if "dashscope.aliyuncs.com" in base:
             b = min(b, 10)
+        try:
+            embed_conc = int((cfg.get("embed_concurrency") if cfg else 0) or 0)
+        except Exception:
+            embed_conc = 0
+        if embed_conc <= 0:
+            embed_conc = 1
 
         if client is None:
-            for i in range(0, len(texts), b):
-                chunk = texts[i : i + b]
+            def _run_chunk(chunk: List[str]) -> List[List[float]]:
                 payload: Dict[str, Any] = {"model": model_name, "input": chunk}
                 if dim and dim > 0:
                     payload["dimensions"] = dim
                 vecs = _post_batch(payload)
                 if not vecs or len(vecs) < len(chunk):
-                    for s in chunk:
-                        out.append(_embed(s))
-                    continue
+                    return [_embed(s) for s in chunk]
                 if len(vecs) > len(chunk):
                     vecs = vecs[: len(chunk)]
+                out_local: List[List[float]] = []
                 for vec in vecs:
                     if len(vec) > dim:
                         vec = vec[:dim]
                     elif len(vec) < dim:
                         vec = vec + [0.0] * (dim - len(vec))
-                    out.append(vec)
+                    out_local.append(vec)
+                if len(out_local) < len(chunk):
+                    out_local.extend([_embed(s) for s in chunk[len(out_local):]])
+                return out_local
+
+            chunks = [texts[i : i + b] for i in range(0, len(texts), b)]
+            if embed_conc <= 1 or len(chunks) <= 1:
+                for chunk in chunks:
+                    out.extend(_run_chunk(chunk))
+            else:
+                results: Dict[int, List[List[float]]] = {}
+                with ThreadPoolExecutor(max_workers=embed_conc) as ex:
+                    futures = {ex.submit(_run_chunk, chunk): idx for idx, chunk in enumerate(chunks)}
+                    for fut in as_completed(futures):
+                        idx = futures[fut]
+                        results[idx] = fut.result()
+                for idx in sorted(results.keys()):
+                    out.extend(results[idx])
             if len(out) < len(texts):
                 out.extend([[0.0] * dim for _ in range(len(texts) - len(out))])
             elif len(out) > len(texts):
                 out = out[: len(texts)]
             return out
 
-        for i in range(0, len(texts), b):
-            chunk = texts[i : i + b]
+        def _run_chunk_client(chunk: List[str]) -> List[List[float]]:
             payload: Dict[str, Any] = {"model": model_name, "input": chunk}
             if dim and dim > 0:
                 payload["dimensions"] = dim
             try:
                 resp = client.embeddings.create(**payload)
                 data = getattr(resp, "data", None) or []
+                out_local: List[List[float]] = []
                 # WE LOSE USAGE HERE FOR BATCH, ACCEPTABLE FOR PHASE 1.
                 for item in data:
                     emb = getattr(item, "embedding", None) or []
@@ -453,10 +475,26 @@ def _build_openai_sdk_embedder(
                         vec = vec[:dim]
                     elif len(vec) < dim:
                         vec = vec + [0.0] * (dim - len(vec))
-                    out.append(vec)
+                    out_local.append(vec)
+                if len(out_local) < len(chunk):
+                    out_local.extend([_embed(s) for s in chunk[len(out_local):]])
+                return out_local
             except Exception:
-                for s in chunk:
-                    out.append(_embed(s))
+                return [_embed(s) for s in chunk]
+
+        chunks = [texts[i : i + b] for i in range(0, len(texts), b)]
+        if embed_conc <= 1 or len(chunks) <= 1:
+            for chunk in chunks:
+                out.extend(_run_chunk_client(chunk))
+        else:
+            results: Dict[int, List[List[float]]] = {}
+            with ThreadPoolExecutor(max_workers=embed_conc) as ex:
+                futures = {ex.submit(_run_chunk_client, chunk): idx for idx, chunk in enumerate(chunks)}
+                for fut in as_completed(futures):
+                    idx = futures[fut]
+                    results[idx] = fut.result()
+            for idx in sorted(results.keys()):
+                out.extend(results[idx])
 
         if len(out) < len(texts):
             out.extend([[0.0] * dim for _ in range(len(texts) - len(out))])
