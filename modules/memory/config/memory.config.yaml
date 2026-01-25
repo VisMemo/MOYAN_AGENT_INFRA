@@ -17,8 +17,8 @@ memory:
       model: openai/text-embedding-3-small   # OpenAI 兼容模型
       dim: 1536             # text-embedding-3-small 维度
       normalize: true       # L2 归一化
-      batch_size: 32        # 文本嵌入批大小
-      embed_concurrency: 4  # 文本嵌入批并发
+      batch_size: 128       # 文本嵌入批大小（大批量实验）
+      embed_concurrency: 30  # 文本嵌入批并发（B 方案）
       distance: cosine      # 相似度度量：cosine/dot/euclid
       image:                # 图像嵌入（占位，后续可替换为真实模型）
         provider: clip
@@ -110,13 +110,13 @@ memory:
       top_k: 3
       min_score: 0.35
       embed_batch_size: 128
-      embed_concurrency: 8
+      embed_concurrency: 50
     event_gate:
       min_event_confidence: 0.4
       max_events_per_session: 0
     event_supported_by_topk: 5
-    event_extract_concurrency: 8
-    fact_extract_concurrency: 4
+    event_extract_concurrency: 50
+    fact_extract_concurrency: 50
     event_ttl:
       mapped: 0
       weak: "7d"

@@ -15,8 +15,8 @@
       local_path: modules/memorization_agent/ops/models/jina-embeddings-v2-base-zh
       dim: 768
       normalize: true
-      batch_size: 32
-      embed_concurrency: 4
+      batch_size: 128
+      embed_concurrency: 30
       distance: cosine
       image:
         provider: clip
@@ -64,13 +64,13 @@
       top_k: 3
       min_score: 0.35
       embed_batch_size: 128
-      embed_concurrency: 8
+      embed_concurrency: 50
     event_gate:
       min_event_confidence: 0.4
       max_events_per_session: 0
     event_supported_by_topk: 5
-    event_extract_concurrency: 8
-    fact_extract_concurrency: 4
+    event_extract_concurrency: 50
+    fact_extract_concurrency: 50
     event_ttl:
       mapped: 0
       weak: "7d"
