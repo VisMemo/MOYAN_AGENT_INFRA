@@ -257,6 +257,13 @@ def save_overrides() -> None:
 
 
 def load_overrides() -> None:
+    # Always start from a clean slate to avoid leaking stale overrides
+    # when the overrides file is missing or partially defined.
+    clear_rerank_weights_override()
+    clear_graph_params_override()
+    clear_scoping_override()
+    clear_ann_override()
+    clear_write_override()
     try:
         with open(_path(), "r", encoding="utf-8") as f:
             data = json.load(f) or {}

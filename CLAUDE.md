@@ -86,6 +86,31 @@
   - 每个模块必须配套测试；优先覆盖 `domain/` 纯逻辑与 `services/` 编排。
   - `adapters/` 做契约/集成测试（可用假件/容器化依赖）；跨模块仅通过公共入口测试。
   - 对序列化/转换边界采用 property-based 测试（Hypothesis）。
+  - **路径与环境**：在 `MOYAN_AGENT_INFRA/` 根目录执行；先 `source .venv/bin/activate`。
+  - **本地服务避免代理**：`NO_PROXY=127.0.0.1,localhost HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= \` 前缀执行。
+  - **混合污染检索（无 run_id 隔离）**：
+    ```
+    NO_PROXY=127.0.0.1,localhost HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= \
+      .venv/bin/python benchmark/scripts/e2e_http_benchmark.py \
+        --sample-id conv-26 \
+        --base-url http://127.0.0.1:8000 \
+        --skip-session-write \
+        --no-run-id \
+        --tenant local \
+        --user-id user_mix \
+        --memory-domain dialog \
+        --with-answer --judge --concurrency 8
+    ```
+  - **说明**：混合库测试要求数据已用同一 `tenant/user_id/memory_domain` 注入；否则会被用户隔离过滤。
+  - **本地 Qdrant(memory_text) 现有数据分布（快速对齐用）**：
+    - 总量：6073（其他集合 0）
+    - tenant：`local=5069`、`abtest_local=519`、`locomo_bench=474`、`local_tenant=11`
+    - user_id：`user_mix=5047`、`u:abtest=519`、`locomo_user=473`、`user_conv-30=22`、`locomo_user_conv-30=1`
+    - conv 落点：
+      - (`local`,`user_mix`,`conv-26`) = 559
+      - (`local`,`user_mix`,`conv-30`) = 500
+      - (`abtest_local`,`u:abtest`,`conv-26`) = 440
+      - (`locomo_bench`,`locomo_user`,`conv-26`) = 420
 - 构建与依赖:
   - 统一 `pyproject.toml` 管理工具与依赖；运行/开发/可选依赖分组。
   - 依赖治理: `pip-audit`/`bandit`/`deptry`/`uv` 或 constraints 文件控制版本与升级窗口。
