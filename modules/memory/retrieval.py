@@ -180,13 +180,13 @@ def _extract_event_hits_v2(hits) -> List[Dict[str, Any]]:
 
 
 _DIALOG_V2_DEFAULT_WEIGHTS: Dict[str, float] = {
-    "event_vec": 1.1,
-    "vec": 1.0,
-    "knowledge": 1.2,
-    "entity": 0.7,
-    "time": 0.7,
-    "recency": 0.2,
-    "signal": 0.3,
+    "event_vec": 0.6,
+    "vec": 0.6,
+    "knowledge": 1.0,
+    "entity": 0.3,
+    "time": 0.3,
+    "recency": 0.35,
+    "signal": 0.0,
     "multi": 0.03,
 }
 
@@ -295,8 +295,8 @@ async def retrieval(
     candidate_k: int = 50,
     seed_topn: int = 15,
     e_vec_oversample: int = 3,
-    graph_cap: int = 3,
-    rrf_k: int = 60,
+    graph_cap: int = 5,
+    rrf_k: int = 90,
     qa_evidence_cap_l2: int = 12,
     qa_evidence_cap_l4: int = 12,
     enable_entity_route: bool = True,

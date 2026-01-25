@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import re
+import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,13 +27,21 @@ CONFIG_DIR = ROOT / "modules" / "memory" / "config"
 TENANT_ID = os.getenv("MEM_TENANT_ID", "abtest_local")
 USER_TOKEN = os.getenv("MEM_USER_TOKEN", "u:abtest")
 MEMORY_DOMAIN = os.getenv("MEM_MEMORY_DOMAIN", "dialog")
+MIXED_MODE = str(os.getenv("ABTEST_MIXED", "")).strip().lower() in ("1", "true", "yes")
+SAMPLE_SEED = int(os.getenv("ABTEST_SAMPLE_SEED", "42") or 42)
+CONV26_SAMPLE = int(os.getenv("ABTEST_CONV26_SAMPLE", "60") or 60)
+CONV30_SAMPLE = int(os.getenv("ABTEST_CONV30_SAMPLE", "40") or 40)
+RANDOM_N = int(os.getenv("ABTEST_RANDOM_N", "30") or 30)
+FINE_N = int(os.getenv("ABTEST_FINE_N", "20") or 20)
 
 LOCOMO_INPUT = ROOT / "benchmark" / "data" / "locomo" / "raw" / "locomo10.json"
 LOCOMO_QUERIES = ROOT / "benchmark" / "data" / "locomo" / "step1_events" / "conv-26" / "queries.jsonl"
+LOCOMO_QUERIES_30 = ROOT / "benchmark" / "data" / "locomo" / "step1_events" / "conv-30" / "queries.jsonl"
 
 SMOKE_SESSION_ID = "smoke_abtest"
 BUG_SESSION_ID = "bug_abtest"
 CONV26_SESSION_ID = "conv-26"
+CONV30_SESSION_ID = "conv-30"
 
 SMOKE_TURNS = [
     {"role": "user", "content": "I want to know the course price."},
@@ -114,6 +123,21 @@ async def _ingest_conv26(svc) -> None:
         overwrite_existing=True,
     )
 
+async def _ingest_conv30(svc) -> None:
+    sample = _load_locomo_sample(LOCOMO_INPUT, CONV30_SESSION_ID)
+    turns = build_turns_for_session_write(sample)
+    await session_write(
+        svc,
+        tenant_id=TENANT_ID,
+        user_tokens=[USER_TOKEN],
+        session_id=CONV30_SESSION_ID,
+        turns=turns,
+        memory_domain=MEMORY_DOMAIN,
+        llm_policy="require",
+        extract=True,
+        overwrite_existing=True,
+    )
+
 
 def _score_keywords(evidence_details: List[Dict[str, Any]]) -> Dict[str, bool]:
     texts = [str(e.get("text") or "") for e in evidence_details]
@@ -182,6 +206,38 @@ def _agg(scores: List[Dict[str, bool]]) -> Dict[str, float]:
         "hit@5": sum(1 for s in scores if s["hit5"]) / n,
     }
 
+def _mrr(ranks: List[Optional[int]]) -> float:
+    if not ranks:
+        return 0.0
+    total = 0.0
+    for r in ranks:
+        total += (1.0 / float(r)) if r and r > 0 else 0.0
+    return total / float(len(ranks))
+
+def _rank_first_gold(evidence_ids: List[str], gold_ids: List[str]) -> Optional[int]:
+    gold = set([str(x) for x in gold_ids if x])
+    if not gold:
+        return None
+    for i, eid in enumerate(evidence_ids, start=1):
+        if str(eid) in gold:
+            return i
+    return None
+
+def _sample_queries(queries: List[Any], n: int, seed: int) -> List[Any]:
+    if n <= 0 or n >= len(queries):
+        return list(queries)
+    rnd = random.Random(seed)
+    return rnd.sample(list(queries), n)
+
+def _score_gold_batch(rows: List[Dict[str, Any]], gold_list: List[List[str]]) -> Tuple[Dict[str, float], List[Optional[int]]]:
+    scores = []
+    ranks: List[Optional[int]] = []
+    for row, gold_ids in zip(rows, gold_list):
+        ev_ids = list(row.get("evidence") or [])
+        scores.append(_score_gold_ids(ev_ids, gold_ids))
+        ranks.append(_rank_first_gold(ev_ids, gold_ids))
+    return _agg(scores), ranks
+
 
 def _metric_key(stats: Dict[str, float]) -> Tuple[float, float, float]:
     return (stats.get("hit@1", 0.0), stats.get("hit@3", 0.0), stats.get("hit@5", 0.0))
@@ -238,7 +294,7 @@ async def _run_queries(
             strategy="dialog_v2",
             topk=topk,
             memory_domain=MEMORY_DOMAIN,
-            run_id=run_id,
+            run_id=(None if MIXED_MODE else run_id),
             debug=True,
             with_answer=False,
             graph_cap=graph_cap,
@@ -282,7 +338,7 @@ async def _run_queries_gated(
             strategy="dialog_v2",
             topk=topk,
             memory_domain=MEMORY_DOMAIN,
-            run_id=run_id,
+            run_id=(None if MIXED_MODE else run_id),
             debug=True,
             with_answer=False,
             graph_cap=cap,
@@ -304,10 +360,11 @@ async def main() -> None:
     if skip_ingest:
         print("== ingest skipped (ABTEST_SKIP_INGEST=1) ==")
     else:
-        print("== ingest smoke/bug/conv-26 ==")
+        print("== ingest smoke/bug/conv-26/conv-30 ==")
         await _ingest_session(svc, SMOKE_SESSION_ID, SMOKE_TURNS)
         await _ingest_session(svc, BUG_SESSION_ID, BUG_TURNS)
         await _ingest_conv26(svc)
+        await _ingest_conv30(svc)
 
     smoke_queries = [{"name": "smoke_fee", "query": "How much is the course fee?"}]
     bug_queries = [{"name": "bug_fee", "query": "How much is the tuition fee?"}]
@@ -321,14 +378,14 @@ async def main() -> None:
     print("smoke_baseline", _agg(smoke_scores))
     print("bug_baseline", _agg(bug_scores))
 
-    # conv-26 baseline
-    queries = load_locomo_queries(LOCOMO_QUERIES)
-    conv26_limit = int(os.getenv("ABTEST_CONV26_LIMIT", "0") or 0)
-    if conv26_limit > 0:
-        queries = queries[:conv26_limit]
-    conv26_scores = []
-    conv26_pollution = []
-    for q in queries:
+    # conv-26 / conv-30 baseline (sampled)
+    queries_26 = load_locomo_queries(LOCOMO_QUERIES)
+    queries_30 = load_locomo_queries(LOCOMO_QUERIES_30)
+    queries_26_s = _sample_queries(queries_26, CONV26_SAMPLE, SAMPLE_SEED)
+    queries_30_s = _sample_queries(queries_30, CONV30_SAMPLE, SAMPLE_SEED + 7)
+
+    conv26_rows = []
+    for q in queries_26_s:
         res = await retrieval(
             svc,
             tenant_id=TENANT_ID,
@@ -337,143 +394,147 @@ async def main() -> None:
             strategy="dialog_v2",
             topk=15,
             memory_domain=MEMORY_DOMAIN,
-            run_id=CONV26_SESSION_ID,
+            run_id=(None if MIXED_MODE else CONV26_SESSION_ID),
             debug=False,
             with_answer=False,
         )
-        ev_ids = res.get("evidence") or []
-        conv26_scores.append(_score_gold_ids(ev_ids, q.evidence_ids))
-        conv26_pollution.append(_pollution_rate(list(ev_ids), prefix="conv-26_"))
-    print("conv26_baseline", _agg(conv26_scores), "pollution", sum(conv26_pollution) / len(conv26_pollution))
+        conv26_rows.append(res)
+    conv26_stats, conv26_ranks = _score_gold_batch(conv26_rows, [q.evidence_ids for q in queries_26_s])
+    conv26_pollution = [_pollution_rate(list(r.get("evidence") or []), prefix="conv-26_") for r in conv26_rows]
+    print("conv26_baseline", conv26_stats, "mrr", _mrr(conv26_ranks), "pollution", sum(conv26_pollution) / len(conv26_pollution))
+
+    conv30_rows = []
+    for q in queries_30_s:
+        res = await retrieval(
+            svc,
+            tenant_id=TENANT_ID,
+            user_tokens=[USER_TOKEN],
+            query=q.text,
+            strategy="dialog_v2",
+            topk=15,
+            memory_domain=MEMORY_DOMAIN,
+            run_id=(None if MIXED_MODE else CONV30_SESSION_ID),
+            debug=False,
+            with_answer=False,
+        )
+        conv30_rows.append(res)
+    conv30_stats, conv30_ranks = _score_gold_batch(conv30_rows, [q.evidence_ids for q in queries_30_s])
+    conv30_pollution = [_pollution_rate(list(r.get("evidence") or []), prefix="conv-30_") for r in conv30_rows]
+    print("conv30_baseline", conv30_stats, "mrr", _mrr(conv30_ranks), "pollution", sum(conv30_pollution) / len(conv30_pollution))
 
     skip_grid = str(os.getenv("ABTEST_SKIP_GRID", "")).strip().lower() in ("1", "true", "yes")
     if skip_grid:
         print("== grid search skipped (ABTEST_SKIP_GRID=1) ==")
         return
 
-    # grid search on smoke + bug only
-    thresholds = [None]
+    # coarse random search (multi-params)
+    thresholds = [None, 0.05, 0.1]
     graph_caps = [0, 3, 5, 8, 15]
-    recency_weights = [0.2]
-    presets = {
-        "A_default": {"event_vec": 1.1, "vec": 1.0, "knowledge": 1.2},
-        "B2_event_vec_low": {"event_vec": 0.6, "vec": 1.0, "knowledge": 1.0},
-        "B3_event_vec_med": {"event_vec": 0.8, "vec": 1.0, "knowledge": 1.0},
-        "B4_event_vec_hi": {"event_vec": 0.9, "vec": 1.0, "knowledge": 1.0},
+    rrf_ks = [30, 60, 90]
+    weight_space = {
+        "event_vec": [0.3, 0.6, 0.9, 1.1, 1.3],
+        "vec": [0.6, 1.0, 1.4],
+        "knowledge": [0.6, 1.0, 1.4],
+        "entity": [0.3, 0.7, 1.0],
+        "time": [0.3, 0.7, 1.0],
+        "recency": [0.0, 0.1, 0.2, 0.35, 0.5],
+        "signal": [0.0, 0.2, 0.3, 0.4],
+        "multi": [0.0, 0.03, 0.06],
     }
+    rnd = random.Random(SAMPLE_SEED)
+    presets = []
+    for _ in range(max(1, RANDOM_N)):
+        w = {k: rnd.choice(v) for k, v in weight_space.items()}
+        presets.append(w)
 
     best = None
     best_row = None
     all_rows: List[Dict[str, Any]] = []
 
-    print("== grid search (smoke+bug+conv-26, event_vec routing ab) ==")
-    for thr in thresholds:
+    print("== coarse random search (smoke+bug+conv-26+conv-30) ==")
+    combos: List[Dict[str, Any]] = []
+    # include baseline as first combo
+    combos.append(
+        {
+            "threshold": None,
+            "graph_cap": 15,
+            "rrf_k": 60,
+            "weights": {
+                "event_vec": 1.1,
+                "vec": 1.0,
+                "knowledge": 1.2,
+                "entity": 0.7,
+                "time": 0.7,
+                "recency": 0.2,
+                "signal": 0.3,
+                "multi": 0.03,
+            },
+        }
+    )
+    for _ in range(max(1, RANDOM_N)):
+        combos.append(
+            {
+                "threshold": rnd.choice(thresholds),
+                "graph_cap": rnd.choice(graph_caps),
+                "rrf_k": rnd.choice(rrf_ks),
+                "weights": rnd.choice(presets),
+            }
+        )
+    for combo in combos:
+        thr = combo["threshold"]
+        gcap = int(combo["graph_cap"])
+        rrf_k = int(combo["rrf_k"])
+        weights = dict(combo["weights"] or {})
         _ensure_abtest_profile(thr)
-        # invalidate cached config
         try:
             svc._invalidate_cfg_cache()
         except Exception:
             pass
-        for gcap in graph_caps:
-            for rec in recency_weights:
-                for name, preset in presets.items():
-                    weights = dict(preset)
-                    weights["recency"] = rec
-                    smoke_res = await _run_queries(
-                        svc,
-                        queries=smoke_queries,
-                        run_id=SMOKE_SESSION_ID,
-                        dialog_weights=weights,
-                        graph_cap=gcap,
-                        rrf_k=60,
-                        threshold_override=thr,
-                        topk=10,
-                    )
-                    bug_res = await _run_queries(
-                        svc,
-                        queries=bug_queries,
-                        run_id=BUG_SESSION_ID,
-                        dialog_weights=weights,
-                        graph_cap=gcap,
-                        rrf_k=60,
-                        threshold_override=thr,
-                        topk=10,
-                    )
-                    smoke_scores = [_score_keywords(r.get("evidence_details") or []) for r in smoke_res]
-                    bug_scores = [_score_keywords(r.get("evidence_details") or []) for r in bug_res]
-                    stats = {
-                        "smoke": _agg(smoke_scores),
-                        "bug": _agg(bug_scores),
-                    }
+        # ensure required keys
+        for k in ["event_vec", "vec", "knowledge", "entity", "time", "recency", "signal", "multi"]:
+            if k not in weights:
+                # fill missing keys with defaults
+                defaults = {
+                    "event_vec": 1.1,
+                    "vec": 1.0,
+                    "knowledge": 1.2,
+                    "entity": 0.7,
+                    "time": 0.7,
+                    "recency": 0.2,
+                    "signal": 0.3,
+                    "multi": 0.03,
+                }
+                weights[k] = defaults.get(k, 0.0)
+        smoke_res = await _run_queries(
+            svc,
+            queries=smoke_queries,
+            run_id=SMOKE_SESSION_ID,
+            dialog_weights=weights,
+            graph_cap=gcap,
+            rrf_k=rrf_k,
+            threshold_override=thr,
+            topk=10,
+        )
+        bug_res = await _run_queries(
+            svc,
+            queries=bug_queries,
+            run_id=BUG_SESSION_ID,
+            dialog_weights=weights,
+            graph_cap=gcap,
+            rrf_k=rrf_k,
+            threshold_override=thr,
+            topk=10,
+        )
+        smoke_scores = [_score_keywords(r.get("evidence_details") or []) for r in smoke_res]
+        bug_scores = [_score_keywords(r.get("evidence_details") or []) for r in bug_res]
+        stats = {
+            "smoke": _agg(smoke_scores),
+            "bug": _agg(bug_scores),
+        }
 
-                    # conv-26 for this setting (sampled: use first 40 queries for speed)
-                    conv26_scores = []
-                    conv26_pollution = []
-                    for q in queries[:40]:
-                        res = await retrieval(
-                            svc,
-                            tenant_id=TENANT_ID,
-                            user_tokens=[USER_TOKEN],
-                            query=q.text,
-                            strategy="dialog_v2",
-                            topk=15,
-                            memory_domain=MEMORY_DOMAIN,
-                            run_id=CONV26_SESSION_ID,
-                            debug=False,
-                            with_answer=False,
-                            graph_cap=gcap,
-                            rrf_k=60,
-                            dialog_v2_weights=weights,
-                        )
-                        ev_ids = res.get("evidence") or []
-                        conv26_scores.append(_score_gold_ids(ev_ids, q.evidence_ids))
-                        conv26_pollution.append(_pollution_rate(list(ev_ids), prefix="conv-26_"))
-                    conv26_stats = _agg(conv26_scores)
-                    conv26_poll = sum(conv26_pollution) / len(conv26_pollution)
-                    # overall metric: prioritize hit@1 then hit@3 then hit@5 across both
-                    total = {
-                        "hit@1": (stats["smoke"]["hit@1"] + stats["bug"]["hit@1"]) / 2.0,
-                        "hit@3": (stats["smoke"]["hit@3"] + stats["bug"]["hit@3"]) / 2.0,
-                        "hit@5": (stats["smoke"]["hit@5"] + stats["bug"]["hit@5"]) / 2.0,
-                    }
-                    row = {
-                        "threshold": thr,
-                        "graph_cap": gcap,
-                        "recency": rec,
-                        "preset": name,
-                        "weights": weights,
-                        "total": total,
-                        "smoke": stats["smoke"],
-                        "bug": stats["bug"],
-                        "conv26": conv26_stats,
-                        "conv26_pollution": conv26_poll,
-                    }
-                    all_rows.append(row)
-                    # prioritize conv-26 hit@1 then pollution (lower better), then smoke/bug hit@1
-                    key = (
-                        conv26_stats.get("hit@1", 0.0),
-                        -conv26_poll,
-                        total.get("hit@1", 0.0),
-                    )
-                    if best is None or key > best:
-                        best = key
-                        best_row = row
-                    print("grid", row)
-
-    print("== best ==")
-    print(best_row)
-
-    # conv-26 evaluation with best
-    if best_row:
-        _ensure_abtest_profile(best_row["threshold"])
-        try:
-            svc._invalidate_cfg_cache()
-        except Exception:
-            pass
-        weights = dict(best_row["weights"] or {})
-        conv26_scores = []
-        conv26_pollution = []
-        for q in queries:
+        # conv26 sample
+        conv26_rows = []
+        for q in queries_26_s:
             res = await retrieval(
                 svc,
                 tenant_id=TENANT_ID,
@@ -482,17 +543,134 @@ async def main() -> None:
                 strategy="dialog_v2",
                 topk=15,
                 memory_domain=MEMORY_DOMAIN,
-                run_id=CONV26_SESSION_ID,
+                run_id=(None if MIXED_MODE else CONV26_SESSION_ID),
+                debug=False,
+                with_answer=False,
+                graph_cap=gcap,
+                rrf_k=rrf_k,
+                dialog_v2_weights=weights,
+            )
+            conv26_rows.append(res)
+        conv26_stats, conv26_ranks = _score_gold_batch(conv26_rows, [q.evidence_ids for q in queries_26_s])
+        conv26_poll = sum(_pollution_rate(list(r.get("evidence") or []), prefix="conv-26_") for r in conv26_rows) / len(conv26_rows)
+        conv26_mrr = _mrr(conv26_ranks)
+
+        # conv30 sample
+        conv30_rows = []
+        for q in queries_30_s:
+            res = await retrieval(
+                svc,
+                tenant_id=TENANT_ID,
+                user_tokens=[USER_TOKEN],
+                query=q.text,
+                strategy="dialog_v2",
+                topk=15,
+                memory_domain=MEMORY_DOMAIN,
+                run_id=(None if MIXED_MODE else CONV30_SESSION_ID),
+                debug=False,
+                with_answer=False,
+                graph_cap=gcap,
+                rrf_k=rrf_k,
+                dialog_v2_weights=weights,
+            )
+            conv30_rows.append(res)
+        conv30_stats, conv30_ranks = _score_gold_batch(conv30_rows, [q.evidence_ids for q in queries_30_s])
+        conv30_poll = sum(_pollution_rate(list(r.get("evidence") or []), prefix="conv-30_") for r in conv30_rows) / len(conv30_rows)
+        conv30_mrr = _mrr(conv30_ranks)
+
+        total = {
+            "hit@1": (stats["smoke"]["hit@1"] + stats["bug"]["hit@1"]) / 2.0,
+            "hit@3": (stats["smoke"]["hit@3"] + stats["bug"]["hit@3"]) / 2.0,
+            "hit@5": (stats["smoke"]["hit@5"] + stats["bug"]["hit@5"]) / 2.0,
+        }
+        score_main = (
+            0.6 * ((conv26_stats["hit@5"] + conv30_stats["hit@5"]) / 2.0)
+            + 0.3 * ((conv26_mrr + conv30_mrr) / 2.0)
+            - 0.1 * ((conv26_poll + conv30_poll) / 2.0)
+        )
+        row = {
+            "threshold": thr,
+            "graph_cap": gcap,
+            "rrf_k": rrf_k,
+            "weights": weights,
+            "score_main": score_main,
+            "smoke": stats["smoke"],
+            "bug": stats["bug"],
+            "conv26": conv26_stats,
+            "conv26_mrr": conv26_mrr,
+            "conv26_pollution": conv26_poll,
+            "conv30": conv30_stats,
+            "conv30_mrr": conv30_mrr,
+            "conv30_pollution": conv30_poll,
+            "total": total,
+        }
+        all_rows.append(row)
+        key = (score_main, total.get("hit@1", 0.0))
+        if best is None or key > best:
+            best = key
+            best_row = row
+        print("grid", row)
+
+    print("== best ==")
+    print(best_row)
+
+    # conv-26/30 evaluation with best (full sample already)
+    if best_row:
+        _ensure_abtest_profile(best_row["threshold"])
+        try:
+            svc._invalidate_cfg_cache()
+        except Exception:
+            pass
+        weights = dict(best_row["weights"] or {})
+        conv26_rows = []
+        for q in queries_26_s:
+            res = await retrieval(
+                svc,
+                tenant_id=TENANT_ID,
+                user_tokens=[USER_TOKEN],
+                query=q.text,
+                strategy="dialog_v2",
+                topk=15,
+                memory_domain=MEMORY_DOMAIN,
+                run_id=(None if MIXED_MODE else CONV26_SESSION_ID),
                 debug=False,
                 with_answer=False,
                 graph_cap=int(best_row["graph_cap"]),
-                rrf_k=60,
+                rrf_k=int(best_row["rrf_k"]),
                 dialog_v2_weights=weights,
             )
-            ev_ids = res.get("evidence") or []
-            conv26_scores.append(_score_gold_ids(ev_ids, q.evidence_ids))
-            conv26_pollution.append(_pollution_rate(list(ev_ids), prefix="conv-26_"))
-        print("conv26_best", _agg(conv26_scores), "pollution", sum(conv26_pollution) / len(conv26_pollution))
+            conv26_rows.append(res)
+        conv26_stats, conv26_ranks = _score_gold_batch(conv26_rows, [q.evidence_ids for q in queries_26_s])
+        conv26_pollution = sum(_pollution_rate(list(r.get("evidence") or []), prefix="conv-26_") for r in conv26_rows) / len(conv26_rows)
+        print("conv26_best", conv26_stats, "mrr", _mrr(conv26_ranks), "pollution", conv26_pollution)
+
+        conv30_rows = []
+        for q in queries_30_s:
+            res = await retrieval(
+                svc,
+                tenant_id=TENANT_ID,
+                user_tokens=[USER_TOKEN],
+                query=q.text,
+                strategy="dialog_v2",
+                topk=15,
+                memory_domain=MEMORY_DOMAIN,
+                run_id=(None if MIXED_MODE else CONV30_SESSION_ID),
+                debug=False,
+                with_answer=False,
+                graph_cap=int(best_row["graph_cap"]),
+                rrf_k=int(best_row["rrf_k"]),
+                dialog_v2_weights=weights,
+            )
+            conv30_rows.append(res)
+        conv30_stats, conv30_ranks = _score_gold_batch(conv30_rows, [q.evidence_ids for q in queries_30_s])
+        conv30_pollution = sum(_pollution_rate(list(r.get("evidence") or []), prefix="conv-30_") for r in conv30_rows) / len(conv30_rows)
+        print("conv30_best", conv30_stats, "mrr", _mrr(conv30_ranks), "pollution", conv30_pollution)
+
+    skip_fusion = str(os.getenv("ABTEST_SKIP_FUSION", "0")).strip().lower() in ("1", "true", "yes")
+    if skip_fusion:
+        print("== fusion/gating skipped (ABTEST_SKIP_FUSION=1) ==")
+        print(f"done in {time.time() - t0:.1f}s")
+        return
 
     # --- Fusion weights AB (weights + rrf_k + graph_cap) ---
     conv26_sample_n = 40
@@ -537,7 +715,7 @@ async def main() -> None:
                 }
                 conv26_scores = []
                 conv26_pollution = []
-                for q in queries[:conv26_sample_n]:
+                for q in queries_26_s[:conv26_sample_n]:
                     res = await retrieval(
                         svc,
                         tenant_id=TENANT_ID,
@@ -622,7 +800,7 @@ async def main() -> None:
         }
         conv26_scores = []
         conv26_pollution = []
-        for q in queries[:conv26_sample_n]:
+        for q in queries_26_s[:conv26_sample_n]:
             # gate per-query
             qtext = q.text
             allow = True
