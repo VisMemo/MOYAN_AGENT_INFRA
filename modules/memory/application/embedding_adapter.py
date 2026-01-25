@@ -340,24 +340,40 @@ def _build_openai_sdk_embedder(
             payload["dimensions"] = dim
         vec: List[float] = []
         usage: Optional[EmbeddingUsage] = None
-
-        if client is not None:
+        try:
+            from modules.memory.application.metrics import gauge_inc, gauge_dec  # local import to avoid cycles
+        except Exception:
+            gauge_inc = gauge_dec = None  # type: ignore[assignment]
+        if callable(gauge_inc):
             try:
-                resp = client.embeddings.create(**payload)
-                data = getattr(resp, "data", None) or []
-                embedding = data[0].embedding if data else None  # type: ignore[index]
-                if embedding:
-                    vec = [float(v) for v in embedding]
-                    # extract usage from SDK response
-                    raw_usage = getattr(resp, "usage", None)
-                    if raw_usage:
-                        usage = _extract_usage_from_data({"usage": raw_usage}, "openai_sdk")
+                gauge_inc("embedding_inflight", 1)
             except Exception:
-                vec = []
-                usage = None
+                pass
 
-        if not vec:
-            vec, usage = _post_full(payload)
+        try:
+            if client is not None:
+                try:
+                    resp = client.embeddings.create(**payload)
+                    data = getattr(resp, "data", None) or []
+                    embedding = data[0].embedding if data else None  # type: ignore[index]
+                    if embedding:
+                        vec = [float(v) for v in embedding]
+                        # extract usage from SDK response
+                        raw_usage = getattr(resp, "usage", None)
+                        if raw_usage:
+                            usage = _extract_usage_from_data({"usage": raw_usage}, "openai_sdk")
+                except Exception:
+                    vec = []
+                    usage = None
+
+            if not vec:
+                vec, usage = _post_full(payload)
+        finally:
+            if callable(gauge_dec):
+                try:
+                    gauge_dec("embedding_inflight", 1)
+                except Exception:
+                    pass
             
         if not vec:
             # fallback hash -> source="missing"
@@ -418,10 +434,26 @@ def _build_openai_sdk_embedder(
 
         if client is None:
             def _run_chunk(chunk: List[str]) -> List[List[float]]:
+                try:
+                    from modules.memory.application.metrics import gauge_inc, gauge_dec  # local import to avoid cycles
+                except Exception:
+                    gauge_inc = gauge_dec = None  # type: ignore[assignment]
+                if callable(gauge_inc):
+                    try:
+                        gauge_inc("embedding_inflight", 1)
+                    except Exception:
+                        pass
                 payload: Dict[str, Any] = {"model": model_name, "input": chunk}
                 if dim and dim > 0:
                     payload["dimensions"] = dim
-                vecs = _post_batch(payload)
+                try:
+                    vecs = _post_batch(payload)
+                finally:
+                    if callable(gauge_dec):
+                        try:
+                            gauge_dec("embedding_inflight", 1)
+                        except Exception:
+                            pass
                 if not vecs or len(vecs) < len(chunk):
                     return [_embed(s) for s in chunk]
                 if len(vecs) > len(chunk):
@@ -461,7 +493,21 @@ def _build_openai_sdk_embedder(
             if dim and dim > 0:
                 payload["dimensions"] = dim
             try:
+                try:
+                    from modules.memory.application.metrics import gauge_inc, gauge_dec  # local import to avoid cycles
+                except Exception:
+                    gauge_inc = gauge_dec = None  # type: ignore[assignment]
+                if callable(gauge_inc):
+                    try:
+                        gauge_inc("embedding_inflight", 1)
+                    except Exception:
+                        pass
                 resp = client.embeddings.create(**payload)
+                if callable(gauge_dec):
+                    try:
+                        gauge_dec("embedding_inflight", 1)
+                    except Exception:
+                        pass
                 data = getattr(resp, "data", None) or []
                 out_local: List[List[float]] = []
                 # WE LOSE USAGE HERE FOR BATCH, ACCEPTABLE FOR PHASE 1.
@@ -480,6 +526,12 @@ def _build_openai_sdk_embedder(
                     out_local.extend([_embed(s) for s in chunk[len(out_local):]])
                 return out_local
             except Exception:
+                try:
+                    from modules.memory.application.metrics import gauge_dec  # local import to avoid cycles
+                    if callable(gauge_dec):
+                        gauge_dec("embedding_inflight", 1)
+                except Exception:
+                    pass
                 return [_embed(s) for s in chunk]
 
         chunks = [texts[i : i + b] for i in range(0, len(texts), b)]

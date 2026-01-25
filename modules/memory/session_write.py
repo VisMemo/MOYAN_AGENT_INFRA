@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
+import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -500,6 +501,8 @@ async def session_write(
         user_tokens=user_tokens_norm,
     )
 
+    t_total0 = time.perf_counter()
+    timing_ms: Dict[str, int] = {}
     trace: Dict[str, Any] = {
         "tenant_id": str(tenant_id),
         "memory_domain": str(memory_domain),
@@ -644,7 +647,9 @@ async def session_write(
                 facts_skipped_reason = "llm_missing"
                 events_skipped_reason = "llm_missing"
             else:
+                t_extract0 = time.perf_counter()
                 out = await asyncio.to_thread(tkg_extractor, list(turns_norm))
+                timing_ms["extract_ms"] = int((time.perf_counter() - t_extract0) * 1000)
                 if isinstance(out, dict):
                     if write_events:
                         events_raw = list(out.get("events") or [])
@@ -687,6 +692,7 @@ async def session_write(
                 from modules.memory.domain.dialog_tkg_graph_v1 import build_dialog_graph_upsert_v1
                 from modules.memory.domain.dialog_tkg_vector_index_v1 import build_dialog_tkg_utterance_index_entries_v1
 
+                t_build0 = time.perf_counter()
                 tkg_build = build_dialog_graph_upsert_v1(
                     tenant_id=str(tenant_id),
                     session_id=str(session_id),
@@ -709,6 +715,7 @@ async def session_write(
                     turns=list(turns_norm),
                     graph_build=tkg_build,
                 )
+                timing_ms["build_ms"] = int((time.perf_counter() - t_build0) * 1000)
                 tkg_index_entries = list(tkg_index.entries)
                 tkg_index_ids = list(tkg_index.index_ids)
                 if marks_by_index:
@@ -746,6 +753,7 @@ async def session_write(
             try:
                 graph_fn = getattr(store, "graph_upsert_v0", None)
                 if callable(graph_fn):
+                    t_graph0 = time.perf_counter()
                     if tkg_build is None:
                         from modules.memory.domain.dialog_tkg_graph_v1 import build_dialog_graph_upsert_v1
 
@@ -796,6 +804,7 @@ async def session_write(
                         if purge_error:
                             trace["graph_overwrite_purge_error"] = purge_error
                     await graph_fn(tkg_build.request)
+                    timing_ms["graph_upsert_ms"] = int((time.perf_counter() - t_graph0) * 1000)
                     graph_status = "ok"
                     trace["graph_ids"] = tkg_build.graph_ids
                     if tkg_index_ids:
@@ -874,7 +883,9 @@ async def session_write(
 
         if publish_supported:
             _set_entries_published(entries_to_write, False)
+        t_vec0 = time.perf_counter()
         ver = await store.write(entries_to_write, links=None, upsert=True)
+        timing_ms["vector_write_ms"] = int((time.perf_counter() - t_vec0) * 1000)
         version_value = ver.value if hasattr(ver, "value") else str(ver)
         completed_at = _now_iso()
 
@@ -902,12 +913,14 @@ async def session_write(
                 except Exception:
                     graph_node_ids = []
             try:
+                t_pub0 = time.perf_counter()
                 pub_res = await publish_fn(
                     tenant_id=str(tenant_id),
                     entry_ids=entry_ids,
                     graph_node_ids=graph_node_ids,
                     published=True,
                 )
+                timing_ms["publish_ms"] = int((time.perf_counter() - t_pub0) * 1000)
                 trace["publish_updates"] = pub_res
             except Exception as e:
                 trace["publish_error"] = f"{type(e).__name__}: {str(e)[:200]}"
@@ -920,10 +933,12 @@ async def session_write(
             new_set = {str(x) for x in fact_ids if str(x).strip()}
             to_delete = [fid for fid in old_fact_ids if fid not in new_set]
             trace["overwrite_delete_candidates"] = len(to_delete)
+            t_del0 = time.perf_counter()
             for fid in to_delete:
                 await store.delete(str(fid), soft=False, reason="session_write.overwrite_existing")
                 deleted_fact_ids += 1
             trace["overwrite_deleted_fact_ids"] = deleted_fact_ids
+            timing_ms["overwrite_delete_ms"] = int((time.perf_counter() - t_del0) * 1000)
 
         # Use "completed_no_llm" status when LLM extraction was skipped due to missing config.
         # This allows re-processing when LLM becomes available (marker check at line 439
@@ -932,6 +947,8 @@ async def session_write(
         if facts_skipped_reason == "llm_missing":
             marker_status_final = "completed_no_llm"
 
+        timing_ms["total_ms"] = int((time.perf_counter() - t_total0) * 1000)
+        trace["timing_ms"] = dict(timing_ms)
         marker_done = _make_marker_entry(
             marker_id=marker_id,
             tenant_id=str(tenant_id),

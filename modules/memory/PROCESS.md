@@ -2703,7 +2703,33 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 - 验证（Test）
   - `MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`（conv-30，含 ingest+retrieval+judge）
   - 关键指标：
-    - Stage3 完成约 61s
+  - Stage3 完成约 61s
+
+## 92. Observability：Ingest 分阶段耗时与并发观测（2026-01-25）
+
+**目标**
+- 可观测 Stage2/Stage3 的耗时与瓶颈分布（LLM 抽取 / 图写入 / 向量写入 / 发布）
+- 暴露 LLM/Embedding 实际并发（inflight & max）用于排查堵点
+
+**变更**
+- `modules/memory/application/metrics.py`
+  - 新增 `llm_inflight` / `embedding_inflight` gauge（含 max）
+  - 新增 ingest 各阶段耗时计数（sum/count）
+  - Prometheus 文本导出新增对应指标
+- `modules/memory/application/llm_adapter.py`
+  - 进入/退出 LLM 调用时维护 inflight gauge
+- `modules/memory/application/embedding_adapter.py`
+  - 单次 embedding 与 batch chunk 维护 inflight gauge
+- `modules/memory/session_write.py`
+  - 记录 `timing_ms`：extract/build/graph_upsert/vector_write/publish/overwrite_delete/total
+- `modules/memory/api/server.py`
+  - Stage2/Stage3 计时写入 job metrics（`stage2_ms` / `stage3_ms` 等）
+  - 将 session_write 的 timing 透传并写入 metrics
+
+**验证**
+- `/metrics_prom` 可看到 `memory_llm_inflight` / `memory_embedding_inflight` 与 `memory_ingest_*_ms_{sum,count}`。
+- `/ingest/jobs/{job_id}` metrics 包含 `stage2_ms` / `stage3_ms` 与子项（extract/build/graph/vector/publish）。
+- 测试：`pytest modules/memory/tests/unit/test_ingest_observability_metrics.py -q`
     - `graph_nodes_written=71`
     - `vector_points_written=522`
     - Judge accuracy：**0.864**（results 105）
