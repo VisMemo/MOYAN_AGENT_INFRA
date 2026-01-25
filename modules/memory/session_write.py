@@ -363,13 +363,21 @@ def _fill_turn_timestamps(
 ) -> tuple[List[Dict[str, Any]], Optional[str]]:
     interval = max(1, int(turn_interval_seconds or 60))
     ref_dt = _parse_iso_dt(reference_time_iso)
+    ref_idx: Optional[int] = None
     if ref_dt is None:
-        for t in turns:
+        for idx, t in enumerate(turns, start=1):
             ref_dt = _parse_iso_dt(t.get("timestamp_iso"))
             if ref_dt is not None:
+                ref_idx = int(idx)
                 break
     if ref_dt is None:
         ref_dt = datetime.now(timezone.utc)
+        reference_time_iso = ref_dt.isoformat()
+    elif reference_time_iso is None and ref_idx is not None:
+        # Backfill from the first known turn timestamp to keep turn-1 aligned.
+        ref_dt = ref_dt - timedelta(seconds=(ref_idx - 1) * interval)
+        reference_time_iso = ref_dt.isoformat()
+    else:
         reference_time_iso = ref_dt.isoformat()
 
     for idx, t in enumerate(turns, start=1):
@@ -771,6 +779,12 @@ async def session_write(
                         )
                         if publish_supported:
                             _set_graph_published(tkg_build.request, False)
+                    await graph_fn(tkg_build.request)
+                    timing_ms["graph_upsert_ms"] = int((time.perf_counter() - t_graph0) * 1000)
+                    graph_status = "ok"
+                    trace["graph_ids"] = tkg_build.graph_ids
+                    if tkg_index_ids:
+                        trace["tkg_vector_index_ids"] = list(tkg_index_ids)
                     if overwrite_existing and write_events:
                         purge_status = "skipped"
                         purge_error: Optional[str] = None
@@ -785,10 +799,11 @@ async def session_write(
 
                                 cfg = load_memory_config()
                                 gating = get_graph_settings(cfg)
-                                purge_res = await GraphService(graph_store, gating=gating).purge_source(
+                                keep_event_ids = list((tkg_build.graph_ids or {}).get("event_ids") or [])
+                                purge_res = await GraphService(graph_store, gating=gating).purge_source_except_events(
                                     tenant_id=str(tenant_id),
                                     source_id=f"dialog::{str(session_id)}",
-                                    delete_orphans=False,
+                                    keep_event_ids=keep_event_ids,
                                 )
                                 trace["graph_overwrite_purge"] = purge_res
                                 purge_status = "ok"
@@ -803,12 +818,6 @@ async def session_write(
                         trace["graph_overwrite_purge_status"] = purge_status
                         if purge_error:
                             trace["graph_overwrite_purge_error"] = purge_error
-                    await graph_fn(tkg_build.request)
-                    timing_ms["graph_upsert_ms"] = int((time.perf_counter() - t_graph0) * 1000)
-                    graph_status = "ok"
-                    trace["graph_ids"] = tkg_build.graph_ids
-                    if tkg_index_ids:
-                        trace["tkg_vector_index_ids"] = list(tkg_index_ids)
                 else:
                     graph_status = "unsupported"
                     if graph_policy_norm == "require":

@@ -75,8 +75,14 @@ def test_session_write_overwrite_existing_purges_graph() -> None:
                 super().__init__()
                 self.calls = []
 
-            async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> dict:  # type: ignore[override]
-                self.calls.append(("purge", tenant_id, source_id))
+            async def purge_source_except_events(  # type: ignore[override]
+                self,
+                *,
+                tenant_id: str,
+                source_id: str,
+                keep_event_ids: list[str],
+            ) -> dict:
+                self.calls.append(("purge", tenant_id, source_id, list(keep_event_ids or [])))
                 return {"events": 0}
 
             async def upsert_graph_v0(self, **_kwargs) -> None:  # type: ignore[override]
@@ -112,9 +118,9 @@ def test_session_write_overwrite_existing_purges_graph() -> None:
         )
         assert r["status"] == "ok"
         assert graph.calls
-        assert graph.calls[0][:2] == ("purge", "t")
-        assert graph.calls[0][2] == "dialog::sess-ovr"
-        assert any(call[0] == "upsert" for call in graph.calls)
+        assert graph.calls[0][0] == "upsert"
+        assert graph.calls[1][:2] == ("purge", "t")
+        assert graph.calls[1][2] == "dialog::sess-ovr"
 
     asyncio.run(_run())
 

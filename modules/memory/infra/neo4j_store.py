@@ -2463,6 +2463,56 @@ RETURN count(pl) AS deleted
             )
             return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
 
+    async def purge_source_except_events(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        keep_event_ids: List[str],
+    ) -> Dict[str, int]:
+        """Delete Event/Knowledge nodes for a source_id except the provided event ids."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"events": 0, "knowledge": 0}
+        if not self._driver:
+            return {"events": 0, "knowledge": 0}
+        src = str(source_id or "").strip()
+        if not src:
+            return {"events": 0, "knowledge": 0}
+        keep_ids = [str(x) for x in (keep_event_ids or []) if str(x).strip()]
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                counts: Dict[str, int] = {}
+                knowledge_cypher = """
+MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WHERE (size($keep_ids) = 0 OR NOT ev.id IN $keep_ids)
+WITH collect(DISTINCT k) AS ks
+UNWIND ks AS k
+DETACH DELETE k
+RETURN count(k) AS deleted
+"""
+                event_cypher = """
+MATCH (ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WHERE (size($keep_ids) = 0 OR NOT ev.id IN $keep_ids)
+WITH collect(DISTINCT ev) AS evs
+UNWIND evs AS ev
+DETACH DELETE ev
+RETURN count(ev) AS deleted
+"""
+                k_row = sess.run(knowledge_cypher, tenant=tenant_id, source=src, keep_ids=keep_ids).single()
+                e_row = sess.run(event_cypher, tenant=tenant_id, source=src, keep_ids=keep_ids).single()
+                counts["knowledge"] = int((k_row or {}).get("deleted", 0) or 0)
+                counts["events"] = int((e_row or {}).get("deleted", 0) or 0)
+                return counts
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_source_except_events.error",
+                extra={"event": "neo4j.purge_source_except_events", "tenant_id": tenant_id, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return {"events": 0, "knowledge": 0}
+
     async def export_srot(
         self,
         *,

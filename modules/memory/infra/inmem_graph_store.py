@@ -79,6 +79,16 @@ class InMemGraphStore:
         for k in to_del:
             self._edges.pop(k, None)
 
+    async def purge_source_except_events(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        keep_event_ids: List[str],
+    ) -> Dict[str, int]:
+        # In-memory store does not track source_id/event ids; return no-op counts.
+        return {"events": 0, "knowledge": 0}
+
     # Testing helpers
     def get_edge_weight(self, src_id: str, dst_id: str, rel_type: str) -> Optional[float]:
         key = _EdgeKey(src_id, dst_id, rel_type)

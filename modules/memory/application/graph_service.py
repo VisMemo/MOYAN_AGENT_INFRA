@@ -753,6 +753,26 @@ class GraphService:
             delete_orphan_entities=delete_orphans,
         )
 
+    async def purge_source_except_events(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        keep_event_ids: List[str],
+    ) -> dict:
+        """Delete old events (and derived knowledge) for a source_id, keeping the provided event ids."""
+        src = str(source_id or "").strip()
+        if not src:
+            raise GraphValidationError("source_id_required")
+        purge_fn = getattr(self.store, "purge_source_except_events", None)
+        if not callable(purge_fn):
+            raise GraphValidationError("purge_source_except_events_unsupported")
+        return await purge_fn(
+            tenant_id=tenant_id,
+            source_id=src,
+            keep_event_ids=list(keep_event_ids or []),
+        )
+
     # --- explain cache helpers ---
     def _explain_cache_key_first_meeting(self, tenant_id: str, me_id: str, other_id: str) -> str:
         return f"first_meeting|tenant={tenant_id}|me={me_id}|other={other_id}"
