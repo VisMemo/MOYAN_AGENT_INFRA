@@ -89,6 +89,36 @@ def _collect_graph_node_ids(req: GraphUpsertRequest) -> List[str]:
     return ids
 
 
+def _collect_graph_vector_ids(req: GraphUpsertRequest) -> List[str]:
+    """Collect vector entry IDs assigned during GraphService upsert.
+
+    These IDs are required to publish TKG vectors written via GraphService
+    (Event/Entity vectors) so they become visible to retrieval.
+    """
+    ids: List[str] = []
+    # Event vectors
+    for ev in req.events or []:
+        vid = getattr(ev, "text_vector_id", None)
+        if vid:
+            ids.append(str(vid))
+        vid = getattr(ev, "clip_vector_id", None)
+        if vid:
+            ids.append(str(vid))
+    # Entity vectors
+    for ent in req.entities or []:
+        vid = getattr(ent, "text_vector_id", None)
+        if vid:
+            ids.append(str(vid))
+        vid = getattr(ent, "face_vector_id", None)
+        if vid:
+            ids.append(str(vid))
+        vid = getattr(ent, "voice_vector_id", None)
+        if vid:
+            ids.append(str(vid))
+    # De-dup while preserving order
+    return list(dict.fromkeys([x for x in ids if str(x).strip()]))
+
+
 def _build_turn_mark_maps(
     turns: Sequence[Dict[str, Any]],
     turn_marks: Optional[Sequence[Dict[str, Any]]],
@@ -921,6 +951,12 @@ async def session_write(
                     graph_node_ids = _collect_graph_node_ids(tkg_build.request)
                 except Exception:
                     graph_node_ids = []
+                try:
+                    graph_vec_ids = _collect_graph_vector_ids(tkg_build.request)
+                    if graph_vec_ids:
+                        entry_ids.extend(list(graph_vec_ids))
+                except Exception:
+                    pass
             try:
                 t_pub0 = time.perf_counter()
                 pub_res = await publish_fn(

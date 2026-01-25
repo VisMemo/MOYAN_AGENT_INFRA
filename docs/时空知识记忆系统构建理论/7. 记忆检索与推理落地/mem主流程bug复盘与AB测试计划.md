@@ -251,3 +251,34 @@
 ### 8.4 通过标准
 - conv-26 hit@1 提升明显，且 smoke/bug hit@1 不退化
 - 污染率显著下降（top-k 非目标样本占比下降）
+
+---
+
+## 10. 新发现：E_event_vec=0 的原因定位（2026-01-25）
+
+### 10.1 现象（检索侧）
+- 隐式语义测试中 `event_vec` 路由得分恒为 0（`route_scores.event_vec=0`），说明 **E_event_vec 没有任何候选进入**。
+- 同时 `E_vec / K_vec` 仍有命中，但 final score **高度压缩**（0.37~0.39 区间）。
+
+### 10.2 证据（向量库侧）
+- Qdrant `memory_text` 中 **确实存在** `tkg_dialog_event_index_v1` 点：
+  - `(tenant=local, user_mix) count=121`
+  - `(tenant=local, u:local) count=66`
+- 直接用同一 query 在 Qdrant 上检索，**event_index 命中正常**（top score > 0.3）。
+- event_index 点 payload 显示：`published = False`。
+
+### 10.3 根因（检索管线）
+- **Event 向量索引是 GraphService 写入**，不在 `entries_to_write` 中；
+- `session_write` 的 `publish_entries` 只发布了 **facts + utterance index**；
+- 因此 event_index **始终保持 unpublished**；
+- MemoryService.search 默认加 `published=True` 过滤 → event_index 被过滤掉；
+- 结果：`E_event_vec` 路由在检索层 **全部为空**。
+
+### 10.4 结论
+- **event_vec=0 不是“event 没抽到”**，而是 **事件向量未被 publish** 导致检索过滤；
+- 这会使“事件语义召回”失效，排序只能依赖 E_vec/K_vec。
+
+### 10.5 待确认的修复方向（仅记录，不在此处实施）
+- 在 `publish_entries` 中补发 TKG Event 向量的 publish；
+- 或在 event_vec 路由调用 `store.search` 时显式 `published=None`；
+- 或将事件向量纳入 `entries_to_write` 统一发布。
