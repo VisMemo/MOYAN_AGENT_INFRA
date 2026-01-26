@@ -1582,6 +1582,7 @@ async def _retrieval_dialog_v2(
     e_event_vec_error: Optional[str] = None
     start_event_vec = time.perf_counter()
     try:
+        # Backward compat: include legacy event index source so historical vectors remain visible.
         f_ev = SearchFilters(
             tenant_id=str(tenant_id),
             user_id=list(user_tokens_norm),
@@ -1589,7 +1590,7 @@ async def _retrieval_dialog_v2(
             memory_domain=str(memory_domain),
             modality=["text"],
             memory_type=["semantic"],
-            source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1],
+            source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1, "dialog_session_write_v1"],
         )
         res_ev = await store.search(q, topk=int(K), filters=f_ev, expand_graph=False)
         for hit in res_ev.hits:
