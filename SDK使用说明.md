@@ -487,7 +487,7 @@ Status 枚举: `RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`, `STAGE3_RUNNING`, 
 - `event_id`：逻辑事件 ID（对标 benchmark）；未映射时可能为 `null`。
 - `tkg_event_id`：TKG 事件 ID（存在则用于 explain）。
 - `score`：融合后的最终分数。
-- `source`：主来源（如 `event_search` / `fact_search` / `reference_trace` / `event_search_graph` / `event_search_utterance_vec` / `utterance_search_unmapped`）。
+- `source`：主来源（如 `event_search` / `fact_search` / `reference_trace` / `event_search_event_vec` / `event_search_utterance_vec` / `utterance_search_unmapped`）。
 - `text`：证据文本（短摘要或原句片段）。
 - `timestamp`：证据时间（ISO 字符串）。
 - `_base_score`：主路召回得分（未开启时可能为 `null`）。

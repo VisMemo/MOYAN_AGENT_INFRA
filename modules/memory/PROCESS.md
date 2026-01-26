@@ -201,7 +201,7 @@
   - Neo4j graph-first 依赖 fulltext（字面锚点强）而非向量语义，因此需要与 utterance 向量索引并行互补；
   - TimeSlice 绝对时间在对话数据中可能缺失，必须允许 Route_T 自适应降级，避免扫库与误匹配。
 - **实现（What/How）**：
-  - `dialog_v2`：E_graph（/graph/v1/search）硬保留 + E_vec（utterance index）动态补位，三路并行汇聚 Event 候选池（K=50），去重后 topN seeds 做 explain；
+  - `dialog_v2`：E_event_vec（/search source=tkg_dialog_event_index_v1）硬保留 + E_vec（utterance index）动态补位，三路并行汇聚 Event 候选池（K=50），去重后 topN seeds 做 explain；
   - Entity 路：优先走 `entities/resolve` fulltext；无结果时用 deterministic ID 兜底；
   - Time 路：仅当有可靠绝对时间窗口才触发 `/graph/v0/timeslices/range`，否则直接降级为空；
   - 输出保持 benchmark 兼容结构（evidence/evidence_details/debug），不破坏 dialog_v1。
@@ -1484,14 +1484,14 @@
 ## 37. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
 
 - 动机（Why）
-  - dialog_v2 依赖图谱路由（E_graph/EN/T），但 quickstart 缺少对应端点说明；
+  - dialog_v2 依赖事件向量与图谱路由（E_event_vec/EN/T），但 quickstart 缺少对应端点说明；
   - 需要一个集成层测试验证“图谱先召回 + 向量补位”的并行路径在 MemoryService 上可跑通。
 
 - 实现（What）
   - `modules/memory/docs/API_QUICKSTART_v2.md`
     - 增加 `/graph/v1/search`、`/graph/v0/entities/resolve`、`/graph/v0/timeslices/range` 的最小调用示例与返回说明。
   - `modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py`
-    - 新增 dialog_v2 集成测试：Stub graph store + InMemVectorStore，验证 E_graph 保留与 E_vec 补位。
+    - 新增 dialog_v2 集成测试：Stub graph store + InMemVectorStore，验证 E_event_vec 保留与 E_vec 补位。
 
 - 测试（Test）
   - `python -m pytest -q modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
@@ -1521,7 +1521,7 @@
   - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
 
 - 结论（Done）
-  - dialog_v2 候选池不会被 E_graph 全量吞掉；
+  - dialog_v2 候选池不会被 E_event_vec 全量吞掉；
   - fact 路由进入候选池，为 L2/L4/L5 提供语义时间锚点。
 
 ---
@@ -2703,7 +2703,33 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 - 验证（Test）
   - `MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`（conv-30，含 ingest+retrieval+judge）
   - 关键指标：
-    - Stage3 完成约 61s
+  - Stage3 完成约 61s
+
+## 92. Observability：Ingest 分阶段耗时与并发观测（2026-01-25）
+
+**目标**
+- 可观测 Stage2/Stage3 的耗时与瓶颈分布（LLM 抽取 / 图写入 / 向量写入 / 发布）
+- 暴露 LLM/Embedding 实际并发（inflight & max）用于排查堵点
+
+**变更**
+- `modules/memory/application/metrics.py`
+  - 新增 `llm_inflight` / `embedding_inflight` gauge（含 max）
+  - 新增 ingest 各阶段耗时计数（sum/count）
+  - Prometheus 文本导出新增对应指标
+- `modules/memory/application/llm_adapter.py`
+  - 进入/退出 LLM 调用时维护 inflight gauge
+- `modules/memory/application/embedding_adapter.py`
+  - 单次 embedding 与 batch chunk 维护 inflight gauge
+- `modules/memory/session_write.py`
+  - 记录 `timing_ms`：extract/build/graph_upsert/vector_write/publish/overwrite_delete/total
+- `modules/memory/api/server.py`
+  - Stage2/Stage3 计时写入 job metrics（`stage2_ms` / `stage3_ms` 等）
+  - 将 session_write 的 timing 透传并写入 metrics
+
+**验证**
+- `/metrics_prom` 可看到 `memory_llm_inflight` / `memory_embedding_inflight` 与 `memory_ingest_*_ms_{sum,count}`。
+- `/ingest/jobs/{job_id}` metrics 包含 `stage2_ms` / `stage3_ms` 与子项（extract/build/graph/vector/publish）。
+- 测试：`pytest modules/memory/tests/unit/test_ingest_observability_metrics.py -q`
     - `graph_nodes_written=71`
     - `vector_points_written=522`
     - Judge accuracy：**0.864**（results 105）
@@ -2808,3 +2834,71 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - Added unit tests: modules/memory/tests/unit/test_vector_store_router.py
 - Update (2026-01-23):
   - Worker-side ingest now sets request context for route logs (request_id/tenant_id/path).
+
+---
+
+## 88. Mainflow retrieval fixes (threshold/summary/time) (2026-01-24)
+
+- Why:
+  - Address dialog_v2 recall failures caused by vector threshold filtering, summary topic drift, and missing absolute timestamps.
+
+- What:
+  - Enabled ANN fallback when threshold clears all hits (`relax_threshold_on_empty: true`) in config.
+  - Graph search now returns `desc`, and dialog_v2 E_event_vec evidence text concatenates summary + desc.
+  - Added fulltext index on Event.summary + Event.desc and prefer it in graph search.
+  - Unified/event extractor prompts now enforce output language to match source turns (no translation).
+  - Unified extractor prompt updated to force summaries to include key prices/fees/dates when present.
+  - Session write fills missing `timestamp_iso` using reference time + interval, so t_abs/recency are available.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/unit/test_session_write_timestamp_fill.py`
+
+---
+
+## 89. Language guard + event mapping fix (2026-01-24)
+
+- Why:
+  - LLM output language drift (Chinese turns producing English summaries) and a graph build bug causing event summaries/turn links to be overwritten.
+
+- What:
+  - Strengthened prompts: per-item language must match its own source_turn_ids (no mixing/translation).
+  - Added unified extractor language validation + one retry with explicit language hints.
+  - Added schema stats tracing for raw LLM outputs.
+  - Fixed dialog graph build to use per-event summary/source_turn_ids (no shared outer-loop variables).
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`
+  - Manual smoke (session_write + graph explain) on a bilingual 4-turn sample.
+
+---
+
+## 90. Replace E_graph with E_event_vec (2026-01-24)
+
+- Why:
+  - Graph fulltext is keyword-based and noisy; event-level semantic recall should be the primary route.
+
+- What:
+  - Use event vector index (`source=tkg_dialog_event_index_v1`) instead of graph fulltext for dialog_v2 E_event_vec route.
+  - GraphService now writes event vectors with `summary+desc`, `tkg_event_id`, logical `event_id`, and `timestamp_iso`.
+  - Dialog graph events now carry `user_id` and `memory_domain` for vector filtering.
+  - Default internal exclusions now hide `tkg_dialog_event_index_v1` from generic /search.
+  - Debug call renamed to `event_search_event_vec`.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py modules/memory/tests/unit/test_qdrant_filter_exclude_sources.py`
+
+---
+
+## 91. Ingest concurrency improvements (LLM + embedding) (2026-01-25)
+
+- Why:
+  - Ingest speed was bottlenecked by conservative defaults and serial embedding batches.
+
+- What:
+  - Raised default LLM concurrency fallback from 2 → 8 (still bounded by `MEMORY_LLM_MAX_CONCURRENT`).
+  - Parallelized event alignment embedding batches inside unified extractor.
+  - Added embedding batch concurrency for vectorization (config: `memory.vector_store.embedding.embed_concurrency`).
+  - Updated config defaults for embed concurrency in YAML configs.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`

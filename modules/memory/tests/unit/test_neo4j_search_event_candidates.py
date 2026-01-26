@@ -18,10 +18,12 @@ class _Sess:
     def run(self, cypher: str, **params):
         self.calls.append({"cypher": cypher, "params": params})
         if self.behavior == "fulltext_ok":
-            if "tkg_event_summary_v1" in cypher:
+            if "tkg_event_summary_desc_v1" in cypher or "tkg_event_summary_v1" in cypher:
                 return [{"event": {"id": "e1", "summary": "hello"}, "score": 2.5, "source_id": "s1"}]
             return []
         if self.behavior == "fulltext_missing":
+            if "CALL db.index.fulltext.queryNodes('tkg_event_summary_desc_v1'" in cypher:
+                raise RuntimeError("index not found")
             if "CALL db.index.fulltext.queryNodes('tkg_event_summary_v1'" in cypher:
                 raise RuntimeError("index not found")
             if "toLower(ev.summary) CONTAINS" in cypher:
@@ -48,7 +50,7 @@ def test_search_event_candidates_uses_fulltext_when_available():
     res = asyncio.run(store.search_event_candidates(tenant_id="t1", query="hello", limit=5, source_id="s1"))
     assert res and res[0]["event_id"] == "e1"
     assert res[0]["matched"] == "summary"
-    assert any("CALL db.index.fulltext.queryNodes('tkg_event_summary_v1'" in c["cypher"] for c in calls)
+    assert any("CALL db.index.fulltext.queryNodes('tkg_event_summary_desc_v1'" in c["cypher"] for c in calls)
 
 
 def test_search_event_candidates_falls_back_to_contains_when_fulltext_missing():
@@ -60,4 +62,3 @@ def test_search_event_candidates_falls_back_to_contains_when_fulltext_missing():
     res = asyncio.run(store.search_event_candidates(tenant_id="t1", query="fallback", limit=5))
     assert res and res[0]["event_id"] == "e2"
     assert any("toLower(ev.summary) CONTAINS" in c["cypher"] for c in calls), "expected CONTAINS fallback query"
-

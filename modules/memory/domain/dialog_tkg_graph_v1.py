@@ -355,6 +355,8 @@ def build_dialog_graph_upsert_v1(
         event_inputs.append((ev_idx, ev, turn_indices))
 
     for ev_idx, ev, turn_indices in event_inputs:
+        summary = str(ev.get("summary") or "").strip()
+        full_turn_ids = list(ev.get("source_turn_ids") or [])
         ev_id = generate_uuid("tkg.dialog.event", f"{tenant_id}|{session_id}|event|{ev_idx}")
         event_ids.append(ev_id)
 
@@ -397,6 +399,8 @@ def build_dialog_graph_upsert_v1(
                 source=source,
                 time_origin=time_origin,
                 provenance={"source": source},
+                user_id=list(user_tokens),
+                memory_domain=str(memory_domain),
                 importance=ev_conf,
                 ttl=ttl_val,
                 forgetting_policy=str(ev.get("forgetting_policy") or ev.get("forget_policy") or "") or None,
@@ -764,6 +768,9 @@ def build_dialog_graph_upsert_v1(
     if first_abs is None and ref_dt is not None:
         first_abs = ref_dt
         last_abs = ref_dt + timedelta(seconds=duration_s)
+    if first_abs is not None:
+        if last_abs is None or last_abs <= first_abs:
+            last_abs = first_abs + timedelta(seconds=duration_s)
 
     ts = TimeSlice(
         id=ts_id,

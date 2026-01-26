@@ -56,7 +56,7 @@ def _parse_llm_max_concurrent() -> int:
         Validated concurrency limit (minimum 1, default 2).
         Falls back to default on any parsing error to prevent service failure.
     """
-    default = 2
+    default = 8
     raw = os.environ.get("MEMORY_LLM_MAX_CONCURRENT", str(default))
     if not raw or not raw.strip():
         return default
@@ -83,7 +83,23 @@ class LLMAdapter:
     def generate(self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None) -> str:
         # Rate limit LLM calls to prevent API overload
         with _LLM_SEMAPHORE:
-            return self._fn(messages, response_format)
+            try:
+                from modules.memory.application.metrics import gauge_inc, gauge_dec  # local import to avoid cycles
+            except Exception:
+                gauge_inc = gauge_dec = None  # type: ignore[assignment]
+            if callable(gauge_inc):
+                try:
+                    gauge_inc("llm_inflight", 1)
+                except Exception:
+                    pass
+            try:
+                return self._fn(messages, response_format)
+            finally:
+                if callable(gauge_dec):
+                    try:
+                        gauge_dec("llm_inflight", 1)
+                    except Exception:
+                        pass
 
     def generate_with_usage(
         self, messages: List[Dict[str, Any]], response_format: Optional[Dict[str, Any]] = None
@@ -96,6 +112,15 @@ class LLMAdapter:
 
         # Rate limit LLM calls to prevent API overload
         with _LLM_SEMAPHORE:
+            try:
+                from modules.memory.application.metrics import gauge_inc, gauge_dec  # local import to avoid cycles
+            except Exception:
+                gauge_inc = gauge_dec = None  # type: ignore[assignment]
+            if callable(gauge_inc):
+                try:
+                    gauge_inc("llm_inflight", 1)
+                except Exception:
+                    pass
             # Hook into the contextvar
             token = _LLM_USAGE_HOOK.set(_capture)
             try:
@@ -115,6 +140,11 @@ class LLMAdapter:
                 return content, usage_obj
             finally:
                 _LLM_USAGE_HOOK.reset(token)
+                if callable(gauge_dec):
+                    try:
+                        gauge_dec("llm_inflight", 1)
+                    except Exception:
+                        pass
 
 
 class LLMUsageContext:

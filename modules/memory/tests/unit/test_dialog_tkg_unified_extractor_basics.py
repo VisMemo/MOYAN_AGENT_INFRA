@@ -32,6 +32,31 @@ def test_normalize_event_preserves_missing_confidence() -> None:
     assert ev.get("evidence_confidence") is None
 
 
+def test_language_consistency_validator() -> None:
+    lang_map = {"c1": "zh", "e1": "en"}
+    ok, errs = unified_extractor._validate_language_consistency(
+        events=[
+            {"summary": "用户报名课程", "source_turn_ids": ["c1"]},
+            {"summary": "user booked a flight", "source_turn_ids": ["e1"]},
+        ],
+        knowledge=[
+            {"statement": "学费是399元", "source_turn_ids": ["c1"]},
+            {"statement": "The price was $120.", "source_turn_ids": ["e1"]},
+        ],
+        turn_lang_map=lang_map,
+    )
+    assert ok
+    assert errs == []
+
+    ok2, errs2 = unified_extractor._validate_language_consistency(
+        events=[{"summary": "user booked a flight", "source_turn_ids": ["c1"]}],
+        knowledge=[],
+        turn_lang_map=lang_map,
+    )
+    assert not ok2
+    assert errs2
+
+
 def test_segment_turns_preserves_session_boundaries() -> None:
     turns = [
         {"dia_id": "D1:1", "session_idx": 1, "speaker": "User", "text": "Hi"},
@@ -80,6 +105,7 @@ def test_alignment_uses_batch_embedder() -> None:
         top_k=1,
         embed=embedder,
         batch_size=2,
+        embed_concurrency=2,
     )
     assert len(embedder.batch_calls) == 2
     assert out[0]["source_turn_ids"] == ["D1:1"]

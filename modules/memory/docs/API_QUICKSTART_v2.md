@@ -141,27 +141,32 @@ curl -sS http://127.0.0.1:8000/search \
 - `filters.tenant_id` 必填（否则你在多租户数据里会乱套）。
 - 单对话隔离：把 `run_id` 也放进去，并且 `scope="session"`（或交给服务端默认回退链路）。
 
-### 2.3 图谱检索与路由（dialog_v2 会用到）
+### 2.3 事件向量检索与路由（dialog_v2 会用到）
 
-这些端点用于 `dialog_v2` 的三路并行检索（E_graph / EN / T）。  
+这些端点用于 `dialog_v2` 的多路并行检索（E_event_vec / E_vec / K_vec / EN / T）。  
 开发模式仍需 `X-Tenant-ID`。
 
-#### 2.3.1 事件候选（POST `/graph/v1/search`）
+#### 2.3.1 事件候选（POST `/search`）
 
-用途：用图侧的 fulltext/CONTAINS 召回 Event 作为 E_graph seeds。
+用途：用事件向量索引召回 Event 作为 E_event_vec seeds（`source=tkg_dialog_event_index_v1`）。
 
 ```bash
-curl -sS http://127.0.0.1:8000/graph/v1/search \
+curl -sS http://127.0.0.1:8000/search \
   -H 'Content-Type: application/json' \
   -H 'X-Tenant-ID: demo' \
   -d '{
     "query": "Caroline went to the museum",
     "topk": 10,
-    "include_evidence": false
+    "filters": {
+      "tenant_id": "demo",
+      "user_id": ["u:alice"],
+      "memory_domain": "dialog",
+      "source": ["tkg_dialog_event_index_v1"]
+    }
   }'
 ```
 
-返回：`items=[{event_id, summary, score, t_abs_start, ...}]`
+返回：`hits=[{id, score, entry{contents, metadata{tkg_event_id, event_id, timestamp_iso...}}}]`
 
 #### 2.3.2 实体解析（GET `/graph/v0/entities/resolve`）
 

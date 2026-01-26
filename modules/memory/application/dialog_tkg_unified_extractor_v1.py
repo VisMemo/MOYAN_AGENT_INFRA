@@ -21,6 +21,7 @@ SYSTEM_PROMPT = _PROMPT_PATH.read_text(encoding="utf-8")
 
 _ALLOWED_EVENT_TYPES = {"Atomic", "Process", "Composite"}
 _ALLOWED_EVIDENCE_STATUS = {"mapped", "weak", "unmapped"}
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
 
 def _remove_code_blocks(content: str) -> str:
@@ -50,6 +51,112 @@ def parse_unified_json(raw: str) -> Dict[str, List[Dict[str, Any]]]:
         "events": [dict(it) for it in events if isinstance(it, dict)],
         "knowledge": [dict(it) for it in knowledge if isinstance(it, dict)],
     }
+
+
+def _contains_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _detect_lang(text: str) -> str:
+    # Minimal heuristic: CJK -> zh, otherwise en.
+    if _contains_cjk(text):
+        return "zh"
+    return "en"
+
+
+def _expected_lang_for_turns(turn_ids: Sequence[str], lang_map: Dict[str, str]) -> Optional[str]:
+    zh = 0
+    en = 0
+    for tid in turn_ids:
+        lang = lang_map.get(str(tid))
+        if lang == "zh":
+            zh += 1
+        elif lang == "en":
+            en += 1
+    if zh > 0 and en > 0:
+        if zh == en:
+            return "mixed"
+        return "zh" if zh > en else "en"
+    if zh > 0:
+        return "zh"
+    if en > 0:
+        return "en"
+    return None
+
+
+def _text_matches_lang(text: str, expected: str) -> bool:
+    if not text:
+        return True
+    if expected == "zh":
+        return _contains_cjk(text)
+    if expected == "en":
+        return not _contains_cjk(text)
+    return True
+
+
+def _build_turn_lang_map(turns_with_index: Sequence[Tuple[int, Dict[str, Any]]]) -> Dict[str, str]:
+    lang_map: Dict[str, str] = {}
+    for idx, t in turns_with_index:
+        tid = _turn_id_for_turn(t, idx)
+        text = str(t.get("text") or t.get("content") or "")
+        lang_map[tid] = _detect_lang(text)
+    return lang_map
+
+
+def _validate_language_consistency(
+    *,
+    events: Sequence[Dict[str, Any]],
+    knowledge: Sequence[Dict[str, Any]],
+    turn_lang_map: Dict[str, str],
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    errors: List[Dict[str, Any]] = []
+    for ev in events or []:
+        turn_ids = [str(x).strip() for x in (ev.get("source_turn_ids") or []) if str(x).strip()]
+        expected = _expected_lang_for_turns(turn_ids, turn_lang_map)
+        if expected in {None, "mixed"}:
+            continue
+        summary = str(ev.get("summary") or "").strip()
+        desc = str(ev.get("desc") or "").strip()
+        if summary and not _text_matches_lang(summary, expected):
+            errors.append({"kind": "event", "field": "summary", "expected": expected, "turn_ids": turn_ids, "text": summary[:80]})
+            continue
+        if desc and not _text_matches_lang(desc, expected):
+            errors.append({"kind": "event", "field": "desc", "expected": expected, "turn_ids": turn_ids, "text": desc[:80]})
+            continue
+    for kn in knowledge or []:
+        turn_ids = [str(x).strip() for x in (kn.get("source_turn_ids") or []) if str(x).strip()]
+        expected = _expected_lang_for_turns(turn_ids, turn_lang_map)
+        if expected in {None, "mixed"}:
+            continue
+        stmt = str(kn.get("statement") or "").strip()
+        if stmt and not _text_matches_lang(stmt, expected):
+            errors.append({"kind": "knowledge", "field": "statement", "expected": expected, "turn_ids": turn_ids, "text": stmt[:80]})
+            continue
+    return (len(errors) == 0), errors
+
+
+def _schema_stats(events: Sequence[Dict[str, Any]], knowledge: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    stats = {
+        "events_total": 0,
+        "events_missing_summary": 0,
+        "events_missing_source_turns": 0,
+        "knowledge_total": 0,
+        "knowledge_missing_statement": 0,
+        "knowledge_missing_source_turns": 0,
+    }
+    for ev in events or []:
+        stats["events_total"] += 1
+        if not str(ev.get("summary") or "").strip():
+            stats["events_missing_summary"] += 1
+        if not list(ev.get("source_turn_ids") or []):
+            stats["events_missing_source_turns"] += 1
+    for kn in knowledge or []:
+        stats["knowledge_total"] += 1
+        if not str(kn.get("statement") or "").strip():
+            stats["knowledge_missing_statement"] += 1
+        if not list(kn.get("source_turn_ids") or []):
+            stats["knowledge_missing_source_turns"] += 1
+    return stats
 
 
 def _turn_id_for_turn(t: Dict[str, Any], idx: int) -> str:
@@ -277,6 +384,7 @@ def _align_events_with_turns(
     embed: Optional[Callable[[str], List[float]]] = None,
     batch_size: Optional[int] = None,
     embed_sem: Optional[threading.Semaphore] = None,
+    embed_concurrency: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     if not events:
         return events
@@ -311,23 +419,65 @@ def _align_events_with_turns(
     def _encode_batch(texts: List[str]) -> List[List[float]]:
         if not texts:
             return []
+        try:
+            conc = int(embed_concurrency or 0)
+        except Exception:
+            conc = 0
+        if conc <= 0:
+            conc = 1
         encode_batch = getattr(embed, "encode_batch", None)
         if callable(encode_batch):
             out: List[List[float]] = []
             chunks = [texts[i : i + bsz] for i in range(0, len(texts), bsz)] if bsz > 0 else [texts]
-            for chunk in chunks:
-                def _call() -> List[List[float]]:
-                    try:
-                        return list(encode_batch(chunk, bsz=bsz))
-                    except TypeError:
-                        return list(encode_batch(chunk))
-                out.extend(_with_sem(_call))
+            if len(chunks) <= 1 or conc <= 1:
+                for chunk in chunks:
+                    def _call() -> List[List[float]]:
+                        try:
+                            return list(encode_batch(chunk, bsz=bsz))
+                        except TypeError:
+                            return list(encode_batch(chunk))
+                    out.extend(_with_sem(_call))
+                return out
+            # parallelize chunk embedding
+            results: Dict[int, List[List[float]]] = {}
+            with ThreadPoolExecutor(max_workers=conc) as ex:
+                futures = {}
+                for idx, chunk in enumerate(chunks):
+                    def _call_chunk(c=chunk) -> List[List[float]]:
+                        def _call() -> List[List[float]]:
+                            try:
+                                return list(encode_batch(c, bsz=bsz))
+                            except TypeError:
+                                return list(encode_batch(c))
+                        return _with_sem(_call)
+                    futures[ex.submit(_call_chunk)] = idx
+                for fut in as_completed(futures):
+                    idx = futures[fut]
+                    results[idx] = fut.result()
+            for idx in sorted(results.keys()):
+                out.extend(results[idx])
             return out
         out: List[List[float]] = []
-        for text in texts:
-            def _call_one() -> List[List[float]]:
-                return [list(embed(text))]
-            out.extend(_with_sem(_call_one))
+        if conc <= 1 or len(texts) <= 1:
+            for text in texts:
+                def _call_one() -> List[List[float]]:
+                    return [list(embed(text))]
+                out.extend(_with_sem(_call_one))
+            return out
+        results: Dict[int, List[float]] = {}
+        with ThreadPoolExecutor(max_workers=conc) as ex:
+            futures = {}
+            for idx, text in enumerate(texts):
+                def _call_one(t=text) -> List[float]:
+                    def _call() -> List[List[float]]:
+                        return [list(embed(t))]
+                    return _with_sem(_call)[0]
+                futures[ex.submit(_call_one)] = idx
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                results[idx] = fut.result()
+        for idx in sorted(results.keys()):
+            out.append(results[idx])
         return out
 
     turn_texts = []
@@ -496,27 +646,96 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
             except Exception:
                 pass
         local_adapter = _get_adapter()
-        raw = local_adapter.generate(
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": ctx},
-            ],
-            response_format={"type": "json_object"},
-        )
+        lang_map = _build_turn_lang_map(seg_turns)
+
+        def _run_once(prompt_ctx: str, *, attempt: int) -> Tuple[Dict[str, List[Dict[str, Any]]], str]:
+            raw_local = local_adapter.generate(
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt_ctx},
+                ],
+                response_format={"type": "json_object"},
+            )
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "llm_raw",
+                            "session_id": str(session_id),
+                            "segment_index": int(seg_idx),
+                            "session_index": int(session_idx),
+                            "attempt": int(attempt),
+                            "raw": raw_local,
+                        }
+                    )
+                except Exception:
+                    pass
+            parsed_local = parse_unified_json(raw_local)
+            return parsed_local, raw_local
+
+        parsed, raw = _run_once(ctx, attempt=1)
         if trace_hook is not None:
             try:
                 trace_hook(
                     {
-                        "stage": "llm_raw",
+                        "stage": "llm_schema",
                         "session_id": str(session_id),
                         "segment_index": int(seg_idx),
                         "session_index": int(session_idx),
-                        "raw": raw,
+                        "stats": _schema_stats(parsed.get("events") or [], parsed.get("knowledge") or []),
                     }
                 )
             except Exception:
                 pass
-        parsed = parse_unified_json(raw)
+
+        lang_ok, lang_errors = _validate_language_consistency(
+            events=parsed.get("events") or [],
+            knowledge=parsed.get("knowledge") or [],
+            turn_lang_map=lang_map,
+        )
+        if not lang_ok:
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "llm_language_violation",
+                            "session_id": str(session_id),
+                            "segment_index": int(seg_idx),
+                            "session_index": int(session_idx),
+                            "errors": list(lang_errors[:5]),
+                        }
+                    )
+                except Exception:
+                    pass
+            lang_lines = ["Language of each turn_id (STRICT):"]
+            for tid, lang in lang_map.items():
+                lang_lines.append(f"- {tid}: {lang}")
+            retry_ctx = (
+                ctx
+                + "\n\nVALIDATION ERROR: Output language must match each item's source_turn_ids. "
+                + "Regenerate STRICT JSON only.\n"
+                + "\n".join(lang_lines)
+            )
+            parsed, _ = _run_once(retry_ctx, attempt=2)
+            if trace_hook is not None:
+                try:
+                    trace_hook(
+                        {
+                            "stage": "llm_language_retry",
+                            "session_id": str(session_id),
+                            "segment_index": int(seg_idx),
+                            "session_index": int(session_idx),
+                            "ok": bool(
+                                _validate_language_consistency(
+                                    events=parsed.get("events") or [],
+                                    knowledge=parsed.get("knowledge") or [],
+                                    turn_lang_map=lang_map,
+                                )[0]
+                            ),
+                        }
+                    )
+                except Exception:
+                    pass
         allowed = set(turn_ids)
 
         events_norm: List[Dict[str, Any]] = []
@@ -542,6 +761,7 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
             embed=embed,
             batch_size=align_batch_size,
             embed_sem=embed_sem,
+            embed_concurrency=embed_conc,
         )
         return events_norm, knowledge_norm
 

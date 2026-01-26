@@ -21,6 +21,7 @@ from modules.memory.infra.neo4j_store import Neo4jStore
 from modules.memory.infra.equiv_store import EquivStore
 from modules.memory.application.metrics import inc
 from modules.memory.contracts.memory_models import MemoryEntry
+from modules.memory.domain.dialog_tkg_vector_index_v1 import TKG_DIALOG_EVENT_INDEX_SOURCE_V1
 
 
 class GraphValidationError(ValueError):
@@ -325,22 +326,29 @@ class GraphService:
                     tenant_id = ent.tenant_id
                     break
         
-        # Build MemoryEntry for each Event (text vector from summary)
+        # Build MemoryEntry for each Event (text vector from summary + desc)
         for ev in req.events:
             if not ev.summary or not ev.summary.strip():
                 continue
+            text_parts: List[str] = [str(ev.summary).strip()]
+            if ev.desc and str(ev.desc).strip():
+                text_parts.append(str(ev.desc).strip())
+            content = " ".join(text_parts).strip()
             vector_id, readable_id = _make_vector_id("tkg_event", ev.id)
+            src = ev.source or "tkg"
+            if src == "dialog_session_write_v1":
+                src = TKG_DIALOG_EVENT_INDEX_SOURCE_V1
             entry = MemoryEntry(
                 id=vector_id,
                 kind="semantic",
                 modality="text",
-                contents=[ev.summary],
+                contents=[content],
                 metadata={
                     "node_type": "Event",
                     "node_id": ev.id,
                     "vector_id_readable": readable_id,  # For debugging
                     "tenant_id": ev.tenant_id or tenant_id,
-                    "source": ev.source or "tkg",
+                    "source": src,
                     "event_type": ev.event_type,
                     "actor_id": ev.actor_id,
                     "t_start": ev.t_abs_start.isoformat() if ev.t_abs_start else None,
@@ -348,9 +356,18 @@ class GraphService:
                     # Scoping metadata for search filtering
                     "user_id": ev.user_id or [],
                     "memory_domain": ev.memory_domain,
+                    "tkg_event_id": ev.id,
                 },
                 published=ev.published if ev.published is not None else True,
             )
+            if ev.logical_event_id:
+                entry.metadata["event_id"] = ev.logical_event_id
+            if ev.source_turn_ids:
+                entry.metadata["source_turn_ids"] = list(ev.source_turn_ids)
+            if ev.t_abs_start:
+                entry.metadata["timestamp_iso"] = ev.t_abs_start.isoformat()
+            elif ev.t_abs_end:
+                entry.metadata["timestamp_iso"] = ev.t_abs_end.isoformat()
             # Set text_vector_id on the Event object for Neo4j storage
             ev.text_vector_id = vector_id
             entries.append(entry)
@@ -734,6 +751,26 @@ class GraphService:
             tenant_id=tenant_id,
             source_id=src,
             delete_orphan_entities=delete_orphans,
+        )
+
+    async def purge_source_except_events(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        keep_event_ids: List[str],
+    ) -> dict:
+        """Delete old events (and derived knowledge) for a source_id, keeping the provided event ids."""
+        src = str(source_id or "").strip()
+        if not src:
+            raise GraphValidationError("source_id_required")
+        purge_fn = getattr(self.store, "purge_source_except_events", None)
+        if not callable(purge_fn):
+            raise GraphValidationError("purge_source_except_events_unsupported")
+        return await purge_fn(
+            tenant_id=tenant_id,
+            source_id=src,
+            keep_event_ids=list(keep_event_ids or []),
         )
 
     # --- explain cache helpers ---

@@ -132,6 +132,7 @@ class Neo4jStore:
                     f"CREATE CONSTRAINT memory_node_id IF NOT EXISTS FOR (n:{MEMORY_NODE_LABEL}) REQUIRE n.id IS UNIQUE",
                     # P0: Graph-first retrieval wants fast text lookup. Best-effort fulltext indexes (Neo4j 5 syntax).
                     "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
+                    "CREATE FULLTEXT INDEX tkg_event_summary_desc_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary, n.desc]",
                     "CREATE FULLTEXT INDEX tkg_utterance_text_v1 IF NOT EXISTS FOR (n:UtteranceEvidence) ON EACH [n.raw_text]",
                     "CREATE FULLTEXT INDEX tkg_evidence_text_v1 IF NOT EXISTS FOR (n:Evidence) ON EACH [n.text]",
                     "CREATE FULLTEXT INDEX tkg_entity_name_v1 IF NOT EXISTS FOR (n:Entity) ON EACH [n.name, n.manual_name, n.cluster_label]",
@@ -747,6 +748,7 @@ LIMIT $limit
                         "event_id": props.get("id"),
                         "logical_event_id": props.get("logical_event_id"),
                         "summary": props.get("summary"),
+                        "desc": props.get("desc"),
                         "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
                         "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
                         "source_id": row.get("source_id"),
@@ -773,7 +775,21 @@ LIMIT $limit
 
         hits_by_id: Dict[str, Dict[str, Any]] = {}
 
-        event_fulltext = """
+        event_fulltext_new = """
+CALL db.index.fulltext.queryNodes('tkg_event_summary_desc_v1', $q) YIELD node, score
+WITH node AS ev, score
+WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
+WITH ev, score, seg
+WHERE ($source_id IS NULL OR (seg IS NOT NULL AND seg.source_id = $source_id))
+RETURN ev AS event, score AS score, seg.source_id AS source_id
+ORDER BY score DESC
+LIMIT $limit
+"""
+        event_fulltext_old = """
 CALL db.index.fulltext.queryNodes('tkg_event_summary_v1', $q) YIELD node, score
 WITH node AS ev, score
 WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
@@ -876,7 +892,7 @@ LIMIT $limit
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
                 try:
                     rows = sess.run(
-                        event_fulltext,
+                        event_fulltext_new,
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
@@ -884,14 +900,24 @@ LIMIT $limit
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
                 except Exception:
-                    rows = sess.run(
-                        event_contains,
-                        tenant=tenant_id,
-                        q=q,
-                        source_id=source_id,
-                        limit=bounded_limit,
-                    )
-                    _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
+                    try:
+                        rows = sess.run(
+                            event_fulltext_old,
+                            tenant=tenant_id,
+                            q=q,
+                            source_id=source_id,
+                            limit=bounded_limit,
+                        )
+                        _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
+                    except Exception:
+                        rows = sess.run(
+                            event_contains,
+                            tenant=tenant_id,
+                            q=q,
+                            source_id=source_id,
+                            limit=bounded_limit,
+                        )
+                        _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
 
                 try:
                     rows = sess.run(
@@ -2436,6 +2462,56 @@ RETURN count(pl) AS deleted
                 exc_info=True,
             )
             return {"segments": 0, "events": 0, "utterances": 0, "evidences": 0, "timeslices": 0, "knowledge": 0}
+
+    async def purge_source_except_events(
+        self,
+        *,
+        tenant_id: str,
+        source_id: str,
+        keep_event_ids: List[str],
+    ) -> Dict[str, int]:
+        """Delete Event/Knowledge nodes for a source_id except the provided event ids."""
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"events": 0, "knowledge": 0}
+        if not self._driver:
+            return {"events": 0, "knowledge": 0}
+        src = str(source_id or "").strip()
+        if not src:
+            return {"events": 0, "knowledge": 0}
+        keep_ids = [str(x) for x in (keep_event_ids or []) if str(x).strip()]
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                counts: Dict[str, int] = {}
+                knowledge_cypher = """
+MATCH (k:Knowledge {tenant_id: $tenant})-[:DERIVED_FROM]->(ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WHERE (size($keep_ids) = 0 OR NOT ev.id IN $keep_ids)
+WITH collect(DISTINCT k) AS ks
+UNWIND ks AS k
+DETACH DELETE k
+RETURN count(k) AS deleted
+"""
+                event_cypher = """
+MATCH (ev:Event {tenant_id: $tenant})-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant, source_id: $source})
+WHERE (size($keep_ids) = 0 OR NOT ev.id IN $keep_ids)
+WITH collect(DISTINCT ev) AS evs
+UNWIND evs AS ev
+DETACH DELETE ev
+RETURN count(ev) AS deleted
+"""
+                k_row = sess.run(knowledge_cypher, tenant=tenant_id, source=src, keep_ids=keep_ids).single()
+                e_row = sess.run(event_cypher, tenant=tenant_id, source=src, keep_ids=keep_ids).single()
+                counts["knowledge"] = int((k_row or {}).get("deleted", 0) or 0)
+                counts["events"] = int((e_row or {}).get("deleted", 0) or 0)
+                return counts
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_source_except_events.error",
+                extra={"event": "neo4j.purge_source_except_events", "tenant_id": tenant_id, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            return {"events": 0, "knowledge": 0}
 
     async def export_srot(
         self,

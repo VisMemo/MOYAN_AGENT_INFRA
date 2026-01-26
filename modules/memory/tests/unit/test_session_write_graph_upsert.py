@@ -16,6 +16,7 @@ class _CapturingStore:
         self._svc = svc
         self.fail_graph = bool(fail_graph)
         self.graph_reqs: List[GraphUpsertRequest] = []
+        self.publish_calls: List[Dict[str, Any]] = []
 
     async def search(self, *args, **kwargs):
         return await self._svc.search(*args, **kwargs)
@@ -32,7 +33,22 @@ class _CapturingStore:
         self.graph_reqs.append(body)
 
     async def publish_entries(self, *args, **kwargs):
+        self.publish_calls.append({"args": args, "kwargs": kwargs})
         return await self._svc.publish_entries(*args, **kwargs)
+
+
+class _GraphServiceCapturingStore(_CapturingStore):
+    async def graph_upsert_v0(self, body: GraphUpsertRequest) -> None:
+        if self.fail_graph:
+            raise RuntimeError("neo4j_timeout")
+        # Simulate GraphService side-effect: assign vector IDs to TKG nodes.
+        for ev in body.events or []:
+            if getattr(ev, "text_vector_id", None) is None:
+                ev.text_vector_id = f"tkg_event_vec::{ev.id}"
+        for ent in body.entities or []:
+            if getattr(ent, "text_vector_id", None) is None:
+                ent.text_vector_id = f"tkg_entity_vec::{ent.id}"
+        self.graph_reqs.append(body)
 
 
 def test_session_write_graph_upsert_best_effort_calls_graph_upsert() -> None:
@@ -41,7 +57,7 @@ def test_session_write_graph_upsert_best_effort_calls_graph_upsert() -> None:
         graph = InMemGraphStore()
         audit = AuditStore()
         svc = MemoryService(vec, graph, audit)
-        store = _CapturingStore(svc)
+        store = _GraphServiceCapturingStore(svc)
 
         turns = [
             {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
@@ -105,7 +121,7 @@ def test_session_write_can_disable_default_graph_upsert() -> None:
         graph = InMemGraphStore()
         audit = AuditStore()
         svc = MemoryService(vec, graph, audit)
-        store = _CapturingStore(svc)
+        store = _GraphServiceCapturingStore(svc)
 
         turns = [{"dia_id": "D1:1", "speaker": "User", "text": "Hello"}]
         r = await session_write(
@@ -125,5 +141,55 @@ def test_session_write_can_disable_default_graph_upsert() -> None:
             (e.metadata.get("source") == "tkg_dialog_utterance_index_v1")
             for e in vec.dump().values()
         )
+
+    asyncio.run(_run())
+
+
+def test_session_write_publishes_graph_vector_ids() -> None:
+    async def _run() -> None:
+        vec = InMemVectorStore()
+        graph = InMemGraphStore()
+        audit = AuditStore()
+        svc = MemoryService(vec, graph, audit)
+        store = _GraphServiceCapturingStore(svc)
+
+        turns = [
+            {"dia_id": "D1:1", "speaker": "User", "text": "I like sci-fi movies.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
+            {"dia_id": "D1:2", "speaker": "Assistant", "text": "Got it.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
+        ]
+
+        def _extractor(_turns: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+            return {
+                "events": [
+                    {
+                        "summary": "User expresses preference for sci-fi movies.",
+                        "source_turn_ids": ["D1:1"],
+                        "event_confidence": 0.9,
+                        "evidence_confidence": 0.9,
+                    }
+                ],
+                "knowledge": [],
+            }
+
+        r = await session_write(
+            store,
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            session_id="sess-g4",
+            turns=turns,
+            extract=True,
+            tkg_extractor=_extractor,
+            graph_policy="require",
+            write_facts=False,
+        )
+        assert r["status"] == "ok"
+        assert store.graph_reqs
+        req = store.graph_reqs[-1]
+        assert req.events
+        ev_vec_id = getattr(req.events[0], "text_vector_id", None)
+        assert ev_vec_id, "Event text_vector_id should be set by GraphService"
+        assert store.publish_calls
+        entry_ids = list((store.publish_calls[-1]["kwargs"] or {}).get("entry_ids") or [])
+        assert str(ev_vec_id) in [str(x) for x in entry_ids]
 
     asyncio.run(_run())

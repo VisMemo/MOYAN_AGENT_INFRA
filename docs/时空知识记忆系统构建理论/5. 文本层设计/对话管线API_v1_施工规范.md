@@ -325,7 +325,7 @@
 - `e_vec_oversample: int = 3`
   - E_vec（向量 utterance index）超采样倍数：请求 `candidate_k * e_vec_oversample`，用于对冲“多 utterance 命中同一 event”导致的去重坍缩
 - `graph_cap: int = 15`
-  - E_graph 进入候选池的上限（防止倒排召回吞掉全部名额）
+  - E_event_vec 进入候选池的上限（防止事件向量召回吞掉全部名额）
 - `rrf_k: int = 60`
   - RRF 融合的平滑常数（越大越“去极值”）
 - `qa_evidence_cap_l2: int = 12`
@@ -437,12 +437,12 @@
   - Route_T：TimeSlice 视角召回（若能拿到可靠绝对时间锚；否则必须降级）
 - 候选池大小固定：`candidate_k=50`
 - 任何扩散必须有界：`seed_topn` 与 `neighbor_cap_per_seed` 必须硬控
-- 永不浪费候选池容量：E_graph 命中少时，E_vec 必须自动补位填满（经过去重后尽量填满 50）
+- 永不浪费候选池容量：E_event_vec 命中少时，E_vec 必须自动补位填满（经过去重后尽量填满 50）
 
 ### 7.4.2 三路并行命令定义（Executed Calls）
 
 #### A) Route_E：Event 召回（两子路并行；都进入候选池）
-1) `E_graph`：Graph-first（精准、少）
+1) `E_event_vec`：Event-first（语义抽象、少）
    - API：`POST /graph/v1/search`
    - 入参：`query`, `topk=candidate_k`, 可选 `source_id`
    - 输出：`[{event_id, score, ...}]`
@@ -461,7 +461,7 @@
    - 输出：utterance hits（每条必须携带 `metadata.tkg_event_id`）
    - 映射：`event_id = metadata.tkg_event_id`（无此字段则丢弃该 hit）
 
-> 关键：E_graph 与 E_vec 都可能命中同一 event，合并阶段必须以 `event_id` 去重，并保留两路的分数贡献。
+> 关键：E_event_vec 与 E_vec 都可能命中同一 event，合并阶段必须以 `event_id` 去重，并保留两路的分数贡献。
 
 #### B) Route_K：Knowledge/Fact 召回（语义锚点；用于时序与综合性问题）
 
@@ -532,9 +532,9 @@ Route_T 启用条件：
 步骤：
 1) 并行执行多路（Route_E/K/EN/T），得到若干 `event_candidates`（全部归一到 event_id）。
 2) 合并去重（按 event_id）：
-   - 对每个 event_id，记录 `score_E_graph / score_E_vec / score_K_vec / score_EN / score_T`（缺失则为 0），以及 `sources[]` 与 `reasons[]`。
+   - 对每个 event_id，记录 `score_E_event_vec / score_E_vec / score_K_vec / score_EN / score_T`（缺失则为 0），以及 `sources[]` 与 `reasons[]`。
 3) **图路上限（Graph Cap）**：
-   - 只保留 `E_graph` 的 Top-G（默认 `G=15`，且 `G<=K`），避免倒排召回吞掉整个池子。
+   - 只保留 `E_event_vec` 的 Top-G（默认 `G=15`，且 `G<=K`），避免事件向量召回吞掉整个池子。
 4) **RRF 融合打分（必须）**：
    - 对每一路按分数排序得到 rank；
    - `score = Σ_w (1 / (rrf_k + rank)) + recency_weight * recency`；
@@ -560,20 +560,20 @@ Route_T 启用条件：
 当（且仅当）需要时序补全时，允许对 seeds 做“非常有限”的 Event→Event 扩展：
 - 关系白名单：`NEXT_EVENT`（可选 `CAUSES`）
 - 每个 seed 最多补 `prev=1`、`next=1` 两个 event（硬上限 2）
-- 补出来的 event 进入候选池但标记 `source="E_graph_hop"`，并计入 K 的填充逻辑（仍去重）
+- 补出来的 event 进入候选池但标记 `source="E_event_vec_hop"`，并计入 K 的填充逻辑（仍去重）
 
 ### 7.4.6 融合打分（建议默认；必须可解释）
 **RRF 融合 + recency + graph_signal：**
 `candidate_score = Σ_w (1 / (rrf_k + rank)) + w_recency*recency + w_signal*graph_signal`
 - 默认建议：
-  - `w_graph >= w_vec`（E_graph 少但准，作为强锚点）
+  - `w_event_vec >= w_vec`（E_event_vec 少但准，作为强锚点）
   - `w_knowledge` 用于强化“已抽取事实”的时间/关系表述
   - `w_en/w_t` 较小（作为锚点加分，不主导）
 - 输出 debug 必须包含每路贡献，便于调参。
 
 ### 7.4.7 debug（必须输出；否则无法排障）
 `debug.executed_calls` 必须至少包含：
-- `event_search_graph`（/graph/v1/search）：count/latency_ms/error
+- `event_search_event_vec`（/search source=tkg_dialog_event_index_v1）：count/latency_ms/error
 - `event_search_utterance_vec`（/search source=tkg_dialog_utterance_index_v1）：hits/unique_event_ids/latency_ms/error
 - `fact_search`（/search source=locomo_text_pipeline）：count/latency_ms/error
 - `entity_route`：entity_labels_used、events_found、latency_ms、skipped_reason（若为空）

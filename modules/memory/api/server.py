@@ -50,6 +50,7 @@ from modules.memory.application.metrics import (
     record_ttl_cleanup,
     add,
     inc,
+    observe_ingest_latency,
 )
 from modules.memory.application.llm_adapter import (
     LLMAdapter,
@@ -1340,6 +1341,7 @@ async def _run_ingest_job(
     payload: Optional[Dict[str, Any]] = None,
     claim: bool = True,
 ) -> None:
+    stage2_start = time.perf_counter()
     # Use asyncio.to_thread to prevent SQLite blocking the event loop
     record = await ingest_store.get_job(job_id)
     if record is None:
@@ -1453,12 +1455,22 @@ async def _run_ingest_job(
         kept_turns_list = list(turns)
         relaxed_keep_all = True
     kept_turns = len(kept_turns_list)
+    stage2_ms = int((time.perf_counter() - stage2_start) * 1000)
+    try:
+        observe_ingest_latency("stage2", stage2_ms)
+    except Exception:
+        pass
     await ingest_store.update_status(
         job_id,
         status="STAGE3_RUNNING", stage="stage3", attempt_inc=True,
-        metrics_patch={"kept_turns": kept_turns, "kept_turns_relaxed": bool(relaxed_keep_all)},
+        metrics_patch={
+            "kept_turns": kept_turns,
+            "kept_turns_relaxed": bool(relaxed_keep_all),
+            "stage2_ms": stage2_ms,
+        },
     )
     try:
+        stage3_start = time.perf_counter()
         extra_facts = pin_intents_to_facts(pin_intents=pin_intents, turns=kept_turns_list)
         tkg_extractor_override = None
         if llm_adapter is not None:
@@ -1534,6 +1546,28 @@ async def _run_ingest_job(
             await ingest_store.update_status(job_id, status="STAGE3_FAILED", error=err)
             return
         trace = res.get("trace") if isinstance(res, dict) else {}
+        stage3_ms = int((time.perf_counter() - stage3_start) * 1000)
+        try:
+            observe_ingest_latency("stage3", stage3_ms)
+        except Exception:
+            pass
+        timing = trace.get("timing_ms") if isinstance(trace, dict) else {}
+        if isinstance(timing, dict):
+            try:
+                if timing.get("extract_ms") is not None:
+                    observe_ingest_latency("stage3_extract", float(timing.get("extract_ms")))
+                if timing.get("build_ms") is not None:
+                    observe_ingest_latency("stage3_build", float(timing.get("build_ms")))
+                if timing.get("graph_upsert_ms") is not None:
+                    observe_ingest_latency("stage3_graph", float(timing.get("graph_upsert_ms")))
+                if timing.get("vector_write_ms") is not None:
+                    observe_ingest_latency("stage3_vector", float(timing.get("vector_write_ms")))
+                if timing.get("publish_ms") is not None:
+                    observe_ingest_latency("stage3_publish", float(timing.get("publish_ms")))
+                if timing.get("overwrite_delete_ms") is not None:
+                    observe_ingest_latency("stage3_overwrite_delete", float(timing.get("overwrite_delete_ms")))
+            except Exception:
+                pass
         graph_ids = trace.get("graph_ids", {}) if isinstance(trace, dict) else {}
         event_ids = list(graph_ids.get("event_ids") or []) if isinstance(graph_ids, dict) else []
         timeslice_id = graph_ids.get("timeslice_id") if isinstance(graph_ids, dict) else None
@@ -1545,6 +1579,13 @@ async def _run_ingest_job(
             metrics_patch={
                 "graph_nodes_written": graph_nodes_written,
                 "vector_points_written": vector_written,
+                "stage3_ms": stage3_ms,
+                "stage3_extract_ms": timing.get("extract_ms") if isinstance(timing, dict) else None,
+                "stage3_build_ms": timing.get("build_ms") if isinstance(timing, dict) else None,
+                "stage3_graph_ms": timing.get("graph_upsert_ms") if isinstance(timing, dict) else None,
+                "stage3_vector_ms": timing.get("vector_write_ms") if isinstance(timing, dict) else None,
+                "stage3_publish_ms": timing.get("publish_ms") if isinstance(timing, dict) else None,
+                "stage3_overwrite_delete_ms": timing.get("overwrite_delete_ms") if isinstance(timing, dict) else None,
             },
             error=None,
             next_retry_at=None,

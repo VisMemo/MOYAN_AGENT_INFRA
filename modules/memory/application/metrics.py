@@ -31,6 +31,28 @@ _metrics: Dict[str, Any] = {
     "usage_embedding_calls_total": 0,
     "usage_embedding_tokens_total": 0,
     "usage_embedding_cost_usd_total": 0.0,
+    # inflight gauges (best-effort)
+    "llm_inflight": 0,
+    "llm_inflight_max": 0,
+    "embedding_inflight": 0,
+    "embedding_inflight_max": 0,
+    # ingest latency sums/counts (ms)
+    "ingest_stage2_ms_sum": 0,
+    "ingest_stage2_ms_count": 0,
+    "ingest_stage3_ms_sum": 0,
+    "ingest_stage3_ms_count": 0,
+    "ingest_stage3_extract_ms_sum": 0,
+    "ingest_stage3_extract_ms_count": 0,
+    "ingest_stage3_build_ms_sum": 0,
+    "ingest_stage3_build_ms_count": 0,
+    "ingest_stage3_graph_ms_sum": 0,
+    "ingest_stage3_graph_ms_count": 0,
+    "ingest_stage3_vector_ms_sum": 0,
+    "ingest_stage3_vector_ms_count": 0,
+    "ingest_stage3_publish_ms_sum": 0,
+    "ingest_stage3_publish_ms_count": 0,
+    "ingest_stage3_overwrite_delete_ms_sum": 0,
+    "ingest_stage3_overwrite_delete_ms_count": 0,
 }
 
 # simple histogram buckets for search latency (ms)
@@ -78,6 +100,52 @@ def add(name: str, value: float = 0.0) -> None:
         _metrics[name] = float(cur) + float(value)
     except Exception:
         _metrics[name] = float(value)
+
+
+def gauge_set(name: str, value: float) -> None:
+    try:
+        _metrics[name] = float(value)
+    except Exception:
+        _metrics[name] = value
+
+
+def gauge_inc(name: str, value: int = 1) -> None:
+    try:
+        cur = int(_metrics.get(name, 0))
+    except Exception:
+        cur = 0
+    new = cur + int(value)
+    _metrics[name] = new
+    # track max
+    max_key = f"{name}_max"
+    try:
+        cur_max = int(_metrics.get(max_key, 0))
+    except Exception:
+        cur_max = 0
+    if new > cur_max:
+        _metrics[max_key] = new
+
+
+def gauge_dec(name: str, value: int = 1) -> None:
+    try:
+        cur = int(_metrics.get(name, 0))
+    except Exception:
+        cur = 0
+    new = cur - int(value)
+    if new < 0:
+        new = 0
+    _metrics[name] = new
+
+
+def observe_ingest_latency(stage: str, ms: float) -> None:
+    """Record ingest latency for a specific stage (ms)."""
+    try:
+        key_sum = f"ingest_{str(stage)}_ms_sum"
+        key_count = f"ingest_{str(stage)}_ms_count"
+        add(key_sum, float(ms))
+        inc(key_count, 1)
+    except Exception:
+        return
 
 
 def add_latency_ms(ms: int) -> None:
@@ -198,6 +266,30 @@ def as_prometheus_text() -> str:
     lines.append(f"memory_errors_5xx_total {int(m.get('errors_5xx_total', 0))}")
     lines.append("# TYPE memory_auth_failures_total counter")
     lines.append(f"memory_auth_failures_total {int(m.get('auth_failures_total', 0))}")
+    # inflight gauges
+    lines.append("# TYPE memory_llm_inflight gauge")
+    lines.append(f"memory_llm_inflight {int(m.get('llm_inflight', 0))}")
+    lines.append("# TYPE memory_llm_inflight_max gauge")
+    lines.append(f"memory_llm_inflight_max {int(m.get('llm_inflight_max', 0))}")
+    lines.append("# TYPE memory_embedding_inflight gauge")
+    lines.append(f"memory_embedding_inflight {int(m.get('embedding_inflight', 0))}")
+    lines.append("# TYPE memory_embedding_inflight_max gauge")
+    lines.append(f"memory_embedding_inflight_max {int(m.get('embedding_inflight_max', 0))}")
+    # ingest stage latencies (sum/count)
+    for name in (
+        "ingest_stage2_ms",
+        "ingest_stage3_ms",
+        "ingest_stage3_extract_ms",
+        "ingest_stage3_build_ms",
+        "ingest_stage3_graph_ms",
+        "ingest_stage3_vector_ms",
+        "ingest_stage3_publish_ms",
+        "ingest_stage3_overwrite_delete_ms",
+    ):
+        lines.append(f"# TYPE memory_{name}_sum counter")
+        lines.append(f"memory_{name}_sum {int(m.get(f'{name}_sum', 0))}")
+        lines.append(f"# TYPE memory_{name}_count counter")
+        lines.append(f"memory_{name}_count {int(m.get(f'{name}_count', 0))}")
     lines.append("# TYPE memory_signature_failures_total counter")
     lines.append(f"memory_signature_failures_total {int(m.get('signature_failures_total', 0))}")
     lines.append("# TYPE memory_throttled_requests_total counter")

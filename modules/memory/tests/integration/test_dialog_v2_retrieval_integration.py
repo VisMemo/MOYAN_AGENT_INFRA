@@ -64,6 +64,36 @@ async def test_dialog_v2_graph_and_vec_parallel_fill_integration() -> None:
 
     entries = [
         MemoryEntry(
+            id="ev1",
+            kind="semantic",
+            modality="text",
+            contents=["Graph Event 1"],
+            metadata={
+                "tenant_id": "t1",
+                "user_id": ["u:alice"],
+                "memory_domain": "dialog",
+                "source": "tkg_dialog_event_index_v1",
+                "tkg_event_id": "e1",
+                "event_id": "conv-1_D1_1",
+                "timestamp_iso": "2024-01-01T00:00:00+00:00",
+            },
+        ),
+        MemoryEntry(
+            id="ev2",
+            kind="semantic",
+            modality="text",
+            contents=["Graph Event 2"],
+            metadata={
+                "tenant_id": "t1",
+                "user_id": ["u:alice"],
+                "memory_domain": "dialog",
+                "source": "tkg_dialog_event_index_v1",
+                "tkg_event_id": "e2",
+                "event_id": "conv-1_D1_2",
+                "timestamp_iso": "2024-01-02T00:00:00+00:00",
+            },
+        ),
+        MemoryEntry(
             id="u1",
             kind="semantic",
             modality="text",
@@ -134,10 +164,10 @@ async def test_dialog_v2_graph_and_vec_parallel_fill_integration() -> None:
 
     evidence = res.get("evidence") or []
     assert len(evidence) == 5
-    assert "e1" in evidence and "e2" in evidence, "E_graph results must be retained"
+    assert "conv-1_D1_1" in evidence and "conv-1_D1_2" in evidence, "E_event_vec results must be retained"
     assert "e3" in evidence and "e4" in evidence and "e5" in evidence, "E_vec should fill remaining slots"
 
     dbg = res.get("debug") or {}
     apis = [c.get("api") for c in (dbg.get("executed_calls") or [])]
-    assert "event_search_graph" in apis
+    assert "event_search_event_vec" in apis
     assert "event_search_utterance_vec" in apis

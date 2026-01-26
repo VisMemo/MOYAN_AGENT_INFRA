@@ -545,7 +545,7 @@ class MilvusStore:
                 pass
             return []
 
-        INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+        INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1", "tkg_dialog_event_index_v1"]
         eff_filters = dict(filters or {})
         try:
             src = eff_filters.get("source")
@@ -666,7 +666,7 @@ class MilvusStore:
             coll = self.collections.get("text")
             if not coll:
                 return []
-            INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1"]
+            INTERNAL_EXCLUDED_SOURCES = ["tkg_dialog_utterance_index_v1", "tkg_dialog_event_index_v1"]
             eff_filters = dict(filters or {})
             try:
                 src = eff_filters.get("source")
@@ -797,4 +797,3 @@ class MilvusStore:
             raise RuntimeError("embedding_config_missing: clip_image.dim is required when collections.clip_image is set")
         if cols.get("face") and not ((emb.get("face") or {}).get("dim")):
             raise RuntimeError("embedding_config_missing: face.dim is required when collections.face is set")
-
