@@ -21,11 +21,11 @@ memory:
       embed_concurrency: 30  # 文本嵌入批并发（B 方案）
       distance: cosine      # 相似度度量：cosine/dot/euclid
       image:                # 图像嵌入（占位，后续可替换为真实模型）
-        provider: clip
+        provider: hash
         model: ViT-B/32
         dim: 512
       clip_image:          # 文本可对齐的图像嵌入（OpenCLIP），默认启用
-        provider: clip
+        provider: hash
         model: ViT-B/32
         dim: 512
       audio:                # 音频嵌入（占位，后续可替换为真实模型）

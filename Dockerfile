@@ -17,24 +17,19 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Stage 1: Builder - Install dependencies with uv
+# Stage 1: Builder - Install dependencies with uv (CPU-only)
 # -----------------------------------------------------------------------------
-FROM nvidia/cuda:12.1.1-runtime-ubuntu22.04 AS builder
+FROM python:3.11-slim AS builder
 
 # Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install Python 3.11 and build dependencies
-RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list \
-    && apt-get update -o Acquire::Retries=5 \
+# Install build/runtime dependencies
+RUN apt-get update -o Acquire::Retries=5 \
     && apt-get install -y --no-install-recommends --fix-missing \
-    python3.11 \
-    python3.11-venv \
-    python3.11-dev \
-    python3-pip \
     build-essential \
     libffi-dev \
-    libgl1-mesa-glx \
+    libgl1 \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
@@ -43,10 +38,6 @@ RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu
     curl \
     git \
     && rm -rf /var/lib/apt/lists/*
-
-# Set Python 3.11 as default
-RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
-    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
 
 # Install uv for fast dependency management
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
@@ -68,12 +59,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cache/pip \
     uv venv /app/.venv --python python3.11 \
     && . /app/.venv/bin/activate \
-    && uv sync --frozen --extra torch
+    && uv sync --frozen
 
 # -----------------------------------------------------------------------------
-# Stage 2: Runtime - Minimal production image
+# Stage 2: Runtime - Minimal production image (CPU-only)
 # -----------------------------------------------------------------------------
-FROM nvidia/cuda:12.1.1-runtime-ubuntu22.04 AS runtime
+FROM python:3.11-slim AS runtime
 
 # Labels for container metadata
 LABEL org.opencontainers.image.title="MOYAN Memory API"
@@ -84,12 +75,9 @@ LABEL org.opencontainers.image.version="1.0.0"
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies only (no build tools)
-RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list \
-    && apt-get update -o Acquire::Retries=5 \
+RUN apt-get update -o Acquire::Retries=5 \
     && apt-get install -y --no-install-recommends --fix-missing \
-    python3.11 \
-    python3.11-venv \
-    libgl1-mesa-glx \
+    libgl1 \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
@@ -98,10 +86,6 @@ RUN sed -i 's|http://security.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu
     curl \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
-
-# Set Python 3.11 as default
-RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
-    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
 
 WORKDIR /app
 
@@ -113,10 +97,6 @@ ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONPATH="/app"
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
-
-# NVIDIA runtime environment
-ENV NVIDIA_VISIBLE_DEVICES=all
-ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 # -----------------------------------------------------------------------------
 # Layer ordering optimized for cache efficiency:
