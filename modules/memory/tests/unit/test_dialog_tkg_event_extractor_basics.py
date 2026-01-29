@@ -30,6 +30,25 @@ def test_parse_event_json_reads_events_list() -> None:
     assert items and items[0].get("summary") == "User plans a meeting"
 
 
+def test_normalize_event_topic_fields() -> None:
+    ev = event_extractor._normalize_event(
+        {
+            "summary": "Trip planning",
+            "source_turn_ids": ["D1:1"],
+            "topic_id": "日本旅行",
+            "topic_path": "travel/japan",
+            "tags": ["travel", "planning", "travel"],
+            "keywords": "机票",
+        },
+        allowed_turn_ids={"D1:1"},
+    )
+    assert ev is not None
+    assert ev.get("topic_id") == "日本旅行"
+    assert ev.get("topic_path") == "travel/japan"
+    assert ev.get("tags") == ["travel", "planning"]
+    assert ev.get("keywords") == ["机票"]
+
+
 def test_segment_turns_respects_session_boundaries() -> None:
     turns = [
         {"session_idx": 1, "text": "t1"},

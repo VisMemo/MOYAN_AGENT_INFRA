@@ -127,6 +127,8 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/equiv/pending/remove": "memory.admin",
     "/graph/v0/": "memory.admin",
     "/graph/v1/": "memory.read",
+    "/memory/state/pending/": "memory.admin",
+    "/memory/state/": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
 }
@@ -666,6 +668,8 @@ def _category_for_path(path: str) -> tuple[str, str]:
         return "search", "核心检索"
     if path.startswith("/graph"):
         return "graph", "图谱接口"
+    if path.startswith("/memory/state"):
+        return "memory_state", "状态记忆"
     if path.startswith("/config"):
         return "config", "配置管理"
     if path.startswith("/admin") or path.startswith("/equiv") or path in {
@@ -774,6 +778,20 @@ def _parse_payload_raw(payload_raw: Optional[str]) -> Optional[Dict[str, Any]]:
             payload_raw = payload_raw.decode("utf-8")
         data = json.loads(payload_raw)
         return dict(data) if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        return datetime.fromisoformat(raw)
     except Exception:
         return None
 
@@ -2863,6 +2881,51 @@ class GraphSearchV1Body(BaseModel):
     include_evidence: bool = True
 
 
+class StateCurrentBody(BaseModel):
+    subject_id: str
+    property: str
+
+
+class StateAtTimeBody(BaseModel):
+    subject_id: str
+    property: str
+    t_iso: str
+
+
+class StateChangesBody(BaseModel):
+    subject_id: str
+    property: str
+    start_iso: Optional[str] = None
+    end_iso: Optional[str] = None
+    limit: int = 200
+    order: str = "asc"
+
+
+class StateTimeSinceBody(BaseModel):
+    subject_id: str
+    property: str
+    start_iso: Optional[str] = None
+    end_iso: Optional[str] = None
+
+
+class StatePendingListBody(BaseModel):
+    subject_id: Optional[str] = None
+    property: Optional[str] = None
+    status: Optional[str] = None
+    limit: int = 200
+
+
+class StatePendingApproveBody(BaseModel):
+    pending_id: str
+    apply: bool = True
+    note: Optional[str] = None
+
+
+class StatePendingRejectBody(BaseModel):
+    pending_id: str
+    note: Optional[str] = None
+
+
 @app.post("/graph/v1/search")
 async def graph_search_v1(body: GraphSearchV1Body, request: Request):
     ctx = await _enforce_security(request)
@@ -3572,6 +3635,218 @@ async def graph_list_timeslices_range(
         raise
     except Exception:
         _record_graph_metrics("timeslices.range", started, "server_error")
+        raise
+
+
+# ---- Memory state (Phase 3) ----
+@app.post("/memory/state/current")
+async def memory_state_current(body: StateCurrentBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_current_state(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+        )
+        if not data:
+            _record_graph_metrics("state.current", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        _record_graph_metrics("state.current", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.current", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.current", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/at_time")
+async def memory_state_at_time(body: StateAtTimeBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    t_val = _parse_iso_datetime(body.t_iso)
+    if not t_val:
+        _record_graph_metrics("state.at_time", started, "bad_request")
+        raise HTTPException(status_code=400, detail="invalid_time")
+    try:
+        data = await graph_svc.get_state_at_time(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            t=t_val,
+        )
+        if not data:
+            _record_graph_metrics("state.at_time", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        _record_graph_metrics("state.at_time", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.at_time", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.at_time", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/changes")
+async def memory_state_changes(body: StateChangesBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    start_dt = _parse_iso_datetime(body.start_iso)
+    end_dt = _parse_iso_datetime(body.end_iso)
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=start_dt,
+            end=end_dt,
+            limit=body.limit,
+            order=body.order,
+        )
+        _record_graph_metrics("state.changes", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.changes", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/what-changed")
+async def memory_state_what_changed(body: StateChangesBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=_parse_iso_datetime(body.start_iso),
+            end=_parse_iso_datetime(body.end_iso),
+            limit=body.limit,
+            order=body.order,
+        )
+        _record_graph_metrics("state.what_changed", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.what_changed", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/time-since")
+async def memory_state_time_since(body: StateTimeSinceBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=_parse_iso_datetime(body.start_iso),
+            end=_parse_iso_datetime(body.end_iso),
+            limit=1,
+            order="desc",
+        )
+        if not data:
+            _record_graph_metrics("state.time_since", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        last = data[0]
+        ts = _parse_iso_datetime(last.get("valid_from")) if isinstance(last, dict) else None
+        now = datetime.now(timezone.utc)
+        seconds_ago = int((now - ts).total_seconds()) if ts else None
+        _record_graph_metrics("state.time_since", started)
+        return {
+            "subject_id": body.subject_id,
+            "property": body.property,
+            "last_changed_at": last.get("valid_from"),
+            "value": last.get("value"),
+            "seconds_ago": seconds_ago,
+        }
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.time_since", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.time_since", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/list")
+async def memory_state_pending_list(body: StatePendingListBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.list_pending_states(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            status=body.status,
+            limit=body.limit,
+        )
+        _record_graph_metrics("state.pending.list", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.pending.list", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/approve")
+async def memory_state_pending_approve(body: StatePendingApproveBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.approve_pending_state(
+            tenant_id=tenant_id,
+            pending_id=body.pending_id,
+            apply=body.apply,
+            note=body.note,
+        )
+        if not data:
+            _record_graph_metrics("state.pending.approve", started, "not_found")
+            raise HTTPException(status_code=404, detail="pending_state_not_found")
+        _record_graph_metrics("state.pending.approve", started)
+        return data
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.pending.approve", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.pending.approve", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/reject")
+async def memory_state_pending_reject(body: StatePendingRejectBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.reject_pending_state(
+            tenant_id=tenant_id,
+            pending_id=body.pending_id,
+            note=body.note,
+        )
+        if not data:
+            _record_graph_metrics("state.pending.reject", started, "not_found")
+            raise HTTPException(status_code=404, detail="pending_state_not_found")
+        _record_graph_metrics("state.pending.reject", started)
+        return data
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.pending.reject", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.pending.reject", started, "server_error")
         raise
 
 

@@ -151,6 +151,33 @@ def test_dialog_graph_upsert_v1_maps_multi_session_turn_ids() -> None:
     )
 
 
+def test_dialog_graph_upsert_v1_derives_time_bucket() -> None:
+    turns = [
+        {"dia_id": "D1:1", "speaker": "User", "text": "alpha", "timestamp_iso": "2026-01-29T10:00:00+00:00"},
+        {"dia_id": "D1:2", "speaker": "Assistant", "text": "beta", "timestamp_iso": "2026-01-29T10:01:00+00:00"},
+    ]
+    events = [
+        {
+            "summary": "User mentioned a plan",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+        }
+    ]
+    build = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-tb",
+        user_tokens=["u:alice"],
+        turns=turns,
+        memory_domain="dialog",
+        events_raw=events,
+        reference_time_iso="2026-01-29T10:00:00+00:00",
+        turn_interval_seconds=60,
+    )
+    ev = build.request.events[0]
+    assert ev.time_bucket == ["2026", "2026-01", "2026-01-29"]
+
+
 def test_dialog_graph_upsert_v1_logical_event_id_single_turn_unique() -> None:
     turns = [
         {"dia_id": "D1:1", "speaker": "User", "text": "alpha"},

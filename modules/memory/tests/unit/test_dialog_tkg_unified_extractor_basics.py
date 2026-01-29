@@ -12,14 +12,17 @@ def test_parse_unified_json() -> None:
     raw = """
     {
       "events": [{"summary": "A", "source_turn_ids": ["D1:1"]}],
-      "knowledge": [{"statement": "B", "source_turn_ids": ["D1:2"]}]
+      "knowledge": [{"statement": "B", "source_turn_ids": ["D1:2"]}],
+      "states": [{"subject_ref": "user", "property": "mood", "value": "happy", "source_turn_ids": ["D1:1"]}]
     }
     """
     parsed = parse_unified_json(raw)
     assert isinstance(parsed.get("events"), list)
     assert isinstance(parsed.get("knowledge"), list)
+    assert isinstance(parsed.get("states"), list)
     assert parsed["events"][0]["summary"] == "A"
     assert parsed["knowledge"][0]["statement"] == "B"
+    assert parsed["states"][0]["property"] == "mood"
 
 
 def test_normalize_event_preserves_missing_confidence() -> None:
@@ -30,6 +33,44 @@ def test_normalize_event_preserves_missing_confidence() -> None:
     assert ev is not None
     assert ev.get("event_confidence") is None
     assert ev.get("evidence_confidence") is None
+
+
+def test_normalize_event_topic_fields() -> None:
+    ev = unified_extractor._normalize_event(
+        {
+            "summary": "Trip planning",
+            "source_turn_ids": ["D1:1"],
+            "topic_id": "日本旅行",
+            "topic_path": "travel/japan",
+            "tags": ["travel", "planning", "travel"],
+            "keywords": "机票",
+        },
+        allowed_turn_ids={"D1:1"},
+    )
+    assert ev is not None
+    assert ev.get("topic_id") == "日本旅行"
+    assert ev.get("topic_path") == "travel/japan"
+    assert ev.get("tags") == ["travel", "planning"]
+    assert ev.get("keywords") == ["机票"]
+
+
+def test_normalize_state_basic() -> None:
+    st = unified_extractor._normalize_state(
+        {"subject_ref": "user", "property": "job_status", "value": "employed", "source_turn_ids": ["D1:1"]},
+        allowed_turn_ids={"D1:1"},
+    )
+    assert st is not None
+    assert st.get("property") == "job_status"
+    assert st.get("value") == "employed"
+
+
+def test_normalize_state_mvp_allowlist(monkeypatch) -> None:
+    monkeypatch.delenv("MEMORY_STATE_PROPERTIES", raising=False)
+    st = unified_extractor._normalize_state(
+        {"subject_ref": "user", "property": "stress_level", "value": "high", "source_turn_ids": ["D1:1"]},
+        allowed_turn_ids={"D1:1"},
+    )
+    assert st is None
 
 
 def test_language_consistency_validator() -> None:

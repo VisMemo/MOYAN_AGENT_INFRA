@@ -20,12 +20,12 @@
 ### Phase 0：标准确认（立即做，避免返工）
 
 **产出物（必须落地成文件/规范）**
-- `topic_path` 规范 + 词表（见 2.1） → [vocab/topic_path.yaml](vocab/topic_path.yaml)
-- `tags` 受控词表（见 2.1） → [vocab/tags.yaml](vocab/tags.yaml)
-- `State property` 清单（见 2.2） → [vocab/state_properties.yaml](vocab/state_properties.yaml)
+- `topic_path` 规范 + 词表（见 2.1） → `modules/memory/vocab/topic_path.yaml`
+- `tags` 受控词表（见 2.1） → `modules/memory/vocab/tags.yaml`
+- `State property` 清单（见 2.2） → `modules/memory/vocab/state_properties.yaml`
 - `多主体状态`建模规则（见 2.2）
-- 归一化规则引擎（见 2.1.6） → [vocab/normalization_rules.yaml](vocab/normalization_rules.yaml)
-- 多语言同义词表（见 2.1.7） → [vocab/synonyms.yaml](vocab/synonyms.yaml)
+- 归一化规则引擎（见 2.1.6） → `modules/memory/vocab/normalization_rules.yaml`
+- 多语言同义词表（见 2.1.7） → `modules/memory/vocab/synonyms.yaml`
 
 **完成标准（DoD）**
 - 至少 5 份词表文件（YAML/JSON），可被抽取器与 API 同时读取
@@ -38,6 +38,7 @@
 > 这是 **Go/No-Go 的前置阶段**：不完成就不要进入 Phase 1。
 
 **任务清单**  
+0) **Day 0 统计**：跑历史对话样本，统计实体属性分布（为 State MVP 选 Top 3 property）  
 1) 用测试/真实对话数据跑抽取器，收集 LLM 生成的 `topic_id` 原始分布  
 2) 统计 top 100 高频 topic_id  
 3) 人工审核并映射为正式 `topic_path`  
@@ -46,9 +47,10 @@
 6) 建立“动态词表发现”流程（聚类 → 审核 → 入库）  
 
 **完成标准（DoD）**  
-- topic_path 覆盖率 ≥ 60%（在采样数据上）  
-- _uncategorized 占比 ≤ 30%  
+- topic_path 覆盖率 ≥ 60%（以 **Event Index** 为口径，`source=tkg_dialog_event_index_v1`）  
+- _uncategorized 占比 ≤ 30%（同上口径）  
 - 形成第一版“真实数据驱动词表”  
+- 输出一份 **State property Top 3** 的统计报告（作为 Phase 3 MVP 依据）  
 
 ### Phase 1：Schema 与索引补齐（底层基础）
 
@@ -136,12 +138,14 @@
 - 抽取 prompt 增强：输出 `topic_id/topic_path/tags/keywords`
 - 规则优先的 **topic 归一化流水线**（规则优先 + 语义补全）
 - 低置信度处理：不写入 `primary_topic_id` 或写入候选列表
- - **归一化异步策略**：允许“先写后洗”（避免同步 LLM 延迟）
- - **动态词表发现**：基于真实数据聚类生成候选 topic
+- **归一化异步策略**：允许“先写后洗”（避免同步 LLM 延迟）
+- **动态词表发现**：基于真实数据聚类生成候选 topic
+- **State 抽取失败降级**：抽取失败不阻塞 Event 写入，仅记录日志或进入重跑队列
 
 **完成标准（DoD）**
 - 抽取器能稳定输出 `topic_path + tags + keywords`
 - 归一化模块有单测（同义词归一/冲突降级）
+- State 抽取失败时 Event 仍可正常入库（无阻塞）
 
 ---
 
@@ -224,6 +228,8 @@
 **任务清单**
 - 新增 **State 更新服务**：读当前状态 → 比较 → 关闭旧状态 → 写新状态 → `TRANSITIONS_TO`
 - `TRANSITIONS_TO` 关系注册到 Neo4j upsert
+- **StateKey 锚点节点**（并发锁 + 唯一 current 指针）
+- **幂等去重**：StateUpdate 去重节点或 update_id 唯一约束
 - 可选：`CURRENT_STATE` 指针（加速读取）
 - 低置信度：`PendingState` 或拒绝更新
 - **阶段拆分建议**：
@@ -251,6 +257,8 @@
 | Graph 写入 | `modules/memory/domain/dialog_tkg_graph_v1.py` | 将 state_candidates 转换为 State 节点 + 关系 |
 | Graph Upsert | `modules/memory/infra/neo4j_store.py` | 注册 `TRANSITIONS_TO` 关系类型 |
 | State 服务 | `modules/memory/application/graph_service.py` | 新增 State 更新链逻辑（事务式写入） |
+| 幂等去重 | `modules/memory/infra/neo4j_store.py` | 新增 StateUpdate 或 update_id 去重逻辑 |
+| StateKey | `modules/memory/infra/neo4j_store.py` | StateKey 节点 + 唯一约束 + CURRENT 指针 |
 
 ### 1.3.2 状态更新算法（必须一致）
 
@@ -265,6 +273,13 @@
    - 写 `TRANSITIONS_TO`（old → new）  
 
 **禁止**：不查询旧状态直接写新状态（会导致多当前状态并存）。
+
+**时间精度约定（必须明确）**  
+- 统一使用 **秒级 epoch** 或 **ISO 秒级**（推荐 `YYYY-MM-DDTHH:MM:SSZ`）  
+- 当只有日期时：  
+  - `valid_from = YYYY-MM-DDT00:00:00Z`  
+  - `valid_to = YYYY-MM-DDT23:59:59Z`  
+- ε 默认 1 秒（避免闭区间重叠），与时间精度保持一致  
 
 ### 1.3.3 乱序事件处理伪代码（明确逻辑）
 
@@ -302,12 +317,18 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
   - 不更新主链，仅写 `PendingState`  
   - 后续人工/规则确认再转正  
 
+**乱序处理分档（明确阶段）**  
+- **档 A（MVP）**：乱序仅写 `PendingHistoricalState`，不插链  
+- **档 B（增强）**：局部插入历史链（仅调整相邻节点，不全链重算）  
+
 ### 1.3.5 验收清单（DoD）
 
 1) 对同一 subject+property 连续写入不会产生多条“当前有效状态”  
 2) 变化发生时写入 TRANSITIONS_TO，状态链可追踪  
 3) 乱序写入不会破坏当前状态  
 4) 低置信度不会污染主链  
+5) 幂等重放（同 event_id）不会新增重复 State  
+6) 并发写入同一链不会出现多 CURRENT  
 
 ### 1.3.6 状态压缩（Snapshot/Compaction）
 
@@ -322,6 +343,18 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 - N = 50  
 - M = 30 天  
 
+### 1.3.7 幂等与并发锁（必须落地）
+
+- **幂等 update_id**：  
+  `update_id = sha1(tenant_id|user_id|subject_id|property|value|t|source_event_id)`  
+  - 先 `MERGE (u:StateUpdate {update_id})`  
+  - 已存在则直接返回（避免重复写）  
+- **StateKey 锁节点**：  
+  - `(:StateKey {tenant_id, user_id, subject_id, property})` 唯一约束  
+  - `(StateKey)-[:CURRENT]->(State)` 作为当前状态指针  
+  - 更新链在同一事务内完成，确保 **单 current**  
+  - 优先使用 **version 乐观锁**（不依赖 APOC lock）  
+
 ### Phase 4：语义 API（版本化）
 
 **新增端点（版本化）**
@@ -331,9 +364,10 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 - `POST /memory/v1/quotes`
 - `POST /memory/v1/entity-profile`
 - `POST /memory/v1/time-since`
- - `POST /memory/v1/temporal-stats`
- - `POST /memory/v1/batch-feedback`
- - `POST /memory/v1/prompt-compile`
+- `POST /memory/v1/temporal-stats`
+- `POST /memory/v1/batch-feedback`
+- `POST /memory/v1/prompt-compile`
+- `POST /memory/v1/state-feedback`（或 batch-feedback 支持 target_type=state）
 
 **通用规则（必须遵守）**
 - **Hybrid 检索**：硬过滤优先 → 语义候选 → 图聚合
@@ -365,6 +399,7 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 | `/memory/v1/temporal-stats` | 时间频率/周期统计 | 不能只返回最后一次时间 |
 | `/memory/v1/batch-feedback` | 记忆纠错/修正 | 不能无证据直接覆写 |
 | `/memory/v1/prompt-compile` | Prompt 组装 | 不能输出未压缩原始 JSON |
+| `/memory/v1/state-feedback` | State 纠错/失效 | 不能删除历史节点 |
 
 ### 1.4.2 统一请求字段（规范）
 
@@ -460,6 +495,18 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 **输出**：  
 - `status` + `patched_ids[]`  
 
+### 1.4.9.1 `/memory/v1/state-feedback` 施工流程
+
+**输入**：
+- `state_id` 或 `(subject_id, property, valid_from)`  
+- `feedback_type`（invalidate/correct/supplement）  
+- `feedback_text`  
+
+**输出**：
+- `status` + `patched_state_ids[]`  
+
+> 说明：**不删除 State 节点**，仅标记 `status=invalidated` 并追加证据链。  
+
 ### 1.4.10 `/memory/v1/prompt-compile` 施工流程
 
 **输入**：  
@@ -480,6 +527,7 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 5) SDK 同步提供方法
 6) batch-feedback 可纠错并切断旧证据链  
 7) prompt-compile 输出不超 token 上限  
+8) state-feedback 支持失效/纠错且不删除历史节点  
 
 ### Phase 5：准确性评估（防污染）
 
@@ -528,10 +576,10 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 
 ### 1.5.5 词表健康度指标（新增）
 
-- `topic_path_coverage` ≥ 0.60  
-- `tags_coverage` ≥ 0.70  
+- `topic_path_coverage` ≥ 0.60（口径：Event Index / `source=tkg_dialog_event_index_v1`）  
+- `tags_coverage` ≥ 0.70（同上口径）  
 - `state_value_coverage` ≥ 0.80  
-- `_uncategorized_ratio` ≤ 0.30  
+- `_uncategorized_ratio` ≤ 0.30（同上口径）  
 
 > 阈值可调整，但必须先有基线报告。
 
@@ -545,7 +593,7 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 - 更新：`开发者API 说明文档.md`
 - 更新：`SDK使用说明.md`
 - 产出：PRD（基于实际 Schema + API）
- - 补充：Prompt Compiler SDK 与 Feedback API 文档
+- 补充：Prompt Compiler SDK 与 Feedback API 文档
 
 ---
 
@@ -585,13 +633,13 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
   - `travel/japan`
   - `finance/stock/japan`
   - `entertainment/anime/japan`
-> 词表文件：[vocab/topic_path.yaml](vocab/topic_path.yaml)
+> 词表文件：`modules/memory/vocab/topic_path.yaml`
 
 #### 2.1.2 tags 受控词表（硬过滤用）
 
 - tags 必须稳定、小而精，避免无限扩张
 - tags 不替代语义检索，只用于 **过滤/收敛**
-> 词表文件：[vocab/tags.yaml](vocab/tags.yaml)
+> 词表文件：`modules/memory/vocab/tags.yaml`
 
 #### 2.1.3 归一化流水线（可执行）
 
@@ -625,7 +673,7 @@ def update_state_with_ordering(subject_id, prop, value, t, confidence):
 
 #### 2.1.6 归一化规则引擎（数据结构示例）
 
-词表文件：[vocab/normalization_rules.yaml](vocab/normalization_rules.yaml)
+词表文件：`modules/memory/vocab/normalization_rules.yaml`
 
 ```yaml
 rules:
@@ -652,7 +700,7 @@ rules:
 - **语言优先级**：中文/英文统一映射到同一 `topic_path`
 - **实体优先**：优先使用实体/地点 ID 作为归一化依据，避免多语言文本差异  
 - **同义词表**：维护 `synonyms.yaml`（中/英/日常口语）  
-> 词表文件：[vocab/synonyms.yaml](vocab/synonyms.yaml)
+> 词表文件：`modules/memory/vocab/synonyms.yaml`
 
 #### 2.1.8 _uncategorized 兜底机制（必须有）
 
@@ -668,7 +716,7 @@ rules:
 - 当归一化失败时，**不写 null**，而写入 `_uncategorized/*`  
 - 定期分析 `_uncategorized/*` 下的高频主题，升级为正式 topic_path  
 
-> 词表文件：[vocab/topic_path.yaml](vocab/topic_path.yaml)
+> 词表文件：`modules/memory/vocab/topic_path.yaml`
 
 #### 2.1.9 动态词表发现（Phase 0.5/2 必做）
 
@@ -695,6 +743,7 @@ rules:
 **原则**：
 - 同一实体多 property → 多条状态链并行
 - 不同 property 互不覆盖
+- **MVP property 选择**：以 Phase 0.5 统计的 Top 3 为准（频率高 × 变化明确）
 
 #### 2.2.2 多主体状态
 
@@ -704,7 +753,7 @@ rules:
 
 #### 2.2.3 State property 词表示例
 
-词表文件：[vocab/state_properties.yaml](vocab/state_properties.yaml)
+词表文件：`modules/memory/vocab/state_properties.yaml`
 
 ```yaml
 properties:
@@ -872,5 +921,6 @@ properties:
 
 | 日期 | 版本 | 变更内容 | 负责人 |
 |------|------|----------|--------|
+| 2026-01-29 | v0.3 | 补充 StateKey/幂等/乱序分档/时间精度/State 反馈与降级策略 | - |
 | 2026-01-28 | v0.2 | 词表扩展、Phase0.5、反馈/编译/统计 API、State 兜底与压缩 | - |
 | YYYY-MM-DD | v0.1 | 初始化蓝图 | - |

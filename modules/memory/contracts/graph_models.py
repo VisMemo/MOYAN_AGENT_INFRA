@@ -123,8 +123,28 @@ class State(Provenanced):
     subject_id: str
     property: str
     value: str
+    raw_value: Optional[str] = None
+    confidence: Optional[float] = None
     valid_from: Optional[datetime] = None
     valid_to: Optional[datetime] = None
+    last_seen_at: Optional[datetime] = None
+    source_event_id: Optional[str] = None
+    extractor_version: Optional[str] = None
+    status: Optional[str] = None
+
+
+class PendingState(Provenanced):
+    id: str
+    subject_id: str
+    property: str
+    value: str
+    raw_value: Optional[str] = None
+    confidence: Optional[float] = None
+    valid_from: Optional[datetime] = None
+    source_event_id: Optional[str] = None
+    extractor_version: Optional[str] = None
+    status: Optional[str] = None
+    pending_reason: Optional[str] = None
 
 
 class Knowledge(Provenanced):
@@ -151,6 +171,11 @@ class Event(Provenanced):
     event_confidence: Optional[float] = None
     evidence_count: Optional[int] = None
     topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    tags: Optional[List[str]] = None
+    keywords: Optional[List[str]] = None
+    time_bucket: Optional[List[str]] = None
+    tags_vocab_version: Optional[str] = None
     # P0-2: VLM structured output fields
     event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
     action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"

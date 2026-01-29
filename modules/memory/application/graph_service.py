@@ -353,6 +353,12 @@ class GraphService:
                     "actor_id": ev.actor_id,
                     "t_start": ev.t_abs_start.isoformat() if ev.t_abs_start else None,
                     "t_end": ev.t_abs_end.isoformat() if ev.t_abs_end else None,
+                    "topic_id": ev.topic_id,
+                    "topic_path": ev.topic_path,
+                    "tags": list(ev.tags) if ev.tags else None,
+                    "keywords": list(ev.keywords) if ev.keywords else None,
+                    "time_bucket": list(ev.time_bucket) if ev.time_bucket else None,
+                    "tags_vocab_version": ev.tags_vocab_version,
                     # Scoping metadata for search filtering
                     "user_id": ev.user_id or [],
                     "memory_domain": ev.memory_domain,
@@ -903,6 +909,167 @@ class GraphService:
         if self._explain_cache_enabled and cache_key is not None:
             self._explain_cache_put(cache_key, result)
         return result
+
+    async def apply_state_update(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        value: str,
+        valid_from: Optional[datetime] = None,
+        raw_value: Optional[str] = None,
+        confidence: Optional[float] = None,
+        source_event_id: Optional[str] = None,
+        user_id: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        status: Optional[str] = None,
+        pending_reason: Optional[str] = None,
+        extractor_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.store.apply_state_update(
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            value=value,
+            valid_from=valid_from,
+            raw_value=raw_value,
+            confidence=confidence,
+            source_event_id=source_event_id,
+            user_id=user_id,
+            memory_domain=memory_domain,
+            status=status,
+            pending_reason=pending_reason,
+            extractor_version=extractor_version,
+        )
+
+    async def get_current_state(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+    ) -> Optional[Dict[str, Any]]:
+        return await self.store.get_current_state(
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+        )
+
+    async def get_state_at_time(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        t: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        return await self.store.get_state_at_time(
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            t=t,
+        )
+
+    async def get_state_changes(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 200,
+        order: str = "asc",
+    ) -> List[Dict[str, Any]]:
+        return await self.store.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            start=start,
+            end=end,
+            limit=limit,
+            order=order,
+        )
+
+    async def list_pending_states(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: Optional[str] = None,
+        property: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        return await self.store.list_pending_states(
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            status=status,
+            limit=limit,
+        )
+
+    async def approve_pending_state(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        apply: bool = True,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        pending = await self.store.get_pending_state(tenant_id=tenant_id, pending_id=pending_id)
+        if not pending:
+            return None
+        updated = await self.store.update_pending_state_status(
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+            status="approved",
+            note=note,
+        )
+        applied = False
+        apply_result: Optional[Dict[str, Any]] = None
+        if apply and str(pending.get("pending_reason") or "") != "out_of_order":
+            vf = pending.get("valid_from")
+            if isinstance(vf, str):
+                try:
+                    if vf.endswith("Z"):
+                        vf = vf[:-1] + "+00:00"
+                    vf = datetime.fromisoformat(vf)
+                except Exception:
+                    vf = None
+            apply_result = await self.store.apply_state_update(
+                tenant_id=tenant_id,
+                subject_id=str(pending.get("subject_id") or ""),
+                property=str(pending.get("property") or ""),
+                value=str(pending.get("value") or ""),
+                raw_value=pending.get("raw_value"),
+                confidence=pending.get("confidence"),
+                valid_from=vf,
+                source_event_id=pending.get("source_event_id"),
+                user_id=pending.get("user_id"),
+                memory_domain=pending.get("memory_domain"),
+                status=None,
+                extractor_version=pending.get("extractor_version"),
+            )
+            applied = bool(apply_result and apply_result.get("applied"))
+        return {"pending": updated or pending, "applied": applied, "apply_result": apply_result}
+
+    async def reject_pending_state(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        pending = await self.store.update_pending_state_status(
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+            status="rejected",
+            note=note,
+        )
+        if not pending:
+            return None
+        return {"pending": pending}
 
     # --- validation helpers ---
     def _ensure_same_tenant(self, req: GraphUpsertRequest) -> None:

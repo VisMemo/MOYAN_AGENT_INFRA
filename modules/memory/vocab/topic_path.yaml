@@ -19,6 +19,8 @@ paths:
     description: "语言学习"
   - path: learning/reading
     description: "阅读/读书"
+  - path: learning/mentorship
+    description: "导师辅导/指导/陪跑"
 
   - path: work/project
     description: "工作/项目进展"
@@ -30,6 +32,8 @@ paths:
     description: "职业/求职/晋升"
   - path: work/office
     description: "办公与流程"
+  - path: work/business
+    description: "创业/生意/经营"
 
   - path: finance/budget
     description: "预算/支出/储蓄"
@@ -125,6 +129,8 @@ paths:
     description: "动漫/番剧"
   - path: entertainment/show
     description: "综艺/节目"
+  - path: entertainment/dance
+    description: "舞蹈/舞台表演"
 
   - path: sports/gym
     description: "健身房/器械"
@@ -169,9 +175,15 @@ paths:
     description: "预约/提醒"
   - path: schedule/plan
     description: "计划/安排"
+  - path: schedule/attendance
+    description: "出席/考勤"
 
   - path: social/event
     description: "社交活动/聚会"
+  - path: social/volunteering
+    description: "志愿/公益/社区服务"
+  - path: social/community
+    description: "社区/互助/邻里关系"
 
   - path: life/diary
     description: "日记/自我记录"
@@ -181,6 +193,8 @@ paths:
     description: "选择/决策"
   - path: life/values
     description: "价值观/人生观"
+  - path: life/leisure
+    description: "休闲/放松/消遣"
 
   - path: goals/habit
     description: "习惯养成"

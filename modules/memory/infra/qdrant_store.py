@@ -274,6 +274,39 @@ class QdrantStore:
         if about and isinstance(about, list):
             should.extend([{"key": "metadata.memory_about", "match": {"value": a}} for a in about])
 
+        # topic_path (list or str)
+        topic_paths = filters.get("topic_path")
+        if isinstance(topic_paths, list) and topic_paths:
+            must.append({"key": "metadata.topic_path", "match": {"any": topic_paths}})
+        elif isinstance(topic_paths, str) and topic_paths.strip():
+            must.append({"key": "metadata.topic_path", "match": {"value": topic_paths}})
+
+        # tags (list or str, OR logic)
+        tags = filters.get("tags")
+        if isinstance(tags, list) and tags:
+            must.append({"key": "metadata.tags", "match": {"any": tags}})
+        elif isinstance(tags, str) and tags.strip():
+            must.append({"key": "metadata.tags", "match": {"value": tags}})
+
+        # keywords (list or str, OR logic)
+        keywords = filters.get("keywords")
+        if isinstance(keywords, list) and keywords:
+            must.append({"key": "metadata.keywords", "match": {"any": keywords}})
+        elif isinstance(keywords, str) and keywords.strip():
+            must.append({"key": "metadata.keywords", "match": {"value": keywords}})
+
+        # time_bucket (list or str, OR logic)
+        time_bucket = filters.get("time_bucket")
+        if isinstance(time_bucket, list) and time_bucket:
+            must.append({"key": "metadata.time_bucket", "match": {"any": time_bucket}})
+        elif isinstance(time_bucket, str) and time_bucket.strip():
+            must.append({"key": "metadata.time_bucket", "match": {"value": time_bucket}})
+
+        # tags_vocab_version (str)
+        tags_vocab_version = filters.get("tags_vocab_version")
+        if isinstance(tags_vocab_version, str) and tags_vocab_version.strip():
+            must.append({"key": "metadata.tags_vocab_version", "match": {"value": tags_vocab_version}})
+
         # fold into filter（Qdrant Filter 仅支持 must/should/must_not）
         out: Dict[str, Any] = {}
         if must:
@@ -908,6 +941,41 @@ class QdrantStore:
                 except Exception as e:
                     self._logger.warning("qdrant.set_published error: %s", str(e)[:200])
         return updated
+
+    async def set_payload_by_filter(self, payload: Dict[str, Any], filters: Dict[str, Any]) -> int:
+        if not payload:
+            return 0
+        if not filters:
+            return 0
+        updated = 0
+        cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+        if not cols:
+            cols = ["memory_text", "memory_image", "memory_audio"]
+        for col in cols:
+            url = f"{self.base}/collections/{col}/points/payload"
+            body = {"payload": payload, "filter": filters}
+            try:
+                resp = await self._request("POST", url, json=body, timeout=10)
+                if resp.ok:
+                    updated += 1
+                else:
+                    self._logger.warning("qdrant.set_payload_by_filter failed: %s %s", resp.status_code, resp.text[:200])
+            except Exception as e:
+                self._logger.warning("qdrant.set_payload_by_filter error: %s", str(e)[:200])
+        return updated
+
+    async def set_payload_by_node(self, *, tenant_id: str, node_id: str, payload: Dict[str, Any]) -> int:
+        tid = str(tenant_id or "").strip()
+        nid = str(node_id or "").strip()
+        if not tid or not nid:
+            return 0
+        filters = {
+            "must": [
+                {"key": "metadata.tenant_id", "match": {"value": tid}},
+                {"key": "metadata.node_id", "match": {"value": nid}},
+            ]
+        }
+        return await self.set_payload_by_filter(payload, filters)
 
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:

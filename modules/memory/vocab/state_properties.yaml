@@ -2,6 +2,7 @@ version: v1
 properties:
   - name: mood
     description: "情绪状态"
+    mvp: true
     value_type: enum
     allowed_values: ["happy", "sad", "angry", "neutral", "anxious", "_other"]
     allow_raw_value: true
@@ -30,12 +31,14 @@ properties:
 
   - name: job_status
     description: "工作状态"
+    mvp: true
     value_type: enum
     allowed_values: ["employed", "unemployed", "job_seeking", "retired", "_other"]
     allow_raw_value: true
 
   - name: relationship_status
     description: "关系状态"
+    mvp: true
     value_type: enum
     allowed_values: ["single", "partnered", "married", "divorced", "_other"]
     allow_raw_value: true
