@@ -167,7 +167,7 @@ MOYAN 是面向 AI 应用开发者的 **时空记忆数据库**。
 ## 4. 实施路线图 (Roadmap)
 
 ### Phase 0: 标准化 (已完成)
-*   [x] 确立 `topic_path` 归一化词表 (`vocab/*.yaml`)。
+*   [x] 确立 `topic_path` 归一化词表 (`modules/memory/vocab/*.yaml`)。
 *   [x] 确立 `tags` 受控词表。
 *   [x] **验收标准**：所有入库 Event 必须经过归一化管线，`_uncategorized` 比例 < 30%。
 

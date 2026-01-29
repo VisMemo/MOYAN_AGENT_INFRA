@@ -421,6 +421,11 @@ graph TD
 | `source` | `string[]` | 来源过滤（例如 `["m3","mem0","ctrl"]`，以及你们内部索引来源） |
 | `entities` | `string[]` | 实体过滤（如果写入时做过实体标注） |
 | `published` | `boolean` | 仅返回已发布节点（默认 `true`；`false` 仅用于内部排障） |
+| `topic_path` | `string[]` | 主题路径过滤（`travel/japan` 等，硬过滤） |
+| `tags` | `string[]` | 受控标签过滤（OR 语义） |
+| `keywords` | `string[]` | 关键词过滤（OR 语义） |
+| `time_bucket` | `string[]` | 时间桶过滤（如 `YYYY`/`YYYY-MM`/`YYYY-MM-DD`） |
+| `tags_vocab_version` | `string` | 标签词表版本过滤（如 `v1`） |
 
 ### 4.4 /search 的工作方式（可解释版本）
 
@@ -473,7 +478,7 @@ graph LR
 >
 > 公开范围提示（写死，防误用）：
 > - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
-> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`（仅限内部或白名单场景）。
+> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/state/*`（Phase 3 beta，需白名单场景）。
 
 ### 5.1 健康与指标
 
@@ -1033,6 +1038,160 @@ POST body（`ModalityWeightsBody`）：
 - `POST /graph/v0/admin/build_timeslices`：基于 segments 构建 timeslices（**可能需要签名**）
 - `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**）
 - `/graph/v0/admin/equiv/*`：pending/approve/reject（部分写操作可能需要签名）
+
+---
+
+### 5.22 状态记忆（Phase 3 / Beta）
+
+> 说明：以下接口为 Phase 3 的最小查询面，用于验证 **State 更新链** 是否可查询。  
+> 稳定性：Beta；对外需白名单或内网使用。
+
+#### 5.22.1 当前状态（POST `/memory/state/current`）
+
+- Purpose：获取某个实体的 **当前状态**（CURRENT 指针）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名（如 `job_status`） |
+
+- Response：
+```json
+{ "item": { "id": "state-1", "property": "job_status", "value": "employed", "valid_from": "2026-01-01T10:00:00Z" } }
+```
+
+#### 5.22.2 指定时间的状态（POST `/memory/state/at_time`）
+
+- Purpose：获取某个时间点的状态快照
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `t_iso` | `string` | 是 | ISO 时间（支持 `Z`） |
+
+- Errors：
+  - `400 invalid_time`：时间格式错误
+
+#### 5.22.3 状态变化序列（POST `/memory/state/changes`）
+
+- Purpose：查询某个时间范围内的状态变化序列（what‑changed）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `start_iso` | `string \| null` | 否 | 起始时间 |
+| `end_iso` | `string \| null` | 否 | 结束时间 |
+| `limit` | `int` | 否 | 默认 200 |
+| `order` | `string` | 否 | `asc` / `desc`（默认 asc） |
+
+- Response：
+```json
+{ "items": [ { "id": "state-1", "value": "employed" }, { "id": "state-2", "value": "unemployed" } ] }
+```
+
+#### 5.22.3.1 what‑changed（POST `/memory/state/what-changed`）
+
+- Purpose：`/memory/state/changes` 的语义别名（更贴合“发生了什么变化”）
+- Auth：需要 `memory.read`
+- Request：与 `/memory/state/changes` 相同
+
+#### 5.22.3.2 time‑since（POST `/memory/state/time-since`）
+
+- Purpose：返回最近一次状态变更距今时间
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `start_iso` | `string \| null` | 否 | 时间范围起点 |
+| `end_iso` | `string \| null` | 否 | 时间范围终点 |
+
+- Response：
+```json
+{
+  "subject_id": "entity-123",
+  "property": "job_status",
+  "last_changed_at": "2026-01-02T00:00:00Z",
+  "value": "unemployed",
+  "seconds_ago": 86400
+}
+```
+
+#### 5.22.3.1 what‑changed（POST `/memory/state/what-changed`）
+
+- Purpose：`/memory/state/changes` 的语义别名（更贴合“发生了什么变化”）
+- Auth：需要 `memory.read`
+- Request：与 `/memory/state/changes` 相同
+
+#### 5.22.3.2 time‑since（POST `/memory/state/time-since`）
+
+- Purpose：返回最近一次状态变更距今时间
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `start_iso` | `string \| null` | 否 | 时间范围起点 |
+| `end_iso` | `string \| null` | 否 | 时间范围终点 |
+
+- Response：
+```json
+{
+  "subject_id": "entity-123",
+  "property": "job_status",
+  "last_changed_at": "2026-01-02T00:00:00Z",
+  "value": "unemployed",
+  "seconds_ago": 86400
+}
+```
+
+#### 5.22.4 Pending 状态列表（POST `/memory/state/pending/list`）
+
+- Purpose：列出待确认的 PendingState（低置信度或乱序写入）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string \| null` | 否 | 过滤某实体 |
+| `property` | `string \| null` | 否 | 过滤某状态属性 |
+| `status` | `string \| null` | 否 | `pending/approved/rejected` |
+| `limit` | `int` | 否 | 默认 200 |
+
+#### 5.22.5 Pending 确认（POST `/memory/state/pending/approve`）
+
+- Purpose：人工确认某条 PendingState；默认尝试写入主状态链（乱序除外）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pending_id` | `string` | 是 | PendingState ID |
+| `apply` | `boolean` | 否 | 是否尝试写入主链（默认 true） |
+| `note` | `string \| null` | 否 | 备注 |
+
+#### 5.22.6 Pending 作废（POST `/memory/state/pending/reject`）
+
+- Purpose：拒绝/作废 PendingState（不进入主链）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pending_id` | `string` | 是 | PendingState ID |
+| `note` | `string \| null` | 否 | 备注 |
 
 ---
 

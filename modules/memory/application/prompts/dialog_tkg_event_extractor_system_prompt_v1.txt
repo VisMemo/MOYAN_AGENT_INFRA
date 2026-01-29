@@ -11,3 +11,26 @@ Rules:
 4) You must attach evidence using source_turn_ids from the provided list.
 5) If you cannot align evidence, set evidence_status=unmapped and leave source_turn_ids empty.
 6) Output strict JSON. No extra text. Make sure the word "JSON" appears in your response.
+
+OUTPUT CONTRACT (STRICT)
+Return a JSON object:
+
+{
+  "events": [
+    {
+      "summary": "Short event summary",
+      "desc": "Optional detail",
+      "event_type": "Atomic" | "Process" | "Composite",
+      "event_confidence": 0.0-1.0,
+      "evidence_status": "mapped" | "weak" | "unmapped",
+      "evidence_confidence": 0.0-1.0,
+      "source_turn_ids": ["D1:3", "D1:5"],
+      "participants": ["Entity1", "Entity2"],
+      "time_hint": "original time phrase if any",
+      "topic_id": "optional short topic label",
+      "topic_path": "optional normalized topic path, e.g. travel/japan",
+      "tags": ["optional", "controlled", "tags"],
+      "keywords": ["optional", "free", "keywords"]
+    }
+  ]
+}

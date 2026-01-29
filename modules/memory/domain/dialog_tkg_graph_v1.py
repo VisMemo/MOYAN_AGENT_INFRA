@@ -15,6 +15,7 @@ from modules.memory.contracts.graph_models import (
     UtteranceEvidence,
 )
 from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid, make_event_id
+from modules.memory.application.topic_normalizer import enqueue_deferred_event, get_normalization_mode
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,19 @@ def _try_parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _derive_time_bucket(t_start: Optional[datetime], t_end: Optional[datetime]) -> List[str]:
+    ts = t_start or t_end
+    if not ts:
+        return []
+    try:
+        year = ts.strftime("%Y")
+        month = ts.strftime("%Y-%m")
+        day = ts.strftime("%Y-%m-%d")
+        return [year, month, day]
+    except Exception:
+        return []
 
 
 def _stable_speaker_entity_id(*, tenant_id: str, memory_domain: str, user_tokens: Sequence[str], speaker: str) -> str:
@@ -387,6 +401,25 @@ def build_dialog_graph_upsert_v1(
             evd_conf = None
         ttl_val = ev.get("ttl_seconds") if ev.get("ttl_seconds") is not None else ev.get("ttl")
         ttl_val = float(ttl_val) if isinstance(ttl_val, (int, float)) else None
+        raw_time_bucket = ev.get("time_bucket")
+        time_bucket = (
+            [str(x).strip() for x in raw_time_bucket if str(x).strip()]
+            if isinstance(raw_time_bucket, list)
+            else [str(raw_time_bucket).strip()]
+            if isinstance(raw_time_bucket, str) and str(raw_time_bucket).strip()
+            else _derive_time_bucket(t_abs_start, t_abs_end)
+        )
+        tags = (
+            [str(x).strip() for x in (ev.get("tags") or []) if str(x).strip()]
+            if isinstance(ev.get("tags"), list)
+            else []
+        )
+        keywords = (
+            [str(x).strip() for x in (ev.get("keywords") or []) if str(x).strip()]
+            if isinstance(ev.get("keywords"), list)
+            else []
+        )
+        tags_vocab_version = str(ev.get("tags_vocab_version") or "").strip() or None
 
         events.append(
             Event(
@@ -411,9 +444,38 @@ def build_dialog_graph_upsert_v1(
                 event_confidence=ev_conf,
                 evidence_count=int(ev.get("evidence_count") or len(full_turn_ids)),
                 topic_id=str(ev.get("topic_id") or "").strip() or None,
+                topic_path=str(ev.get("topic_path") or "").strip() or None,
+                tags=tags or None,
+                keywords=keywords or None,
+                time_bucket=time_bucket or None,
+                tags_vocab_version=tags_vocab_version,
                 event_type=str(ev.get("event_type") or "").strip() or None,
             )
         )
+        try:
+            if get_normalization_mode() == "async":
+                tp = str(ev.get("topic_path") or "").strip()
+                if tp.startswith("_uncategorized/"):
+                    enqueue_deferred_event(
+                        {
+                            "id": ev_id,
+                            "tenant_id": str(tenant_id),
+                            "user_id": list(user_tokens),
+                            "memory_domain": str(memory_domain),
+                            "summary": summary,
+                            "desc": str(ev.get("desc") or "").strip() or None,
+                            "topic_id": str(ev.get("topic_id") or "").strip() or None,
+                            "topic_path": tp,
+                            "tags": tags or None,
+                            "keywords": keywords or None,
+                            "time_bucket": time_bucket or None,
+                            "tags_vocab_version": tags_vocab_version,
+                            "source_turn_ids": [str(x) for x in full_turn_ids if str(x).strip()],
+                            "time_hint": str(ev.get("time_hint") or "").strip() or None,
+                        }
+                    )
+        except Exception:
+            pass
 
         # TimeSlice covers all events in this session.
         edges.append(
@@ -845,6 +907,7 @@ def build_dialog_graph_upsert_v1(
             "event_ids": list(event_ids),
             "utterance_ids": list(utterance_ids),
             "entity_ids": list(entities_by_speaker.values()),
+            "speaker_entity_map": dict(entities_by_speaker),
         },
     )
 

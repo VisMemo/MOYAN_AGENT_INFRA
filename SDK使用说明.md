@@ -30,6 +30,16 @@ result = mem.search("我什么时候去西湖？")
 if result:
     print(result.to_prompt())  # 格式化为 LLM 可用的字符串
 
+# 结构化过滤（主题/标签/时间桶）
+result = mem.search(
+    "日本旅行进展",
+    filters={
+        "topic_path": ["travel/japan"],
+        "tags": ["travel", "planning"],
+        "time_bucket": ["2026", "2026-01"],
+    },
+)
+
 # TKG 图查询（omem 特有能力）
 timeline = mem.get_entity_timeline("Caroline")
 for event in timeline:
@@ -572,7 +582,71 @@ curl -sS -X PATCH "http://127.0.0.1:8000/config" \
   }'
 ```
 
-## 14. API 列表：GET /api/list
+## 14. 状态记忆（Phase 3 / Beta）
+
+> 说明：以下接口用于读取 **State 更新链** 的结果（当前/历史变化），不属于稳定 GA；适合内网或白名单场景。
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/current" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/at_time" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","t_iso":"2026-01-01T10:00:00Z"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/changes" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","start_iso":"2026-01-01T00:00:00Z","end_iso":"2026-01-31T00:00:00Z"}'
+```
+
+what‑changed / time‑since：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/what-changed" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","limit":20}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/time-since" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status"}'
+```
+
+Pending 审批（管理员/白名单）：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/list" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"pending","limit":20}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/approve" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"pending_id":"pstate-xxx","apply":true,"note":"confirmed"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/reject" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"pending_id":"pstate-xxx","note":"invalid"}'
+```
+
+## 15. API 列表：GET /api/list
 
 用于“自发现”当前服务端暴露的端点清单（按业务域分类）。默认只返回对外端点；内部/管理端点需要 `include_internal=true` 且调用方具备 `memory.admin`（或服务端关闭鉴权）才会返回。
 

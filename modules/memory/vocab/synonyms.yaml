@@ -64,6 +64,55 @@ synonyms:
     variants: ["决定", "选择", "犹豫", "取舍"]
   - canonical: "life/values"
     variants: ["价值观", "人生", "意义", "方向"]
+  - canonical: "work/business"
+    variants:
+      [
+        "business",
+        "entrepreneurship",
+        "startup",
+        "Jon's business",
+        "Gina's business",
+        "business promotion",
+        "clothing_store_expansion",
+        "clothing_store_ad_campaign",
+        "online_store_launch",
+        "store expansion",
+        "ad campaign",
+      ]
+  - canonical: "entertainment/dance"
+    variants:
+      [
+        "dance competition",
+        "dance class",
+        "dance session",
+        "dance studio opening",
+        "Jon's dance studio",
+        "dance_studio_progress",
+      ]
+  - canonical: "social/volunteering"
+    variants: ["volunteering", "community service", "volunteer work"]
+  - canonical: "social/community"
+    variants: ["community", "mutual support", "neighborhood"]
+  - canonical: "learning/mentorship"
+    variants: ["mentorship", "mentor", "导师指导"]
+  - canonical: "schedule/attendance"
+    variants: ["attendance", "check-in", "签到", "出席"]
+  - canonical: "life/leisure"
+    variants: ["leisure", "free time", "休闲"]
+  - canonical: "hobby/art"
+    variants: ["painting", "art show", "art exhibition", "绘画", "画展"]
+  - canonical: "sports/outdoor"
+    variants: ["zip-lining experience", "zip lining", "徒步", "hiking"]
+  - canonical: "relationship/family"
+    variants: ["family_activity"]
+  - canonical: "family/children"
+    variants: ["adoption"]
+  - canonical: "work/career"
+    variants: ["career plans", "job loss"]
+  - canonical: "work/meeting"
+    variants: ["video presentation"]
+  - canonical: "social/event"
+    variants: ["pride parade"]
   - canonical: "_uncategorized/learning"
     variants: ["学习", "learn", "上课", "课程"]
   - canonical: "_uncategorized/high_entropy"

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import re
 import threading
@@ -12,6 +13,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from modules.memory.application.config import load_memory_config, get_dialog_event_settings
 from modules.memory.application.embedding_adapter import build_embedding_from_settings
 from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
+from modules.memory.application.topic_normalizer import normalize_events
+import yaml
 
 
 _PROMPT_PATH = (
@@ -38,18 +41,22 @@ def parse_unified_json(raw: str) -> Dict[str, List[Dict[str, Any]]]:
     try:
         data = json.loads(_remove_code_blocks(raw))
     except Exception:
-        return {"events": [], "knowledge": []}
+        return {"events": [], "knowledge": [], "states": []}
     if not isinstance(data, dict):
-        return {"events": [], "knowledge": []}
+        return {"events": [], "knowledge": [], "states": []}
     events = data.get("events")
     knowledge = data.get("knowledge")
+    states = data.get("states")
     if not isinstance(events, list):
         events = []
     if not isinstance(knowledge, list):
         knowledge = []
+    if not isinstance(states, list):
+        states = []
     return {
         "events": [dict(it) for it in events if isinstance(it, dict)],
         "knowledge": [dict(it) for it in knowledge if isinstance(it, dict)],
+        "states": [dict(it) for it in states if isinstance(it, dict)],
     }
 
 
@@ -157,6 +164,93 @@ def _schema_stats(events: Sequence[Dict[str, Any]], knowledge: Sequence[Dict[str
         if not list(kn.get("source_turn_ids") or []):
             stats["knowledge_missing_source_turns"] += 1
     return stats
+
+
+_STATE_VOCAB: Optional[Dict[str, Any]] = None
+
+
+def _load_state_vocab() -> Dict[str, Any]:
+    global _STATE_VOCAB
+    if _STATE_VOCAB is not None:
+        return _STATE_VOCAB
+    root = Path(__file__).resolve().parents[3]
+    fp = root / "modules" / "memory" / "vocab" / "state_properties.yaml"
+    data: Dict[str, Any] = {}
+    try:
+        data = yaml.safe_load(fp.read_text(encoding="utf-8")) or {}
+    except Exception:
+        data = {}
+    props = {}
+    allow_raw = {}
+    mvp_props = set()
+    for it in data.get("properties") or []:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        if not name:
+            continue
+        allowed = it.get("allowed_values") or []
+        props[name] = [str(x) for x in allowed if str(x).strip()]
+        allow_raw[name] = bool(it.get("allow_raw_value"))
+        if bool(it.get("mvp")):
+            mvp_props.add(name)
+    _STATE_VOCAB = {"allowed_values": props, "allow_raw": allow_raw, "mvp_props": sorted(mvp_props)}
+    return _STATE_VOCAB
+
+
+def _state_allowed_properties() -> Optional[set[str]]:
+    raw = os.getenv("MEMORY_STATE_PROPERTIES")
+    if not raw:
+        vocab = _load_state_vocab()
+        mvp_props = vocab.get("mvp_props") or []
+        if mvp_props:
+            return set([str(x).strip() for x in mvp_props if str(x).strip()])
+        return None
+    out = {s.strip() for s in raw.split(",") if s.strip()}
+    return out or None
+
+
+def _normalize_state(item: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Optional[Dict[str, Any]]:
+    subject_ref = str(item.get("subject_ref") or item.get("subject") or "").strip()
+    prop = str(item.get("property") or "").strip()
+    value = str(item.get("value") or "").strip()
+    raw_value = str(item.get("raw_value") or "").strip()
+    time_hint = str(item.get("time_hint") or "").strip()
+    negated = bool(item.get("negated") or False)
+    if not subject_ref or not prop or not value or negated:
+        return None
+    allowlist = _state_allowed_properties()
+    if allowlist and prop not in allowlist:
+        return None
+    vocab = _load_state_vocab()
+    allowed_values = set(vocab.get("allowed_values", {}).get(prop) or [])
+    allow_raw = bool(vocab.get("allow_raw", {}).get(prop, False))
+    if allowed_values and value not in allowed_values:
+        if allow_raw:
+            raw_value = raw_value or value
+            value = "_other"
+        else:
+            return None
+    turn_ids = [str(x).strip() for x in (item.get("source_turn_ids") or []) if str(x).strip()]
+    turn_ids = [t for t in turn_ids if t in allowed_turn_ids]
+    if not turn_ids:
+        return None
+    conf_raw = item.get("confidence")
+    try:
+        confidence = float(conf_raw) if conf_raw is not None else None
+    except Exception:
+        confidence = None
+    out = {
+        "subject_ref": subject_ref,
+        "property": prop,
+        "value": value,
+        "raw_value": raw_value or None,
+        "confidence": confidence,
+        "time_hint": time_hint or None,
+        "negated": negated,
+        "source_turn_ids": turn_ids,
+    }
+    return out
 
 
 def _turn_id_for_turn(t: Dict[str, Any], idx: int) -> str:
@@ -294,6 +388,21 @@ def _clamp01_or_none(value: Any) -> Optional[float]:
     return v
 
 
+def _normalize_str_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else [value]
+    seen: set[str] = set()
+    out: List[str] = []
+    for it in items:
+        s = str(it).strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
 def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Optional[Dict[str, Any]]:
     summary = str(event.get("summary") or "").strip()
     if not summary:
@@ -314,6 +423,11 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
     evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
+    topic_path = str(event.get("topic_path") or "").strip() or None
+    tags = _normalize_str_list(event.get("tags"))
+    keywords = _normalize_str_list(event.get("keywords"))
+    time_bucket = _normalize_str_list(event.get("time_bucket"))
+    tags_vocab_version = str(event.get("tags_vocab_version") or "").strip() or None
     time_hint = str(event.get("time_hint") or "").strip() or None
     return {
         "summary": summary,
@@ -327,6 +441,11 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         "participants": participants,
         "time_hint": time_hint,
         "topic_id": topic_id,
+        "topic_path": topic_path,
+        "tags": tags or None,
+        "keywords": keywords or None,
+        "time_bucket": time_bucket or None,
+        "tags_vocab_version": tags_vocab_version,
     }
 
 
@@ -752,6 +871,13 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                 continue
             knowledge_norm.append(kn)
 
+        states_norm: List[Dict[str, Any]] = []
+        for it in parsed.get("states", []):
+            st = _normalize_state(it, allowed_turn_ids=allowed)
+            if st is None:
+                continue
+            states_norm.append(st)
+
         events_norm = _align_events_with_turns(
             events=events_norm,
             turns=[t for _, t in seg_turns],
@@ -763,7 +889,11 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
             embed_sem=embed_sem,
             embed_concurrency=embed_conc,
         )
-        return events_norm, knowledge_norm
+        try:
+            events_norm = normalize_events(events_norm)
+        except Exception:
+            pass
+        return events_norm, knowledge_norm, states_norm
 
     def _extract(turns: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         turns_list = list(turns or [])
@@ -771,13 +901,14 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
 
         all_events: List[Dict[str, Any]] = []
         all_knowledge: List[Dict[str, Any]] = []
+        all_states: List[Dict[str, Any]] = []
         per_session_counts: Dict[int, int] = {}
         max_events = int(settings.get("max_events_per_session", 0))
         concurrency = max(1, int(settings.get("event_extract_concurrency", 1)))
 
         if concurrency <= 1 or len(segments) <= 1:
             for seg_idx, (sess_idx, seg_turns) in enumerate(segments, start=1):
-                evs, kns = _extract_segment(seg_idx, sess_idx, list(seg_turns))
+                evs, kns, sts = _extract_segment(seg_idx, sess_idx, list(seg_turns))
                 if max_events > 0:
                     count = per_session_counts.get(sess_idx, 0)
                     remaining = max(0, max_events - count)
@@ -788,8 +919,9 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                         per_session_counts[sess_idx] = count + len(evs)
                 all_events.extend(evs)
                 all_knowledge.extend(kns)
+                all_states.extend(sts)
         else:
-            results: Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+            results: Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
             with ThreadPoolExecutor(max_workers=concurrency) as ex:
                 futures = {
                     ex.submit(_extract_segment, seg_idx, sess_idx, list(seg_turns)): seg_idx
@@ -799,7 +931,7 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                     seg_idx = futures[future]
                     results[seg_idx] = future.result()
             for seg_idx in sorted(results.keys()):
-                evs, kns = results[seg_idx]
+                evs, kns, sts = results[seg_idx]
                 sess_idx = segments[seg_idx - 1][0]
                 if max_events > 0:
                     count = per_session_counts.get(sess_idx, 0)
@@ -811,6 +943,7 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                         per_session_counts[sess_idx] = count + len(evs)
                 all_events.extend(evs)
                 all_knowledge.extend(kns)
+                all_states.extend(sts)
 
         if all_knowledge:
             dedup: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}
@@ -825,7 +958,7 @@ def build_dialog_tkg_unified_extractor_v1_from_env(
                 dedup[key] = dict(it)
             all_knowledge = list(dedup.values())
 
-        return {"events": all_events, "knowledge": all_knowledge}
+        return {"events": all_events, "knowledge": all_knowledge, "states": all_states}
 
     return _extract
 

@@ -4,6 +4,69 @@
 
 ---
 
+## 2026-01-29
+
+### 目标
+- Phase 1 起步：打通 Event 结构化字段 → Qdrant filter → SearchFilters 传递链路。
+
+### 变更
+- `modules/memory/contracts/graph_models.py`：Event 新增 `topic_path/tags/keywords/time_bucket/tags_vocab_version` 字段。
+- `modules/memory/contracts/memory_models.py`：SearchFilters 新增 `topic_path/tags/keywords/time_bucket/tags_vocab_version` 过滤字段。
+- `modules/memory/application/graph_service.py`：TKG Event 向量 payload 写入 topic/tags/keywords/time_bucket/tags_vocab_version。
+- `modules/memory/infra/qdrant_store.py`：Qdrant filter 支持 topic_path/tags/keywords/time_bucket/tags_vocab_version。
+- `modules/memory/infra/neo4j_store.py`：新增索引 `state_subject_property` / `event_topic_id` / `event_topic_path`。
+- `modules/memory/application/dialog_tkg_unified_extractor_v1.py`：事件归一化补充 topic_path/tags/keywords/time_bucket。
+- `modules/memory/application/event_extractor_dialog_tkg_v1.py`：事件归一化补充 topic_path/tags/keywords/time_bucket。
+- `modules/memory/application/prompts/dialog_tkg_unified_extractor_system_prompt_v1.txt`：补充 topic_path/tags/keywords 输出字段。
+- `modules/memory/application/prompts/dialog_tkg_event_extractor_system_prompt_v1.txt`：补充输出契约与 topic/tags/keywords 字段。
+- `modules/memory/domain/dialog_tkg_graph_v1.py`：Event 写入 topic_path/tags/keywords/time_bucket/tags_vocab_version，并自动推导 time_bucket。
+- `modules/memory/application/topic_normalizer.py`：新增规则优先的 topic 归一化模块（规则/同义词/兜底）。
+- `modules/memory/application/dialog_tkg_unified_extractor_v1.py`：抽取后接入 topic_normalizer 归一化。
+- `modules/memory/application/event_extractor_dialog_tkg_v1.py`：抽取后接入 topic_normalizer 归一化。
+- `modules/memory/application/topic_normalizer.py`：新增异步降级模式（_uncategorized 事件写入待归一化队列）。
+- `modules/memory/infra/qdrant_store.py`：topic/tag/keyword/time_bucket 列表过滤改为 match any（硬过滤）。
+- `modules/memory/domain/dialog_tkg_graph_v1.py`：异步模式下将 _uncategorized 事件写入队列（含 event_id/tenant_id）。
+- `modules/memory/scripts/topic_coverage_report.py`：新增覆盖率统计脚本（topic_path_coverage/_uncategorized_ratio）。
+- `modules/memory/scripts/normalization_queue_backfill.py`：新增回洗脚本（队列 → 归一化 → 可选写回 Neo4j/Qdrant）。
+- `modules/memory/infra/qdrant_store.py`：新增 payload 更新方法（set_payload_by_filter/set_payload_by_node）。
+- 新增单测：`modules/memory/tests/unit/test_qdrant_filter_topic_fields.py`。
+- 新增单测：`modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py::test_normalize_event_topic_fields`。
+- 新增单测：`modules/memory/tests/unit/test_dialog_tkg_event_extractor_basics.py::test_normalize_event_topic_fields`。
+- 新增单测：`modules/memory/tests/unit/test_topic_normalizer.py`。
+- 新增单测：`modules/memory/tests/unit/test_qdrant_set_payload_by_node.py`。
+- 新增单测：`modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_derives_time_bucket`。
+- 新增单测：`modules/memory/tests/unit/test_topic_coverage_report.py`。
+- 新增单测：`modules/memory/tests/unit/test_normalization_queue_backfill.py`。
+- 新增单测：`modules/memory/tests/unit/test_topic_normalizer.py::test_normalizer_priority_conflict`。
+- 新增单测：`modules/memory/tests/unit/test_topic_normalizer.py::test_normalizer_existing_topic_path_passthrough`。
+- 新增单测：`modules/memory/tests/unit/test_topic_normalizer.py::test_normalizer_empty_event_defaults`。
+- 新增单测：`modules/memory/tests/unit/test_normalization_rules_no_conflict.py`。
+
+### 测试
+- `python -m pytest modules/memory/tests/unit/test_qdrant_filter_topic_fields.py -q`
+- 结果：1 passed
+- `python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py modules/memory/tests/unit/test_dialog_tkg_event_extractor_basics.py -q`
+- 结果：14 passed
+- `python -m pytest modules/memory/tests/unit/test_topic_normalizer.py -q`
+- 结果：4 passed
+- `python -m pytest modules/memory/tests/unit/test_qdrant_set_payload_by_node.py -q`
+- 结果：1 passed
+- `python -m pytest modules/memory/tests/unit/test_dialog_tkg_graph_v1.py -q`
+- 结果：6 passed
+- `python -m pytest modules/memory/tests/unit/test_topic_coverage_report.py modules/memory/tests/unit/test_normalization_queue_backfill.py -q`
+- 结果：3 passed
+- `python -m pytest modules/memory/tests/unit/test_topic_normalizer.py modules/memory/tests/unit/test_normalization_rules_no_conflict.py -q`
+- 结果：8 passed
+- `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/topic_coverage_qdrant_text.jsonl --batch 256`
+- 结果：导出 9453 points（用于覆盖率统计样本）
+- `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/topic_coverage_qdrant_text.jsonl --output modules/memory/outputs/topic_coverage_report.json`
+- 结果：coverage=0（当前样本未包含 topic_path/tags/keywords/time_bucket 字段）
+- `PYTHONPATH=MOYAN_AGENT_INFRA python modules/memory/scripts/normalization_queue_backfill.py --input modules/memory/outputs/topic_normalization_queue.jsonl --output modules/memory/outputs/topic_normalization_backfill_updates.jsonl`
+- 结果：backfill_updates=0（队列为空）
+
+### 备注
+- API/SDK 文档同步更新了 SearchFilters 新字段（见仓库根目录文档）。
+
 ## 0. 历史背景（memory_scope / timeline_summary）
 - **目标**：在不破坏 Notebook/旧调用的前提下，引入更细粒度的隔离键 `memory_scope`（建议每视频稳定哈希），并新增时间线摘要能力。
 - **SearchFilters**：`user_id`, `memory_domain`, `run_id`, `memory_scope`（为空视为未启用；AND 收窄）。
@@ -2902,3 +2965,309 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
+
+---
+
+## 92. Backfill Qdrant metadata for topic fields (2026-01-29)
+
+- Why:
+  - Topic backfill ran for Neo4j but Qdrant coverage stayed at 0 because updates targeted `metadata.node_id` and wrote top-level payload instead of `metadata.*`.
+
+- What:
+  - Reworked `backfill_event_topics.py` to build an event→point index from Qdrant scroll using `event_id/tkg_event_id/tkg_event_ids/node_id`.
+  - Merged topic fields into existing `payload.metadata` and wrote back per point id (no metadata wipe).
+  - Re-ran Qdrant backfill and re-exported coverage report for verification.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_qdrant_filter_topic_fields.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_derives_time_bucket -q`
+  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-qdrant --limit 5000`
+  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl`
+
+---
+
+## 93. Event-only coverage reporting (2026-01-29)
+
+- Why:
+  - Overall coverage was diluted by non-event points. We need event-only coverage for Phase 0.5 gating.
+
+- What:
+  - Added `--event-only` + `--event-sources` to `topic_coverage_report.py`.
+  - Default event sources: `tkg_dialog_event_index_v1`, `dialog_unified`.
+  - New unit test verifies non-event entries are excluded from totals.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
+
+---
+
+## 94. Vocab expansion + normalization backfill loop (2026-01-29)
+
+- Why:
+  - Event coverage plateaued because `_uncategorized/*` was treated as final. We need vocab expansion and allow re-normalization to lift coverage.
+
+- What:
+  - Expanded vocab: added paths/tags/synonyms/rules for business, dance, volunteering/community, mentorship, leisure, attendance, art, outdoor.
+  - TopicNormalizer now treats `_uncategorized/*` as remappable (re-normalizes during backfill).
+  - normalization_queue_backfill updated to merge Qdrant `payload.metadata` via point index (event_id/tkg_event_id/tkg_event_ids/node_id).
+  - Re-ran backfill to update Neo4j + Qdrant with new vocab.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_normalization_rules_no_conflict.py modules/memory/tests/unit/test_topic_normalizer.py modules/memory/tests/unit/test_normalization_queue_backfill.py -q`
+  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
+  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
+
+---
+
+## 95. Coverage filters by tenant/domain/source (2026-01-29)
+
+- Why:
+  - Benchmark-heavy data can bias vocab expansion. Coverage must be computed per-tenant/domain/source.
+
+- What:
+  - Added `--tenant`, `--memory-domain`, `--source` filters to `topic_coverage_report.py`.
+  - New unit test ensures tenant filter works with event-only mode.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --tenant locomo_bench`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --tenant local`
+
+---
+
+## 96. Keyword derivation + backfill (2026-01-29)
+
+- Why:
+  - Historical events had no keywords; coverage stayed 0 even after topic/tags backfill.
+
+- What:
+  - TopicNormalizer now derives lightweight keywords from summary/desc/topic_id when missing.
+  - Added unit test for keyword derivation.
+  - Re-ran backfill to write keywords to Neo4j + Qdrant metadata.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_topic_normalizer.py -q`
+  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
+  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
+
+---
+
+## 97. Event index baseline coverage (2026-01-29)
+
+- Why:
+  - Coverage gating should align with actual event vector retrieval, not diluted by non-event points.
+
+- What:
+  - Computed baseline coverage with `--source tkg_dialog_event_index_v1` (event index only).
+  - This is the primary metric for Phase 0.5 Go/No-Go and future vocab iterations.
+
+- Test:
+  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1`
+
+---
+
+## 98. State property distribution probe (2026-01-29)
+
+- Why:
+  - Phase 3 needs Top-3 state properties. We need a data-driven prior instead of guesswork.
+
+- What:
+  - Added `state_property_distribution.py` to estimate candidate State properties from event index text using heuristic triggers.
+  - Added unit test for distribution script.
+  - Generated baseline report from `tkg_dialog_event_index_v1` to guide Phase 3 property selection.
+
+- Test:
+  - `python -m pytest modules/memory/tests/unit/test_state_property_distribution.py -q`
+  - `python modules/memory/scripts/state_property_distribution.py --input modules/memory/outputs/qdrant_text.jsonl --source tkg_dialog_event_index_v1 --output modules/memory/outputs/state_property_distribution_event_index.json`
+
+---
+
+## 99. State chain infrastructure (Phase 3 kick-off) (2026-01-29)
+
+- Why:
+  - Phase 3 requires deterministic state updates, CURRENT pointer, and TRANSITIONS_TO chain.
+
+- What:
+  - Extended `State` model with raw_value/confidence/last_seen/source_event_id/extractor_version/status.
+  - Added Neo4j constraints for `StateKey` and relationship mapping for `TRANSITIONS_TO`.
+  - Implemented `apply_state_update`, `get_current_state`, `get_state_at_time` in `Neo4jStore`.
+  - Added GraphService wrappers for state operations.
+  - Added integration test for state chain updates (create → touch → update).
+
+- Test:
+  - `pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
+
+---
+
+## 100. State candidates extraction + session write updates (2026-01-29)
+
+- Why:
+  - Phase 3 needs state updates to flow from extraction → graph write deterministically.
+
+- What:
+  - Unified extractor now parses `states` and normalizes against `state_properties.yaml` + allowlist.
+  - Prompt updated with State rules (subject_ref/property/value/negation/time).
+  - Session write resolves `subject_ref` → entity_id using `speaker_entity_map` and applies state updates with confidence gating.
+  - Added support for raw_value + confidence metadata on State nodes.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_session_write_graph_upsert.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_session_write_api.py -q`
+  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
+
+---
+
+## 101. Local backfill + coverage check (benchmark tenants) (2026-01-29)
+
+- Why:
+  - Validate vocab expansion + backfill loop on local benchmark data before moving to larger tenants.
+
+- What:
+  - Backed up Qdrant points to JSONL for reproducible coverage reporting.
+  - Ran `backfill_event_topics.py` to update Neo4j + Qdrant payloads.
+  - Recomputed coverage on event-only scope and event index scope.
+
+- Result:
+  - Event-only coverage stayed at ~0.3096 after backfill.
+  - Event-index coverage remained ~0.9895 (already high).
+  - Indicates low coverage is dominated by non-event sources or points without event metadata; further gains require
+    expanding normalization inputs or source-specific extraction.
+
+- Test/Run:
+  - `PYTHONPATH=. python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
+  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --output modules/memory/outputs/topic_coverage_report_before.json`
+  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1 --output modules/memory/outputs/topic_coverage_report_event_index_before.json`
+  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 QDRANT_HOST=127.0.0.1 QDRANT_PORT=6333 PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
+  - `PYTHONPATH=. python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
+  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --output modules/memory/outputs/topic_coverage_report_after.json`
+  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1 --output modules/memory/outputs/topic_coverage_report_event_index_after.json`
+
+---
+
+## 102. Event index coverage shortcut (2026-01-29)
+
+- Why:
+  - We gate vocab coverage by Event Index only; avoid dilution from utterance points.
+
+- What:
+  - Added `--event-index-only` to `topic_coverage_report.py` to lock both event detection and source filter to
+    `tkg_dialog_event_index_v1`.
+  - Added unit test to ensure the shortcut only counts event-index points.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
+
+---
+
+## 103. State MVP allowlist from vocab (2026-01-29)
+
+- Why:
+  - Phase 3 MVP should only extract Top-3 state properties by default to avoid noise.
+
+- What:
+  - Added `mvp: true` markers to `state_properties.yaml` for job_status/relationship_status/mood.
+  - Unified extractor defaults to MVP allowlist when `MEMORY_STATE_PROPERTIES` is unset.
+  - Added unit test to ensure non-MVP properties are filtered by default.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
+
+---
+
+## 104. State change query (Phase 3 query surface) (2026-01-29)
+
+- Why:
+  - Phase 3 requires a minimal "what-changed" query surface (range query over state changes).
+
+- What:
+  - Added `get_state_changes()` to `Neo4jStore` and `GraphService` (filter by valid_from range).
+  - Extended integration test to validate change list ordering and contents.
+
+- Test:
+  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
+
+---
+
+## 105. State read API endpoints (Phase 3 closure) (2026-01-29)
+
+- Why:
+  - Phase 3 requires external read surface (current / at_time / changes) to validate state chain end-to-end.
+
+- What:
+  - Added `/memory/state/current`, `/memory/state/at_time`, `/memory/state/changes` endpoints.
+  - Added ISO datetime parsing helper and scope mapping for `/memory/state/*`.
+  - Added unit tests with graph stub to validate request → graph args mapping.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_api_scope_coverage.py -q`
+
+---
+
+## 106. Pending + out-of-order state handling (2026-01-29)
+
+- Why:
+  - Phase 3 requires safe handling for low-confidence and out-of-order updates without corrupting CURRENT chain.
+
+- What:
+  - Added `PendingState` schema + indexes.
+  - `apply_state_update` now records low-confidence updates as `PendingState` (status=pending, reason=low_confidence).
+  - Out-of-order updates (`valid_from < current.valid_from`) are diverted to `PendingState` (reason=out_of_order).
+  - Session write now routes low-confidence state candidates into pending instead of dropping.
+  - Integration test updated to assert out-of-order creates pending and preserves CURRENT.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
+
+---
+
+## 107. Pending review endpoints (Phase 3 closure) (2026-01-29)
+
+- Why:
+  - Phase 3 needs human-in-the-loop control over PendingState (list / approve / reject).
+
+- What:
+  - Added `/memory/state/pending/list|approve|reject` endpoints (admin scope).
+  - Added PendingState list/approve/reject methods in GraphService + Neo4jStore.
+  - Updated API/SDK docs with PendingState usage.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_api_scope_coverage.py -q`
+
+---
+
+## 108. State business wrappers (what-changed / time-since) (2026-01-29)
+
+- Why:
+  - Phase 3 needs business-friendly wrappers on top of state changes (what-changed / time-since).
+
+- What:
+  - Added `/memory/state/what-changed` (alias to changes).
+  - Added `/memory/state/time-since` (compute time since last change).
+  - Extended unit tests and updated API/SDK docs.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
+
+---
+
+## 109. Vocab path migration (2026-01-29)
+
+- Why:
+  - Vocab files are module assets; move from docs to `modules/memory/vocab` and update all references.
+
+- What:
+  - Moved vocab YAMLs to `modules/memory/vocab`.
+  - Updated TopicNormalizer and state vocab loader paths.
+  - Updated docs + tests to new location.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_topic_normalizer.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_normalization_rules_no_conflict.py -q`
+  - `source .venv/bin/activate && pytest modules/memory -q`

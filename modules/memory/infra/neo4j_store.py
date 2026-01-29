@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Callable, Iterable
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from modules.memory.contracts.memory_models import MemoryEntry, Edge
 from modules.memory.contracts.graph_models import (
     MediaSegment,
@@ -126,9 +126,16 @@ class Neo4jStore:
                     "CREATE CONSTRAINT utterance_id IF NOT EXISTS FOR (n:UtteranceEvidence) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT region_id IF NOT EXISTS FOR (n:SpatioTemporalRegion) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT state_id IF NOT EXISTS FOR (n:State) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT pending_state_id IF NOT EXISTS FOR (n:PendingState) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT pending_equiv_id IF NOT EXISTS FOR (n:PendingEquiv) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
+                    "CREATE INDEX state_subject_property IF NOT EXISTS FOR (n:State) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE INDEX pending_state_subject_property IF NOT EXISTS FOR (n:PendingState) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE CONSTRAINT state_key_unique IF NOT EXISTS FOR (n:StateKey) REQUIRE (n.tenant_id, n.subject_id, n.property) IS UNIQUE",
+                    "CREATE INDEX state_key_subject_property IF NOT EXISTS FOR (n:StateKey) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE INDEX event_topic_id IF NOT EXISTS FOR (n:Event) ON (n.tenant_id, n.topic_id)",
+                    "CREATE INDEX event_topic_path IF NOT EXISTS FOR (n:Event) ON (n.tenant_id, n.topic_path)",
                     f"CREATE CONSTRAINT memory_node_id IF NOT EXISTS FOR (n:{MEMORY_NODE_LABEL}) REQUIRE n.id IS UNIQUE",
                     # P0: Graph-first retrieval wants fast text lookup. Best-effort fulltext indexes (Neo4j 5 syntax).
                     "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
@@ -453,6 +460,7 @@ class Neo4jStore:
                         "TEMPORALLY_CONTAINS": ("TimeSlice", "Event"),
                         "SPATIALLY_CONTAINS": ("SpatioTemporalRegion", "Entity"),
                         "HAS_STATE": ("Entity", "State"),
+                        "TRANSITIONS_TO": ("State", "State"),
                         "DERIVED_FROM": ("Knowledge", "Event"),
                         "EQUIV": ("Entity", "Entity"),
                     }
@@ -529,7 +537,6 @@ class Neo4jStore:
             return []
         if not self._driver:
             return []
-
         filters = ["s.tenant_id = $tenant"]
         params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
         if source_id:
@@ -561,6 +568,647 @@ class Neo4jStore:
                 return [dict(row) for row in rows]
         except Exception:
             return []
+
+    async def apply_state_update(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        value: str,
+        valid_from: Optional[datetime] = None,
+        raw_value: Optional[str] = None,
+        confidence: Optional[float] = None,
+        source_event_id: Optional[str] = None,
+        user_id: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        status: Optional[str] = None,
+        pending_reason: Optional[str] = None,
+        extractor_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._apply_state_update_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            value=value,
+            valid_from=valid_from,
+            raw_value=raw_value,
+            confidence=confidence,
+            source_event_id=source_event_id,
+            user_id=user_id,
+            memory_domain=memory_domain,
+            status=status,
+            pending_reason=pending_reason,
+            extractor_version=extractor_version,
+        )
+
+    def _apply_state_update_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        value: str,
+        valid_from: Optional[datetime] = None,
+        raw_value: Optional[str] = None,
+        confidence: Optional[float] = None,
+        source_event_id: Optional[str] = None,
+        user_id: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        status: Optional[str] = None,
+        pending_reason: Optional[str] = None,
+        extractor_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        import uuid
+
+        if not self._driver:
+            return {"status": "skipped", "applied": False}
+
+        def _coerce_dt(dt: Optional[datetime]) -> datetime:
+            if dt is None:
+                return datetime.now(self._tz_utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=self._tz_utc)
+            return dt.astimezone(self._tz_utc)
+
+        t = _coerce_dt(valid_from)
+        t_minus = t - timedelta(milliseconds=1)
+        now = datetime.now(self._tz_utc)
+        state_id = f"state::{subject_id}::{property}::{int(t.timestamp()*1000)}::{uuid.uuid4().hex[:6]}"
+        pending_id = f"pstate::{subject_id}::{property}::{int(t.timestamp()*1000)}::{uuid.uuid4().hex[:6]}"
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                tx = sess.begin_transaction()
+                if status == "pending" or pending_reason:
+                    tx.run(
+                        "MERGE (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "SET k.updated_at = $now, k.lock = coalesce(k.lock, 0) + 1 ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        now=now,
+                    )
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (p:PendingState {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, source_event_id: $source_event_id, "
+                        "extractor_version: $extractor_version, status: $status, pending_reason: $pending_reason, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=pending_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status=status or "pending",
+                        pending_reason=pending_reason or "manual",
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_PENDING_STATE]->(p) "
+                        "MERGE (k)-[:PENDING]->(p) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=pending_id,
+                    )
+                    tx.commit()
+                    return {"status": "pending", "pending": True, "pending_id": pending_id, "applied": False}
+                tx.run(
+                    "MERGE (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "SET k.updated_at = $now, k.lock = coalesce(k.lock, 0) + 1 ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    now=now,
+                )
+                cur = tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "RETURN cur.id AS id, cur.value AS value, cur.valid_from AS valid_from",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                ).single()
+
+                if not cur:
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (s:State {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, valid_to: null, last_seen_at: $t, "
+                        "source_event_id: $source_event_id, extractor_version: $extractor_version, status: $status, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=state_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status=status,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_STATE]->(s) "
+                        "MERGE (k)-[:HAS_STATE]->(s) "
+                        "MERGE (k)-[:CURRENT]->(s) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=state_id,
+                    )
+                    tx.commit()
+                    return {"status": "created", "state_id": state_id, "applied": True}
+
+                cur_valid_from = cur.get("valid_from")
+                if cur_valid_from and t < cur_valid_from:
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (p:PendingState {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, source_event_id: $source_event_id, "
+                        "extractor_version: $extractor_version, status: $status, pending_reason: $pending_reason, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=pending_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status="pending",
+                        pending_reason="out_of_order",
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_PENDING_STATE]->(p) "
+                        "MERGE (k)-[:PENDING]->(p) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=pending_id,
+                    )
+                    tx.commit()
+                    return {
+                        "status": "pending",
+                        "pending": True,
+                        "pending_id": pending_id,
+                        "reason": "out_of_order",
+                        "applied": False,
+                    }
+
+                if str(cur.get("value")) == str(value):
+                    tx.run(
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                        "SET cur.last_seen_at = $t, cur.updated_at = $now ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        t=t,
+                        now=now,
+                    )
+                    tx.commit()
+                    return {"status": "touched", "state_id": cur.get("id"), "applied": True}
+
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "SET cur.valid_to = $t_minus, cur.updated_at = $now ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    t_minus=t_minus,
+                    now=now,
+                )
+                tx.run(
+                    "CREATE (s:State {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                    "raw_value: $raw_value, confidence: $confidence, valid_from: $t, valid_to: null, last_seen_at: $t, "
+                    "source_event_id: $source_event_id, extractor_version: $extractor_version, status: $status, "
+                    "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                    id=state_id,
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    value=value,
+                    raw_value=raw_value,
+                    confidence=confidence,
+                    t=t,
+                    source_event_id=source_event_id,
+                    extractor_version=extractor_version,
+                    status=status,
+                    user_id=user_id,
+                    memory_domain=memory_domain,
+                    now=now,
+                )
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "MERGE (cur)-[r:TRANSITIONS_TO]->(s) "
+                    "SET r.at = $t "
+                    "SET r.by_event_id = coalesce($source_event_id, r.by_event_id) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                    t=t,
+                    source_event_id=source_event_id,
+                )
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[r:CURRENT]->(cur:State) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "DELETE r "
+                    "MERGE (k)-[:CURRENT]->(s) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                )
+                tx.run(
+                    "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                    "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    user_id=user_id,
+                    memory_domain=memory_domain,
+                )
+                tx.run(
+                    "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "MERGE (e)-[:HAS_STATE]->(s) "
+                    "MERGE (k)-[:HAS_STATE]->(s) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                )
+                tx.commit()
+                return {"status": "updated", "state_id": state_id, "previous_state_id": cur.get("id"), "applied": True}
+        except Exception as exc:
+            try:
+                self._logger.error("neo4j.apply_state_update.failed", extra={"status": "error", "reason": str(exc)})
+            except Exception:
+                pass
+            return {"status": "error", "applied": False, "error": str(exc)}
+
+    async def get_current_state(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_current_state_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+        )
+
+    def _get_current_state_sync(self, *, tenant_id: str, subject_id: str, property: str) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(s:State) "
+                    "RETURN s AS state LIMIT 1",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("state")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                return props
+        except Exception:
+            return None
+
+    async def get_state_at_time(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        t: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_state_at_time_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            t=t,
+        )
+
+    def _get_state_at_time_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        t: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            tt = t
+            if tt.tzinfo is None:
+                tt = tt.replace(tzinfo=self._tz_utc)
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (s:State {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "WHERE s.valid_from <= $t AND (s.valid_to IS NULL OR s.valid_to > $t) "
+                    "RETURN s AS state ORDER BY s.valid_from DESC LIMIT 1",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    t=tt,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("state")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                return props
+        except Exception:
+            return None
+
+    async def get_state_changes(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 200,
+        order: str = "asc",
+    ) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_state_changes_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            start=start,
+            end=end,
+            limit=limit,
+            order=order,
+        )
+
+    def _get_state_changes_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 200,
+        order: str = "asc",
+    ) -> List[Dict[str, Any]]:
+        if not self._driver:
+            return []
+        try:
+            st = start
+            if st and st.tzinfo is None:
+                st = st.replace(tzinfo=self._tz_utc)
+            ed = end
+            if ed and ed.tzinfo is None:
+                ed = ed.replace(tzinfo=self._tz_utc)
+            filters = [
+                "s.tenant_id = $tenant",
+                "s.subject_id = $subject",
+                "s.property = $prop",
+            ]
+            params: Dict[str, Any] = {
+                "tenant": tenant_id,
+                "subject": subject_id,
+                "prop": property,
+                "limit": int(limit),
+            }
+            if st is not None:
+                filters.append("s.valid_from >= $start")
+                params["start"] = st
+            if ed is not None:
+                filters.append("s.valid_from <= $end")
+                params["end"] = ed
+            order_dir = "DESC" if str(order).lower().startswith("desc") else "ASC"
+            cypher = (
+                "MATCH (s:State) WHERE " + " AND ".join(filters) +
+                f" RETURN s AS state ORDER BY s.valid_from {order_dir} LIMIT $limit"
+            )
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, **params)
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    node = row.get("state")
+                    if not node:
+                        continue
+                    props = dict(node)
+                    props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                    props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                    props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def get_pending_state(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_pending_state_sync,
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+        )
+
+    def _get_pending_state_sync(self, *, tenant_id: str, pending_id: str) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) RETURN p AS pending LIMIT 1",
+                    tenant=tenant_id,
+                    id=pending_id,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("pending")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                return props
+        except Exception:
+            return None
+
+    async def list_pending_states(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: Optional[str] = None,
+        property: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._list_pending_states_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            status=status,
+            limit=limit,
+        )
+
+    def _list_pending_states_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: Optional[str] = None,
+        property: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        if not self._driver:
+            return []
+        try:
+            filters = ["p.tenant_id = $tenant"]
+            params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
+            if subject_id:
+                filters.append("p.subject_id = $subject")
+                params["subject"] = subject_id
+            if property:
+                filters.append("p.property = $prop")
+                params["prop"] = property
+            if status:
+                filters.append("p.status = $status")
+                params["status"] = status
+            cypher = (
+                "MATCH (p:PendingState) WHERE " + " AND ".join(filters) +
+                " RETURN p AS pending ORDER BY p.created_at DESC LIMIT $limit"
+            )
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, **params)
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    node = row.get("pending")
+                    if not node:
+                        continue
+                    props = dict(node)
+                    props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def update_pending_state_status(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        status: str,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._update_pending_state_status_sync,
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+            status=status,
+            note=note,
+        )
+
+    def _update_pending_state_status_sync(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        status: str,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            now = datetime.now(self._tz_utc)
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                    "SET p.status = $status, p.resolution_note = $note, p.resolved_at = $now, p.updated_at = $now "
+                    "RETURN p AS pending",
+                    tenant=tenant_id,
+                    id=pending_id,
+                    status=status,
+                    note=note,
+                    now=now,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("pending")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                return props
+        except Exception:
+            return None
 
 
     def _dt_to_iso(self, val: Any) -> Optional[str]:

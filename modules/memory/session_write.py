@@ -385,6 +385,41 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     return dt
 
 
+def _turn_id_for_turn(t: Dict[str, Any], idx: int) -> str:
+    dia_id = str(t.get("dia_id") or "").strip()
+    if dia_id:
+        return dia_id
+    turn_id = str(t.get("turn_id") or "").strip()
+    if turn_id:
+        return turn_id
+    return f"t{idx}"
+
+
+def _build_turn_time_map(turns: Sequence[Dict[str, Any]]) -> Dict[str, datetime]:
+    out: Dict[str, datetime] = {}
+    for idx, t in enumerate(turns or [], start=1):
+        tid = _turn_id_for_turn(t, idx)
+        dt = _parse_iso_dt(t.get("timestamp_iso"))
+        if dt is not None:
+            out[tid] = dt
+    return out
+
+
+def _resolve_state_subject_id(subject_ref: str, speaker_map: Dict[str, str]) -> Optional[str]:
+    if not subject_ref:
+        return None
+    if subject_ref in speaker_map:
+        return speaker_map.get(subject_ref)
+    low = subject_ref.lower()
+    if low in speaker_map:
+        return speaker_map.get(low)
+    # fallback: case-insensitive match
+    for k, v in speaker_map.items():
+        if str(k).lower() == low:
+            return v
+    return None
+
+
 def _fill_turn_timestamps(
     turns: List[Dict[str, Any]],
     *,
@@ -653,8 +688,10 @@ async def session_write(
         # 4) Unified TKG extraction (events + knowledge) via single LLM call series.
         facts_raw: List[Dict[str, Any]] = []
         events_raw: List[Dict[str, Any]] = []
+        states_raw: List[Dict[str, Any]] = []
         facts_skipped_reason: Optional[str] = None
         events_skipped_reason: Optional[str] = None
+        states_skipped_reason: Optional[str] = None
         event_stats: Dict[str, int] = {}
 
         if not extract:
@@ -693,9 +730,11 @@ async def session_write(
                         events_raw = list(out.get("events") or [])
                     if write_facts:
                         facts_raw = list(out.get("knowledge") or [])
+                    states_raw = list(out.get("states") or [])
                 else:
                     facts_raw = []
                     events_raw = []
+                    states_raw = []
 
                 if not write_facts:
                     facts_skipped_reason = "write_facts_disabled"
@@ -706,6 +745,8 @@ async def session_write(
             trace["facts_skipped_reason"] = facts_skipped_reason
         if events_skipped_reason:
             trace["events_skipped_reason"] = events_skipped_reason
+        if states_skipped_reason:
+            trace["states_skipped_reason"] = states_skipped_reason
 
         if extra_facts:
             facts_raw.extend([dict(x) for x in extra_facts if isinstance(x, dict)])
@@ -718,6 +759,8 @@ async def session_write(
             trace["events_count"] = len(events_raw)
             if event_stats:
                 trace["event_stats"] = dict(event_stats)
+        if states_raw:
+            trace["states_count"] = len(states_raw)
 
         # 4.5) Prepare TKG graph build + utterance vector index entries (pure; no I/O).
         # Note: we upsert the graph BEFORE vector writes to avoid leaving a "vector-only" partial state
@@ -871,6 +914,84 @@ async def session_write(
         trace["graph_upsert_status"] = graph_status
         if graph_error:
             trace["graph_upsert_error"] = graph_error
+
+        # 4.8) Apply state updates (Phase 3 MVP) after graph upsert.
+        state_updates = {
+            "applied": 0,
+            "pending": 0,
+            "pending_low_conf": 0,
+            "pending_out_of_order": 0,
+            "skipped_no_subject": 0,
+            "skipped_no_graph": 0,
+            "skipped_error": 0,
+        }
+        if states_raw:
+            graph_store = getattr(store, "graph", None)
+            if graph_status != "ok" or graph_store is None or not callable(getattr(graph_store, "apply_state_update", None)):
+                state_updates["skipped_no_graph"] = len(states_raw)
+            else:
+                speaker_map = {}
+                try:
+                    speaker_map = dict(tkg_build.graph_ids.get("speaker_entity_map") or {}) if tkg_build is not None else {}
+                except Exception:
+                    speaker_map = {}
+                # include lower-case keys for matching
+                for k, v in list(speaker_map.items()):
+                    speaker_map.setdefault(str(k).lower(), v)
+                turn_time_map = _build_turn_time_map(turns_norm)
+                ref_dt = _parse_iso_dt(reference_time_iso) if reference_time_iso else None
+                try:
+                    conf_threshold = float(os.getenv("MEMORY_STATE_CONFIDENCE_THRESHOLD", "0.8"))
+                except Exception:
+                    conf_threshold = 0.8
+                for st in states_raw:
+                    try:
+                        subject_ref = str(st.get("subject_ref") or "").strip()
+                        subject_id = _resolve_state_subject_id(subject_ref, speaker_map)
+                        if not subject_id:
+                            state_updates["skipped_no_subject"] += 1
+                            continue
+                        conf = st.get("confidence")
+                        try:
+                            conf_val = float(conf) if conf is not None else None
+                        except Exception:
+                            conf_val = None
+                        low_conf = conf_val is not None and conf_val < conf_threshold
+                        # resolve valid_from from source_turn_ids
+                        valid_from = None
+                        for tid in st.get("source_turn_ids") or []:
+                            dt = turn_time_map.get(str(tid))
+                            if dt is not None:
+                                valid_from = dt
+                                break
+                        if valid_from is None:
+                            valid_from = ref_dt or datetime.now(timezone.utc)
+                        res = await graph_store.apply_state_update(
+                            tenant_id=str(tenant_id),
+                            subject_id=str(subject_id),
+                            property=str(st.get("property") or ""),
+                            value=str(st.get("value") or ""),
+                            raw_value=st.get("raw_value"),
+                            confidence=conf_val,
+                            valid_from=valid_from,
+                            source_event_id=st.get("source_event_id"),
+                            user_id=list(user_tokens_norm),
+                            memory_domain=str(memory_domain),
+                            status="pending" if low_conf else st.get("status"),
+                            pending_reason="low_confidence" if low_conf else None,
+                            extractor_version=st.get("extractor_version"),
+                        )
+                        if res.get("pending"):
+                            state_updates["pending"] += 1
+                            if res.get("reason") == "out_of_order":
+                                state_updates["pending_out_of_order"] += 1
+                            if low_conf:
+                                state_updates["pending_low_conf"] += 1
+                        else:
+                            state_updates["applied"] += 1
+                    except Exception:
+                        state_updates["skipped_error"] += 1
+                trace["state_updates"] = dict(state_updates)
 
         # 5) Build vector entries to write:
         # - fact/knowledge index entries (semantic, benchmark-compatible)

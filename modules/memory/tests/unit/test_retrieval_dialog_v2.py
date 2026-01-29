@@ -13,7 +13,7 @@ class _StubStoreV2:
     async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
         self.calls.append({"api": "search", "topk": topk, "filters": filters.model_dump(exclude_none=True) if filters else None})
         src = list((filters.source or []) if filters else [])
-        if src == ["tkg_dialog_event_index_v1"]:
+        if set(src) == {"tkg_dialog_event_index_v1"} or set(src) == {"tkg_dialog_event_index_v1", "dialog_session_write_v1"}:
             hits = [
                 Hit(
                     id="e1",
