@@ -19,7 +19,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Builder - Install dependencies with uv (CPU-only)
 # -----------------------------------------------------------------------------
-FROM python:3.11-slim AS builder
+FROM swr.cn-east-3.myhuaweicloud.com/temp_omni/python-base:3.11-slim AS builder
 
 # Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
@@ -64,7 +64,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime - Minimal production image (CPU-only)
 # -----------------------------------------------------------------------------
-FROM python:3.11-slim AS runtime
+FROM swr.cn-east-3.myhuaweicloud.com/temp_omni/python-base:3.11-slim AS runtime
+
 
 # Labels for container metadata
 LABEL org.opencontainers.image.title="MOYAN Memory API"
