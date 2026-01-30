@@ -817,6 +817,14 @@ class GraphService:
     ) -> dict:
         return await self.store.build_cooccurs_from_timeslices(tenant_id=tenant_id, min_weight=min_weight)
 
+    async def build_cooccurs_from_events(
+        self,
+        *,
+        tenant_id: str,
+        min_weight: float = 1.0,
+    ) -> dict:
+        return await self.store.build_cooccurs_from_events(tenant_id=tenant_id, min_weight=min_weight)
+
     async def build_first_meetings(
         self,
         *,

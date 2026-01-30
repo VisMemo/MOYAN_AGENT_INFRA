@@ -3349,3 +3349,90 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_time_since.py -q`
+
+---
+
+## 115. Phase 5 evaluation plan + scripts (2026-01-29)
+
+- Why:
+  - Establish measurable quality gates for Phase 4 semantic APIs.
+
+- What:
+  - Added Phase 5 evaluation plan doc with metrics/thresholds.
+  - Added ground-truth template samples under `modules/memory/data/phase5/ground_truth`.
+  - Added Phase 5 evaluation scripts + shared metrics/utils.
+  - Added unit tests for metrics helpers.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_phase5_metrics.py -q`
+
+---
+
+## 116. Phase 5 LoCoMo ground-truth + eval wiring (2026-01-30)
+
+- Why:
+  - Run Phase 5 evaluation on real LoCoMo ingest (conv-26) after LLM extraction,
+    and align eval payloads with API limit semantics.
+
+- What:
+  - Added `build_locomo_ground_truth.py` to generate Phase 5 ground truth from Neo4j
+    (topic-timeline/time-since/entity-profile/relations/quotes).
+  - Updated `eval_entity_profile.py` to pass facts/relations/events limits inferred from samples.
+  - Updated `eval_quotes.py` to pass limit inferred from samples.
+
+- Test:
+  - `python modules/memory/scripts/phase5/build_locomo_ground_truth.py --tenant-id locomo_bench_phase5 --user-token locomo_user_conv-26`
+  - `python modules/memory/scripts/phase5/eval_entity_profile.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/entity_profile.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5`
+  - `python modules/memory/scripts/phase5/eval_quotes.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/quotes.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5`
+
+---
+
+## 117. Phase 5 LoCoMo evaluation summary + coverage alignment (2026-01-30)
+
+- Why:
+  - Provide a clear Phase 5 outcome summary aligned to coverage and API quality thresholds.
+
+- What:
+  - Added a consolidated Phase 5 report for LoCoMo conv-26 with pass/fail against thresholds:
+    `modules/memory/outputs/phase5/locomo_conv26_phase5/phase5_report.md`.
+  - Included coverage metrics (topic_path/tags/keywords/_uncategorized) and API results,
+    plus the root cause for entity-profile relations (missing CO_OCCURS_WITH edges).
+
+- Test:
+  - N/A (report-only).
+
+---
+
+## 118. Build CO_OCCURS_WITH from Event co-occurrence (2026-01-30)
+
+- Why:
+  - Entity-profile relations rely on `CO_OCCURS_WITH`, but LoCoMo ingest lacks TimeSlice-based cooccurs.
+  - Add Event-based cooccurrence builder to close Phase 5 relations gap.
+
+- What:
+  - Added Neo4j builder `build_cooccurs_from_events` (Event → INVOLVES → Entity pairs).
+  - Extended graph service and admin endpoint `POST /graph/v0/admin/build_cooccurs` with `mode=timeslice|event`.
+  - Updated docs: graph_v0 usage, API quickstart, retrieval workflow, developer API doc, SDK usage.
+  - Added unit test for event mode routing in graph admin endpoint.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_graph_api_endpoints.py -q`
+
+---
+
+## 119. Phase 5 cooccurs rebuild + entity_profile eval fix (2026-01-30)
+
+- Why:
+  - Build `CO_OCCURS_WITH` from Event co-involvement to unblock entity-profile relations.
+  - Align eval precision with expected entity_id matching.
+
+- What:
+  - Restarted server to load event-mode cooccurs builder, executed:
+    - `POST /graph/v0/admin/build_cooccurs` with `mode=event` (tenant: locomo_bench_phase5).
+  - Updated entity-profile evaluation to prefer `entity_id` over `name`.
+  - Rebuilt LoCoMo ground truth and re-ran Phase 5 evaluation.
+  - Updated Phase 5 report.
+
+- Test:
+  - `PYTHONPATH=. python modules/memory/scripts/phase5/build_locomo_ground_truth.py --tenant-id locomo_bench_phase5 --user-token locomo_user_conv-26 --output-dir modules/memory/data/phase5/ground_truth/locomo_conv26_phase5`
+  - `PYTHONPATH=. python modules/memory/scripts/phase5/eval_entity_profile.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/entity_profile.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5 --output modules/memory/outputs/phase5/locomo_conv26_phase5/entity_profile_report.json`

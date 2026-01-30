@@ -353,7 +353,7 @@ Typed TKG Graph 的每个节点也有 `id`，但它不是 MemoryEntry.id 的必�
 - 管理构建
   - `POST /graph/v0/admin/build_event_relations`
   - `POST /graph/v0/admin/build_timeslices`
-  - `POST /graph/v0/admin/build_cooccurs`
+  - `POST /graph/v0/admin/build_cooccurs`（`mode=timeslice|event`）
 
 ### 5.9 管理/运维
 

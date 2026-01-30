@@ -3626,6 +3626,7 @@ async def graph_build_timeslices(body: BuildTimeSlicesBody, request: Request):
 
 class BuildCooccursBody(BaseModel):
     min_weight: float = 1.0
+    mode: Optional[str] = None  # timeslice|event
 
 
 class BuildFirstMeetingsBody(BaseModel):
@@ -3638,10 +3639,19 @@ async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
     tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
-        res = await graph_svc.build_cooccurs_from_timeslices(
-            tenant_id=tenant_id,
-            min_weight=body.min_weight,
-        )
+        mode = str(body.mode or "timeslice").strip().lower()
+        if mode in {"event", "events"}:
+            res = await graph_svc.build_cooccurs_from_events(
+                tenant_id=tenant_id,
+                min_weight=body.min_weight,
+            )
+        elif mode in {"timeslice", "timeslices"}:
+            res = await graph_svc.build_cooccurs_from_timeslices(
+                tenant_id=tenant_id,
+                min_weight=body.min_weight,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="invalid_cooccurs_mode")
         _record_graph_metrics("admin.cooccurs", started)
         return {"result": res}
     except Exception:

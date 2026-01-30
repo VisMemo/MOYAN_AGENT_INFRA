@@ -93,7 +93,7 @@ Memory API 基于 FastAPI，主要端点如下（`modules/memory/api/server.py`�
 - 管理/治理端点（需 auth）：  
   - `POST /graph/v0/admin/build_event_relations`  
   - `POST /graph/v0/admin/build_timeslices`  
-  - `POST /graph/v0/admin/build_cooccurs`  
+  - `POST /graph/v0/admin/build_cooccurs`（`mode=timeslice|event`）  
   - `POST /graph/v0/admin/ttl/cleanup`  
   - `GET  /graph/v0/admin/export_srot`
 
@@ -257,4 +257,3 @@ Prometheus 告警示例：`modules/memory/observability/alerts/memory_rules.yml`
   - 本文档列出的 Python API / HTTP 路径 / 配置键视为**稳定面**；  
   - 破坏性变更需通过：新增版本化路径（如 `/graph/v1/*`）、新增方法名或新增配置键来承载。  
 - `PROCESS.md` 将持续记录各版本对这些契约的新增/扩展点，作为代码与文档之间的桥梁。
-

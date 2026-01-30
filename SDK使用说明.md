@@ -742,3 +742,20 @@ curl -sS "http://127.0.0.1:8000/api/list" \
 curl -sS "http://127.0.0.1:8000/api/list?category=search" \
   -H "X-Tenant-ID: demo_tenant"
 ```
+
+## 16. 图谱维护（管理员）
+
+如需构建实体共现关系（`CO_OCCURS_WITH`），可调用图谱管理端点（需 `memory.admin` 或签名）：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/graph/v0/admin/build_cooccurs" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"min_weight":1,"mode":"event"}'
+```
+
+`mode` 说明：
+- `timeslice`：基于 TimeSlice 覆盖聚合共现  
+- `event`：基于 Event 共现聚合  
+
+更多细节见 `开发者API 说明文档.md`。
