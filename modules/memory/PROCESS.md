@@ -3271,3 +3271,81 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_normalization_rules_no_conflict.py -q`
   - `source .venv/bin/activate && pytest modules/memory -q`
+
+---
+
+## 110. Topic timeline endpoint (Phase 4 / P0) (2026-01-29)
+
+- Why:
+  - Expose TKG topic timeline as a semantic API with hard filters and timeline ordering.
+
+- What:
+  - Added `/memory/v1/topic-timeline` endpoint (hard filter by `topic_path/topic_id`, retrieval fallback).
+  - Added Neo4j queries: `query_events_by_topic` + `query_events_by_ids`.
+  - Added GraphService wrapper `topic_timeline` for batch timeline reads.
+  - Updated API/SDK docs for the new endpoint (beta semantics).
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_topic_timeline.py -q`
+
+---
+
+## 111. Entity profile endpoint (Phase 4 / P0) (2026-01-29)
+
+- Why:
+  - Provide entity-centric semantic output (facts / relations / recent events) for UI sidebars.
+
+- What:
+  - Added `/memory/v1/entity-profile` endpoint with entity resolve + profile aggregation.
+  - Added Neo4j queries: `query_entity_detail`, `query_entity_knowledge`, `query_entity_relations`.
+  - Added GraphService wrappers for entity detail/facts/relations.
+  - Updated API/SDK docs with entity-profile usage (beta).
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_entity_profile.py -q`
+
+---
+
+## 112. Quotes endpoint (Phase 4 / P0) (2026-01-29)
+
+- Why:
+  - Provide utterance-level quotes for entities/topics with evidence anchors.
+
+- What:
+  - Added `/memory/v1/quotes` endpoint with entity/topic filters.
+  - Added unit test for quotes (entity path).
+  - Updated API/SDK docs with quotes usage.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_quotes.py -q`
+
+---
+
+## 113. Relations endpoint (Phase 4 / P0) (2026-01-29)
+
+- Why:
+  - Expose entity relationship strength based on co-involved events within a time range.
+
+- What:
+  - Added `/memory/v1/relations` endpoint with entity resolve + event-based aggregation.
+  - Added Neo4j query `query_entity_relations_by_events`.
+  - Added GraphService wrapper `entity_relations_by_events`.
+  - Updated API/SDK docs with relations usage.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_relations.py -q`
+
+---
+
+## 114. Time-since endpoint (Phase 4 / P0) (2026-01-29)
+
+- Why:
+  - Provide a lightweight “last mentioned + days ago” view for topics/entities.
+
+- What:
+  - Added `/memory/v1/time-since` endpoint with topic/entity resolution.
+  - Uses topic timeline / entity events as base, computes last_mentioned + days_ago.
+  - Updated API/SDK docs with time-since usage.
+
+- Test:
+  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_time_since.py -q`

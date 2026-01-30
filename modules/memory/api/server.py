@@ -32,6 +32,7 @@ except Exception:
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
+from modules.memory.application.topic_normalizer import TopicNormalizer
 from modules.memory.application.config import (
     SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
@@ -129,6 +130,7 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/graph/v1/": "memory.read",
     "/memory/state/pending/": "memory.admin",
     "/memory/state/": "memory.read",
+    "/memory/v1/": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
 }
@@ -668,6 +670,8 @@ def _category_for_path(path: str) -> tuple[str, str]:
         return "search", "核心检索"
     if path.startswith("/graph"):
         return "graph", "图谱接口"
+    if path.startswith("/memory/v1"):
+        return "memory_semantic", "语义记忆"
     if path.startswith("/memory/state"):
         return "memory_state", "状态记忆"
     if path.startswith("/config"):
@@ -794,6 +798,52 @@ def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
         return datetime.fromisoformat(raw)
     except Exception:
         return None
+
+
+def _parse_time_value(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except Exception:
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except Exception:
+            return None
+    return _parse_iso_datetime(raw)
+
+
+def _parse_time_range_dict(time_range: Optional[Dict[str, Any]]) -> tuple[Optional[datetime], Optional[datetime]]:
+    if not isinstance(time_range, dict):
+        return None, None
+    start = time_range.get("start") or time_range.get("gte") or time_range.get("from")
+    end = time_range.get("end") or time_range.get("lte") or time_range.get("to")
+    return _parse_time_value(start), _parse_time_value(end)
+
+
+def _timeline_status(events: List[Dict[str, Any]], *, recent_days: int = 30) -> str:
+    if not events:
+        return "done"
+    last_ts: Optional[datetime] = None
+    for ev in reversed(events):
+        ts = _parse_iso_datetime(ev.get("t_abs_start") or ev.get("timestamp_iso") or ev.get("timestamp"))
+        if ts is not None:
+            last_ts = ts
+            break
+    if last_ts is None:
+        return "paused"
+    now = datetime.now(timezone.utc)
+    if now - last_ts <= dt.timedelta(days=max(1, int(recent_days))):
+        return "ongoing"
+    return "paused"
 
 
 async def _require_signature(request: Request, ctx: AuthContext) -> None:
@@ -1120,6 +1170,11 @@ HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "graph_expand": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "graph_search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "retrieval": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "topic_timeline": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "entity_profile": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "quotes": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "relations": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "time_since": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
 }
 
 _LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
@@ -1882,6 +1937,65 @@ class RetrievalDialogBody(BaseModel):
     entity_hints: Optional[List[str]] = None
     time_hints: Optional[Dict[str, Any]] = None
     client_meta: Optional[Dict[str, Any]] = None
+
+
+class TopicTimelineBody(BaseModel):
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    session_id: Optional[str] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class EntityProfileBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    memory_domain: Optional[str] = None
+    facts_limit: int = 20
+    relations_limit: int = 20
+    events_limit: int = 20
+    debug: bool = False
+
+
+class QuotesBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class RelationsBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class TimeSinceBody(BaseModel):
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
 
 
 class WriteBody(BaseModel):
@@ -3635,6 +3749,811 @@ async def graph_list_timeslices_range(
         raise
     except Exception:
         _record_graph_metrics("timeslices.range", started, "server_error")
+        raise
+
+
+# ---- Memory semantic (Phase 4) ----
+@app.post("/memory/v1/topic-timeline")
+async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("topic_timeline")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not topic and not topic_id and not topic_path:
+        missing.append("topic")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="topic_timeline")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    norm_tags: Optional[List[str]] = None
+    norm_keywords: Optional[List[str]] = None
+    if not topic_path and topic:
+        try:
+            normalizer = TopicNormalizer()
+            normalized = normalizer.normalize_event(
+                {
+                    "summary": topic,
+                    "topic_id": topic,
+                }
+            )
+            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.get("topic_id") or topic).strip() or None
+            norm_tags = list(normalized.get("tags") or []) or None
+            norm_keywords = list(normalized.get("keywords") or []) or None
+        except Exception:
+            pass
+
+    # If topic_path is derived and falls into _uncategorized, fallback to retrieval.
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    async def _run_graph_query(event_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        return await graph_svc.topic_timeline(
+            tenant_id=tenant_id,
+            topic_id=topic_id if not topic_path else None,
+            topic_path=topic_path,
+            tags=None,
+            keywords=None,
+            start=start_dt,
+            end=end_dt,
+            user_ids=user_tokens,
+            memory_domain=memory_domain,
+            limit=limit,
+            event_ids=event_ids,
+        )
+
+    try:
+        trace: Dict[str, Any] = {}
+        if (topic_path or topic_id) and not force_retrieval:
+            events = await asyncio.wait_for(_run_graph_query(), timeout=HIGH_COST_TIMEOUT)
+            trace["source"] = "graph_topic_filter"
+        else:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or "").strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=(str(body.session_id) if body.session_id else None),
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids: List[str] = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await asyncio.wait_for(_run_graph_query(event_ids=event_ids), timeout=HIGH_COST_TIMEOUT)
+            trace["source"] = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+
+        timeline: List[Dict[str, Any]] = []
+        for ev in events or []:
+            when = ev.get("t_abs_start") or ev.get("t_abs_end")
+            evidence_count = ev.get("evidence_count")
+            if evidence_count is None:
+                evidence_count = len(ev.get("source_turn_ids") or [])
+            timeline.append(
+                {
+                    "event_id": ev.get("id"),
+                    "logical_event_id": ev.get("logical_event_id"),
+                    "when": when,
+                    "summary": ev.get("summary") or ev.get("desc") or "",
+                    "confidence": ev.get("event_confidence") or ev.get("importance"),
+                    "evidence_count": evidence_count,
+                }
+            )
+
+        resp: Dict[str, Any] = {
+            "topic": topic,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "status": _timeline_status(events or []),
+            "timeline": timeline,
+        }
+        if body.debug:
+            trace["count"] = len(timeline)
+            trace["normalized_tags"] = norm_tags
+            trace["normalized_keywords"] = norm_keywords
+            resp["trace"] = trace
+        _record_breaker_outcome("topic_timeline", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("topic_timeline", exc)
+        raise HTTPException(status_code=504, detail="timeline_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("topic_timeline", exc)
+        raise
+
+
+@app.post("/memory/v1/entity-profile")
+async def memory_entity_profile(body: EntityProfileBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("entity_profile")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not entity_name and not entity_id:
+        missing.append("entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="entity_profile")
+
+    facts_limit = max(0, min(int(body.facts_limit or 0), 200))
+    relations_limit = max(0, min(int(body.relations_limit or 0), 200))
+    events_limit = max(0, min(int(body.events_limit or 0), 200))
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    trace: Dict[str, Any] = {}
+    resolved = None
+    if not entity_id and entity_name:
+        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
+        if hits:
+            resolved = hits[0]
+            entity_id = str(resolved.get("entity_id") or "").strip() or None
+            trace["resolved_candidates"] = len(hits)
+
+    if not entity_id:
+        return {
+            "found": False,
+            "entity": None,
+            "facts": [],
+            "relations": [],
+            "recent_events": [],
+        }
+
+    entity_detail = await graph_svc.entity_detail(tenant_id=tenant_id, entity_id=entity_id)
+    if not entity_detail and isinstance(resolved, dict):
+        entity_detail = {
+            "id": entity_id,
+            "name": resolved.get("name"),
+            "type": resolved.get("type"),
+        }
+
+    aliases: List[str] = []
+    for key in ("name", "manual_name", "cluster_label"):
+        val = entity_detail.get(key) if isinstance(entity_detail, dict) else None
+        if val and str(val).strip():
+            aliases.append(str(val).strip())
+    aliases = list(dict.fromkeys(aliases))
+
+    facts = []
+    if facts_limit > 0:
+        facts = await graph_svc.entity_facts(tenant_id=tenant_id, entity_id=entity_id, limit=facts_limit)
+
+    relations = []
+    if relations_limit > 0:
+        relations = await graph_svc.entity_relations(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            limit=relations_limit,
+        )
+
+    recent_events = []
+    if events_limit > 0:
+        recent_events = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            user_ids=list(user_tokens),
+            memory_domain=memory_domain,
+            limit=events_limit,
+        )
+
+    recent_events_out = []
+    for ev in recent_events or []:
+        recent_events_out.append(
+            {
+                "event_id": ev.get("id"),
+                "summary": ev.get("summary"),
+                "t_abs_start": ev.get("t_abs_start"),
+                "t_abs_end": ev.get("t_abs_end"),
+            }
+        )
+
+    resp: Dict[str, Any] = {
+        "found": True,
+        "entity": {
+            "id": entity_id,
+            "name": entity_detail.get("name") if isinstance(entity_detail, dict) else None,
+            "type": entity_detail.get("type") if isinstance(entity_detail, dict) else None,
+            "aliases": aliases,
+        },
+        "facts": facts,
+        "relations": relations,
+        "recent_events": recent_events_out,
+    }
+    if body.debug:
+        trace["facts_count"] = len(facts)
+        trace["relations_count"] = len(relations)
+        trace["events_count"] = len(recent_events_out)
+        resp["trace"] = trace
+    _record_breaker_outcome("entity_profile", None)
+    return resp
+
+
+@app.post("/memory/v1/quotes")
+async def memory_quotes(body: QuotesBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("quotes")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not (entity_name or entity_id or topic or topic_id or topic_path):
+        missing.append("entity|topic")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="quotes")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    memory_domain = str(body.memory_domain or "").strip() or None
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    trace: Dict[str, Any] = {}
+
+    # Resolve entity if needed
+    resolved_entity = None
+    if not entity_id and entity_name:
+        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
+        if hits:
+            resolved_entity = hits[0]
+            entity_id = str(resolved_entity.get("entity_id") or "").strip() or None
+            trace["resolved_candidates"] = len(hits)
+
+    # Normalize topic if needed
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+    if not topic_path and topic:
+        try:
+            normalizer = TopicNormalizer()
+            normalized = normalizer.normalize_event({"summary": topic, "topic_id": topic})
+            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.get("topic_id") or topic).strip() or None
+        except Exception:
+            pass
+
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    quotes: List[Dict[str, Any]] = []
+
+    def _append_quotes(
+        utterances: List[Dict[str, Any]],
+        utterance_speakers: Optional[List[Dict[str, Any]]],
+        *,
+        event_id: Optional[str],
+        event_time: Optional[str],
+    ) -> None:
+        speaker_map: Dict[str, str] = {}
+        for item in utterance_speakers or []:
+            uid = str(item.get("utterance_id") or "").strip()
+            sid = str(item.get("entity_id") or "").strip()
+            if uid and sid:
+                speaker_map[uid] = sid
+        for utt in utterances or []:
+            utt_id = str(utt.get("id") or utt.get("utterance_id") or "").strip()
+            text = str(utt.get("raw_text") or utt.get("text") or "").strip()
+            if not text:
+                continue
+            speaker_id = speaker_map.get(utt_id)
+            if entity_id and speaker_id and speaker_id != entity_id:
+                continue
+            if entity_id and speaker_id is None:
+                continue
+            quotes.append(
+                {
+                    "utterance_id": utt_id,
+                    "text": text,
+                    "event_id": event_id,
+                    "when": event_time,
+                    "t_media_start": utt.get("t_media_start"),
+                    "t_media_end": utt.get("t_media_end"),
+                    "speaker_id": speaker_id,
+                    "speaker_track_id": utt.get("speaker_track_id"),
+                }
+            )
+
+    async def _collect_from_events(events: List[Dict[str, Any]]) -> None:
+        for ev in events:
+            if len(quotes) >= limit:
+                break
+            ev_id = str(ev.get("id") or "").strip()
+            if not ev_id:
+                continue
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+            event_obj = bundle.get("event") if isinstance(bundle, dict) else None
+            event_time = None
+            if isinstance(event_obj, dict):
+                event_time = event_obj.get("t_abs_start") or event_obj.get("t_abs_end")
+            _append_quotes(
+                list(bundle.get("utterances") or []),
+                list(bundle.get("utterance_speakers") or []),
+                event_id=ev_id,
+                event_time=event_time,
+            )
+
+    try:
+        events: List[Dict[str, Any]] = []
+        if topic_path or topic_id:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=None,
+            )
+            trace["source"] = "graph_topic_filter"
+        elif topic and not force_retrieval:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=None,
+            )
+            trace["source"] = "graph_topic_filter"
+        elif topic or force_retrieval:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or "").strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=None,
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=None,
+                topic_path=None,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=event_ids,
+            )
+            trace["source"] = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+        elif entity_id:
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 3, 200)),
+            )
+            trace["source"] = "graph_entity_events"
+
+        # Entity-only path (no topic)
+        if entity_id and not (topic or topic_id or topic_path):
+            await _collect_from_events(events)
+        else:
+            await _collect_from_events(events)
+
+        # Post-filter by time range if needed
+        if start_dt or end_dt:
+            filtered: List[Dict[str, Any]] = []
+            for q in quotes:
+                ts = _parse_iso_datetime(q.get("when"))
+                if start_dt and ts and ts < start_dt:
+                    continue
+                if end_dt and ts and ts > end_dt:
+                    continue
+                filtered.append(q)
+            quotes = filtered
+
+        quotes.sort(
+            key=lambda x: (
+                _parse_iso_datetime(x.get("when")) or datetime.min.replace(tzinfo=timezone.utc),
+                float(x.get("t_media_start") or 0.0),
+            ),
+            reverse=True,
+        )
+        quotes = quotes[:limit]
+
+        resp: Dict[str, Any] = {
+            "entity_id": entity_id,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "quotes": quotes,
+        }
+        if body.debug:
+            trace["count"] = len(quotes)
+            resp["trace"] = trace
+        _record_breaker_outcome("quotes", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("quotes", exc)
+        raise HTTPException(status_code=504, detail="quotes_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("quotes", exc)
+        raise
+
+
+@app.post("/memory/v1/relations")
+async def memory_relations(body: RelationsBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("relations")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not entity_name and not entity_id:
+        missing.append("entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="relations")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    trace: Dict[str, Any] = {}
+
+    if not entity_id and entity_name:
+        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
+        if hits:
+            entity_id = str(hits[0].get("entity_id") or "").strip() or None
+            trace["resolved_candidates"] = len(hits)
+
+    if not entity_id:
+        return {"found": False, "entity_id": None, "relations": []}
+
+    try:
+        rels = await graph_svc.entity_relations_by_events(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            start=start_dt,
+            end=end_dt,
+            limit=limit,
+        )
+        out = []
+        for r in rels:
+            out.append(
+                {
+                    "entity_id": r.get("entity_id"),
+                    "name": r.get("name"),
+                    "type": r.get("type"),
+                    "strength": r.get("strength"),
+                    "first_mentioned": r.get("first_mentioned"),
+                    "last_mentioned": r.get("last_mentioned"),
+                    "evidence_event_ids": list(r.get("evidence_event_ids") or []),
+                }
+            )
+        resp: Dict[str, Any] = {"found": True, "entity_id": entity_id, "relations": out}
+        if body.debug:
+            trace["count"] = len(out)
+            resp["trace"] = trace
+        _record_breaker_outcome("relations", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("relations", exc)
+        raise HTTPException(status_code=504, detail="relations_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("relations", exc)
+        raise
+
+
+@app.post("/memory/v1/time-since")
+async def memory_time_since(body: TimeSinceBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("time_since")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not (topic or topic_id or topic_path or entity_name or entity_id):
+        missing.append("topic|entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="time_since")
+
+    memory_domain = str(body.memory_domain or "").strip() or None
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    limit = max(1, min(int(body.limit or 50), SEARCH_TOPK_HARD_LIMIT))
+
+    trace: Dict[str, Any] = {}
+
+    if not entity_id and entity_name:
+        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
+        if hits:
+            entity_id = str(hits[0].get("entity_id") or "").strip() or None
+            trace["resolved_candidates"] = len(hits)
+
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+    if not topic_path and topic:
+        try:
+            normalizer = TopicNormalizer()
+            normalized = normalizer.normalize_event({"summary": topic, "topic_id": topic})
+            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.get("topic_id") or topic).strip() or None
+        except Exception:
+            pass
+
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    try:
+        events: List[Dict[str, Any]] = []
+        source = None
+        if entity_id and not (topic or topic_id or topic_path):
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+            source = "graph_entity_events"
+        elif topic_path or topic_id:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=None,
+            )
+            source = "graph_topic_filter"
+        elif topic and not force_retrieval:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=None,
+            )
+            source = "graph_topic_filter"
+        else:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or "").strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=None,
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=None,
+                topic_path=None,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=event_ids,
+            )
+            source = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+
+        last = None
+        for ev in reversed(events or []):
+            ts = _parse_iso_datetime(ev.get("t_abs_start") or ev.get("t_abs_end"))
+            if ts is not None:
+                last = ev
+                break
+
+        last_ts = _parse_iso_datetime(last.get("t_abs_start") or last.get("t_abs_end")) if isinstance(last, dict) else None
+        now = datetime.now(timezone.utc)
+        days_ago = None
+        if last_ts is not None:
+            delta = now - last_ts
+            days_ago = max(0.0, delta.total_seconds() / 86400.0)
+
+        resp: Dict[str, Any] = {
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "entity_id": entity_id,
+            "last_mentioned": last_ts.isoformat() if last_ts is not None else None,
+            "days_ago": days_ago,
+            "summary": (last.get("summary") if isinstance(last, dict) else None),
+        }
+        if body.debug:
+            trace["source"] = source
+            trace["events_count"] = len(events or [])
+            resp["trace"] = trace
+        _record_breaker_outcome("time_since", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("time_since", exc)
+        raise HTTPException(status_code=504, detail="time_since_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("time_since", exc)
         raise
 
 

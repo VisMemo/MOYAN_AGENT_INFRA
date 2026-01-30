@@ -1239,6 +1239,8 @@ class Neo4jStore:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -1248,10 +1250,17 @@ class Neo4jStore:
         if not self._driver:
             return []
 
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
         cypher = """
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -1300,6 +1309,8 @@ LIMIT $limit
                     relation=relation,
                     layer=layer,
                     status=status,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
                     limit=int(limit),
                 )
                 rows_list = list(rows)
@@ -1356,6 +1367,150 @@ LIMIT $limit
                 return items
         except Exception as e:
             self._logger.error(f"query_events failed: {e}", exc_info=True)
+            return []
+
+    async def query_events_by_topic(
+        self,
+        *,
+        tenant_id: str,
+        topic_id: Optional[str] = None,
+        topic_path: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        keywords: Optional[List[str]] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        topic_id = str(topic_id or "").strip() or None
+        topic_path = str(topic_path or "").strip() or None
+        if not topic_id and not topic_path and not tags and not keywords:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($topic_id IS NULL OR ev.topic_id = $topic_id)
+  AND ($topic_path IS NULL OR (ev.topic_path IS NOT NULL AND ev.topic_path STARTS WITH $topic_path))
+  AND ($tags IS NULL OR ANY(t IN coalesce(ev.tags, []) WHERE t IN $tags))
+  AND ($keywords IS NULL OR ANY(k IN coalesce(ev.keywords, []) WHERE k IN $keywords))
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+RETURN ev AS event
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    topic_id=topic_id,
+                    topic_path=topic_path,
+                    tags=list(tags) if tags else None,
+                    keywords=list(keywords) if keywords else None,
+                    start=start_iso,
+                    end=end_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    limit=int(limit),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ev = row.get("event")
+                    if not ev:
+                        continue
+                    props = dict(ev)
+                    props["t_abs_start"] = self._dt_to_iso(props.get("t_abs_start"))
+                    props["t_abs_end"] = self._dt_to_iso(props.get("t_abs_end"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def query_events_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        event_ids: List[str],
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        ids = [str(x) for x in (event_ids or []) if str(x).strip()]
+        if not ids:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE ev.id IN $event_ids
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+RETURN ev AS event
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    event_ids=ids,
+                    start=start_iso,
+                    end=end_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    limit=int(limit),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ev = row.get("event")
+                    if not ev:
+                        continue
+                    props = dict(ev)
+                    props["t_abs_start"] = self._dt_to_iso(props.get("t_abs_start"))
+                    props["t_abs_end"] = self._dt_to_iso(props.get("t_abs_end"))
+                    out.append(props)
+                return out
+        except Exception:
             return []
 
     async def search_event_candidates(
@@ -1703,6 +1858,220 @@ LIMIT $limit
                 except Exception:
                     pass
                 return _query_contains(sess)
+        except Exception:
+            return []
+
+    async def query_entity_detail(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+    ) -> Dict[str, Any]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {}
+        if not self._driver:
+            return {}
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return {}
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+WHERE (ent.expires_at IS NULL OR ent.expires_at > datetime())
+  AND (ent.published IS NULL OR ent.published = true)
+RETURN ent AS entity
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, entity_id=eid).single()
+                if not row:
+                    return {}
+                ent = row.get("entity")
+                if not ent:
+                    return {}
+                props = dict(ent)
+                for key in ("created_at", "updated_at", "expires_at"):
+                    if key in props:
+                        props[key] = self._dt_to_iso(props.get(key))
+                return props
+        except Exception:
+            return {}
+
+    async def query_entity_knowledge(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (k:Knowledge {tenant_id: $tenant})-[:STATED_BY]->(ent)
+WHERE (k.expires_at IS NULL OR k.expires_at > datetime())
+  AND (k.published IS NULL OR k.published = true)
+OPTIONAL MATCH (k)-[:DERIVED_FROM]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
+RETURN k AS knowledge,
+       collect(DISTINCT ev.id) AS event_ids
+ORDER BY coalesce(k.updated_at, k.created_at, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, tenant=tenant_id, entity_id=eid, limit=int(limit))
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    k = row.get("knowledge")
+                    if not k:
+                        continue
+                    props = dict(k)
+                    for key in ("created_at", "updated_at", "expires_at"):
+                        if key in props:
+                            props[key] = self._dt_to_iso(props.get(key))
+                    props["event_ids"] = list(row.get("event_ids") or [])
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def query_entity_relations(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (ent)-[r:CO_OCCURS_WITH]-(other:Entity {tenant_id: $tenant})
+WHERE (other.published IS NULL OR other.published = true)
+RETURN other AS entity, r AS rel
+ORDER BY coalesce(r.weight, 0.0) DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, tenant=tenant_id, entity_id=eid, limit=int(limit))
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    rel = row.get("rel")
+                    props = dict(ent)
+                    out.append(
+                        {
+                            "entity_id": props.get("id"),
+                            "name": props.get("name") or props.get("manual_name") or props.get("cluster_label"),
+                            "type": props.get("type"),
+                            "weight": float(rel.get("weight") or 0.0) if hasattr(rel, "get") else 0.0,
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_entity_relations_by_events(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        bounded_limit = max(1, min(int(limit), 200))
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})-[:INVOLVES]->(other:Entity {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (other.published IS NULL OR other.published = true)
+  AND other.id <> ent.id
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+WITH other,
+     collect(DISTINCT ev.id) AS event_ids,
+     count(DISTINCT ev) AS strength,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+RETURN other AS entity,
+       event_ids,
+       strength,
+       first_ts,
+       last_ts
+ORDER BY strength DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    entity_id=eid,
+                    start=start_iso,
+                    end=end_iso,
+                    limit=bounded_limit,
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    event_ids = list(row.get("event_ids") or [])
+                    out.append(
+                        {
+                            "entity_id": props.get("id"),
+                            "name": props.get("name") or props.get("manual_name") or props.get("cluster_label"),
+                            "type": props.get("type"),
+                            "strength": int(row.get("strength") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                            "evidence_event_ids": event_ids[:10],
+                        }
+                    )
+                return out
         except Exception:
             return []
 

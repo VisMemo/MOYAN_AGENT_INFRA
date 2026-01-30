@@ -478,7 +478,7 @@ graph LR
 >
 > 公开范围提示（写死，防误用）：
 > - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
-> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/state/*`（Phase 3 beta，需白名单场景）。
+> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/v1/*`（Phase 4 beta）、`/memory/state/*`（Phase 3 beta，需白名单场景）。
 
 ### 5.1 健康与指标
 
@@ -1041,12 +1041,213 @@ POST body（`ModalityWeightsBody`）：
 
 ---
 
-### 5.22 状态记忆（Phase 3 / Beta）
+### 5.22 语义记忆（Memory v1 / Beta）
+
+> 说明：以下接口用于“语义化产品能力”输出（时间线/关系/引用等），对外需白名单或内网使用。  
+> 当前仅开放 **Topic Timeline** 的最小闭环；其他端点会在 Phase 4 逐步补齐。
+
+#### 5.22.1 主题时间线（POST `/memory/v1/topic-timeline`）
+
+- Purpose：查询指定话题在时间维度上的演变事件（硬过滤优先，避免语义污染）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| 
+#### 5.22.2 实体画像（POST `/memory/v1/entity-profile`）
+
+- Purpose：聚合实体的 facts / relations / recent events，形成结构化画像
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| 
+#### 5.22.3 原话引用（POST `/memory/v1/quotes`）
+
+- Purpose：按实体/话题检索原话片段（UtteranceEvidence）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| 
+#### 5.22.4 实体关系（POST `/memory/v1/relations`）
+
+- Purpose：查询实体与其他实体的关系强度（基于共同参与事件）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| 
+#### 5.22.5 时间间隔（POST `/memory/v1/time-since`）
+
+- Purpose：查询某个话题或实体的“最近一次”出现时间与距今间隔
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | 否 | 话题文本（会尝试归一化） |
+| `topic_id` | `string` | 否 | 明确的 topic_id |
+| `topic_path` | `string` | 否 | 明确的 topic_path |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确的实体 ID |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；缺省时自动使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（`start/end` 或 `gte/lte`） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 最大事件数（默认 50） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 false） |
+
+- Response：
+```json
+{
+  "topic_path": "travel/japan",
+  "entity_id": "ent-1",
+  "last_mentioned": "2026-01-20T00:00:00Z",
+  "days_ago": 9.5,
+  "summary": "确认了行程表"
+}
+```
+
+---
+
+--- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确的实体 ID（优先） |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；缺省时自动使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（`start/end` 或 `gte/lte`） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 最大条数（默认 50） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 false） |
+
+- Response：
+```json
+{
+  "found": true,
+  "entity_id": "ent-1",
+  "relations": [
+    {
+      "entity_id": "ent-2",
+      "name": "Bob",
+      "type": "PERSON",
+      "strength": 3,
+      "first_mentioned": "2026-01-01T00:00:00Z",
+      "last_mentioned": "2026-01-20T00:00:00Z",
+      "evidence_event_ids": ["evt-1", "evt-2"]
+    }
+  ]
+}
+```
+
+- 备注：
+  - strength 为共同参与事件数；first/last 取事件最早/最晚时间。
+
+---
+
+--- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确的实体 ID（优先） |
+| `topic` | `string` | 否 | 话题文本（会尝试归一化） |
+| `topic_id` | `string` | 否 | 明确的 topic_id |
+| `topic_path` | `string` | 否 | 明确的 topic_path |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；缺省时自动使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（`start/end` 或 `gte/lte`） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 最大条数（默认 50） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 false） |
+
+- Response：
+```json
+{
+  "entity_id": "ent-1",
+  "topic_path": "travel/japan",
+  "quotes": [
+    {
+      "utterance_id": "utt-1",
+      "text": "我想去日本看樱花",
+      "event_id": "evt-1",
+      "when": "2026-01-20T00:00:00Z",
+      "speaker_id": "ent-1"
+    }
+  ]
+}
+```
+
+- 备注：
+  - 当提供 `topic/topic_path` 时，先通过事件时间线定位，再提取 utterances。
+  - 当提供 `entity` 时，过滤 utterance 的 speaker（`utterance_speakers`）。
+
+---
+
+--- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（将尝试 resolve） |
+| `entity_id` | `string` | 否 | 明确的实体 ID（优先） |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；缺省时自动使用 `u:{tenant}` |
+| `memory_domain` | `string` | 否 | 业务域过滤（影响 recent_events） |
+| `facts_limit` | `int` | 否 | facts 上限（默认 20） |
+| `relations_limit` | `int` | 否 | relations 上限（默认 20） |
+| `events_limit` | `int` | 否 | recent_events 上限（默认 20） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 false） |
+
+- Response：
+```json
+{
+  "found": true,
+  "entity": {"id": "ent-1", "name": "Alice", "type": "PERSON", "aliases": ["Alice"]},
+  "facts": [{"id": "k-1", "summary": "Alice likes apples"}],
+  "relations": [{"entity_id": "ent-2", "name": "Bob", "type": "PERSON", "weight": 2.0}],
+  "recent_events": [{"event_id": "evt-1", "summary": "Met Bob", "t_abs_start": "2026-01-20T00:00:00Z"}]
+}
+```
+
+- 备注：
+  - 当前 relations 基于 `CO_OCCURS_WITH`，依赖 `build_cooccurs` 维护权重。
+  - facts 基于 Knowledge + STATED_BY 关系；若暂无知识节点则返回空数组。
+
+---
+
+--- | --- | --- | --- |
+| `topic` | `string` | 否 | 话题文本，会尝试归一化为 `topic_path` |
+| `topic_id` | `string` | 否 | 明确的 topic_id（优先硬过滤） |
+| `topic_path` | `string` | 否 | 明确的 topic_path（优先硬过滤；支持层级前缀匹配） |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；缺省时自动使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（`start/end` 或 `gte/lte`，ISO 或 epoch） |
+| `session_id` | `string` | 否 | 预留字段（当前仅透传，不做强约束） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 最大事件数（默认 50，服务端会 clamp） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 false） |
+
+- Response：
+```json
+{
+  "topic": "日本旅行",
+  "topic_id": "日本旅行",
+  "topic_path": "travel/japan",
+  "status": "ongoing",
+  "timeline": [
+    {
+      "event_id": "evt-1",
+      "logical_event_id": "conv-1_D1_3",
+      "when": "2024-01-15T00:00:00Z",
+      "summary": "首次提到想去日本看樱花",
+      "confidence": 0.86,
+      "evidence_count": 2
+    }
+  ]
+}
+```
+
+- 备注：
+  - `status`：基于最近一次事件的时间窗口判断（默认 30 天内 → ongoing，否则 paused；空 → done）。
+  - 当 `topic/topic_id` 无法归一化时，会退化为 `retrieval/dialog/v2` 候选集 + 图查询（仍避免直接输出语义召回结果）。
+
+---
+
+### 5.23 状态记忆（Phase 3 / Beta）
 
 > 说明：以下接口为 Phase 3 的最小查询面，用于验证 **State 更新链** 是否可查询。  
 > 稳定性：Beta；对外需白名单或内网使用。
 
-#### 5.22.1 当前状态（POST `/memory/state/current`）
+#### 5.23.1 当前状态（POST `/memory/state/current`）
 
 - Purpose：获取某个实体的 **当前状态**（CURRENT 指针）
 - Auth：需要 `memory.read`
@@ -1062,7 +1263,7 @@ POST body（`ModalityWeightsBody`）：
 { "item": { "id": "state-1", "property": "job_status", "value": "employed", "valid_from": "2026-01-01T10:00:00Z" } }
 ```
 
-#### 5.22.2 指定时间的状态（POST `/memory/state/at_time`）
+#### 5.23.2 指定时间的状态（POST `/memory/state/at_time`）
 
 - Purpose：获取某个时间点的状态快照
 - Auth：需要 `memory.read`
@@ -1077,7 +1278,7 @@ POST body（`ModalityWeightsBody`）：
 - Errors：
   - `400 invalid_time`：时间格式错误
 
-#### 5.22.3 状态变化序列（POST `/memory/state/changes`）
+#### 5.23.3 状态变化序列（POST `/memory/state/changes`）
 
 - Purpose：查询某个时间范围内的状态变化序列（what‑changed）
 - Auth：需要 `memory.read`
@@ -1097,13 +1298,13 @@ POST body（`ModalityWeightsBody`）：
 { "items": [ { "id": "state-1", "value": "employed" }, { "id": "state-2", "value": "unemployed" } ] }
 ```
 
-#### 5.22.3.1 what‑changed（POST `/memory/state/what-changed`）
+#### 5.23.3.1 what‑changed（POST `/memory/state/what-changed`）
 
 - Purpose：`/memory/state/changes` 的语义别名（更贴合“发生了什么变化”）
 - Auth：需要 `memory.read`
 - Request：与 `/memory/state/changes` 相同
 
-#### 5.22.3.2 time‑since（POST `/memory/state/time-since`）
+#### 5.23.3.2 time‑since（POST `/memory/state/time-since`）
 
 - Purpose：返回最近一次状态变更距今时间
 - Auth：需要 `memory.read`
@@ -1127,13 +1328,13 @@ POST body（`ModalityWeightsBody`）：
 }
 ```
 
-#### 5.22.3.1 what‑changed（POST `/memory/state/what-changed`）
+#### 5.23.3.1 what‑changed（POST `/memory/state/what-changed`）
 
 - Purpose：`/memory/state/changes` 的语义别名（更贴合“发生了什么变化”）
 - Auth：需要 `memory.read`
 - Request：与 `/memory/state/changes` 相同
 
-#### 5.22.3.2 time‑since（POST `/memory/state/time-since`）
+#### 5.23.3.2 time‑since（POST `/memory/state/time-since`）
 
 - Purpose：返回最近一次状态变更距今时间
 - Auth：需要 `memory.read`
@@ -1157,7 +1358,7 @@ POST body（`ModalityWeightsBody`）：
 }
 ```
 
-#### 5.22.4 Pending 状态列表（POST `/memory/state/pending/list`）
+#### 5.23.4 Pending 状态列表（POST `/memory/state/pending/list`）
 
 - Purpose：列出待确认的 PendingState（低置信度或乱序写入）
 - Auth：需要 `memory.admin`
@@ -1170,7 +1371,7 @@ POST body（`ModalityWeightsBody`）：
 | `status` | `string \| null` | 否 | `pending/approved/rejected` |
 | `limit` | `int` | 否 | 默认 200 |
 
-#### 5.22.5 Pending 确认（POST `/memory/state/pending/approve`）
+#### 5.23.5 Pending 确认（POST `/memory/state/pending/approve`）
 
 - Purpose：人工确认某条 PendingState；默认尝试写入主状态链（乱序除外）
 - Auth：需要 `memory.admin`
@@ -1182,7 +1383,7 @@ POST body（`ModalityWeightsBody`）：
 | `apply` | `boolean` | 否 | 是否尝试写入主链（默认 true） |
 | `note` | `string \| null` | 否 | 备注 |
 
-#### 5.22.6 Pending 作废（POST `/memory/state/pending/reject`）
+#### 5.23.6 Pending 作废（POST `/memory/state/pending/reject`）
 
 - Purpose：拒绝/作废 PendingState（不进入主链）
 - Auth：需要 `memory.admin`

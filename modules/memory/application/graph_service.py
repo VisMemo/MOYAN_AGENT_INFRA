@@ -545,6 +545,8 @@ class GraphService:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict]:
         res = await self.store.query_events(
@@ -556,9 +558,92 @@ class GraphService:
             relation=relation,
             layer=layer,
             status=status,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
             limit=limit,
         )
         return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))
+
+    async def entity_detail(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+    ) -> dict:
+        return await self.store.query_entity_detail(tenant_id=tenant_id, entity_id=entity_id)
+
+    async def entity_facts(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 100,
+    ) -> list[dict]:
+        return await self.store.query_entity_knowledge(tenant_id=tenant_id, entity_id=entity_id, limit=limit)
+
+    async def entity_relations(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 50,
+    ) -> list[dict]:
+        return await self.store.query_entity_relations(tenant_id=tenant_id, entity_id=entity_id, limit=limit)
+
+    async def entity_relations_by_events(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        return await self.store.query_entity_relations_by_events(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            start=start,
+            end=end,
+            limit=limit,
+        )
+
+    async def topic_timeline(
+        self,
+        *,
+        tenant_id: str,
+        topic_id: Optional[str] = None,
+        topic_path: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        keywords: Optional[List[str]] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+        event_ids: Optional[List[str]] = None,
+    ) -> list[dict]:
+        if event_ids:
+            return await self.store.query_events_by_ids(
+                tenant_id=tenant_id,
+                event_ids=list(event_ids),
+                start=start,
+                end=end,
+                user_ids=user_ids,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        return await self.store.query_events_by_topic(
+            tenant_id=tenant_id,
+            topic_id=topic_id,
+            topic_path=topic_path,
+            tags=tags,
+            keywords=keywords,
+            start=start,
+            end=end,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            limit=limit,
+        )
 
     async def search_events_v1(
         self,
