@@ -3247,6 +3247,54 @@ RETURN count(*) AS updated
             )
             raise
 
+    async def build_cooccurs_from_events(
+        self,
+        *,
+        tenant_id: str,
+        min_weight: float = 1.0,
+    ) -> Dict[str, int]:
+        """Aggregate CO_OCCURS_WITH weights based on Event co-involvement."""
+
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"co_occurs": 0}
+        if not self._driver:
+            return {"co_occurs": 0}
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})-[:INVOLVES]->(a:Entity {tenant_id: $tenant})
+MATCH (ev)-[:INVOLVES]->(b:Entity {tenant_id: $tenant})
+WHERE a.id < b.id
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+WITH a, b,
+     count(DISTINCT ev) AS w,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE w >= $min_weight
+MERGE (a)-[r:CO_OCCURS_WITH]->(b)
+SET r.tenant_id = $tenant
+SET r.weight = w
+SET r.layer = coalesce(r.layer, 'semantic')
+SET r.kind = 'event'
+SET r.first_seen_at = coalesce(r.first_seen_at, first_ts)
+SET r.last_seen_at = last_ts
+RETURN count(*) AS updated
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, min_weight=float(min_weight)).single()
+                val = row.get("updated") if row else 0
+                return {"co_occurs": int(val or 0)}
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.build_cooccurs.event.error",
+                extra={"event": "neo4j.build_cooccurs.event", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
     async def build_first_meetings(
         self,
         *,

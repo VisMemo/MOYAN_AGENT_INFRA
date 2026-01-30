@@ -1036,8 +1036,12 @@ POST body（`ModalityWeightsBody`）：
 - `GET /graph/v0/admin/export_srot`：导出 SROT 视图（**可能需要签名**）
 - `POST /graph/v0/admin/build_event_relations`：构建 NEXT_EVENT/CAUSES 等（**可能需要签名**）
 - `POST /graph/v0/admin/build_timeslices`：基于 segments 构建 timeslices（**可能需要签名**）
-- `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**）
+- `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**，`mode=timeslice|event`）
 - `/graph/v0/admin/equiv/*`：pending/approve/reject（部分写操作可能需要签名）
+
+> `build_cooccurs` Body 示例：`{"min_weight": 1.0, "mode": "event"}`  
+> - `timeslice`：基于 TimeSlice 覆盖聚合（更贴近“同一时间窗口”）  
+> - `event`：基于 Event 共现聚合（更贴近“同一事件”）  
 
 ---
 
@@ -1200,7 +1204,7 @@ POST body（`ModalityWeightsBody`）：
 ```
 
 - 备注：
-  - 当前 relations 基于 `CO_OCCURS_WITH`，依赖 `build_cooccurs` 维护权重。
+  - 当前 relations 基于 `CO_OCCURS_WITH`，依赖 `build_cooccurs` 维护权重（`mode=timeslice` 或 `mode=event`）。
   - facts 基于 Knowledge + STATED_BY 关系；若暂无知识节点则返回空数组。
 
 ---
