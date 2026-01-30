@@ -3,7 +3,7 @@
 > **版本信息**  
 > - SDK 版本：v2.0.0+  
 > - API 稳定性：`/ingest/dialog/v1` 和 `/retrieval/dialog/v2` 为 **GA（稳定）** 接口  
-> - 最后更新：2025-01-05
+> - 最后更新：2026-01-29
 
 ---
 
@@ -104,6 +104,87 @@ events = mem.get_events_by_time(
 ```
 
 **注意**：TKG API 在 tenant 级别操作，不受 `user_tokens` 隔离限制。
+
+---
+
+## 语义记忆 API（Beta）
+
+> 当前 SDK 尚未封装 `/memory/v1/*` 语义端点（Phase 4）；若需要主题时间线，可直接调用 HTTP。
+
+```python
+import httpx
+
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/topic-timeline",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "topic": "日本旅行",
+        "user_tokens": ["u:xiaomo"],
+        "time_range": {"start": "2024-01-01"},
+        "limit": 50,
+    },
+)
+print(resp.json())
+```
+
+说明：
+- `topic` 会尝试归一化为 `topic_path`（如 `travel/japan`）。
+- 当无法归一化时，服务端会退化为 `retrieval/dialog/v2` 候选集 + 图查询（仍避免直接输出语义召回结果）。
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/entity-profile",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "facts_limit": 20,
+        "relations_limit": 10,
+        "events_limit": 10,
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/quotes",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 20,
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/relations",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 20,
+        "time_range": {"start": "2026-01-01", "end": "2026-01-31"},
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/time-since",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "topic": "日本旅行",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 50,
+    },
+)
+print(resp.json())
+```
 
 ---
 
