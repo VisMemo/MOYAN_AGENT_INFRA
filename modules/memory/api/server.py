@@ -15,6 +15,8 @@ import time
 import hashlib
 import httpx
 import jwt
+import yaml
+from pathlib import Path
 from jwt import InvalidTokenError, PyJWKClient
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import PlainTextResponse, JSONResponse
@@ -100,6 +102,8 @@ HIGH_COST_TIMEOUT_FALLBACK = 15.0
 HIGH_COST_FAILURE_THRESHOLD = 4
 HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
+TOPIC_STATUS_ONGOING_DAYS = int(os.getenv("MEMORY_TOPIC_STATUS_ONGOING_DAYS", "14") or 14)
+TOPIC_STATUS_PAUSED_DAYS = int(os.getenv("MEMORY_TOPIC_STATUS_PAUSED_DAYS", "90") or 90)
 PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
 PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/api/list": "memory.read",
@@ -827,6 +831,208 @@ def _parse_time_range_dict(time_range: Optional[Dict[str, Any]]) -> tuple[Option
     start = time_range.get("start") or time_range.get("gte") or time_range.get("from")
     end = time_range.get("end") or time_range.get("lte") or time_range.get("to")
     return _parse_time_value(start), _parse_time_value(end)
+
+
+def _decode_cursor(cursor: Optional[str]) -> int:
+    raw = str(cursor or "").strip()
+    if not raw:
+        return 0
+    if raw.startswith(("c:", "o:")):
+        raw = raw[2:]
+    if raw.isdigit():
+        return max(0, int(raw))
+    return 0
+
+
+def _encode_cursor(offset: int) -> str:
+    return f"c:{max(0, int(offset))}"
+
+
+def _parse_user_tokens_param(value: Optional[List[str] | str]) -> List[str]:
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def _normalize_confidence(score: Any) -> Optional[float]:
+    if score is None:
+        return None
+    try:
+        val = float(score)
+    except Exception:
+        return None
+    # Heuristic: scores around ~2-3 are common for fulltext; map to (0,1]
+    return max(0.0, min(1.0, val / 3.0))
+
+
+def _map_match_source(matched: Optional[str]) -> Optional[str]:
+    raw = str(matched or "").strip().lower()
+    if not raw:
+        return None
+    if "alias" in raw:
+        return "alias"
+    if raw in ("fulltext", "exact"):
+        return "exact"
+    return "fuzzy"
+
+
+def _topic_status_from_last(last_ts: Optional[datetime]) -> str:
+    if last_ts is None:
+        return "paused"
+    now = datetime.now(timezone.utc)
+    delta = now - last_ts
+    days = delta.total_seconds() / 86400.0
+    if days <= max(1, int(TOPIC_STATUS_ONGOING_DAYS)):
+        return "ongoing"
+    # If no explicit "done" signal is available, keep paused for long gaps
+    if days <= max(1, int(TOPIC_STATUS_PAUSED_DAYS)):
+        return "paused"
+    return "paused"
+
+
+async def _resolve_entity_candidates(
+    *,
+    tenant_id: str,
+    name: str,
+    entity_type: Optional[str] = None,
+    limit: int = 5,
+) -> tuple[Optional[str], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    resolve_kwargs = {
+        "tenant_id": tenant_id,
+        "name": name,
+        "limit": limit,
+    }
+    if entity_type:
+        resolve_kwargs["entity_type"] = entity_type
+    hits = await graph_svc.resolve_entities(**resolve_kwargs)
+    candidates: List[Dict[str, Any]] = []
+    for h in hits or []:
+        ent_id = str(h.get("entity_id") or "").strip()
+        if not ent_id:
+            continue
+        cand = {
+            "id": ent_id,
+            "name": h.get("name"),
+            "type": h.get("type"),
+            "confidence": _normalize_confidence(h.get("score")),
+            "match_source": _map_match_source(h.get("matched")),
+        }
+        candidates.append(cand)
+
+    resolved = candidates[0] if candidates else None
+    entity_id = resolved.get("id") if resolved else None
+    if not candidates:
+        return None, None, []
+
+    # ambiguity rules
+    top1_conf = resolved.get("confidence") if resolved else None
+    top2_conf = candidates[1].get("confidence") if len(candidates) > 1 else None
+    exact_matches = [c for c in candidates if c.get("match_source") in ("exact", "alias")]
+    ambiguous = False
+    if top1_conf is None or top1_conf < 0.7:
+        ambiguous = True
+    if top2_conf is not None and top1_conf is not None and (top1_conf - top2_conf) < 0.2:
+        ambiguous = True
+    if len(exact_matches) > 1:
+        ambiguous = True
+
+    return entity_id, resolved, (candidates if ambiguous else [])
+
+
+_STATE_PROPERTIES_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _load_state_properties() -> Dict[str, Any]:
+    global _STATE_PROPERTIES_CACHE
+    if _STATE_PROPERTIES_CACHE is not None:
+        return _STATE_PROPERTIES_CACHE
+    root = Path(__file__).resolve().parents[3]
+    fp = root / "modules" / "memory" / "vocab" / "state_properties.yaml"
+    data: Dict[str, Any] = {}
+    try:
+        data = yaml.safe_load(fp.read_text(encoding="utf-8")) or {}
+    except Exception:
+        data = {}
+    _STATE_PROPERTIES_CACHE = data
+    return data
+
+
+def _entity_display_name(ent: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(ent, dict):
+        return None
+    for key in ("name", "manual_name", "cluster_label"):
+        val = ent.get(key)
+        if val and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _build_entity_name_map(entities: List[Dict[str, Any]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for ent in entities or []:
+        eid = str(ent.get("id") or ent.get("entity_id") or "").strip()
+        if not eid:
+            continue
+        name = _entity_display_name(ent)
+        if name:
+            out[eid] = name
+    return out
+
+
+def _quotes_from_bundle(
+    bundle: Dict[str, Any],
+    *,
+    entity_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    quotes: List[Dict[str, Any]] = []
+    event_obj = bundle.get("event") if isinstance(bundle, dict) else None
+    event_id = None
+    event_time = None
+    topic_path = None
+    if isinstance(event_obj, dict):
+        event_id = str(event_obj.get("id") or "").strip() or None
+        event_time = event_obj.get("t_abs_start") or event_obj.get("t_abs_end")
+        topic_path = event_obj.get("topic_path")
+
+    speaker_map: Dict[str, str] = {}
+    speaker_name_map: Dict[str, str] = {}
+    entity_name_map = _build_entity_name_map(list(bundle.get("entities") or []))
+    for item in bundle.get("utterance_speakers") or []:
+        uid = str(item.get("utterance_id") or "").strip()
+        sid = str(item.get("entity_id") or "").strip()
+        if uid and sid:
+            speaker_map[uid] = sid
+            if sid in entity_name_map:
+                speaker_name_map[uid] = entity_name_map[sid]
+
+    for utt in bundle.get("utterances") or []:
+        utt_id = str(utt.get("id") or utt.get("utterance_id") or "").strip()
+        text = str(utt.get("raw_text") or utt.get("text") or "").strip()
+        if not utt_id or not text:
+            continue
+        speaker_id = speaker_map.get(utt_id)
+        if entity_id and speaker_id and speaker_id != entity_id:
+            continue
+        if entity_id and speaker_id is None:
+            continue
+        quotes.append(
+            {
+                "utterance_id": utt_id,
+                "text": text,
+                "event_id": event_id,
+                "when": event_time,
+                "t_media_start": utt.get("t_media_start"),
+                "t_media_end": utt.get("t_media_end"),
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name_map.get(utt_id),
+                "speaker_track_id": utt.get("speaker_track_id"),
+                "topic_path": topic_path,
+            }
+        )
+    return quotes
 
 
 def _timeline_status(events: List[Dict[str, Any]], *, recent_days: int = 30) -> str:
@@ -1943,11 +2149,14 @@ class TopicTimelineBody(BaseModel):
     topic: Optional[str] = None
     topic_id: Optional[str] = None
     topic_path: Optional[str] = None
+    keywords: Optional[List[str]] = None
     user_tokens: Optional[List[str]] = None
     time_range: Optional[Dict[str, Any]] = None
     session_id: Optional[str] = None
     memory_domain: Optional[str] = None
     limit: int = 50
+    with_quotes: bool = False
+    with_entities: bool = False
     debug: bool = False
 
 
@@ -1959,6 +2168,11 @@ class EntityProfileBody(BaseModel):
     facts_limit: int = 20
     relations_limit: int = 20
     events_limit: int = 20
+    include_quotes: bool = False
+    include_relations: bool = True
+    include_events: bool = True
+    include_states: bool = False
+    quotes_limit: int = 20
     debug: bool = False
 
 
@@ -1978,10 +2192,19 @@ class QuotesBody(BaseModel):
 class RelationsBody(BaseModel):
     entity: Optional[str] = None
     entity_id: Optional[str] = None
+    relation_type: Optional[str] = None
     user_tokens: Optional[List[str]] = None
     time_range: Optional[Dict[str, Any]] = None
     memory_domain: Optional[str] = None
     limit: int = 50
+    debug: bool = False
+
+
+class ResolveEntityBody(BaseModel):
+    name: str
+    type: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    limit: int = 5
     debug: bool = False
 
 
@@ -3762,6 +3985,202 @@ async def graph_list_timeslices_range(
         raise
 
 
+# ---- Memory discovery (v2.0) ----
+@app.get("/memory/v1/entities")
+async def memory_entities(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    type: Optional[str] = Query(None, alias="type"),
+    query: Optional[str] = None,
+    mentioned_since: Optional[str] = None,
+    limit: int = 20,
+    cursor: Optional[str] = None,
+    memory_domain: Optional[str] = None,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    tokens = _parse_user_tokens_param(user_tokens)
+    if not tokens:
+        tokens = [f"u:{tenant_id}"]
+    bounded_limit = max(1, min(int(limit or 20), 100))
+    offset = _decode_cursor(cursor)
+    start_dt = _parse_iso_datetime(mentioned_since)
+    memory_domain = str(memory_domain or "").strip() or None
+
+    total = await graph_svc.count_entities_overview(
+        tenant_id=tenant_id,
+        entity_type=type,
+        query=query,
+        mentioned_since=start_dt,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+    )
+    rows = await graph_svc.list_entities_overview(
+        tenant_id=tenant_id,
+        entity_type=type,
+        query=query,
+        mentioned_since=start_dt,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+        limit=bounded_limit,
+        offset=offset,
+    )
+    entities: List[Dict[str, Any]] = []
+    for row in rows:
+        ent = row.get("entity") or {}
+        ent_id = ent.get("id")
+        name = ent.get("name") or ent.get("manual_name") or ent.get("cluster_label")
+        aliases = []
+        for key in ("name", "manual_name", "cluster_label"):
+            val = ent.get(key)
+            if val and str(val).strip():
+                aliases.append(str(val).strip())
+        aliases = list(dict.fromkeys(aliases))
+        entities.append(
+            {
+                "id": ent_id,
+                "name": name,
+                "type": ent.get("type"),
+                "aliases": aliases,
+                "first_mentioned": row.get("first_mentioned"),
+                "last_mentioned": row.get("last_mentioned"),
+                "mention_count": row.get("mention_count") or 0,
+            }
+        )
+
+    has_more = (offset + len(entities)) < total
+    resp: Dict[str, Any] = {
+        "entities": entities,
+        "total": total,
+        "has_more": has_more,
+    }
+    if has_more:
+        resp["next_cursor"] = _encode_cursor(offset + len(entities))
+    return resp
+
+
+@app.get("/memory/v1/topics")
+async def memory_topics(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    query: Optional[str] = None,
+    parent_path: Optional[str] = None,
+    min_events: Optional[int] = None,
+    limit: int = 20,
+    cursor: Optional[str] = None,
+    memory_domain: Optional[str] = None,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    tokens = _parse_user_tokens_param(user_tokens)
+    if not tokens:
+        tokens = [f"u:{tenant_id}"]
+    bounded_limit = max(1, min(int(limit or 20), 100))
+    offset = _decode_cursor(cursor)
+    memory_domain = str(memory_domain or "").strip() or None
+
+    total = await graph_svc.count_topics_overview(
+        tenant_id=tenant_id,
+        query=query,
+        parent_path=parent_path,
+        min_events=min_events,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+    )
+    rows = await graph_svc.list_topics_overview(
+        tenant_id=tenant_id,
+        query=query,
+        parent_path=parent_path,
+        min_events=min_events,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+        limit=bounded_limit,
+        offset=offset,
+    )
+    topics: List[Dict[str, Any]] = []
+    for row in rows:
+        last_ts = _parse_iso_datetime(row.get("last_mentioned"))
+        topics.append(
+            {
+                "topic_path": row.get("topic_path"),
+                "display_name": None,
+                "event_count": row.get("event_count") or 0,
+                "first_mentioned": row.get("first_mentioned"),
+                "last_mentioned": row.get("last_mentioned"),
+                "status": _topic_status_from_last(last_ts),
+            }
+        )
+
+    has_more = (offset + len(topics)) < total
+    resp: Dict[str, Any] = {
+        "topics": topics,
+        "total": total,
+        "has_more": has_more,
+        "status_thresholds": {
+            "ongoing_days": int(TOPIC_STATUS_ONGOING_DAYS),
+            "paused_days": int(TOPIC_STATUS_PAUSED_DAYS),
+        },
+    }
+    if has_more:
+        resp["next_cursor"] = _encode_cursor(offset + len(topics))
+    return resp
+
+
+@app.post("/memory/v1/resolve-entity")
+async def memory_resolve_entity(body: ResolveEntityBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    name = str(body.name or "").strip()
+    if not name:
+        return {"found": False, "resolved_entity": None, "candidates": []}
+    _ = _parse_user_tokens_param(body.user_tokens)
+    entity_id, resolved, candidates = await _resolve_entity_candidates(
+        tenant_id=tenant_id,
+        name=name,
+        entity_type=str(body.type or "").strip() or None,
+        limit=max(1, min(int(body.limit or 5), 20)),
+    )
+    resp: Dict[str, Any] = {"found": bool(entity_id), "resolved_entity": resolved}
+    if candidates:
+        resp["candidates"] = candidates
+    return resp
+
+
+@app.get("/memory/v1/state/properties")
+async def memory_state_properties(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    limit: int = 50,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    _ = _parse_user_tokens_param(user_tokens)
+    data = _load_state_properties()
+    props = []
+    for it in data.get("properties") or []:
+        if not isinstance(it, dict):
+            continue
+        props.append(
+            {
+                "name": it.get("name"),
+                "description": it.get("description"),
+                "value_type": it.get("value_type"),
+                "allowed_values": it.get("allowed_values"),
+                "allow_raw_value": bool(it.get("allow_raw_value")),
+            }
+        )
+    bounded_limit = max(1, min(int(limit or 50), 200))
+    return {"vocab_version": data.get("version"), "properties": props[:bounded_limit]}
+
+
 # ---- Memory semantic (Phase 4) ----
 @app.post("/memory/v1/topic-timeline")
 async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
@@ -3778,14 +4197,15 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
     topic_path = str(body.topic_path or "").strip() or None
     explicit_topic_path = bool(topic_path)
     explicit_topic_id = bool(topic_id)
+    raw_keywords = [str(k).strip() for k in (body.keywords or []) if str(k).strip()]
 
     user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
     if not user_tokens and tenant_id:
         user_tokens = [f"u:{tenant_id}"]
 
     missing: List[str] = []
-    if not topic and not topic_id and not topic_path:
-        missing.append("topic")
+    if not topic and not topic_id and not topic_path and not raw_keywords:
+        missing.append("topic|keywords")
     if not user_tokens:
         missing.append("user_tokens")
     if missing:
@@ -3819,6 +4239,12 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
         except Exception:
             pass
 
+    keywords: Optional[List[str]] = None
+    if raw_keywords:
+        keywords = raw_keywords
+    elif norm_keywords:
+        keywords = list(norm_keywords)
+
     # If topic_path is derived and falls into _uncategorized, fallback to retrieval.
     force_retrieval = False
     if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
@@ -3830,8 +4256,8 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
             tenant_id=tenant_id,
             topic_id=topic_id if not topic_path else None,
             topic_path=topic_path,
-            tags=None,
-            keywords=None,
+            tags=norm_tags,
+            keywords=keywords,
             start=start_dt,
             end=end_dt,
             user_ids=user_tokens,
@@ -3856,7 +4282,7 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
                     svc,
                     tenant_id=str(tenant_id),
                     user_tokens=list(user_tokens),
-                    query=str(topic or topic_id or "").strip(),
+                    query=str(topic or topic_id or " ".join(raw_keywords)).strip(),
                     strategy="dialog_v2",
                     topk=limit,
                     memory_domain=str(memory_domain or "dialog"),
@@ -3891,16 +4317,30 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
             evidence_count = ev.get("evidence_count")
             if evidence_count is None:
                 evidence_count = len(ev.get("source_turn_ids") or [])
-            timeline.append(
-                {
-                    "event_id": ev.get("id"),
-                    "logical_event_id": ev.get("logical_event_id"),
-                    "when": when,
-                    "summary": ev.get("summary") or ev.get("desc") or "",
-                    "confidence": ev.get("event_confidence") or ev.get("importance"),
-                    "evidence_count": evidence_count,
-                }
-            )
+            ev_id = ev.get("id")
+            item: Dict[str, Any] = {
+                "event_id": ev_id,
+                "logical_event_id": ev.get("logical_event_id"),
+                "when": when,
+                "summary": ev.get("summary") or ev.get("desc") or "",
+                "confidence": ev.get("event_confidence") or ev.get("importance"),
+                "evidence_count": evidence_count,
+            }
+            if (body.with_quotes or body.with_entities) and ev_id:
+                bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=str(ev_id))
+                if body.with_quotes:
+                    item["quotes"] = _quotes_from_bundle(bundle)
+                if body.with_entities:
+                    ents = list(bundle.get("entities") or [])
+                    item["entities"] = [
+                        {
+                            "id": e.get("id") or e.get("entity_id"),
+                            "name": _entity_display_name(e),
+                            "type": e.get("type"),
+                        }
+                        for e in ents
+                    ]
+            timeline.append(item)
 
         resp: Dict[str, Any] = {
             "topic": topic,
@@ -3908,6 +4348,7 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
             "topic_path": topic_path,
             "status": _timeline_status(events or []),
             "timeline": timeline,
+            "total": len(timeline),
         }
         if body.debug:
             trace["count"] = len(timeline)
@@ -3952,16 +4393,21 @@ async def memory_entity_profile(body: EntityProfileBody, request: Request):
     facts_limit = max(0, min(int(body.facts_limit or 0), 200))
     relations_limit = max(0, min(int(body.relations_limit or 0), 200))
     events_limit = max(0, min(int(body.events_limit or 0), 200))
+    quotes_limit = max(0, min(int(body.quotes_limit or 0), 200))
     memory_domain = str(body.memory_domain or "").strip() or None
 
     trace: Dict[str, Any] = {}
     resolved = None
     if not entity_id and entity_name:
-        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
-        if hits:
-            resolved = hits[0]
-            entity_id = str(resolved.get("entity_id") or "").strip() or None
-            trace["resolved_candidates"] = len(hits)
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        resolved = resolved_entity
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
 
     if not entity_id:
         return {
@@ -3992,15 +4438,29 @@ async def memory_entity_profile(body: EntityProfileBody, request: Request):
         facts = await graph_svc.entity_facts(tenant_id=tenant_id, entity_id=entity_id, limit=facts_limit)
 
     relations = []
-    if relations_limit > 0:
-        relations = await graph_svc.entity_relations(
+    if body.include_relations and relations_limit > 0:
+        raw_relations = await graph_svc.entity_relations(
             tenant_id=tenant_id,
             entity_id=entity_id,
             limit=relations_limit,
         )
+        relations = []
+        for r in raw_relations or []:
+            strength = int(r.get("weight") or r.get("strength") or 0)
+            relations.append(
+                {
+                    "entity_id": r.get("entity_id") or r.get("id"),
+                    "name": r.get("name"),
+                    "type": r.get("type"),
+                    "relation_type": "co_occurs_with",
+                    "relation_source": "inferred",
+                    "relation_semantics": f"在 {strength} 个事件中共同出现",
+                    "strength": strength,
+                }
+            )
 
     recent_events = []
-    if events_limit > 0:
+    if body.include_events and events_limit > 0:
         recent_events = await graph_svc.list_events(
             tenant_id=tenant_id,
             entity_id=entity_id,
@@ -4022,6 +4482,7 @@ async def memory_entity_profile(body: EntityProfileBody, request: Request):
 
     resp: Dict[str, Any] = {
         "found": True,
+        "resolved_entity": resolved if resolved else {"id": entity_id, "name": entity_detail.get("name") if isinstance(entity_detail, dict) else None},
         "entity": {
             "id": entity_id,
             "name": entity_detail.get("name") if isinstance(entity_detail, dict) else None,
@@ -4032,6 +4493,54 @@ async def memory_entity_profile(body: EntityProfileBody, request: Request):
         "relations": relations,
         "recent_events": recent_events_out,
     }
+    if body.include_quotes and quotes_limit > 0:
+        quotes: List[Dict[str, Any]] = []
+        events_for_quotes = list(recent_events or [])
+        if not events_for_quotes:
+            events_for_quotes = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=list(user_tokens),
+                memory_domain=memory_domain,
+                limit=max(events_limit, min(quotes_limit * 3, 200)),
+            )
+        for ev in events_for_quotes:
+            if len(quotes) >= quotes_limit:
+                break
+            ev_id = str(ev.get("id") or "").strip()
+            if not ev_id:
+                continue
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+            quotes.extend(_quotes_from_bundle(bundle, entity_id=entity_id))
+        quotes.sort(
+            key=lambda x: (
+                _parse_iso_datetime(x.get("when")) or datetime.min.replace(tzinfo=timezone.utc),
+                float(x.get("t_media_start") or 0.0),
+            ),
+            reverse=True,
+        )
+        resp["quotes"] = quotes[:quotes_limit]
+
+    if body.include_states:
+        states: List[Dict[str, Any]] = []
+        vocab = _load_state_properties()
+        props = [p for p in (vocab.get("properties") or []) if isinstance(p, dict)]
+        mvp_props = [p for p in props if p.get("mvp")] or props
+        for prop in mvp_props:
+            name = str(prop.get("name") or "").strip()
+            if not name:
+                continue
+            try:
+                item = await graph_svc.get_current_state(
+                    tenant_id=tenant_id,
+                    subject_id=entity_id,
+                    property=name,
+                )
+            except Exception:
+                item = None
+            if item:
+                states.append(item)
+        resp["states"] = states
     if body.debug:
         trace["facts_count"] = len(facts)
         trace["relations_count"] = len(relations)
@@ -4081,12 +4590,16 @@ async def memory_quotes(body: QuotesBody, request: Request):
 
     # Resolve entity if needed
     resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
     if not entity_id and entity_name:
-        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
-        if hits:
-            resolved_entity = hits[0]
-            entity_id = str(resolved_entity.get("entity_id") or "").strip() or None
-            trace["resolved_candidates"] = len(hits)
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
 
     # Normalize topic if needed
     explicit_topic_path = bool(topic_path)
@@ -4108,42 +4621,6 @@ async def memory_quotes(body: QuotesBody, request: Request):
 
     quotes: List[Dict[str, Any]] = []
 
-    def _append_quotes(
-        utterances: List[Dict[str, Any]],
-        utterance_speakers: Optional[List[Dict[str, Any]]],
-        *,
-        event_id: Optional[str],
-        event_time: Optional[str],
-    ) -> None:
-        speaker_map: Dict[str, str] = {}
-        for item in utterance_speakers or []:
-            uid = str(item.get("utterance_id") or "").strip()
-            sid = str(item.get("entity_id") or "").strip()
-            if uid and sid:
-                speaker_map[uid] = sid
-        for utt in utterances or []:
-            utt_id = str(utt.get("id") or utt.get("utterance_id") or "").strip()
-            text = str(utt.get("raw_text") or utt.get("text") or "").strip()
-            if not text:
-                continue
-            speaker_id = speaker_map.get(utt_id)
-            if entity_id and speaker_id and speaker_id != entity_id:
-                continue
-            if entity_id and speaker_id is None:
-                continue
-            quotes.append(
-                {
-                    "utterance_id": utt_id,
-                    "text": text,
-                    "event_id": event_id,
-                    "when": event_time,
-                    "t_media_start": utt.get("t_media_start"),
-                    "t_media_end": utt.get("t_media_end"),
-                    "speaker_id": speaker_id,
-                    "speaker_track_id": utt.get("speaker_track_id"),
-                }
-            )
-
     async def _collect_from_events(events: List[Dict[str, Any]]) -> None:
         for ev in events:
             if len(quotes) >= limit:
@@ -4152,16 +4629,7 @@ async def memory_quotes(body: QuotesBody, request: Request):
             if not ev_id:
                 continue
             bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
-            event_obj = bundle.get("event") if isinstance(bundle, dict) else None
-            event_time = None
-            if isinstance(event_obj, dict):
-                event_time = event_obj.get("t_abs_start") or event_obj.get("t_abs_end")
-            _append_quotes(
-                list(bundle.get("utterances") or []),
-                list(bundle.get("utterance_speakers") or []),
-                event_id=ev_id,
-                event_time=event_time,
-            )
+            quotes.extend(_quotes_from_bundle(bundle, entity_id=entity_id))
 
     try:
         events: List[Dict[str, Any]] = []
@@ -4284,11 +4752,15 @@ async def memory_quotes(body: QuotesBody, request: Request):
         quotes = quotes[:limit]
 
         resp: Dict[str, Any] = {
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
             "entity_id": entity_id,
             "topic_id": topic_id,
             "topic_path": topic_path,
             "quotes": quotes,
+            "total": len(quotes),
         }
+        if candidates:
+            resp["candidates"] = candidates
         if body.debug:
             trace["count"] = len(quotes)
             resp["trace"] = trace
@@ -4336,14 +4808,24 @@ async def memory_relations(body: RelationsBody, request: Request):
     start_dt, end_dt = _parse_time_range_dict(body.time_range)
     trace: Dict[str, Any] = {}
 
+    resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
     if not entity_id and entity_name:
-        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
-        if hits:
-            entity_id = str(hits[0].get("entity_id") or "").strip() or None
-            trace["resolved_candidates"] = len(hits)
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
 
     if not entity_id:
         return {"found": False, "entity_id": None, "relations": []}
+
+    relation_type = str(body.relation_type or "").strip().lower() or "co_occurs_with"
+    if relation_type not in {"co_occurs_with", "co-occurs-with"}:
+        return {"found": True, "entity_id": entity_id, "relations": [], "total": 0}
 
     try:
         rels = await graph_svc.entity_relations_by_events(
@@ -4355,18 +4837,30 @@ async def memory_relations(body: RelationsBody, request: Request):
         )
         out = []
         for r in rels:
+            strength = int(r.get("strength") or 0)
             out.append(
                 {
                     "entity_id": r.get("entity_id"),
                     "name": r.get("name"),
                     "type": r.get("type"),
-                    "strength": r.get("strength"),
+                    "relation_type": "co_occurs_with",
+                    "relation_source": "inferred",
+                    "relation_semantics": f"在 {strength} 个事件中共同出现",
+                    "strength": strength,
                     "first_mentioned": r.get("first_mentioned"),
                     "last_mentioned": r.get("last_mentioned"),
                     "evidence_event_ids": list(r.get("evidence_event_ids") or []),
                 }
             )
-        resp: Dict[str, Any] = {"found": True, "entity_id": entity_id, "relations": out}
+        resp: Dict[str, Any] = {
+            "found": True,
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
+            "entity_id": entity_id,
+            "relations": out,
+            "total": len(out),
+        }
+        if candidates:
+            resp["candidates"] = candidates
         if body.debug:
             trace["count"] = len(out)
             resp["trace"] = trace
@@ -4414,14 +4908,21 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
 
     trace: Dict[str, Any] = {}
 
+    resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
     if not entity_id and entity_name:
-        hits = await graph_svc.resolve_entities(tenant_id=tenant_id, name=entity_name, limit=5)
-        if hits:
-            entity_id = str(hits[0].get("entity_id") or "").strip() or None
-            trace["resolved_candidates"] = len(hits)
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
 
     explicit_topic_path = bool(topic_path)
     explicit_topic_id = bool(topic_id)
+    resolved_topic: Optional[Dict[str, Any]] = None
     if not topic_path and topic:
         try:
             normalizer = TopicNormalizer()
@@ -4429,8 +4930,21 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
             topic_path = str(normalized.get("topic_path") or "").strip() or None
             if not topic_id:
                 topic_id = str(normalized.get("topic_id") or topic).strip() or None
+            resolved_topic = {
+                "topic_path": topic_path,
+                "topic_id": topic_id,
+                "confidence": None,
+                "source": "normalizer",
+            }
         except Exception:
-            pass
+            resolved_topic = None
+    elif topic_path or topic_id:
+        resolved_topic = {
+            "topic_path": topic_path,
+            "topic_id": topic_id,
+            "confidence": 1.0,
+            "source": "explicit",
+        }
 
     force_retrieval = False
     if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
@@ -4531,6 +5045,18 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
             source = "retrieval_dialog_v2"
             trace["retrieval_evidence"] = len(evidence_details)
 
+        # AND semantics: entity + topic together -> intersect event sets
+        if entity_id and (topic_path or topic_id or topic or force_retrieval):
+            entity_events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(limit, 200),
+            )
+            entity_ids = {str(e.get("id") or "") for e in (entity_events or []) if str(e.get("id") or "")}
+            events = [ev for ev in events or [] if str(ev.get("id") or "") in entity_ids]
+
         last = None
         for ev in reversed(events or []):
             ts = _parse_iso_datetime(ev.get("t_abs_start") or ev.get("t_abs_end"))
@@ -4546,6 +5072,8 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
             days_ago = max(0.0, delta.total_seconds() / 86400.0)
 
         resp: Dict[str, Any] = {
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
+            "resolved_topic": resolved_topic,
             "topic_id": topic_id,
             "topic_path": topic_path,
             "entity_id": entity_id,
@@ -4553,6 +5081,8 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
             "days_ago": days_ago,
             "summary": (last.get("summary") if isinstance(last, dict) else None),
         }
+        if candidates:
+            resp["candidates"] = candidates
         if body.debug:
             trace["source"] = source
             trace["events_count"] = len(events or [])
