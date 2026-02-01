@@ -6,8 +6,12 @@ from pathlib import Path
 from modules.memory.application.fact_extractor_dialog_v1 import SYSTEM_PROMPT, parse_facts_json
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
 def _extract_benchmark_system_prompt() -> str:
-    text = Path("benchmark/scripts/step2_extract_facts.py").read_text(encoding="utf-8")
+    text = (_repo_root() / "benchmark" / "scripts" / "step2_extract_facts.py").read_text(encoding="utf-8")
     m = re.search(r'SYSTEM_PROMPT\s*=\s*\"\"\"(.*?)\"\"\"', text, re.S)
     assert m, "SYSTEM_PROMPT not found in benchmark/scripts/step2_extract_facts.py"
     return m.group(1)

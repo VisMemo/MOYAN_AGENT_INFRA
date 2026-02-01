@@ -1861,6 +1861,279 @@ LIMIT $limit
         except Exception:
             return []
 
+    async def query_entities_overview(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = str(query or "").strip().lower() or None
+        etype = str(entity_type or "").strip() or None
+        start_iso = self._dt_to_iso(mentioned_since)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE (ent.published IS NULL OR ent.published = true)
+  AND ($type IS NULL OR ent.type = $type)
+  AND (
+    $q IS NULL OR
+    toLower(coalesce(ent.name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.manual_name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.cluster_label, '')) CONTAINS $q
+  )
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ent,
+     count(DISTINCT ev) AS mention_count,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE mention_count > 0
+RETURN ent AS entity, mention_count, first_ts, last_ts
+ORDER BY last_ts DESC, mention_count DESC
+SKIP $offset
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    type=etype,
+                    q=q,
+                    start=start_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    offset=max(0, int(offset)),
+                    limit=max(1, int(limit)),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    out.append(
+                        {
+                            "entity": props,
+                            "mention_count": int(row.get("mention_count") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_entities_overview_count(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return 0
+        if not self._driver:
+            return 0
+
+        q = str(query or "").strip().lower() or None
+        etype = str(entity_type or "").strip() or None
+        start_iso = self._dt_to_iso(mentioned_since)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE (ent.published IS NULL OR ent.published = true)
+  AND ($type IS NULL OR ent.type = $type)
+  AND (
+    $q IS NULL OR
+    toLower(coalesce(ent.name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.manual_name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.cluster_label, '')) CONTAINS $q
+  )
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ent, count(DISTINCT ev) AS mention_count
+WHERE mention_count > 0
+RETURN count(DISTINCT ent) AS total
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    type=etype,
+                    q=q,
+                    start=start_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                )
+                row = rows.single()
+                return int(row.get("total") or 0) if row else 0
+        except Exception:
+            return 0
+
+    async def query_topics_overview(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = str(query or "").strip().lower() or None
+        parent = str(parent_path or "").strip() or None
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+        min_events_val = int(min_events) if min_events is not None else None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (ev.topic_path IS NOT NULL AND ev.topic_path <> '')
+  AND ($q IS NULL OR toLower(ev.topic_path) CONTAINS $q)
+  AND ($parent IS NULL OR ev.topic_path STARTS WITH $parent)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ev.topic_path AS topic_path,
+     count(DISTINCT ev) AS event_count,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE ($min_events IS NULL OR event_count >= $min_events)
+RETURN topic_path, event_count, first_ts, last_ts
+ORDER BY last_ts DESC, event_count DESC
+SKIP $offset
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    q=q,
+                    parent=parent,
+                    min_events=min_events_val,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    offset=max(0, int(offset)),
+                    limit=max(1, int(limit)),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    out.append(
+                        {
+                            "topic_path": row.get("topic_path"),
+                            "event_count": int(row.get("event_count") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_topics_overview_count(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return 0
+        if not self._driver:
+            return 0
+
+        q = str(query or "").strip().lower() or None
+        parent = str(parent_path or "").strip() or None
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+        min_events_val = int(min_events) if min_events is not None else None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (ev.topic_path IS NOT NULL AND ev.topic_path <> '')
+  AND ($q IS NULL OR toLower(ev.topic_path) CONTAINS $q)
+  AND ($parent IS NULL OR ev.topic_path STARTS WITH $parent)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ev.topic_path AS topic_path,
+     count(DISTINCT ev) AS event_count
+WHERE ($min_events IS NULL OR event_count >= $min_events)
+RETURN count(DISTINCT topic_path) AS total
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    q=q,
+                    parent=parent,
+                    min_events=min_events_val,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                )
+                row = rows.single()
+                return int(row.get("total") or 0) if row else 0
+        except Exception:
+            return 0
+
     async def query_entity_detail(
         self,
         *,

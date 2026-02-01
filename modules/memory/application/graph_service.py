@@ -717,6 +717,90 @@ class GraphService:
             limit=limit,
         )
 
+    async def list_entities_overview(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict]:
+        return await self.store.query_entities_overview(
+            tenant_id=tenant_id,
+            entity_type=entity_type,
+            query=query,
+            mentioned_since=mentioned_since,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def count_entities_overview(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        return await self.store.query_entities_overview_count(
+            tenant_id=tenant_id,
+            entity_type=entity_type,
+            query=query,
+            mentioned_since=mentioned_since,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+        )
+
+    async def list_topics_overview(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict]:
+        return await self.store.query_topics_overview(
+            tenant_id=tenant_id,
+            query=query,
+            parent_path=parent_path,
+            min_events=min_events,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def count_topics_overview(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        return await self.store.query_topics_overview_count(
+            tenant_id=tenant_id,
+            query=query,
+            parent_path=parent_path,
+            min_events=min_events,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+        )
+
     async def event_detail(
         self,
         *,
