@@ -1290,3 +1290,35 @@ graph TD
 1. 不要把整段会话拼成一个大字符串只写 1 条 turn  
 2. 必须按 turn 切分（至少按 role）  
 3. 尽量提供 `timestamp_iso`（否则时序问题只能语义猜）  
+
+---
+
+## 附录：语义接口 /memory/v1（新增）
+
+以下接口用于在不直接暴露 Graph 细节的情况下，提供“语义化”检索能力。所有接口均为 **POST**，请求体为 JSON。
+
+### 端点列表
+- `/memory/v1/explain`
+- `/memory/v1/topic-timeline`
+- `/memory/v1/time-since`
+- `/memory/v1/relations`
+- `/memory/v1/quotes`
+- `/memory/v1/entity-profile`
+
+### 请求公共字段（各接口通用）
+- `memory_domain`: string，默认 `dialog`
+- `user_tokens`: string[]，可选；缺省时将使用 `u:<tenant_id>`
+- `complex_search`: boolean，默认 `false`
+
+### complex_search 参数说明（重要）
+- **默认 `false`**：走 Graph-first（如 `graph/v1/search`、`graph/v0/entities/resolve`、`graph/v0/events`）
+- **设为 `true`**：启用语义检索（`/retrieval/dialog/v2`）召回事件候选，再映射到具体 `event_id/entity_id` 后执行后续查询
+- 目的：在“仅有自然语言描述、缺少明确 id”的场景下，提升召回与可用性
+- 建议：常规场景保持 `false`；当输入明显是自然语言或结果为空时，再切换 `true`
+
+### 关键字段提示
+- `event_id` / `entity_id`：显式 id 优先
+- `event_text` / `entity_text`：文本指向；在 `complex_search=true` 时会触发语义检索路径
+- `topic` / `topic_id`：目前以 `Event.topic_id` 为过滤字段（未引入 topic_path/tags 等扩展）
+
+> 说明：以上接口为“语义聚合层”，内部复用 Graph + Retrieval 能力，但不会新增/扩展图谱 schema。

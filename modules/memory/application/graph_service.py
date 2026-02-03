@@ -536,6 +536,10 @@ class GraphService:
         entity_id: Optional[str] = None,
         place_id: Optional[str] = None,
         source_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        topic_path: Optional[str] = None,
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
@@ -547,12 +551,74 @@ class GraphService:
             entity_id=entity_id,
             place_id=place_id,
             source_id=source_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            topic_id=topic_id,
+            topic_path=topic_path,
             relation=relation,
             layer=layer,
             status=status,
             limit=limit,
         )
         return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))
+
+    async def list_events_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        event_ids: List[str],
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self.store.query_events_by_ids(
+            tenant_id=tenant_id,
+            event_ids=event_ids,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            limit=limit,
+        )
+
+    async def list_entities_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        entity_ids: List[str],
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self.store.query_entities_by_ids(
+            tenant_id=tenant_id,
+            entity_ids=entity_ids,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            limit=limit,
+        )
+
+    async def expand_neighbors(
+        self,
+        *,
+        seed_ids: List[str],
+        rel_whitelist: Optional[List[str]] = None,
+        max_hops: int = 1,
+        neighbor_cap_per_seed: int = 5,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        memory_scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.store.expand_neighbors(
+            seed_ids=list(seed_ids or []),
+            rel_whitelist=rel_whitelist,
+            max_hops=max_hops,
+            neighbor_cap_per_seed=neighbor_cap_per_seed,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
+            memory_scope=memory_scope,
+            restrict_to_user=True,
+            restrict_to_domain=True,
+            restrict_to_scope=True,
+        )
 
     async def search_events_v1(
         self,
@@ -561,6 +627,8 @@ class GraphService:
         query: str,
         topk: int = 10,
         source_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         include_evidence: bool = True,
     ) -> Dict[str, Any]:
         """Graph-first search: query -> candidate Events -> (optional) evidence chain per Event."""
@@ -575,6 +643,8 @@ class GraphService:
             query=q,
             limit=bounded_topk,
             source_id=source_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
         )
         items: List[Dict[str, Any]] = []
         seen: set[str] = set()

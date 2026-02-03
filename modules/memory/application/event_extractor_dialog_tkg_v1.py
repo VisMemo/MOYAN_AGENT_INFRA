@@ -10,6 +10,8 @@ import threading
 from modules.memory.application.config import load_memory_config, get_dialog_event_settings
 from modules.memory.application.embedding_adapter import build_embedding_from_settings
 from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
+from modules.memory.application.topic_normalizer import TopicNormalization, normalize_topic_text
+from modules.memory.application.topic_registry import get_topic_registry
 
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "dialog_tkg_event_extractor_system_prompt_v1.txt"
@@ -124,6 +126,35 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
     evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
+    topic_text = topic_id or summary
+    normalized = normalize_topic_text(topic_text)
+    topic_id = topic_id or normalized.topic_id
+    topic_path = normalized.topic_path
+    registry = get_topic_registry()
+    tenant_scope = str(event.get("tenant_id") or "")
+    domain_scope = str(event.get("memory_domain") or "dialog")
+    if registry and topic_text:
+        matched = registry.match(
+            tenant_id=tenant_scope,
+            memory_domain=domain_scope,
+            topic_text=topic_text,
+        )
+        if matched and matched.topic_id:
+            topic_id = matched.topic_id
+            topic_path = matched.topic_path or topic_path
+        if topic_id:
+            registry.register(
+                tenant_id=tenant_scope,
+                memory_domain=domain_scope,
+                normalization=TopicNormalization(
+                    topic_id=topic_id,
+                    topic_path=topic_path,
+                    tags=list(normalized.tags or []),
+                    keywords=list(normalized.keywords or []),
+                ),
+            )
+    tags = normalized.tags
+    keywords = normalized.keywords
     time_hint = str(event.get("time_hint") or "").strip() or None
     return {
         "summary": summary,
@@ -137,6 +168,9 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         "participants": participants,
         "time_hint": time_hint,
         "topic_id": topic_id,
+        "topic_path": topic_path,
+        "tags": tags,
+        "keywords": keywords,
     }
 
 

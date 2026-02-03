@@ -2902,3 +2902,33 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - Test:
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
+
+---
+
+## 92. Extract speaker from "Name: text" turns (2026-01-31)
+
+- Why:
+  - Queries embed speaker in text while role=simple user, which collapses entities to "user".
+
+- What:
+  - Parse leading "Name:" when speaker is missing and use it as speaker.
+  - Strip the prefix from text and keep original in `text_raw` (only when extracted).
+
+- Test:
+  - Not run (manual verification only).
+
+---
+
+## 93. Semantic API precision improvements (relations/quotes/topic_timeline/time_since) (2026-02-01)
+
+- Why:
+  - Improve semantic match rate without altering default/simple behavior.
+
+- What:
+  - Added optional query hints (`topic_text`/`topic`) for `/memory/quotes` (complex path).
+  - Added `relations_evidence` + `relationship_summary` for `/memory/relations` when `other_entity` is provided (complex path).
+  - Added keyword filtering for `/memory/topic-timeline` (complex path).
+  - Return non-404 not_found payloads for `/memory/time-since` on complex path.
+
+- Test:
+  - Not run (local semantic API tests expected).

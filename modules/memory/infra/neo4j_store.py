@@ -129,6 +129,8 @@ class Neo4jStore:
                     "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT pending_equiv_id IF NOT EXISTS FOR (n:PendingEquiv) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
+                    "CREATE INDEX event_topic_id IF NOT EXISTS FOR (n:Event) ON (n.topic_id)",
+                    "CREATE INDEX event_topic_path IF NOT EXISTS FOR (n:Event) ON (n.topic_path)",
                     f"CREATE CONSTRAINT memory_node_id IF NOT EXISTS FOR (n:{MEMORY_NODE_LABEL}) REQUIRE n.id IS UNIQUE",
                     # P0: Graph-first retrieval wants fast text lookup. Best-effort fulltext indexes (Neo4j 5 syntax).
                     "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
@@ -588,6 +590,10 @@ class Neo4jStore:
         entity_id: Optional[str] = None,
         place_id: Optional[str] = None,
         source_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        topic_path: Optional[str] = None,
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
@@ -604,6 +610,10 @@ class Neo4jStore:
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($topic_id IS NULL OR ev.topic_id = $topic_id)
+  AND ($topic_path IS NULL OR ev.topic_path = $topic_path OR ev.topic_path STARTS WITH $topic_path)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -652,6 +662,10 @@ LIMIT $limit
                     relation=relation,
                     layer=layer,
                     status=status,
+                    user_ids=list(user_ids) if user_ids else None,
+                    memory_domain=memory_domain,
+                    topic_id=topic_id,
+                    topic_path=topic_path,
                     limit=int(limit),
                 )
                 rows_list = list(rows)
@@ -675,6 +689,11 @@ LIMIT $limit
                             {
                                 "id": props.get("id"),
                                 "summary": props.get("summary"),
+                                "logical_event_id": props.get("logical_event_id"),
+                                "topic_id": props.get("topic_id"),
+                                "topic_path": props.get("topic_path"),
+                                "tags": props.get("tags"),
+                                "keywords": props.get("keywords"),
                                 "time_origin": props.get("time_origin"),
                                 "importance": props.get("importance"),
                                 "source": props.get("source"),
@@ -683,6 +702,8 @@ LIMIT $limit
                                 "event_type": props.get("event_type"),
                                 "action": props.get("action"),
                                 "actor_id": props.get("actor_id"),
+                                "memory_domain": props.get("memory_domain"),
+                                "user_id": props.get("user_id"),
                             }
                         )
                     relations = []
@@ -710,6 +731,151 @@ LIMIT $limit
             self._logger.error(f"query_events failed: {e}", exc_info=True)
             return []
 
+    async def query_events_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        event_ids: List[str],
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        ids = [str(x).strip() for x in (event_ids or []) if str(x).strip()]
+        if not ids:
+            return []
+        bounded_limit = max(1, min(int(limit), 500))
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.id IN $ids OR ev.logical_event_id IN $ids)
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
+OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
+  WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
+    AND (seg.published IS NULL OR seg.published = true)
+OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
+  WHERE (ent.published IS NULL OR ent.published = true)
+OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
+  WHERE (pl.published IS NULL OR pl.published = true)
+OPTIONAL MATCH (ev)-[rel:NEXT_EVENT|CAUSES]->(ev2:Event {tenant_id: $tenant})
+  WHERE (ev2.published IS NULL OR ev2.published = true)
+WITH ev, seg, collect(DISTINCT ent.id) AS entity_ids, collect(DISTINCT pl.id) AS place_ids,
+     collect(DISTINCT rel) AS rels,
+     collect(
+       DISTINCT {
+         type: type(rel),
+         target_event_id: ev2.id,
+         layer: rel.layer,
+         status: rel.status,
+         kind: rel.kind
+       }
+     ) AS relations
+RETURN ev AS event,
+       seg.id AS segment_id,
+       seg.source_id AS source_id,
+       entity_ids,
+       place_ids,
+       relations
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    ids=ids,
+                    user_ids=list(user_ids) if user_ids else None,
+                    memory_domain=memory_domain,
+                    limit=int(bounded_limit),
+                )
+                rows_list = list(rows)
+                items: List[Dict[str, Any]] = []
+                for row in rows_list:
+                    event = row.get("event")
+                    seg_id = row.get("segment_id")
+                    src_id = row.get("source_id")
+                    entity_ids = row.get("entity_ids") or []
+                    place_ids = row.get("place_ids") or []
+                    data: Dict[str, Any] = {
+                        "segment_id": seg_id,
+                        "source_id": src_id,
+                        "entity_ids": list(entity_ids),
+                        "place_ids": list(place_ids),
+                    }
+                    if event:
+                        props = dict(event)
+                        data.update(
+                            {
+                                "id": props.get("id"),
+                                "summary": props.get("summary"),
+                                "logical_event_id": props.get("logical_event_id"),
+                                "topic_id": props.get("topic_id"),
+                                "topic_path": props.get("topic_path"),
+                                "tags": props.get("tags"),
+                                "keywords": props.get("keywords"),
+                                "time_origin": props.get("time_origin"),
+                                "importance": props.get("importance"),
+                                "source": props.get("source"),
+                                "t_abs_start": self._dt_to_iso(props.get("t_abs_start")),
+                                "t_abs_end": self._dt_to_iso(props.get("t_abs_end")),
+                                "event_type": props.get("event_type"),
+                                "action": props.get("action"),
+                                "actor_id": props.get("actor_id"),
+                                "memory_domain": props.get("memory_domain"),
+                                "user_id": props.get("user_id"),
+                            }
+                        )
+                    relations = []
+                    for rel in row.get("relations") or []:
+                        if not isinstance(rel, dict):
+                            continue
+                        target_id = rel.get("target_event_id")
+                        rel_type = rel.get("type")
+                        if not target_id or not rel_type:
+                            continue
+                        relations.append(
+                            {
+                                "type": rel_type,
+                                "target_event_id": target_id,
+                                "layer": rel.get("layer"),
+                                "status": rel.get("status"),
+                                "kind": rel.get("kind"),
+                            }
+                        )
+                    if relations:
+                        data["relations"] = relations
+                    items.append(data)
+
+                by_key: Dict[str, Dict[str, Any]] = {}
+                for item in items:
+                    eid = str(item.get("id") or "").strip()
+                    if eid:
+                        by_key.setdefault(eid, item)
+                    logical_id = str(item.get("logical_event_id") or "").strip()
+                    if logical_id:
+                        by_key.setdefault(logical_id, item)
+                ordered: List[Dict[str, Any]] = []
+                for cid in ids:
+                    item = by_key.get(cid)
+                    if item and item not in ordered:
+                        ordered.append(item)
+                if not ordered:
+                    ordered = items
+                return ordered[:bounded_limit]
+        except Exception as e:
+            self._logger.error(f"query_events_by_ids failed: {e}", exc_info=True)
+            return []
+
     async def search_event_candidates(
         self,
         *,
@@ -717,6 +883,8 @@ LIMIT $limit
         query: str,
         limit: int = 10,
         source_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return ranked Event candidates for a free-text query.
 
@@ -780,6 +948,8 @@ CALL db.index.fulltext.queryNodes('tkg_event_summary_desc_v1', $q) YIELD node, s
 WITH node AS ev, score
 WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -794,6 +964,8 @@ CALL db.index.fulltext.queryNodes('tkg_event_summary_v1', $q) YIELD node, score
 WITH node AS ev, score
 WHERE ev.tenant_id = $tenant AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -807,6 +979,8 @@ LIMIT $limit
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
   AND toLower(ev.summary) CONTAINS toLower($q)
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
@@ -826,6 +1000,8 @@ WHERE utt.tenant_id = $tenant AND (utt.expires_at IS NULL OR utt.expires_at > da
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -843,6 +1019,8 @@ WHERE (utt.expires_at IS NULL OR utt.expires_at > datetime())
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(utt)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -861,6 +1039,8 @@ WHERE evd.tenant_id = $tenant AND (evd.expires_at IS NULL OR evd.expires_at > da
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -879,6 +1059,8 @@ WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
 MATCH (ev:Event {tenant_id: $tenant})-[:SUPPORTED_BY]->(evd)
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ev.user_id IS NULL OR ANY(u IN ev.user_id WHERE u IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
 WITH ev, seg
@@ -896,6 +1078,8 @@ LIMIT $limit
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
+                        user_ids=list(user_ids) if user_ids else None,
+                        memory_domain=memory_domain,
                         limit=bounded_limit,
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
@@ -906,6 +1090,8 @@ LIMIT $limit
                             tenant=tenant_id,
                             q=q,
                             source_id=source_id,
+                            user_ids=list(user_ids) if user_ids else None,
+                            memory_domain=memory_domain,
                             limit=bounded_limit,
                         )
                         _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
@@ -915,6 +1101,8 @@ LIMIT $limit
                             tenant=tenant_id,
                             q=q,
                             source_id=source_id,
+                            user_ids=list(user_ids) if user_ids else None,
+                            memory_domain=memory_domain,
                             limit=bounded_limit,
                         )
                         _merge(hits_by_id, _rows_to_hits(rows, matched="summary"))
@@ -925,6 +1113,8 @@ LIMIT $limit
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
+                        user_ids=list(user_ids) if user_ids else None,
+                        memory_domain=memory_domain,
                         limit=bounded_limit,
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="utterance"))
@@ -934,6 +1124,8 @@ LIMIT $limit
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
+                        user_ids=list(user_ids) if user_ids else None,
+                        memory_domain=memory_domain,
                         limit=bounded_limit,
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="utterance"))
@@ -944,6 +1136,8 @@ LIMIT $limit
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
+                        user_ids=list(user_ids) if user_ids else None,
+                        memory_domain=memory_domain,
                         limit=bounded_limit,
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="evidence"))
@@ -953,6 +1147,8 @@ LIMIT $limit
                         tenant=tenant_id,
                         q=q,
                         source_id=source_id,
+                        user_ids=list(user_ids) if user_ids else None,
+                        memory_domain=memory_domain,
                         limit=bounded_limit,
                     )
                     _merge(hits_by_id, _rows_to_hits(rows, matched="evidence"))
@@ -1055,6 +1251,74 @@ LIMIT $limit
                 except Exception:
                     pass
                 return _query_contains(sess)
+        except Exception:
+            return []
+
+    async def query_entities_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        entity_ids: List[str],
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        ids = [str(x).strip() for x in (entity_ids or []) if str(x).strip()]
+        if not ids:
+            return []
+        bounded_limit = max(1, min(int(limit), 500))
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE ent.id IN $ids
+  AND (ent.published IS NULL OR ent.published = true)
+  AND ($memory_domain IS NULL OR ent.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ent.user_id IS NULL OR ANY(u IN ent.user_id WHERE u IN $user_ids))
+RETURN ent AS entity
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    ids=ids,
+                    user_ids=list(user_ids) if user_ids else None,
+                    memory_domain=memory_domain,
+                    limit=bounded_limit,
+                )
+                hits: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    ent_id = props.get("id")
+                    if not ent_id:
+                        continue
+                    if not props.get("name"):
+                        props["name"] = props.get("manual_name") or props.get("cluster_label")
+                    hits.append(props)
+                by_id: Dict[str, Dict[str, Any]] = {}
+                for item in hits:
+                    eid = str(item.get("id") or "").strip()
+                    if eid:
+                        by_id.setdefault(eid, item)
+                ordered: List[Dict[str, Any]] = []
+                for cid in ids:
+                    item = by_id.get(cid)
+                    if item and item not in ordered:
+                        ordered.append(item)
+                if not ordered:
+                    ordered = hits
+                return ordered[:bounded_limit]
         except Exception:
             return []
 

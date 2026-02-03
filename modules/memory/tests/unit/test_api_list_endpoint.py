@@ -37,6 +37,8 @@ def test_api_list_returns_routes_and_scopes(monkeypatch) -> None:
         endpoints.extend(list(c.get("endpoints") or []))
     paths = {e.get("path") for e in endpoints}
     assert "/search" in paths
+    assert "/memory/explain" in paths
+    assert "/memory/v1/explain" in paths
 
     search_ep = [e for e in endpoints if e.get("path") == "/search"][0]
     assert "POST" in (search_ep.get("methods") or [])
@@ -66,4 +68,3 @@ def test_api_list_hides_admin_by_default(monkeypatch) -> None:
         endpoints2.extend(list(c.get("endpoints") or []))
     paths2 = {e.get("path") for e in endpoints2}
     assert "/write" in paths2
-

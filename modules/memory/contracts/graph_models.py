@@ -151,6 +151,9 @@ class Event(Provenanced):
     event_confidence: Optional[float] = None
     evidence_count: Optional[int] = None
     topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    tags: Optional[List[str]] = None
+    keywords: Optional[List[str]] = None
     # P0-2: VLM structured output fields
     event_type: Optional[str] = None  # e.g., "meeting", "call", "walk", "eat"
     action: Optional[str] = None  # e.g., "lock", "unlock", "use_phone", "talk"

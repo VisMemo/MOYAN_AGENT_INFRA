@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from modules.memory.application.config import load_memory_config, get_dialog_event_settings
 from modules.memory.application.embedding_adapter import build_embedding_from_settings
 from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
+from modules.memory.application.topic_normalizer import normalize_topic_text
 
 
 _PROMPT_PATH = (
@@ -314,6 +315,12 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
     evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
+    topic_text = topic_id or summary
+    normalized = normalize_topic_text(topic_text)
+    topic_id = topic_id or normalized.topic_id
+    topic_path = normalized.topic_path
+    tags = normalized.tags
+    keywords = normalized.keywords
     time_hint = str(event.get("time_hint") or "").strip() or None
     return {
         "summary": summary,
@@ -327,6 +334,9 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         "participants": participants,
         "time_hint": time_hint,
         "topic_id": topic_id,
+        "topic_path": topic_path,
+        "tags": tags,
+        "keywords": keywords,
     }
 
 

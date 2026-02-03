@@ -587,3 +587,20 @@ curl -sS "http://127.0.0.1:8000/api/list" \
 curl -sS "http://127.0.0.1:8000/api/list?category=search" \
   -H "X-Tenant-ID: demo_tenant"
 ```
+
+---
+
+## 附录：语义接口（/memory/v1）
+
+SDK 使用场景中，如需“语义化查询”（无需直接操作 Graph），可直接调用以下 HTTP 端点：
+- `/memory/v1/explain`
+- `/memory/v1/topic-timeline`
+- `/memory/v1/time-since`
+- `/memory/v1/relations`
+- `/memory/v1/quotes`
+- `/memory/v1/entity-profile`
+
+### complex_search（默认 false）
+- `false`：Graph-first，依赖结构化图谱索引
+- `true`：先走语义检索召回，再映射到 event/entity 进行后续查询
+- 建议：默认保持 `false`，当文本输入难以命中或结果为空时再开启

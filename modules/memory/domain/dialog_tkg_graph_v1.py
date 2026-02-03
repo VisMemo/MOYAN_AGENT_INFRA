@@ -40,6 +40,15 @@ def _stable_speaker_entity_id(*, tenant_id: str, memory_domain: str, user_tokens
     key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|speaker={speaker}"
     return generate_uuid("tkg.dialog.entity", key)
 
+def _stable_mention_entity_id(*, tenant_id: str, memory_domain: str, user_tokens: Sequence[str], mention: str) -> str:
+    key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|mention={mention}"
+    return generate_uuid("tkg.dialog.mention", key)
+
+
+def _stable_mention_entity_id(*, tenant_id: str, memory_domain: str, user_tokens: Sequence[str], mention: str) -> str:
+    key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|mention={mention}"
+    return generate_uuid("tkg.dialog.mention", key)
+
 
 def build_dialog_graph_upsert_v1(
     *,
@@ -106,6 +115,7 @@ def build_dialog_graph_upsert_v1(
 
     # Build utterances/entities + edges.
     entities_by_speaker: Dict[str, str] = {}
+    entities_by_mention: Dict[str, str] = {}
     entities: List[Entity] = []
     utterances: List[UtteranceEvidence] = []
     events: List[Event] = []
@@ -137,6 +147,30 @@ def build_dialog_graph_upsert_v1(
             provenance={"source": source},
         )
         entities_by_speaker[str(speaker)] = ent_id
+        entities.append(ent)
+        return ent_id, ent
+
+    def _mention_entity(mention: str) -> Tuple[str, Entity]:
+        mid = entities_by_mention.get(mention)
+        if mid:
+            return mid, next(e for e in entities if e.id == mid)
+        ent_id = _stable_mention_entity_id(
+            tenant_id=str(tenant_id),
+            memory_domain=str(memory_domain),
+            user_tokens=list(user_tokens),
+            mention=str(mention),
+        )
+        ent = Entity(
+            id=ent_id,
+            tenant_id=str(tenant_id),
+            type="PERSON",
+            name=str(mention),
+            cluster_label=str(mention),
+            manual_name=str(mention),
+            time_origin=time_origin,
+            provenance={"source": source},
+        )
+        entities_by_mention[str(mention)] = ent_id
         entities.append(ent)
         return ent_id, ent
 
@@ -262,6 +296,41 @@ def build_dialog_graph_upsert_v1(
                 time_origin=time_origin,
             )
         )
+
+        mentions_raw = t.get("mentions")
+        mentions: List[str] = []
+        if isinstance(mentions_raw, (list, tuple)):
+            for item in mentions_raw:
+                val = str(item or "").strip()
+                if val:
+                    mentions.append(val)
+        elif isinstance(mentions_raw, str):
+            val = str(mentions_raw or "").strip()
+            if val:
+                mentions.append(val)
+
+        if mentions:
+            speaker_norm = speaker.strip().lower()
+            for mention in mentions:
+                if mention.strip().lower() == speaker_norm:
+                    continue
+                m_id, _ = _mention_entity(mention)
+                edges.append(
+                    GraphEdge(
+                        tenant_id=str(tenant_id),
+                        src_id=utt_id,
+                        dst_id=m_id,
+                        rel_type="MENTIONS",
+                        src_type="UtteranceEvidence",
+                        dst_type="Entity",
+                        confidence=1.0,
+                        weight=1.0,
+                        layer="fact",
+                        kind="observed",
+                        source=source,
+                        time_origin=time_origin,
+                    )
+                )
 
     def _build_turn_index_map() -> Dict[str, int]:
         mapping: Dict[str, int] = {}
@@ -844,7 +913,9 @@ def build_dialog_graph_upsert_v1(
             "timeslice_id": ts_id,
             "event_ids": list(event_ids),
             "utterance_ids": list(utterance_ids),
-            "entity_ids": list(entities_by_speaker.values()),
+            "entity_ids": list(
+                dict.fromkeys(list(entities_by_speaker.values()) + list(entities_by_mention.values()))
+            ),
         },
     )
 
