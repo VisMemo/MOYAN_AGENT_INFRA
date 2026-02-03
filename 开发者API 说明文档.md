@@ -1,4 +1,4 @@
-# MOYAN Memory 开发者 API 说明（HTTP）
+﻿# MOYAN Memory 开发者 API 说明（HTTP）
 
 > **Base URL**：`http://<host>:8000`  
 > **协议**：HTTP/1.1 REST（JSON）  
@@ -472,7 +472,7 @@ graph LR
 > 说明：下文“需要签名”仅在 `auth.signing.required=true` 时生效。
 >
 > 公开范围提示（写死，防误用）：
-> - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
+> 注意：可用 `event_text/entity_text` 直接解析 ID；`complex_search=true` 时启用语义检索 → 事件/实体定位。
 > - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`（仅限内部或白名单场景）。
 
 ### 5.1 健康与指标
@@ -1293,17 +1293,20 @@ graph TD
 
 ---
 
-## 附录：语义接口 /memory/v1（新增）
+## 10. 语义检索接口（本地实验，默认关闭）
 
-以下接口用于在不直接暴露 Graph 细节的情况下，提供“语义化”检索能力。所有接口均为 **POST**，请求体为 JSON。
+> 开关：`MEMORY_API_SEMANTIC_ENABLED=1` 或 `memory.api.semantic.enabled: true`
+
+语义接口用于在不直接暴露 Graph 细节的情况下，提供“语义化”检索能力。默认不对外开放，仅本地验证通过后再上线。
+所有接口均为 **POST**，请求体为 JSON。以下同时提供 `/memory/*` 与 `/memory/v1/*` 两类路径（功能一致）。
 
 ### 端点列表
-- `/memory/v1/explain`
-- `/memory/v1/topic-timeline`
-- `/memory/v1/time-since`
-- `/memory/v1/relations`
-- `/memory/v1/quotes`
-- `/memory/v1/entity-profile`
+- `/memory/explain`、`/memory/v1/explain`
+- `/memory/topic-timeline`、`/memory/v1/topic-timeline`
+- `/memory/time-since`、`/memory/v1/time-since`
+- `/memory/relations`、`/memory/v1/relations`
+- `/memory/quotes`、`/memory/v1/quotes`
+- `/memory/entity-profile`、`/memory/v1/entity-profile`
 
 ### 请求公共字段（各接口通用）
 - `memory_domain`: string，默认 `dialog`
@@ -1319,6 +1322,6 @@ graph TD
 ### 关键字段提示
 - `event_id` / `entity_id`：显式 id 优先
 - `event_text` / `entity_text`：文本指向；在 `complex_search=true` 时会触发语义检索路径
-- `topic` / `topic_id`：目前以 `Event.topic_id` 为过滤字段（未引入 topic_path/tags 等扩展）
+- `topic` / `topic_id`：以 `Event.topic_id` 为过滤字段（未引入 topic_path/tags 等扩展）
 
 > 说明：以上接口为“语义聚合层”，内部复用 Graph + Retrieval 能力，但不会新增/扩展图谱 schema。

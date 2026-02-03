@@ -503,11 +503,15 @@ class GraphService:
         *,
         tenant_id: str,
         entity_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 200,
     ) -> list[dict]:
         return await self.store.query_entity_timeline(
             tenant_id=tenant_id,
             entity_id=entity_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
             limit=limit,
         )
 
@@ -516,6 +520,8 @@ class GraphService:
         *,
         tenant_id: str,
         entity_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         subtype: Optional[str] = None,
         source_id: Optional[str] = None,
         limit: int = 50,
@@ -523,6 +529,8 @@ class GraphService:
         return await self.store.query_entity_evidences(
             tenant_id=tenant_id,
             entity_id=entity_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
             subtype=subtype,
             source_id=source_id,
             limit=limit,
@@ -543,6 +551,9 @@ class GraphService:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict]:
         res = await self.store.query_events(
@@ -558,6 +569,9 @@ class GraphService:
             relation=relation,
             layer=layer,
             status=status,
+            topic_id=topic_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
             limit=limit,
         )
         return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))
@@ -687,12 +701,16 @@ class GraphService:
         tenant_id: str,
         name: str,
         entity_type: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 20,
     ) -> list[dict]:
         return await self.store.query_entities_by_name(
             tenant_id=tenant_id,
             name=name,
             entity_type=entity_type,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
             limit=limit,
         )
 
@@ -708,6 +726,17 @@ class GraphService:
         )
         # detail includes nested timeslices/relations; decay not applied here to preserve detail
         return res
+
+    async def event_id_by_logical_id(
+        self,
+        *,
+        tenant_id: str,
+        logical_event_id: str,
+    ) -> Optional[str]:
+        query = getattr(self.store, "query_event_id_by_logical_id", None)
+        if not callable(query):
+            return None
+        return await query(tenant_id=tenant_id, logical_event_id=logical_event_id)
 
     async def place_detail(
         self,
@@ -887,6 +916,8 @@ class GraphService:
         tenant_id: str,
         me_id: str,
         other_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> dict:
         """Explain the first meeting event between two entities within a tenant.
 
@@ -905,6 +936,8 @@ class GraphService:
             tenant_id=tenant_id,
             me_id=me_id,
             other_id=other_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
         )
         if not res:
             result = {
@@ -933,6 +966,8 @@ class GraphService:
         *,
         tenant_id: str,
         event_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> dict:
         """Return a structured evidence chain for a given event."""
         cache_key: Optional[str] = None
@@ -947,6 +982,8 @@ class GraphService:
         res = await self.store.query_event_evidence(
             tenant_id=tenant_id,
             event_id=event_id,
+            user_ids=user_ids,
+            memory_domain=memory_domain,
         )
         if not res:
             result = {

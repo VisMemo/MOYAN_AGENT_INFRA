@@ -41,6 +41,32 @@ def _entity_text_extract_enabled() -> bool:
     return val in {"1", "true", "yes", "on"}
 
 
+def _entity_pronoun_guard_enabled() -> bool:
+    val = str(os.getenv("MEMORY_ENTITY_PRONOUN_GUARD", "")).strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+_PRONOUN_TOKENS = {
+    "user",
+    "unknown",
+    "someone",
+    "he",
+    "she",
+    "they",
+    "him",
+    "her",
+    "them",
+    "his",
+    "hers",
+    "their",
+    "theirs",
+}
+
+
+def _looks_like_pronoun(text: str) -> bool:
+    return str(text or "").strip().lower() in _PRONOUN_TOKENS
+
+
 def _extract_entity_name_candidates(text: str) -> List[str]:
     text = str(text or "").strip()
     if not text:
@@ -329,7 +355,14 @@ class SemanticResolver:
                             "candidates": cand_ids,
                             "extracted_candidates": extracted_candidates,
                         }
-        hits = await self._graph_svc.resolve_entities(tenant_id=str(tenant_id), name=text, limit=max(1, int(topk)))
+        if _entity_pronoun_guard_enabled() and _looks_like_pronoun(text):
+            hits = []
+        else:
+            hits = await self._graph_svc.resolve_entities(
+                tenant_id=str(tenant_id),
+                name=text,
+                limit=max(1, int(topk)),
+            )
         candidates = [str(h.get("entity_id") or "").strip() for h in hits if str(h.get("entity_id") or "").strip()]
         candidates = _dedup_str_list(candidates)
         if candidates:

@@ -597,6 +597,9 @@ class Neo4jStore:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -1178,6 +1181,8 @@ LIMIT $limit
         tenant_id: str,
         name: str,
         entity_type: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
         """Resolve entities by name/alias using fulltext (preferred) with CONTAINS fallback."""
@@ -1222,11 +1227,21 @@ WITH node AS ent, score
 WHERE ent.tenant_id = $tenant
   AND (ent.published IS NULL OR ent.published = true)
   AND ($etype IS NULL OR toLower(ent.type) = toLower($etype))
+  AND ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ent.user_id WHERE u IN $uids))
 RETURN ent AS entity, score AS score
 ORDER BY score DESC
 LIMIT $limit
 """
-            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            rows = sess.run(
+                cypher,
+                tenant=tenant_id,
+                q=q,
+                etype=etype,
+                domain=memory_domain,
+                uids=user_ids,
+                limit=bounded_limit,
+            )
             return _rows_to_hits(rows, matched="fulltext")
 
         def _query_contains(sess) -> List[Dict[str, Any]]:  # type: ignore[no-untyped-def]
@@ -1234,12 +1249,22 @@ LIMIT $limit
 MATCH (ent:Entity {tenant_id: $tenant})
 WHERE ($etype IS NULL OR toLower(ent.type) = toLower($etype))
   AND (ent.published IS NULL OR ent.published = true)
+  AND ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ent.user_id WHERE u IN $uids))
   AND toLower(coalesce(ent.name, ent.manual_name, ent.cluster_label, "")) CONTAINS toLower($q)
 RETURN ent AS entity, 1.0 AS score
 ORDER BY coalesce(ent.updated_at, ent.created_at, datetime({epochMillis: 0})) DESC
 LIMIT $limit
 """
-            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            rows = sess.run(
+                cypher,
+                tenant=tenant_id,
+                q=q,
+                etype=etype,
+                domain=memory_domain,
+                uids=user_ids,
+                limit=bounded_limit,
+            )
             return _rows_to_hits(rows, matched="contains")
 
         try:
@@ -1407,6 +1432,8 @@ LIMIT $limit
         tenant_id: str,
         me_id: str,
         other_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return the earliest event where two entities co-occur."""
         import time as _t
@@ -1424,6 +1451,8 @@ MATCH (ev)-[:INVOLVES]->(me:Entity {tenant_id: $tenant, id: $me_id})
 MATCH (ev)-[:INVOLVES]->(other:Entity {tenant_id: $tenant, id: $other_id})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($domain IS NULL OR ev.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ev.user_id WHERE u IN $uids))
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
   WHERE (pl.expires_at IS NULL OR pl.expires_at > datetime())
     AND (pl.published IS NULL OR pl.published = true)
@@ -1444,6 +1473,8 @@ RETURN ev AS event,
                     tenant=tenant_id,
                     me_id=me_id,
                     other_id=other_id,
+                    domain=memory_domain,
+                    uids=user_ids,
                 ).single()
                 if not row:
                     return {}
@@ -1646,11 +1677,47 @@ RETURN ev AS event,
         except Exception:
             return {}
 
+    async def query_event_id_by_logical_id(
+        self,
+        *,
+        tenant_id: str,
+        logical_event_id: str,
+    ) -> Optional[str]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return None
+        if not self._driver:
+            return None
+
+        logical_id = str(logical_event_id or "").strip()
+        if not logical_id:
+            return None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant, logical_event_id: $logical_id})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+RETURN ev.id AS event_id
+LIMIT 1
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, logical_id=logical_id).single()
+                if not row:
+                    return None
+                event_id = row.get("event_id")
+                return str(event_id) if event_id else None
+        except Exception:
+            return None
+
     async def query_event_evidence(
         self,
         *,
         tenant_id: str,
         event_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return a structured evidence chain for a given event."""
         import time as _t
@@ -1664,6 +1731,8 @@ RETURN ev AS event,
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($domain IS NULL OR ev.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ev.user_id WHERE u IN $uids))
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
   WHERE (ent.published IS NULL OR ent.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
@@ -1704,7 +1773,13 @@ RETURN ev AS event,
 """
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
-                row = sess.run(cypher, tenant=tenant_id, event_id=event_id).single()
+                row = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    event_id=event_id,
+                    domain=memory_domain,
+                    uids=user_ids,
+                ).single()
                 if not row:
                     return {}
                 ev = row.get("event")
@@ -1819,6 +1894,8 @@ RETURN ev AS event,
         *,
         tenant_id: str,
         entity_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         subtype: Optional[str] = None,
         source_id: Optional[str] = None,
         limit: int = 50,
@@ -1841,6 +1918,8 @@ RETURN ev AS event,
 
         cypher = """
 MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+WHERE ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ent.user_id WHERE u IN $uids))
 MATCH (evd:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent)
 WHERE (evd.expires_at IS NULL OR evd.expires_at > datetime())
   AND (ent.published IS NULL OR ent.published = true)
@@ -1863,6 +1942,8 @@ LIMIT $limit
                     cypher,
                     tenant=tenant_id,
                     entity_id=eid,
+                    domain=memory_domain,
+                    uids=user_ids,
                     subtype=subtype,
                     source_id=source_id,
                     limit=int(limit),
@@ -1979,6 +2060,8 @@ RETURN pl AS place,
         *,
         tenant_id: str,
         entity_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -1999,6 +2082,8 @@ RETURN pl AS place,
 
         cypher_evidence = """
 MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+WHERE ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ent.user_id WHERE u IN $uids))
 MATCH (evd:Evidence {tenant_id: $tenant})-[:BELONGS_TO_ENTITY]->(ent)
 WHERE (ent.published IS NULL OR ent.published = true)
   AND (evd.expires_at IS NULL OR evd.expires_at > datetime())
@@ -2022,6 +2107,8 @@ LIMIT $limit
 
         cypher_utterance = """
 MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+WHERE ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN ent.user_id WHERE u IN $uids))
 MATCH (utt:UtteranceEvidence {tenant_id: $tenant})-[:SPOKEN_BY]->(ent)
 WHERE (ent.published IS NULL OR ent.published = true)
   AND (utt.expires_at IS NULL OR utt.expires_at > datetime())
@@ -2058,7 +2145,14 @@ LIMIT $limit
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
                 items: List[Dict[str, Any]] = []
-                ev_rows = sess.run(cypher_evidence, tenant=tenant_id, entity_id=eid, limit=lim)
+                ev_rows = sess.run(
+                    cypher_evidence,
+                    tenant=tenant_id,
+                    entity_id=eid,
+                    domain=memory_domain,
+                    uids=user_ids,
+                    limit=lim,
+                )
                 for row in ev_rows:
                     items.append(
                         {
@@ -2076,7 +2170,14 @@ LIMIT $limit
                         }
                     )
 
-                utt_rows = sess.run(cypher_utterance, tenant=tenant_id, entity_id=eid, limit=lim)
+                utt_rows = sess.run(
+                    cypher_utterance,
+                    tenant=tenant_id,
+                    entity_id=eid,
+                    domain=memory_domain,
+                    uids=user_ids,
+                    limit=lim,
+                )
                 for row in utt_rows:
                     t_start = _float_or_none(row.get("t_media_start"))
                     t_end = _float_or_none(row.get("t_media_end"))
@@ -2555,7 +2656,7 @@ RETURN count(*) AS created
     async def cleanup_expired(self, *, tenant_id: str, buffer_hours: float = 24.0, limit: int = 500, dry_run: bool = False) -> Dict[str, int]:
         """Delete (or preview) expired nodes/edges based on ttl + created_at with a safety buffer.
 
-        - `limit` applies separately to nodes和edges，防止单次删除过大。
+        - limit applies separately to nodes and edges to avoid large deletes.
         """
         import time as _t
         if self._cb_open_until and _t.time() < self._cb_open_until:

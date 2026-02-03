@@ -1,4 +1,4 @@
-# omem SDK 使用说明（开发者版）
+﻿# omem SDK 使用说明（开发者版）
 
 > **版本信息**  
 > - SDK 版本：v2.0.0+  
@@ -94,6 +94,19 @@ events = mem.get_events_by_time(
 ```
 
 **注意**：TKG API 在 tenant 级别操作，不受 `user_tokens` 隔离限制。
+
+---
+
+## 语义检索接口（实验）
+
+以下接口目前用于本地实验验证（需服务端开启 `MEMORY_API_SEMANTIC_ENABLED=1`）：
+
+- `POST /memory/explain`：支持 `event_id` 或 `event_text`，返回证据链
+- `POST /memory/topic-timeline`：支持 `topic`，或通过 `event_id/event_text` 自动解析主题
+- `POST /memory/time-since`：支持 `topic`，或通过 `event_id/event_text` 自动解析主题
+- `POST /memory/relations` / `POST /memory/quotes` / `POST /memory/entity-profile`：支持 `entity_id` 或 `entity_text`
+
+> 说明：上述接口属于“语义实验接口”，不保证稳定性；如需 SDK 内置封装，请提前确认版本计划。
 
 ---
 
@@ -590,9 +603,19 @@ curl -sS "http://127.0.0.1:8000/api/list?category=search" \
 
 ---
 
-## 附录：语义接口（/memory/v1）
+## 附录：语义接口（实验）
 
 SDK 使用场景中，如需“语义化查询”（无需直接操作 Graph），可直接调用以下 HTTP 端点：
+
+- `/memory/explain`
+- `/memory/topic-timeline`
+- `/memory/time-since`
+- `/memory/relations`
+- `/memory/quotes`
+- `/memory/entity-profile`
+
+兼容路径：
+
 - `/memory/v1/explain`
 - `/memory/v1/topic-timeline`
 - `/memory/v1/time-since`
@@ -601,6 +624,14 @@ SDK 使用场景中，如需“语义化查询”（无需直接操作 Graph）�
 - `/memory/v1/entity-profile`
 
 ### complex_search（默认 false）
+
 - `false`：Graph-first，依赖结构化图谱索引
 - `true`：先走语义检索召回，再映射到 event/entity 进行后续查询
 - 建议：默认保持 `false`，当文本输入难以命中或结果为空时再开启
+
+### 开关与说明
+
+- 语义接口默认关闭，请先开启 `MEMORY_API_SEMANTIC_ENABLED=1`。
+- 当前语义接口仅在服务端暴露，SDK 尚未内置封装。
+- 已支持 `event_text/entity_text` 直接解析；`complex_search=true` 时走语义检索路径（/retrieval/dialog/v2 → 事件/实体定位）。
+

@@ -47,6 +47,11 @@ memory:
     user: ${NEO4J_USER}     # 用户
     password: ${NEO4J_PASSWORD}  # 密码
 
+  # ---- Semantic API (local-only by default) ----
+  api:
+    semantic:
+      enabled: false
+
   # ---- LLM update-decider (mem0-style) ----
   # 说明：是否启用基于 LLM 的 ADD/UPDATE/DELETE/NONE 记忆合并决策，异常时可回退启发式
   decider:
