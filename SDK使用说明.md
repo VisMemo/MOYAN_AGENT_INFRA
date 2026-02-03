@@ -1,4 +1,4 @@
-# omem SDK 使用说明（开发者版）
+﻿# omem SDK 使用说明（开发者版）
 
 > **版本信息**  
 > - SDK 版本：v2.0.0+  
@@ -110,6 +110,15 @@ events = mem.get_events_by_time(
 ## 语义记忆 API（Beta）
 
 > 当前 SDK 尚未封装 `/memory/v1/*` 语义端点（Phase 4）；若需要主题时间线，可直接调用 HTTP。
+
+以下接口目前用于本地实验验证（需服务端开启 `MEMORY_API_SEMANTIC_ENABLED=1`）：
+
+- `POST /memory/explain`：支持 `event_id` 或 `event_text`，返回证据链
+- `POST /memory/topic-timeline`：支持 `topic`，或通过 `event_id/event_text` 自动解析主题
+- `POST /memory/time-since`：支持 `topic`，或通过 `event_id/event_text` 自动解析主题
+- `POST /memory/relations` / `POST /memory/quotes` / `POST /memory/entity-profile`：支持 `entity_id` 或 `entity_text`
+
+> 说明：上述接口属于“语义实验接口”，不保证稳定性；如需 SDK 内置封装，请提前确认版本计划。
 
 ```python
 import httpx

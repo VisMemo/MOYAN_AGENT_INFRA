@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import datetime as dt
@@ -34,7 +34,10 @@ except Exception:
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
-from modules.memory.application.topic_normalizer import TopicNormalizer
+from modules.memory.application.semantic_resolver import SemanticResolver
+from modules.memory.application.semantic_service import SemanticService
+from modules.memory.application.topic_normalizer import normalize_topic_text
+from modules.memory.application.topic_registry import get_topic_registry
 from modules.memory.application.config import (
     SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
@@ -93,6 +96,14 @@ from modules.memory.infra.audit_store import AuditStore
 from modules.memory.infra.usage_wal import UsageWAL, UsageWALSettings
 from modules.memory.retrieval import retrieval
 from modules.memory.session_write import session_write
+from modules.memory.contracts.semantic_api_models import (
+    ExplainRequest,
+    TopicTimelineRequest,
+    RelationsRequest,
+    QuotesRequest,
+    EntityProfileRequest,
+    TimeSinceRequest,
+)
 from urllib.parse import urlparse, urlunparse
 
 MAX_REQUEST_BYTES_FALLBACK = 10 * 1024 * 1024  # 10 MiB
@@ -114,6 +125,18 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/ingest/sessions/": "memory.read",
     "/retrieval": "memory.read",
     "/retrieval/dialog/v2": "memory.read",
+    "/memory/explain": "memory.read",
+    "/memory/topic-timeline": "memory.read",
+    "/memory/time-since": "memory.read",
+    "/memory/relations": "memory.read",
+    "/memory/quotes": "memory.read",
+    "/memory/entity-profile": "memory.read",
+    "/memory/v1/explain": "memory.read",
+    "/memory/v1/topic-timeline": "memory.read",
+    "/memory/v1/time-since": "memory.read",
+    "/memory/v1/relations": "memory.read",
+    "/memory/v1/quotes": "memory.read",
+    "/memory/v1/entity-profile": "memory.read",
     "/search": "memory.read",
     "/timeline_summary": "memory.read",
     "/object_search": "memory.read",
@@ -132,9 +155,12 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/equiv/pending/remove": "memory.admin",
     "/graph/v0/": "memory.admin",
     "/graph/v1/": "memory.read",
-    "/memory/state/pending/": "memory.admin",
-    "/memory/state/": "memory.read",
-    "/memory/v1/": "memory.read",
+    "/memory/explain": "memory.read",
+    "/memory/topic-timeline": "memory.read",
+    "/memory/relations": "memory.read",
+    "/memory/quotes": "memory.read",
+    "/memory/entity-profile": "memory.read",
+    "/memory/time-since": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
 }
@@ -153,7 +179,9 @@ audit_logger = logging.getLogger("memory.audit")
 
 _svc: Optional[MemoryService] = None
 _graph_svc: Optional[Any] = None
+_semantic_svc: Optional[Any] = None
 _equiv_store: Optional[Any] = None
+_semantic_resolver: Optional[Any] = None
 _rtconf_loaded = False
 _init_lock = threading.RLock()
 
@@ -218,6 +246,19 @@ def _get_graph_svc() -> GraphService:
     return _graph_svc  # type: ignore[return-value]
 
 
+def _get_semantic_svc() -> SemanticService:
+    global _semantic_svc
+    override = _resolve_override("semantic_svc")
+    if _semantic_svc is None and override is not None:
+        _semantic_svc = override
+        return _semantic_svc  # type: ignore[return-value]
+    with _init_lock:
+        if _semantic_svc is None:
+            graph_local = _get_graph_svc()
+            _semantic_svc = SemanticService(graph_local)
+    return _semantic_svc  # type: ignore[return-value]
+
+
 def _get_equiv_store() -> EquivStore:
     global _equiv_store
     override = _resolve_override("equiv_store")
@@ -229,6 +270,24 @@ def _get_equiv_store() -> EquivStore:
             graph_local = _get_graph_svc()
             _equiv_store = EquivStore(graph_local.store)
     return _equiv_store  # type: ignore[return-value]
+
+
+def _get_semantic_resolver() -> SemanticResolver:
+    global _semantic_resolver
+    override = _resolve_override("semantic_resolver")
+    if _semantic_resolver is None and override is not None:
+        _semantic_resolver = override
+        return _semantic_resolver  # type: ignore[return-value]
+    with _init_lock:
+        if _semantic_resolver is None:
+            _semantic_resolver = SemanticResolver(
+                graph_svc=_get_graph_svc(),
+                semantic_event_candidates=_semantic_event_candidates,
+                graph_timeout_s=HIGH_COST_TIMEOUT,
+                graph_breaker=_breaker_for("graph_search"),
+                on_breaker_short=lambda _retry_after: inc("circuit_breaker_short_total", 1),
+            )
+    return _semantic_resolver  # type: ignore[return-value]
 
 def _as_int(val: Any, default: int) -> int:
     try:
@@ -250,6 +309,35 @@ def _resolve_env_like_str(val: Any, default: str) -> str:
         return s
     except Exception:
         return default
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    try:
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip()
+        if not s or s.startswith("${"):
+            return default
+        return s.lower() in {"1", "true", "yes", "on"}
+    except Exception:
+        return default
+
+
+def _semantic_api_enabled() -> bool:
+    env_flag = os.getenv("MEMORY_API_SEMANTIC_ENABLED")
+    if env_flag is not None:
+        return _as_bool(env_flag, False)
+    try:
+        cfg = load_memory_config()
+        node = ((cfg.get("memory", {}) or {}).get("api", {}) or {}).get("semantic", {}) or {}
+        return _as_bool(node.get("enabled"), False)
+    except Exception:
+        return False
+
+
+def _ensure_semantic_enabled() -> None:
+    if not _semantic_api_enabled():
+        raise HTTPException(status_code=404, detail="semantic_api_disabled")
 
 
 def _normalize_neo4j_uri(raw_uri: str, *, default_host: str = "127.0.0.1", default_port: int = 7687) -> Tuple[str, Dict[str, str]]:
@@ -543,6 +631,21 @@ def _with_answer_settings() -> dict:
     }
 
 
+def _semantic_api_enabled() -> bool:
+    env_enabled = os.getenv("MEMORY_API_SEMANTIC_ENABLED")
+    if env_enabled not in (None, "", "${MEMORY_API_SEMANTIC_ENABLED}"):
+        return str(env_enabled).lower() in {"1", "true", "yes", "on"}
+    cfg = load_memory_config()
+    api = ((cfg.get("memory", {}) or {}).get("api", {}) or {})
+    semantic = api.get("semantic") or {}
+    return bool(semantic.get("enabled", False))
+
+
+def _require_semantic_api_enabled() -> None:
+    if not _semantic_api_enabled():
+        raise HTTPException(status_code=404, detail="semantic_api_disabled")
+
+
 _JWK_CLIENTS: Dict[str, Tuple[PyJWKClient, float]] = {}
 
 
@@ -670,8 +773,12 @@ def _category_for_path(path: str) -> tuple[str, str]:
         return "ingest", "写入与任务"
     if path.startswith("/retrieval"):
         return "retrieval", "检索编排"
+    if path.startswith("/memory"):
+        return "semantic", "Semantic API"
     if path in {"/search", "/timeline_summary", "/object_search", "/speech_search", "/entity_event_anchor"}:
         return "search", "核心检索"
+    if path.startswith("/memory"):
+        return "semantic", "语义接口"
     if path.startswith("/graph"):
         return "graph", "图谱接口"
     if path.startswith("/memory/v1"):
@@ -1260,6 +1367,308 @@ def _normalize_ingest_turns(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return out
 
 
+def _normalize_semantic_user_tokens(user_tokens: Optional[List[str]], tenant_id: str) -> List[str]:
+    tokens = [str(x).strip() for x in (user_tokens or []) if str(x).strip()]
+    if not tokens and tenant_id:
+        tokens = [f"u:{tenant_id}"]
+    return tokens
+
+
+def _normalize_semantic_domain(memory_domain: Optional[str]) -> str:
+    return str(memory_domain or "dialog").strip() or "dialog"
+
+
+def _dedup_ids(items: List[str]) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in items:
+        val = str(item or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+    return out
+
+
+def _extract_event_ids_from_retrieval(result: Dict[str, Any]) -> List[str]:
+    ids: List[str] = []
+    for eid in (result.get("evidence") or []):
+        if eid:
+            ids.append(str(eid))
+    for item in (result.get("evidence_details") or []):
+        if not isinstance(item, dict):
+            continue
+        for key in ("event_id", "tkg_event_id", "logical_event_id"):
+            val = item.get(key)
+            if val:
+                ids.append(str(val))
+                break
+    return _dedup_ids(ids)
+
+
+def _extract_event_ids_from_graph_items(items: List[Dict[str, Any]]) -> List[str]:
+    ids: List[str] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("event_id") or item.get("id")
+        if eid:
+            ids.append(str(eid))
+    return _dedup_ids(ids)
+
+
+def _looks_like_logical_event_id(value: str) -> bool:
+    val = str(value or "").strip()
+    if not val or "_t" not in val:
+        return False
+    if len(val) == 36 and val.count("-") == 4:
+        return False
+    return True
+
+
+async def _map_event_id_candidates(
+    *,
+    tenant_id: str,
+    candidates: List[str],
+) -> Tuple[List[str], Dict[str, str], List[str]]:
+    mapped: List[str] = []
+    mapping: Dict[str, str] = {}
+    unmapped: List[str] = []
+    for cid in candidates or []:
+        if not cid:
+            continue
+        if _looks_like_logical_event_id(cid):
+            try:
+                mapped_id = await graph_svc.event_id_by_logical_id(
+                    tenant_id=str(tenant_id),
+                    logical_event_id=str(cid),
+                )
+            except Exception:
+                mapped_id = None
+            if mapped_id:
+                mapped.append(str(mapped_id))
+                mapping[str(mapped_id)] = str(cid)
+            else:
+                unmapped.append(str(cid))
+                mapped.append(str(cid))
+            continue
+        mapped.append(str(cid))
+    return _dedup_ids(mapped), mapping, unmapped
+
+
+def _entity_id_from_candidate(candidate: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(candidate, dict):
+        return None
+    eid = candidate.get("entity_id") or candidate.get("id")
+    if eid:
+        return str(eid)
+    return None
+
+
+async def _resolve_event_id_from_text(
+    *,
+    tenant_id: str,
+    query: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    complex_search: bool,
+    topk: int = 5,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    q = str(query or "").strip()
+    if not q:
+        return None, {"mode": "missing", "input_text": ""}
+    resolved_id: Optional[str] = None
+    candidates: List[str] = []
+    mode = "graph_search"
+    if complex_search:
+        mode = "semantic_search"
+        try:
+            res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=q,
+                    strategy="dialog_v2",
+                    topk=max(1, min(int(topk), SEARCH_TOPK_HARD_LIMIT)),
+                    memory_domain=str(memory_domain),
+                    user_match="all",
+                    run_id=None,
+                    debug=False,
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="semantic_resolution_timeout") from None
+        candidates = _extract_event_ids_from_retrieval(res if isinstance(res, dict) else {})
+    else:
+        try:
+            res = await asyncio.wait_for(
+                graph_svc.search_events_v1(
+                    tenant_id=str(tenant_id),
+                    query=q,
+                    topk=max(1, min(int(topk), SEARCH_TOPK_HARD_LIMIT)),
+                    source_id=None,
+                    include_evidence=False,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="semantic_resolution_timeout") from None
+        items = list(res.get("items") or []) if isinstance(res, dict) else []
+        candidates = _extract_event_ids_from_graph_items(items)
+    mapped_candidates, candidate_mapping, unmapped = await _map_event_id_candidates(
+        tenant_id=tenant_id,
+        candidates=candidates,
+    )
+    final_candidates = mapped_candidates if mapped_candidates else candidates
+    resolved_id = final_candidates[0] if final_candidates else None
+    resolution: Dict[str, Any] = {
+        "mode": mode,
+        "input_text": q,
+        "resolved_id": resolved_id,
+        "candidates": final_candidates,
+    }
+    if candidate_mapping or unmapped or (candidates and candidates != final_candidates):
+        resolution["source_candidates"] = candidates
+        if candidate_mapping:
+            resolution["candidate_mapping"] = candidate_mapping
+        if unmapped:
+            resolution["unmapped_candidates"] = unmapped
+    return resolved_id, resolution
+
+
+async def _resolve_entity_id_from_text(
+    *,
+    tenant_id: str,
+    query: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    entity_type: Optional[str],
+    complex_search: bool,
+    topk: int = 5,
+    context_event_cap: int = 3,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    q = str(query or "").strip()
+    if not q:
+        return None, {"mode": "missing", "input_text": ""}
+    candidates = await graph_svc.resolve_entities(
+        tenant_id=str(tenant_id),
+        name=q,
+        entity_type=(str(entity_type) if entity_type else None),
+        user_ids=list(user_tokens),
+        memory_domain=str(memory_domain),
+        limit=max(1, min(int(topk), 50)),
+    )
+    candidate_ids = _dedup_ids([_entity_id_from_candidate(c) or "" for c in candidates])
+    resolved_id: Optional[str] = candidate_ids[0] if candidate_ids else None
+    resolution: Dict[str, Any] = {
+        "mode": "entities_resolve",
+        "input_text": q,
+        "resolved_id": resolved_id,
+        "candidates": candidate_ids,
+    }
+    if not complex_search:
+        return resolved_id, resolution
+    if candidate_ids and len(candidate_ids) <= 1:
+        return resolved_id, resolution
+
+    retrieval_ids = await _resolve_event_ids_via_retrieval(
+        tenant_id=tenant_id,
+        query=q,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        topk=max(1, min(int(topk), SEARCH_TOPK_HARD_LIMIT)),
+    )
+    context_event_ids = retrieval_ids[: max(0, int(context_event_cap))]
+    resolution["context_event_ids"] = list(context_event_ids)
+    context_entity_ids: set[str] = set()
+    for ev_id in context_event_ids:
+        lookup_id = str(ev_id)
+        if _looks_like_logical_event_id(lookup_id):
+            try:
+                mapped = await graph_svc.event_id_by_logical_id(
+                    tenant_id=str(tenant_id),
+                    logical_event_id=str(lookup_id),
+                )
+            except Exception:
+                mapped = None
+            if mapped:
+                lookup_id = str(mapped)
+        try:
+            detail = await graph_svc.event_detail(tenant_id=str(tenant_id), event_id=str(lookup_id))
+        except Exception:
+            detail = {}
+        for eid in (detail.get("entity_ids") or []):
+            if eid:
+                context_entity_ids.add(str(eid))
+    if context_entity_ids:
+        resolution["context_entity_ids"] = list(context_entity_ids)
+        if candidate_ids:
+            for cid in candidate_ids:
+                if cid in context_entity_ids:
+                    resolved_id = cid
+                    resolution.update(
+                        {
+                            "mode": "semantic_search",
+                            "resolved_id": resolved_id,
+                        }
+                    )
+                    break
+        else:
+            resolved_id = next(iter(context_entity_ids))
+            resolution.update(
+                {
+                    "mode": "semantic_search",
+                    "resolved_id": resolved_id,
+                    "candidates": list(context_entity_ids),
+                }
+            )
+    return resolved_id, resolution
+
+
+async def _resolve_event_ids_via_retrieval(
+    *,
+    tenant_id: str,
+    query: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    topk: int = 5,
+) -> List[str]:
+    q = str(query or "").strip()
+    if not q:
+        return []
+    try:
+        res = await asyncio.wait_for(
+            retrieval(
+                svc,
+                tenant_id=str(tenant_id),
+                user_tokens=list(user_tokens),
+                query=q,
+                strategy="dialog_v2",
+                topk=max(1, min(int(topk), SEARCH_TOPK_HARD_LIMIT)),
+                memory_domain=str(memory_domain),
+                user_match="all",
+                run_id=None,
+                debug=False,
+                with_answer=False,
+                task="GENERAL",
+                llm_policy="best_effort",
+                backend="tkg",
+                tkg_explain=False,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="semantic_resolution_timeout") from None
+    return _extract_event_ids_from_retrieval(res if isinstance(res, dict) else {})
+
+
 def _missing_core_requirements(missing: List[str], *, target: str) -> JSONResponse:
     return JSONResponse(
         status_code=400,
@@ -1472,6 +1881,39 @@ def _record_breaker_outcome(endpoint_key: str, exc: Optional[Exception]) -> None
         breaker.record_success()
         return
     breaker.record_failure()
+
+
+def _resolution_error_response(*, resolution: Optional[Dict[str, Any]], key: str) -> Optional[JSONResponse]:
+    if not resolution or not isinstance(resolution, dict):
+        return None
+    err = str(resolution.get("error") or "").strip().lower()
+    if not err:
+        return None
+    if err == "circuit_breaker_open":
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "semantic_resolution_unavailable", "resolution": {key: resolution}},
+        )
+    if err == "timeout":
+        return JSONResponse(
+            status_code=504,
+            content={"detail": "semantic_resolution_timeout", "resolution": {key: resolution}},
+        )
+    return None
+
+
+def _simple_not_found_response(
+    *,
+    detail: str,
+    resolution: Optional[Dict[str, Any]] = None,
+    payload: Optional[Dict[str, Any]] = None,
+) -> JSONResponse:
+    content: Dict[str, Any] = {"detail": detail, "matched": False}
+    if resolution:
+        content["resolution"] = resolution
+    if payload:
+        content.update(payload)
+    return JSONResponse(status_code=200, content=content)
 
 
 def _create_ingest_store():
@@ -1918,6 +2360,7 @@ async def _run_ingest_job_from_record(record: IngestJobRecord) -> None:
 # Lazy services (avoid import-time side effects)
 svc = _LazyProxy(_get_svc, "svc", lambda: _svc is not None)
 graph_svc = _LazyProxy(_get_graph_svc, "graph_svc", lambda: _graph_svc is not None)
+semantic_svc = _LazyProxy(_get_semantic_svc, "semantic_svc", lambda: _semantic_svc is not None)
 equiv_store = _LazyProxy(_get_equiv_store, "equiv_store", lambda: _equiv_store is not None)
 
 
@@ -2145,80 +2588,76 @@ class RetrievalDialogBody(BaseModel):
     client_meta: Optional[Dict[str, Any]] = None
 
 
-class TopicTimelineBody(BaseModel):
+class SemanticExplainBody(BaseModel):
+    event_id: Optional[str] = None
+    event_text: Optional[str] = None
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    max_evidence: int = 5
+    include_knowledge: bool = True
+    complex_search: bool = False
+
+
+class SemanticTopicTimelineBody(BaseModel):
     topic: Optional[str] = None
+    topic_text: Optional[str] = None
     topic_id: Optional[str] = None
     topic_path: Optional[str] = None
-    keywords: Optional[List[str]] = None
-    user_tokens: Optional[List[str]] = None
-    time_range: Optional[Dict[str, Any]] = None
-    session_id: Optional[str] = None
-    memory_domain: Optional[str] = None
+    event_id: Optional[str] = None
+    event_text: Optional[str] = None
     limit: int = 50
-    with_quotes: bool = False
-    with_entities: bool = False
-    debug: bool = False
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    complex_search: bool = False
 
 
-class EntityProfileBody(BaseModel):
-    entity: Optional[str] = None
-    entity_id: Optional[str] = None
-    user_tokens: Optional[List[str]] = None
-    memory_domain: Optional[str] = None
-    facts_limit: int = 20
-    relations_limit: int = 20
-    events_limit: int = 20
-    include_quotes: bool = False
-    include_relations: bool = True
-    include_events: bool = True
-    include_states: bool = False
-    quotes_limit: int = 20
-    debug: bool = False
-
-
-class QuotesBody(BaseModel):
-    entity: Optional[str] = None
-    entity_id: Optional[str] = None
+class SemanticTimeSinceBody(BaseModel):
     topic: Optional[str] = None
+    topic_text: Optional[str] = None
     topic_id: Optional[str] = None
     topic_path: Optional[str] = None
-    user_tokens: Optional[List[str]] = None
-    time_range: Optional[Dict[str, Any]] = None
-    memory_domain: Optional[str] = None
-    limit: int = 50
-    debug: bool = False
-
-
-class RelationsBody(BaseModel):
-    entity: Optional[str] = None
+    event_id: Optional[str] = None
+    event_text: Optional[str] = None
     entity_id: Optional[str] = None
-    relation_type: Optional[str] = None
-    user_tokens: Optional[List[str]] = None
-    time_range: Optional[Dict[str, Any]] = None
-    memory_domain: Optional[str] = None
+    entity_text: Optional[str] = None
     limit: int = 50
-    debug: bool = False
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    complex_search: bool = False
 
 
-class ResolveEntityBody(BaseModel):
-    name: str
-    type: Optional[str] = None
-    user_tokens: Optional[List[str]] = None
-    limit: int = 5
-    debug: bool = False
-
-
-class TimeSinceBody(BaseModel):
+class SemanticRelationsBody(BaseModel):
+    entity_id: Optional[str] = None
+    entity_text: Optional[str] = None
+    other_entity_id: Optional[str] = None
+    other_entity_text: Optional[str] = None
     topic: Optional[str] = None
-    topic_id: Optional[str] = None
-    topic_path: Optional[str] = None
-    entity: Optional[str] = None
+    rel_whitelist: Optional[List[str]] = None
+    max_hops: int = 1
+    neighbor_cap_per_seed: int = 5
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    complex_search: bool = False
+
+
+class SemanticQuotesBody(BaseModel):
     entity_id: Optional[str] = None
-    user_tokens: Optional[List[str]] = None
-    time_range: Optional[Dict[str, Any]] = None
-    memory_domain: Optional[str] = None
-    limit: int = 50
-    debug: bool = False
+    entity_text: Optional[str] = None
+    topic_text: Optional[str] = None
+    topic: Optional[str] = None
+    limit: int = 10
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    complex_search: bool = False
+
+
+class SemanticEntityProfileBody(BaseModel):
+    entity_id: Optional[str] = None
+    entity_text: Optional[str] = None
+    limit_events: int = 20
+    memory_domain: str = "dialog"
+    user_tokens: List[str] = []
+    complex_search: bool = False
 
 
 class WriteBody(BaseModel):
@@ -2254,6 +2693,471 @@ class RollbackBody(BaseModel):
     version: str
 
 
+def _normalize_user_tokens_for_request(
+    user_tokens: Optional[List[str]],
+    tenant_id: str,
+    allow_empty: bool = False,
+) -> List[str]:
+    tokens = [str(x).strip() for x in (user_tokens or []) if str(x).strip()]
+    if not tokens and tenant_id and not allow_empty:
+        tokens = [f"u:{tenant_id}"]
+    return list(dict.fromkeys(tokens))
+
+
+def _dedup_str_list(values: List[str]) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for val in values:
+        v = str(val or "").strip()
+        if not v or v in seen:
+            continue
+        seen.add(v)
+        out.append(v)
+    return out
+
+
+def _extract_keywords(text: str, *, min_len: int = 3) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in raw.replace(",", " ").split() if p.strip()]
+    if len(parts) <= 1 and len(raw) >= min_len:
+        return [raw]
+    return [p for p in parts if len(p) >= min_len]
+
+
+def _candidate_entity_texts(raw: str) -> List[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    # Keep full text first, then split on common separators without breaking names by space.
+    candidates: List[str] = [text]
+    normalized = (
+        text.replace("，", ",")
+        .replace("；", ";")
+        .replace("、", ",")
+        .replace("&", ",")
+        .replace("|", ",")
+        .replace("/", ",")
+    )
+    normalized = normalized.replace(" and ", ",").replace(" 与 ", ",").replace(" 和 ", ",").replace(" 及 ", ",")
+    for part in [p.strip() for p in normalized.split(",") if p.strip()]:
+        if part and part not in candidates:
+            candidates.append(part)
+    return candidates
+
+
+def _keyword_overlap_score(text: str, query: str) -> int:
+    if not text or not query:
+        return 0
+    keys = _extract_keywords(query, min_len=3)
+    if not keys:
+        return 0
+    lowered = str(text).lower()
+    return sum(1 for k in keys if k.lower() in lowered)
+
+
+def _event_text_blob(ev: Dict[str, Any]) -> str:
+    return " ".join(
+        str(x or "").strip()
+        for x in (
+            ev.get("summary"),
+            ev.get("desc"),
+            ev.get("topic_id"),
+            ev.get("topic_path"),
+        )
+        if str(x or "").strip()
+    ).lower()
+
+
+def _filter_events_by_keywords(events: List[Dict[str, Any]], query_text: str) -> List[Dict[str, Any]]:
+    keywords = _extract_keywords(query_text)
+    if not keywords:
+        return []
+    lowered = [k.lower() for k in keywords]
+    filtered: List[Dict[str, Any]] = []
+    for ev in events:
+        blob = _event_text_blob(ev)
+        if not blob:
+            continue
+        if any(k in blob for k in lowered):
+            filtered.append(ev)
+    return filtered
+
+
+async def _find_events_by_text_mention(
+    *,
+    graph_svc: GraphService,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    query_text: str,
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    text = str(query_text or "").strip()
+    if not text:
+        return []
+    lowered = text.lower()
+    events = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(1, int(limit)),
+    )
+    matched: List[Dict[str, Any]] = []
+    for ev in events:
+        if lowered and lowered in _event_text_blob(ev):
+            matched.append(ev)
+            continue
+        ev_id = str(ev.get("id") or "").strip()
+        if not ev_id:
+            continue
+        try:
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+        except Exception:
+            continue
+        for utt in (bundle.get("utterances") or []):
+            text_val = str(utt.get("raw_text") or utt.get("text") or "")
+            if lowered and lowered in text_val.lower():
+                matched.append(ev)
+                break
+        if len(matched) >= limit:
+            break
+        if ev in matched:
+            continue
+        for fact in (bundle.get("knowledge") or []):
+            statement = str((fact.get("data") or {}).get("statement") or "")
+            if lowered and lowered in statement.lower():
+                matched.append(ev)
+                break
+        if len(matched) >= limit:
+            break
+    return matched[:limit]
+
+
+async def _resolve_related_entity_from_events(
+    *,
+    graph_svc: GraphService,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    base_entity_id: str,
+    other_text: str,
+    limit: int = 50,
+) -> Tuple[Optional[str], List[str]]:
+    text = str(other_text or "").strip()
+    if not text:
+        return None, []
+    lowered = text.lower()
+    events = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        entity_id=base_entity_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(1, int(limit)),
+    )
+    candidate_ids: List[str] = []
+    for ev in events:
+        for eid in (ev.get("entity_ids") or []):
+            eid = str(eid or "").strip()
+            if not eid or eid == base_entity_id:
+                continue
+            candidate_ids.append(eid)
+    candidate_ids = list(dict.fromkeys(candidate_ids))
+    if not candidate_ids:
+        return None, []
+    entities = await graph_svc.list_entities_by_ids(
+        tenant_id=tenant_id,
+        entity_ids=candidate_ids,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(1, len(candidate_ids)),
+    )
+    matches: List[str] = []
+    for ent in entities:
+        name = str(ent.get("name") or "")
+        cluster = str(ent.get("cluster_label") or "")
+        manual = str(ent.get("manual_name") or "")
+        hay = " ".join([name, cluster, manual]).lower()
+        if lowered and lowered in hay:
+            ent_id = str(ent.get("id") or "").strip()
+            if ent_id:
+                matches.append(ent_id)
+    matches = list(dict.fromkeys(matches))
+    if matches:
+        return matches[0], matches
+    return None, []
+
+
+async def _coevents_between_entities(
+    *,
+    tenant_id: str,
+    entity_id: str,
+    other_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    if not entity_id or not other_id:
+        return []
+    events_a = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(limit * 4, 10),
+    )
+    events_b = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        entity_id=other_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(limit * 4, 10),
+    )
+    ids_b = {
+        str(ev.get("id") or ev.get("logical_event_id") or "").strip()
+        for ev in events_b
+        if str(ev.get("id") or ev.get("logical_event_id") or "").strip()
+    }
+    coevents: List[Dict[str, Any]] = []
+    for ev in events_a:
+        ev_id = str(ev.get("id") or ev.get("logical_event_id") or "").strip()
+        if not ev_id or ev_id not in ids_b:
+            continue
+        coevents.append(ev)
+        if len(coevents) >= max(1, int(limit)):
+            break
+    return coevents
+
+
+def _parse_event_time(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        try:
+            dt_val = datetime.fromisoformat(value)
+            return dt_val if dt_val.tzinfo else dt_val.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
+async def _semantic_event_candidates(
+    *,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    query: str,
+    topk: int,
+) -> tuple[List[str], Dict[str, Any], Dict[str, Any]]:
+    resolution: Dict[str, Any] = {
+        "mode": "semantic_search",
+        "input_text": query,
+        "resolved_id": None,
+        "candidates": [],
+    }
+    breaker = _breaker_for("retrieval")
+    if breaker is not None:
+        allowed, retry_after = breaker.allow()
+        if not allowed:
+            inc("circuit_breaker_short_total", 1)
+            resolution["error"] = "circuit_breaker_open"
+            resolution["retry_after"] = int(max(1, retry_after))
+            return [], resolution, {}
+    try:
+        res = await asyncio.wait_for(
+            retrieval(
+                svc,
+                tenant_id=str(tenant_id),
+                user_tokens=list(user_tokens),
+                query=str(query or ""),
+                strategy="dialog_v2",
+                topk=int(topk),
+                memory_domain=str(memory_domain or "dialog"),
+                user_match="all",
+                debug=False,
+                with_answer=False,
+                backend="tkg",
+                tkg_explain=False,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("retrieval", None)
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("retrieval", exc)
+        resolution["error"] = "timeout"
+        return [], resolution, {}
+    except Exception as exc:
+        _record_breaker_outcome("retrieval", exc)
+        resolution["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return [], resolution, {}
+
+    details = list((res or {}).get("evidence_details") or [])
+    candidates: List[str] = []
+    source_candidates: List[str] = []
+    mapping: Dict[str, str] = {}
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        logical_id = str(item.get("event_id") or "").strip()
+        tkg_id = str(item.get("tkg_event_id") or "").strip()
+        if logical_id:
+            source_candidates.append(logical_id)
+        if tkg_id:
+            candidates.append(tkg_id)
+            if logical_id:
+                mapping[tkg_id] = logical_id
+        elif logical_id:
+            candidates.append(logical_id)
+    candidates = _dedup_str_list(candidates)
+    resolution["candidates"] = candidates
+    resolution["resolved_id"] = candidates[0] if candidates else None
+    if source_candidates:
+        resolution["source_candidates"] = _dedup_str_list(source_candidates)
+    if mapping:
+        resolution["candidate_mapping"] = mapping
+    return candidates, resolution, dict(res or {})
+
+
+async def _graph_event_candidates(
+    *,
+    tenant_id: str,
+    user_tokens: List[str],
+    memory_domain: str,
+    query: str,
+    topk: int,
+) -> tuple[List[str], Dict[str, Any], Dict[str, Any]]:
+    resolution: Dict[str, Any] = {
+        "mode": "graph_search",
+        "input_text": query,
+        "resolved_id": None,
+        "candidates": [],
+    }
+    breaker = _breaker_for("graph_search")
+    if breaker is not None:
+        allowed, retry_after = breaker.allow()
+        if not allowed:
+            inc("circuit_breaker_short_total", 1)
+            resolution["error"] = "circuit_breaker_open"
+            resolution["retry_after"] = int(max(1, retry_after))
+            return [], resolution, {}
+    try:
+        res = await asyncio.wait_for(
+            graph_svc.search_events_v1(
+                tenant_id=str(tenant_id),
+                query=str(query or ""),
+                topk=int(topk),
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=str(memory_domain or "dialog"),
+                include_evidence=False,
+            ),
+            timeout=HIGH_COST_TIMEOUT,
+        )
+        _record_breaker_outcome("graph_search", None)
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("graph_search", exc)
+        resolution["error"] = "timeout"
+        return [], resolution, {}
+    except Exception as exc:
+        _record_breaker_outcome("graph_search", exc)
+        resolution["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return [], resolution, {}
+
+    items = list((res or {}).get("items") or [])
+    candidates: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cand = str(item.get("event_id") or item.get("id") or "").strip()
+        if cand:
+            candidates.append(cand)
+    candidates = _dedup_str_list(candidates)
+    resolution["candidates"] = candidates
+    resolution["resolved_id"] = candidates[0] if candidates else None
+    return candidates, resolution, dict(res or {})
+
+
+async def _pick_event_id_from_candidates(
+    *,
+    tenant_id: str,
+    candidate_ids: List[str],
+    user_tokens: List[str],
+    memory_domain: str,
+) -> Optional[str]:
+    if not candidate_ids:
+        return None
+    events = await graph_svc.list_events_by_ids(
+        tenant_id=str(tenant_id),
+        event_ids=list(candidate_ids),
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=str(memory_domain or "dialog"),
+        limit=len(candidate_ids),
+    )
+    if not events:
+        return candidate_ids[0]
+    by_id: Dict[str, str] = {}
+    for ev in events:
+        eid = str(ev.get("id") or "").strip()
+        if eid:
+            by_id.setdefault(eid, eid)
+        logical_id = str(ev.get("logical_event_id") or "").strip()
+        if logical_id and eid:
+            by_id.setdefault(logical_id, eid)
+        elif logical_id:
+            by_id.setdefault(logical_id, logical_id)
+    for cid in candidate_ids:
+        mapped = by_id.get(cid)
+        if mapped:
+            return mapped
+    return str(events[0].get("id") or candidate_ids[0])
+
+
+async def _resolve_event_id(
+    *,
+    tenant_id: str,
+    event_id: Optional[str],
+    event_text: Optional[str],
+    user_tokens: List[str],
+    memory_domain: str,
+    complex_search: bool,
+    topk: int = 5,
+) -> tuple[Optional[str], Dict[str, Any]]:
+    resolver = _get_semantic_resolver()
+    return await resolver.resolve_event_id(
+        tenant_id=tenant_id,
+        event_id=event_id,
+        event_text=event_text,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=complex_search,
+        topk=topk,
+    )
+
+
+async def _resolve_entity_id(
+    *,
+    tenant_id: str,
+    entity_id: Optional[str],
+    entity_text: Optional[str],
+    user_tokens: List[str],
+    memory_domain: str,
+    complex_search: bool,
+    topk: int = 5,
+) -> tuple[Optional[str], Dict[str, Any]]:
+    resolver = _get_semantic_resolver()
+    return await resolver.resolve_entity_id(
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        entity_text=entity_text,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=complex_search,
+        topk=topk,
+    )
+
+
 @app.get("/health")
 async def health():
     result = await svc.health_check()
@@ -2270,6 +3174,1084 @@ async def metrics():
 async def metrics_prom():
     text = as_prometheus_text()
     return PlainTextResponse(text)
+
+
+@app.post("/memory/explain")
+@app.post("/memory/v1/explain")
+async def memory_explain_v1(body: SemanticExplainBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    resolution_meta: Dict[str, Any] = {}
+    resolved_id, resolution = await _resolve_event_id(
+        tenant_id=tenant_id,
+        event_id=(str(body.event_id).strip() if body.event_id else None),
+        event_text=(str(body.event_text).strip() if body.event_text else None),
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=bool(body.complex_search),
+        topk=5,
+    )
+    if body.complex_search and not resolved_id:
+        fallback_id, fallback_res = await _resolve_event_id(
+            tenant_id=tenant_id,
+            event_id=(str(body.event_id).strip() if body.event_id else None),
+            event_text=(str(body.event_text).strip() if body.event_text else None),
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            complex_search=False,
+            topk=5,
+        )
+        if fallback_id:
+            resolution_meta = {
+                "complex_failed": True,
+                "fallback": "simple",
+                "complex_resolution": resolution,
+            }
+            resolved_id = fallback_id
+            resolution = fallback_res
+        else:
+            resolution_meta = {
+                "complex_failed": True,
+                "complex_resolution": resolution,
+                "reason": "topic_not_resolved",
+            }
+    if not resolved_id:
+        err_resp = _resolution_error_response(resolution=resolution, key="event")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="event_not_resolved",
+            resolution={"event": resolution},
+            payload={
+                "event_id": None,
+                "event": None,
+                "entities": [],
+                "places": [],
+                "timeslices": [],
+                "evidences": [],
+                "utterances": [],
+                "utterance_speakers": [],
+                "knowledge": [],
+                "resolution_meta": resolution_meta or None,
+            },
+        )
+
+    bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=resolved_id)
+    if not bundle or not bundle.get("event"):
+        return _simple_not_found_response(
+            detail="event_not_found",
+            resolution={"event": resolution},
+            payload={"event_id": resolved_id, "event": None, "resolution_meta": resolution_meta or None},
+        )
+
+    out = dict(bundle)
+    out["event_id"] = resolved_id
+    if resolution:
+        out["resolution"] = {"event": resolution}
+    if resolution_meta:
+        out["resolution_meta"] = resolution_meta
+    max_evidence = int(body.max_evidence) if body.max_evidence else 0
+    if max_evidence > 0:
+        for key in ("utterances", "evidences", "knowledge"):
+            if isinstance(out.get(key), list):
+                out[key] = list(out.get(key) or [])[:max_evidence]
+    if not body.include_knowledge:
+        out["knowledge"] = []
+    return out
+
+
+@app.post("/memory/topic-timeline")
+@app.post("/memory/v1/topic-timeline")
+async def memory_topic_timeline_v1(body: SemanticTopicTimelineBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    resolution_meta: Dict[str, Any] = {}
+    limit = max(1, int(body.limit or 50))
+
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    topic_text = str(body.topic_text or body.topic or "").strip() or None
+    if topic_text and not topic_path:
+        normalized = normalize_topic_text(topic_text)
+        topic_path = normalized.topic_path or topic_path
+        topic_id = topic_id or normalized.topic_id
+        registry = get_topic_registry()
+        if registry:
+            matched = registry.match(tenant_id=tenant_id, memory_domain=memory_domain, topic_text=topic_text)
+            if matched and matched.topic_id:
+                topic_id = matched.topic_id
+                topic_path = matched.topic_path or topic_path
+    resolution: Dict[str, Any] = {}
+    resolution_meta: Dict[str, Any] = {}
+    events: List[Dict[str, Any]] = []
+
+    if body.complex_search:
+        query_text = str(body.event_text or topic_text or "").strip()
+        if not query_text:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "topic_or_event_text_required",
+                    "resolution": {"event": {"mode": "missing", "resolved_id": None}},
+                },
+            )
+        candidates, event_resolution, _raw = await _graph_event_candidates(
+            tenant_id=tenant_id,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            query=query_text,
+            topk=max(5, limit),
+        )
+        if not candidates:
+            candidates, event_resolution, _raw = await _semantic_event_candidates(
+                tenant_id=tenant_id,
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                query=query_text,
+                topk=max(5, limit),
+            )
+            if isinstance(event_resolution, dict) and event_resolution.get("mode") == "semantic_search":
+                event_resolution["fallback_from"] = "graph_search"
+        resolution = {"event": event_resolution}
+        if candidates:
+            events = await graph_svc.list_events_by_ids(
+                tenant_id=tenant_id,
+                event_ids=candidates,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        else:
+            resolution_meta = {
+                "complex_failed": True,
+                "complex_resolution": resolution,
+                "reason": "event_not_resolved",
+            }
+    else:
+        if topic_path or topic_id:
+            resolved = topic_path or topic_id
+            resolution = {
+                "topic": {
+                    "mode": "topic_path" if topic_path else "topic_id",
+                    "resolved_id": resolved,
+                    "candidates": [resolved] if resolved else [],
+                }
+            }
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        elif topic_text:
+            resolution = {"topic": {"mode": "topic_text", "resolved_id": topic_text, "candidates": [topic_text]}}
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        else:
+            resolved_id, event_resolution = await _resolve_event_id(
+                tenant_id=tenant_id,
+                event_id=(str(body.event_id).strip() if body.event_id else None),
+                event_text=(str(body.event_text).strip() if body.event_text else None),
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=False,
+                topk=5,
+            )
+            resolution = {"event": event_resolution}
+            if not resolved_id:
+                err_resp = _resolution_error_response(resolution=event_resolution, key="event")
+                if err_resp is not None:
+                    return err_resp
+                return _simple_not_found_response(
+                    detail="event_not_resolved",
+                    resolution=resolution,
+                    payload={
+                        "topic": topic_text or topic_path or topic_id,
+                        "topic_id": topic_id,
+                        "topic_path": topic_path,
+                        "events": [],
+                    },
+                )
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=resolved_id)
+            ev = dict(bundle.get("event") or {})
+            topic_text = str(ev.get("topic_path") or ev.get("topic_id") or "").strip() or None
+            if not topic_text:
+                return _simple_not_found_response(
+                    detail="topic_not_resolved",
+                    resolution=resolution,
+                    payload={
+                        "topic": topic_text or topic_path or topic_id,
+                        "topic_id": topic_id,
+                        "topic_path": topic_path,
+                        "events": [],
+                    },
+                )
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                topic_id=topic_text if not str(ev.get("topic_path") or "").strip() else None,
+                topic_path=str(ev.get("topic_path") or "").strip() or None,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+
+    if body.complex_search and events:
+        query_text = str(body.event_text or topic_text or "").strip()
+        filtered = _filter_events_by_keywords(events, query_text)
+        if filtered:
+            events = filtered
+            if isinstance(resolution.get("event"), dict):
+                resolution["event"]["keyword_filter_applied"] = True
+                resolution["event"]["keyword_filter_keywords"] = _extract_keywords(query_text)[:5]
+        elif query_text:
+            resolution_meta = {
+                "complex_failed": True,
+                "complex_resolution": resolution,
+                "reason": "keyword_filter_no_match",
+            }
+            # Keep original events; only record the filter miss to avoid over-filtering.
+
+    if not events:
+        event_resolution = resolution.get("event") if isinstance(resolution, dict) else None
+        err_resp = _resolution_error_response(resolution=event_resolution, key="event")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="topic_not_resolved",
+            resolution=resolution,
+            payload={
+                "topic": topic_text or topic_path or topic_id,
+                "topic_id": topic_id,
+                "topic_path": topic_path,
+                "events": [],
+                "resolution_meta": resolution_meta or None,
+            },
+        )
+    return {
+        "topic": topic_text or topic_path or topic_id,
+        "topic_id": topic_id,
+        "topic_path": topic_path,
+        "events": events[:limit],
+        "resolution": resolution,
+        "resolution_meta": resolution_meta or None,
+    }
+
+
+@app.post("/memory/time-since")
+@app.post("/memory/v1/time-since")
+async def memory_time_since_v1(body: SemanticTimeSinceBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    limit = max(1, int(body.limit or 50))
+
+    resolution: Dict[str, Any] = {}
+    resolution_meta: Dict[str, Any] = {}
+    events: List[Dict[str, Any]] = []
+    resolved_entity_id: Optional[str] = None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    topic_text = str(body.topic_text or body.topic or "").strip() or None
+    if topic_text and not topic_path:
+        normalized = normalize_topic_text(topic_text)
+        topic_path = normalized.topic_path or topic_path
+        topic_id = topic_id or normalized.topic_id
+        registry = get_topic_registry()
+        if registry:
+            matched = registry.match(tenant_id=tenant_id, memory_domain=memory_domain, topic_text=topic_text)
+            if matched and matched.topic_id:
+                topic_id = matched.topic_id
+                topic_path = matched.topic_path or topic_path
+
+    if body.entity_id or body.entity_text:
+        resolved_entity_id, entity_resolution = await _resolve_entity_id(
+            tenant_id=tenant_id,
+            entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+            entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            complex_search=bool(body.complex_search),
+            topk=5,
+        )
+        resolution = {"entity": entity_resolution}
+        if not resolved_entity_id:
+            if body.complex_search:
+                fallback_id, fallback_res = await _resolve_entity_id(
+                    tenant_id=tenant_id,
+                    entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+                    entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+                    user_tokens=user_tokens,
+                    memory_domain=memory_domain,
+                    complex_search=False,
+                    topk=5,
+                )
+                if fallback_id:
+                    resolution_meta = {
+                        "complex_failed": True,
+                        "fallback": "simple",
+                        "complex_resolution": entity_resolution,
+                    }
+                    resolved_entity_id = fallback_id
+                    entity_resolution = fallback_res
+                    resolution = {"entity": entity_resolution}
+                else:
+                    resolution_meta = {"complex_failed": True, "complex_resolution": entity_resolution}
+            err_resp = _resolution_error_response(resolution=entity_resolution, key="entity")
+            if err_resp is not None:
+                return err_resp
+            return _simple_not_found_response(
+                detail="entity_not_resolved",
+                resolution=resolution,
+                payload={
+                    "entity_id": None,
+                    "topic": topic_text or topic_path or topic_id,
+                    "topic_id": topic_id,
+                    "topic_path": topic_path,
+                    "seconds_since": None,
+                    "days_since": None,
+                    "latest_event": None,
+                    "resolution_meta": resolution_meta or None,
+                },
+            )
+        events = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            entity_id=resolved_entity_id,
+            user_ids=list(user_tokens) if user_tokens else None,
+            memory_domain=memory_domain,
+            limit=limit,
+        )
+    elif body.complex_search:
+        query_text = str(body.event_text or topic_text or "").strip()
+        if not query_text:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "topic_or_event_text_required",
+                    "resolution": {"event": {"mode": "missing", "resolved_id": None}},
+                },
+            )
+        candidates, event_resolution, _raw = await _graph_event_candidates(
+            tenant_id=tenant_id,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            query=query_text,
+            topk=max(5, limit),
+        )
+        if not candidates:
+            candidates, event_resolution, _raw = await _semantic_event_candidates(
+                tenant_id=tenant_id,
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                query=query_text,
+                topk=max(5, limit),
+            )
+            if isinstance(event_resolution, dict) and event_resolution.get("mode") == "semantic_search":
+                event_resolution["fallback_from"] = "graph_search"
+        resolution = {"event": event_resolution}
+        if candidates:
+            events = await graph_svc.list_events_by_ids(
+                tenant_id=tenant_id,
+                event_ids=candidates,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+    else:
+        if topic_path or topic_id:
+            resolved = topic_path or topic_id
+            resolution = {
+                "topic": {
+                    "mode": "topic_path" if topic_path else "topic_id",
+                    "resolved_id": resolved,
+                    "candidates": [resolved] if resolved else [],
+                }
+            }
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        elif topic_text:
+            resolution = {"topic": {"mode": "topic_text", "resolved_id": topic_text, "candidates": [topic_text]}}
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                user_ids=list(user_tokens) if user_tokens else None,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+        else:
+            resolved_id, event_resolution = await _resolve_event_id(
+                tenant_id=tenant_id,
+                event_id=(str(body.event_id).strip() if body.event_id else None),
+                event_text=(str(body.event_text).strip() if body.event_text else None),
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=False,
+                topk=5,
+            )
+            resolution = {"event": event_resolution}
+            if resolved_id:
+                events = await graph_svc.list_events_by_ids(
+                    tenant_id=tenant_id,
+                    event_ids=[resolved_id],
+                    user_ids=list(user_tokens) if user_tokens else None,
+                    memory_domain=memory_domain,
+                    limit=1,
+                )
+
+    if not events:
+        event_resolution = resolution.get("event") if isinstance(resolution, dict) else None
+        err_resp = _resolution_error_response(resolution=event_resolution, key="event")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="event_not_found",
+            resolution=resolution,
+            payload={
+                "entity_id": resolved_entity_id,
+                "topic": topic_text or topic_path or topic_id,
+                "topic_id": topic_id,
+                "topic_path": topic_path,
+                "seconds_since": None,
+                "days_since": None,
+                "latest_event": None,
+                "resolution_meta": resolution_meta or None,
+            },
+        )
+
+    latest_event: Optional[Dict[str, Any]] = None
+    latest_dt: Optional[datetime] = None
+    query_text = str(body.event_text or topic_text or "").strip()
+    best_score = -1
+    for ev in events:
+        dt_val = _parse_event_time(ev.get("t_abs_end")) or _parse_event_time(ev.get("t_abs_start"))
+        if dt_val is None:
+            continue
+        score = _keyword_overlap_score(_event_text_blob(ev), query_text)
+        if score > best_score:
+            best_score = score
+            latest_dt = dt_val
+            latest_event = ev
+        elif score == best_score and latest_dt is not None and dt_val > latest_dt:
+            latest_dt = dt_val
+            latest_event = ev
+
+    if latest_dt is None or latest_event is None:
+        fallback_event = events[0] if events else None
+        return {
+            "entity_id": resolved_entity_id,
+            "topic": topic_text or topic_path or topic_id,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "seconds_since": None,
+            "days_since": None,
+            "is_future": None,
+            "seconds_until": None,
+            "latest_event": fallback_event,
+            "time_missing": True,
+            "resolution": resolution,
+            "resolution_meta": resolution_meta or None,
+        }
+    now = datetime.now(timezone.utc)
+    delta = now - latest_dt
+    is_future = delta.total_seconds() < 0
+    return {
+        "entity_id": resolved_entity_id,
+        "topic": topic_text or topic_path or topic_id,
+        "topic_id": topic_id,
+        "topic_path": topic_path,
+        "seconds_since": delta.total_seconds(),
+        "days_since": delta.total_seconds() / 86400.0,
+        "is_future": is_future,
+        "seconds_until": abs(delta.total_seconds()) if is_future else None,
+        "latest_event": latest_event,
+        "resolution": resolution,
+        "resolution_meta": resolution_meta or None,
+    }
+
+
+@app.post("/memory/relations")
+@app.post("/memory/v1/relations")
+async def memory_relations_v1(body: SemanticRelationsBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    resolution_meta: Dict[str, Any] = {}
+
+    resolved_entity_id, entity_resolution = await _resolve_entity_id(
+        tenant_id=tenant_id,
+        entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+        entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=bool(body.complex_search),
+        topk=5,
+    )
+    if not resolved_entity_id:
+        if body.complex_search:
+            fallback_id, fallback_res = await _resolve_entity_id(
+                tenant_id=tenant_id,
+                entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+                entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=False,
+                topk=5,
+            )
+            if fallback_id:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "fallback": "simple",
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+                resolved_entity_id = fallback_id
+                entity_resolution = fallback_res
+            else:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+        err_resp = _resolution_error_response(resolution=entity_resolution, key="entity")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="entity_not_resolved",
+            resolution={"entity": entity_resolution},
+            payload={"entity_id": None, "relations": [], "resolution_meta": resolution_meta or None},
+        )
+
+    other_resolution: Optional[Dict[str, Any]] = None
+    other_id: Optional[str] = None
+    if body.other_entity_id or body.other_entity_text:
+        other_id, other_resolution = await _resolve_entity_id(
+            tenant_id=tenant_id,
+            entity_id=(str(body.other_entity_id).strip() if body.other_entity_id else None),
+            entity_text=(str(body.other_entity_text).strip() if body.other_entity_text else None),
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            complex_search=bool(body.complex_search),
+            topk=5,
+        )
+        if not other_id:
+            if body.complex_search:
+                fallback_other, fallback_res = await _resolve_entity_id(
+                    tenant_id=tenant_id,
+                    entity_id=(str(body.other_entity_id).strip() if body.other_entity_id else None),
+                    entity_text=(str(body.other_entity_text).strip() if body.other_entity_text else None),
+                    user_tokens=user_tokens,
+                    memory_domain=memory_domain,
+                    complex_search=False,
+                    topk=5,
+                )
+                if fallback_other:
+                    resolution_meta = {
+                        "complex_failed": True,
+                        "fallback": "simple",
+                        "complex_resolution": other_resolution,
+                        "reason": "other_entity_not_resolved",
+                    }
+                    other_id = fallback_other
+                    other_resolution = fallback_res
+                else:
+                    resolution_meta = {
+                        "complex_failed": True,
+                        "complex_resolution": other_resolution,
+                        "reason": "other_entity_not_resolved",
+                    }
+            if not other_id and body.other_entity_text:
+                candidate_texts = _candidate_entity_texts(str(body.other_entity_text or "").strip())
+                if candidate_texts:
+                    for cand in candidate_texts[1:]:
+                        cand_id, cand_res = await _resolve_entity_id(
+                            tenant_id=tenant_id,
+                            entity_id=None,
+                            entity_text=cand,
+                            user_tokens=user_tokens,
+                            memory_domain=memory_domain,
+                            complex_search=bool(body.complex_search),
+                            topk=5,
+                        )
+                        if not cand_id and body.complex_search:
+                            cand_id, cand_res = await _resolve_entity_id(
+                                tenant_id=tenant_id,
+                                entity_id=None,
+                                entity_text=cand,
+                                user_tokens=user_tokens,
+                                memory_domain=memory_domain,
+                                complex_search=False,
+                                topk=5,
+                            )
+                        if cand_id:
+                            other_id = cand_id
+                            other_resolution = {
+                                "mode": "entities_resolve_candidate",
+                                "input_text": cand,
+                                "resolved_id": cand_id,
+                                "candidates": candidate_texts,
+                                "candidate_resolution": cand_res,
+                            }
+                            resolution_meta = {
+                                "fallback": "candidate_split",
+                                "reason": "other_entity_not_resolved",
+                            }
+                            break
+                if not other_id:
+                    related_id, related_candidates = await _resolve_related_entity_from_events(
+                        graph_svc=graph_svc,
+                        tenant_id=tenant_id,
+                        user_tokens=user_tokens,
+                        memory_domain=memory_domain,
+                        base_entity_id=resolved_entity_id,
+                        other_text=str(body.other_entity_text or "").strip(),
+                        limit=50,
+                    )
+                    if related_id:
+                        other_id = related_id
+                        other_resolution = {
+                            "mode": "related_entity_fallback",
+                            "input_text": str(body.other_entity_text or "").strip(),
+                            "resolved_id": related_id,
+                            "candidates": related_candidates,
+                        }
+                        resolution_meta = {
+                            "fallback": "related_entity_from_events",
+                            "reason": "other_entity_not_resolved",
+                        }
+                    else:
+                        resolution_meta = resolution_meta or {
+                            "reason": "other_entity_not_resolved",
+                            "fallback": "related_entity_from_events",
+                        }
+            err_resp = _resolution_error_response(resolution=other_resolution, key="other_entity")
+            if err_resp is not None:
+                return err_resp
+            topic_hint = str(body.topic or body.topic_text or "").strip()
+            candidate_events: List[Dict[str, Any]] = []
+            other_entity_candidates: List[str] = []
+            try:
+                candidate_events = await graph_svc.list_events(
+                    tenant_id=tenant_id,
+                    entity_id=resolved_entity_id,
+                    user_ids=list(user_tokens) if user_tokens else None,
+                    memory_domain=memory_domain,
+                    limit=10,
+                )
+                if topic_hint:
+                    filtered = [ev for ev in candidate_events if _keyword_overlap_score(_event_text_blob(ev), topic_hint) > 0]
+                    if filtered:
+                        candidate_events = filtered
+                for ev in candidate_events:
+                    for ent_id in ev.get("entity_ids") or []:
+                        ent_id = str(ent_id or "").strip()
+                        if ent_id and ent_id != resolved_entity_id:
+                            other_entity_candidates.append(ent_id)
+                other_entity_candidates = _dedup_str_list(other_entity_candidates)
+            except Exception:
+                candidate_events = []
+                other_entity_candidates = []
+            return _simple_not_found_response(
+                detail="other_entity_not_resolved",
+                resolution={"entity": entity_resolution, "other_entity": other_resolution},
+                payload={
+                    "entity_id": resolved_entity_id,
+                    "other_entity_id": None,
+                    "first_meeting": None,
+                    "other_entity_candidates": other_entity_candidates,
+                    "candidate_events": candidate_events,
+                    "resolution_meta": resolution_meta or None,
+                },
+            )
+        first_meeting = await graph_svc.explain_first_meeting(
+            tenant_id=tenant_id,
+            me_id=resolved_entity_id,
+            other_id=other_id,
+        )
+        relations_evidence: List[Dict[str, Any]] = []
+        relationship_summary: Optional[Dict[str, Any]] = None
+        if body.complex_search:
+            relations_evidence = await _coevents_between_entities(
+                tenant_id=tenant_id,
+                entity_id=resolved_entity_id,
+                other_id=other_id,
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                limit=5,
+            )
+            topic_hint = str(body.topic or "").strip()
+            if topic_hint:
+                filtered = [
+                    ev for ev in relations_evidence
+                    if _keyword_overlap_score(_event_text_blob(ev), topic_hint) > 0
+                ]
+                if filtered:
+                    relations_evidence = filtered
+            relationship_summary = {
+                "coevent_count": len(relations_evidence),
+                "first_meeting": first_meeting,
+            }
+        return {
+            "entity_id": resolved_entity_id,
+            "other_entity_id": other_id,
+            "first_meeting": first_meeting,
+            "relations_evidence": relations_evidence if body.complex_search else None,
+            "relationship_summary": relationship_summary if body.complex_search else None,
+            "resolution": {"entity": entity_resolution, "other_entity": other_resolution},
+            "resolution_meta": resolution_meta or None,
+        }
+
+    expanded = await graph_svc.expand_neighbors(
+        seed_ids=[resolved_entity_id],
+        rel_whitelist=body.rel_whitelist,
+        max_hops=max(1, int(body.max_hops or 1)),
+        neighbor_cap_per_seed=max(1, int(body.neighbor_cap_per_seed or 5)),
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        memory_scope=None,
+    )
+    neighbors = list((expanded.get("neighbors") or {}).get(resolved_entity_id, []) or [])
+    neighbor_ids = [str(n.get("to") or "").strip() for n in neighbors if str(n.get("to") or "").strip()]
+    neighbor_ids = _dedup_str_list(neighbor_ids)
+    neighbor_details: Dict[str, Dict[str, Any]] = {}
+    if neighbor_ids:
+        ents = await graph_svc.list_entities_by_ids(
+            tenant_id=tenant_id,
+            entity_ids=neighbor_ids,
+            user_ids=list(user_tokens) if user_tokens else None,
+            memory_domain=memory_domain,
+            limit=len(neighbor_ids),
+        )
+        for ent in ents:
+            ent_id = str(ent.get("id") or "").strip()
+            if ent_id:
+                neighbor_details[ent_id] = ent
+
+    relations: List[Dict[str, Any]] = []
+    for rel in neighbors:
+        nid = str(rel.get("to") or "").strip()
+        if not nid:
+            continue
+        item = {
+            "entity_id": nid,
+            "rel": rel.get("rel"),
+            "weight": rel.get("weight"),
+            "hop": rel.get("hop"),
+        }
+        info = neighbor_details.get(nid)
+        if info:
+            item["name"] = info.get("name") or info.get("manual_name") or info.get("cluster_label")
+            item["type"] = info.get("type")
+        relations.append(item)
+
+    return {
+        "entity_id": resolved_entity_id,
+        "relations": relations,
+        "resolution": {"entity": entity_resolution},
+        "resolution_meta": resolution_meta or None,
+    }
+
+
+@app.post("/memory/quotes")
+@app.post("/memory/v1/quotes")
+async def memory_quotes_v1(body: SemanticQuotesBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    limit = max(1, int(body.limit or 10))
+    resolution_meta: Dict[str, Any] = {}
+
+    resolved_entity_id, entity_resolution = await _resolve_entity_id(
+        tenant_id=tenant_id,
+        entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+        entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=bool(body.complex_search),
+        topk=5,
+    )
+    if not resolved_entity_id:
+        if body.complex_search:
+            fallback_id, fallback_res = await _resolve_entity_id(
+                tenant_id=tenant_id,
+                entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+                entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=False,
+                topk=5,
+            )
+            if fallback_id:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "fallback": "simple",
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+                resolved_entity_id = fallback_id
+                entity_resolution = fallback_res
+            else:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+        err_resp = _resolution_error_response(resolution=entity_resolution, key="entity")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="entity_not_resolved",
+            resolution={"entity": entity_resolution},
+            payload={"entity_id": None, "quotes": [], "resolution_meta": resolution_meta or None},
+        )
+
+    events = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        entity_id=resolved_entity_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=max(limit * 2, 10),
+    )
+    use_mention_match = False
+    if not events and body.entity_text:
+        fallback_events = await _find_events_by_text_mention(
+            graph_svc=graph_svc,
+            tenant_id=tenant_id,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            query_text=str(body.entity_text or "").strip(),
+            limit=max(limit * 2, 10),
+        )
+        if fallback_events:
+            events = fallback_events
+            use_mention_match = True
+            resolution_meta = {
+                "fallback": "events_by_text_mention",
+                "fallback_query": str(body.entity_text or "").strip(),
+            }
+    quotes: List[Dict[str, Any]] = []
+    for ev in events:
+        ev_id = str(ev.get("id") or "").strip()
+        if not ev_id:
+            continue
+        bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+        utterances = list(bundle.get("utterances") or [])
+        speakers = list(bundle.get("utterance_speakers") or [])
+        speaker_map: Dict[str, str] = {}
+        for sp in speakers:
+            try:
+                utt_id = str(sp.get("utterance_id") or "").strip()
+                ent_id = str(sp.get("entity_id") or "").strip()
+                if utt_id and ent_id:
+                    speaker_map[utt_id] = ent_id
+            except Exception:
+                continue
+        for utt in utterances:
+            utt_id = str(utt.get("id") or "").strip()
+            if not utt_id:
+                continue
+            if use_mention_match:
+                query_text = str(body.entity_text or "").strip().lower()
+                text_val = str(utt.get("raw_text") or utt.get("text") or "")
+                if not query_text or query_text not in text_val.lower():
+                    continue
+            else:
+                if speaker_map.get(utt_id) != resolved_entity_id:
+                    continue
+            quotes.append(
+                {
+                    "utterance_id": utt_id,
+                    "event_id": ev_id,
+                    "text": utt.get("raw_text") or utt.get("text") or "",
+                    "t_media_start": utt.get("t_media_start"),
+                    "t_media_end": utt.get("t_media_end"),
+                }
+            )
+            if len(quotes) >= limit:
+                break
+        if len(quotes) >= limit:
+            break
+
+    topic_hint = str(body.topic_text or body.topic or body.event_text or "").strip()
+    if topic_hint:
+        filtered_quotes = [
+            q for q in quotes if _keyword_overlap_score(str(q.get("text") or ""), topic_hint) > 0
+        ]
+        if filtered_quotes:
+            quotes = filtered_quotes[:limit]
+        else:
+            resolution_meta = resolution_meta or {}
+            resolution_meta["topic_filter_miss"] = True
+        resolution_meta = resolution_meta or {}
+        resolution_meta["topic_filter"] = topic_hint
+
+    if body.complex_search:
+        query_text = str(getattr(body, "event_text", None) or body.topic_text or body.topic or "").strip()
+        if query_text:
+            lowered_query = query_text.lower()
+            exact_matches = [q for q in quotes if lowered_query in str(q.get("text") or "").lower()]
+            if exact_matches:
+                if len(exact_matches) < limit:
+                    fill = [q for q in quotes if q not in exact_matches]
+                    exact_matches = exact_matches + fill[: max(0, limit - len(exact_matches))]
+                quotes = exact_matches[:limit]
+            else:
+                keywords = _extract_keywords(query_text)
+                if keywords:
+                    lowered_keywords = [k.lower() for k in keywords]
+                    keyword_matches = []
+                    for q in quotes:
+                        text = str(q.get("text") or "")
+                        if any(k in text.lower() for k in lowered_keywords):
+                            score = _keyword_overlap_score(text, query_text)
+                            keyword_matches.append((score, q))
+                    if keyword_matches:
+                        keyword_matches.sort(key=lambda x: x[0], reverse=True)
+                        ranked = [q for _score, q in keyword_matches]
+                        if len(ranked) < limit:
+                            fill = [q for q in quotes if q not in ranked]
+                            ranked = ranked + fill[: max(0, limit - len(ranked))]
+                        quotes = ranked[:limit]
+
+    return {
+        "entity_id": resolved_entity_id,
+        "quotes": quotes,
+        "resolution": {"entity": entity_resolution},
+        "resolution_meta": resolution_meta or None,
+    }
+
+
+@app.post("/memory/entity-profile")
+@app.post("/memory/v1/entity-profile")
+async def memory_entity_profile_v1(body: SemanticEntityProfileBody, request: Request):
+    _require_semantic_api_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_user_tokens_for_request(body.user_tokens, tenant_id, allow_empty=True)
+    memory_domain = str(body.memory_domain or "dialog")
+    limit = max(1, int(body.limit_events or 20))
+    resolution_meta: Dict[str, Any] = {}
+
+    resolved_entity_id, entity_resolution = await _resolve_entity_id(
+        tenant_id=tenant_id,
+        entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+        entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        complex_search=bool(body.complex_search),
+        topk=5,
+    )
+    if not resolved_entity_id:
+        if body.complex_search:
+            fallback_id, fallback_res = await _resolve_entity_id(
+                tenant_id=tenant_id,
+                entity_id=(str(body.entity_id).strip() if body.entity_id else None),
+                entity_text=(str(body.entity_text).strip() if body.entity_text else None),
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=False,
+                topk=5,
+            )
+            if fallback_id:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "fallback": "simple",
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+                resolved_entity_id = fallback_id
+                entity_resolution = fallback_res
+            else:
+                resolution_meta = {
+                    "complex_failed": True,
+                    "complex_resolution": entity_resolution,
+                    "reason": "entity_not_resolved",
+                }
+        err_resp = _resolution_error_response(resolution=entity_resolution, key="entity")
+        if err_resp is not None:
+            return err_resp
+        return _simple_not_found_response(
+            detail="entity_not_resolved",
+            resolution={"entity": entity_resolution},
+            payload={"entity": None, "recent_events": [], "resolution_meta": resolution_meta or None},
+        )
+
+    entity_info = None
+    entities = await graph_svc.list_entities_by_ids(
+        tenant_id=tenant_id,
+        entity_ids=[resolved_entity_id],
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=1,
+    )
+    if entities:
+        entity_info = entities[0]
+    events = await graph_svc.list_events(
+        tenant_id=tenant_id,
+        entity_id=resolved_entity_id,
+        user_ids=list(user_tokens) if user_tokens else None,
+        memory_domain=memory_domain,
+        limit=limit,
+    )
+    if not events and body.entity_text:
+        fallback_events = await _find_events_by_text_mention(
+            graph_svc=graph_svc,
+            tenant_id=tenant_id,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            query_text=str(body.entity_text or "").strip(),
+            limit=limit,
+        )
+        if fallback_events:
+            events = fallback_events
+            resolution_meta = {
+                "fallback": "events_by_text_mention",
+                "fallback_query": str(body.entity_text or "").strip(),
+            }
+
+    return {
+        "entity": entity_info or {"id": resolved_entity_id},
+        "recent_events": events,
+        "resolution": {"entity": entity_resolution},
+        "resolution_meta": resolution_meta or None,
+    }
 
 
 @app.post("/search")
@@ -2526,6 +4508,327 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
     return res
 
 
+@app.post("/memory/explain")
+async def memory_explain(body: ExplainRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    event_id = str(body.event_id or "").strip()
+    event_text = str(body.event_text or "").strip()
+    resolution: Optional[Dict[str, Any]] = None
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if not event_id:
+        if not event_text:
+            raise HTTPException(status_code=400, detail="event_id_or_text_required")
+        if bool(body.complex_search):
+            gate = _gate_high_cost("retrieval")
+            if gate:
+                return gate
+        else:
+            gate = _gate_high_cost("graph_search")
+            if gate:
+                return gate
+        event_id, resolution = await _resolve_event_id_from_text(
+            tenant_id=tenant_id,
+            query=event_text,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            complex_search=bool(body.complex_search),
+        )
+        if not event_id:
+            return JSONResponse(status_code=404, content={"detail": "event_not_resolved", "resolution": resolution})
+    result = await semantic_svc.explain_event(
+        tenant_id=tenant_id,
+        event_id=event_id,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        max_evidence=int(body.max_evidence),
+        include_knowledge=bool(body.include_knowledge),
+    )
+    if resolution:
+        result["resolution"] = {"event": resolution}
+    return result
+
+
+@app.post("/memory/topic-timeline")
+async def memory_topic_timeline(body: TopicTimelineRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    topic = str(body.topic or "").strip()
+    resolution: Dict[str, Any] = {}
+    if not topic:
+        event_id = str(body.event_id or "").strip()
+        event_text = str(body.event_text or "").strip()
+        if not event_id and event_text:
+            if bool(body.complex_search):
+                gate = _gate_high_cost("retrieval")
+                if gate:
+                    return gate
+            event_id, event_resolution = await _resolve_event_id_from_text(
+                tenant_id=tenant_id,
+                query=event_text,
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=bool(body.complex_search),
+            )
+            if not event_id:
+                return JSONResponse(status_code=404, content={"detail": "event_not_resolved", "resolution": {"event": event_resolution}})
+            resolution["event"] = event_resolution
+        if event_id:
+            mapped_event_id = event_id
+            if _looks_like_logical_event_id(event_id):
+                try:
+                    mapped = await graph_svc.event_id_by_logical_id(
+                        tenant_id=str(tenant_id),
+                        logical_event_id=str(event_id),
+                    )
+                except Exception:
+                    mapped = None
+                if mapped:
+                    mapped_event_id = str(mapped)
+                    resolution["event_id"] = mapped_event_id
+            detail = await graph_svc.event_detail(tenant_id=str(tenant_id), event_id=str(mapped_event_id))
+            topic = str(detail.get("topic_id") or detail.get("topic") or "").strip()
+            if not topic:
+                return JSONResponse(status_code=404, content={"detail": "topic_not_resolved", "resolution": resolution or None})
+    if not topic:
+        raise HTTPException(status_code=400, detail="topic_required")
+    result = await semantic_svc.topic_timeline(
+        tenant_id=tenant_id,
+        topic=topic,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        limit=int(body.limit),
+    )
+    if resolution:
+        result["resolution"] = resolution
+    return result
+
+
+@app.post("/memory/relations")
+async def memory_relations(body: RelationsRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    entity_id = str(body.entity_id or "").strip()
+    entity_text = str(body.entity_text or "").strip()
+    other_entity_id = str(body.other_entity_id or "").strip()
+    other_entity_text = str(body.other_entity_text or "").strip()
+    resolution: Dict[str, Any] = {}
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if not entity_id:
+        if not entity_text:
+            raise HTTPException(status_code=400, detail="entity_id_or_text_required")
+        if bool(body.complex_search):
+            gate = _gate_high_cost("retrieval")
+            if gate:
+                return gate
+        entity_id, entity_resolution = await _resolve_entity_id_from_text(
+            tenant_id=tenant_id,
+            query=entity_text,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            entity_type=None,
+            complex_search=bool(body.complex_search),
+        )
+        if not entity_id:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "entity_not_resolved", "resolution": {"entity": entity_resolution}},
+            )
+        resolution["entity"] = entity_resolution
+    if not other_entity_id and other_entity_text:
+        if bool(body.complex_search):
+            gate = _gate_high_cost("retrieval")
+            if gate:
+                return gate
+        other_entity_id, other_resolution = await _resolve_entity_id_from_text(
+            tenant_id=tenant_id,
+            query=other_entity_text,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            entity_type=None,
+            complex_search=bool(body.complex_search),
+        )
+        if not other_entity_id:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "other_entity_not_resolved", "resolution": {"other_entity": other_resolution}},
+            )
+        resolution["other_entity"] = other_resolution
+    result = await semantic_svc.relations(
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        other_entity_id=(str(other_entity_id).strip() if other_entity_id else None),
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        max_hops=int(body.max_hops),
+        neighbor_cap_per_seed=int(body.neighbor_cap_per_seed),
+        rel_whitelist=list(body.rel_whitelist or []) if body.rel_whitelist else None,
+    )
+    if resolution:
+        result["resolution"] = resolution
+    return result
+
+
+@app.post("/memory/quotes")
+async def memory_quotes(body: QuotesRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    entity_id = str(body.entity_id or "").strip()
+    entity_text = str(body.entity_text or "").strip()
+    resolution: Optional[Dict[str, Any]] = None
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if not entity_id:
+        if not entity_text:
+            raise HTTPException(status_code=400, detail="entity_id_or_text_required")
+        if bool(body.complex_search):
+            gate = _gate_high_cost("retrieval")
+            if gate:
+                return gate
+        entity_id, resolution = await _resolve_entity_id_from_text(
+            tenant_id=tenant_id,
+            query=entity_text,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            entity_type=None,
+            complex_search=bool(body.complex_search),
+        )
+        if not entity_id:
+            return JSONResponse(status_code=404, content={"detail": "entity_not_resolved", "resolution": resolution})
+    result = await semantic_svc.quotes(
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        limit=int(body.limit),
+    )
+    if resolution:
+        result["resolution"] = {"entity": resolution}
+    return result
+
+
+@app.post("/memory/entity-profile")
+async def memory_entity_profile(body: EntityProfileRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    entity_id = str(body.entity_id or "").strip()
+    entity_text = str(body.entity_text or body.entity or "").strip()
+    entity_type = str(body.entity_type or "").strip() if body.entity_type else None
+    resolution: Optional[Dict[str, Any]] = None
+    if not (entity_id or entity_text):
+        raise HTTPException(status_code=400, detail="entity_required")
+    if not entity_id and entity_text and bool(body.complex_search):
+        gate = _gate_high_cost("retrieval")
+        if gate:
+            return gate
+        entity_id, resolution = await _resolve_entity_id_from_text(
+            tenant_id=tenant_id,
+            query=entity_text,
+            user_tokens=user_tokens,
+            memory_domain=memory_domain,
+            entity_type=entity_type,
+            complex_search=True,
+        )
+        if not entity_id:
+            result = {"entity": None, "facts": [], "recent_events": []}
+            if resolution:
+                result["resolution"] = {"entity": resolution}
+            return result
+    result = await semantic_svc.entity_profile(
+        tenant_id=tenant_id,
+        entity=entity_text if not entity_id else None,
+        entity_id=entity_id if entity_id else None,
+        entity_type=entity_type,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        limit_events=int(body.limit_events),
+    )
+    if resolution:
+        result["resolution"] = {"entity": resolution}
+    return result
+
+
+@app.post("/memory/time-since")
+async def memory_time_since(body: TimeSinceRequest, request: Request):
+    _ensure_semantic_enabled()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_tokens = _normalize_semantic_user_tokens(body.user_tokens, tenant_id)
+    memory_domain = _normalize_semantic_domain(body.memory_domain)
+    topic = str(body.topic or "").strip()
+    resolution: Dict[str, Any] = {}
+    if not topic:
+        event_id = str(body.event_id or "").strip()
+        event_text = str(body.event_text or "").strip()
+        if not event_id and event_text:
+            if bool(body.complex_search):
+                gate = _gate_high_cost("retrieval")
+                if gate:
+                    return gate
+            event_id, event_resolution = await _resolve_event_id_from_text(
+                tenant_id=tenant_id,
+                query=event_text,
+                user_tokens=user_tokens,
+                memory_domain=memory_domain,
+                complex_search=bool(body.complex_search),
+            )
+            if not event_id:
+                return JSONResponse(status_code=404, content={"detail": "event_not_resolved", "resolution": {"event": event_resolution}})
+            resolution["event"] = event_resolution
+        if event_id:
+            mapped_event_id = event_id
+            if _looks_like_logical_event_id(event_id):
+                try:
+                    mapped = await graph_svc.event_id_by_logical_id(
+                        tenant_id=str(tenant_id),
+                        logical_event_id=str(event_id),
+                    )
+                except Exception:
+                    mapped = None
+                if mapped:
+                    mapped_event_id = str(mapped)
+                    resolution["event_id"] = mapped_event_id
+            detail = await graph_svc.event_detail(tenant_id=str(tenant_id), event_id=str(mapped_event_id))
+            topic = str(detail.get("topic_id") or detail.get("topic") or "").strip()
+            if not topic:
+                return JSONResponse(status_code=404, content={"detail": "topic_not_resolved", "resolution": resolution or None})
+    if not topic:
+        raise HTTPException(status_code=400, detail="topic_required")
+    result = await semantic_svc.time_since(
+        tenant_id=tenant_id,
+        topic=topic,
+        user_tokens=user_tokens,
+        memory_domain=memory_domain,
+        limit=int(body.limit),
+    )
+    if resolution:
+        result["resolution"] = resolution
+    return result
+
+
 @app.post("/ingest")  # Short path alias for SaaS gateway compatibility
 @app.post("/ingest/dialog/v1")  # Full versioned path for direct access
 async def ingest_dialog_v1(
@@ -2703,12 +5006,16 @@ async def api_list(request: Request, category: Optional[str] = None, include_int
     routes = _iter_api_routes()
     cats: Dict[str, Dict[str, Any]] = {}
     ungrouped: List[Dict[str, Any]] = []
+    semantic_enabled = _semantic_api_enabled()
 
     for item in routes:
         path = str(item.get("path") or "")
         methods = list(item.get("methods") or [])
         required_scope, matched = _lookup_scope_mapping(path)
         is_public = path in PUBLIC_PATHS
+
+        if path.startswith("/memory") and not semantic_enabled and not include_internal:
+            continue
 
         # Hide admin/internal endpoints unless explicitly requested and caller is allowed.
         if required_scope == "memory.admin" and not is_public:
