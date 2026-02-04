@@ -1,9 +1,14 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import json
+import os
 import re
-from functools import lru_cache
 from dataclasses import dataclass
-from typing import List, Optional
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import yaml
 
 
 _SPACE_RE = re.compile(r"\s+")
@@ -78,16 +83,6 @@ def normalize_topic_text(topic_text: Optional[str]) -> TopicNormalization:
         tags=list(cached.tags) if cached.tags else None,
         keywords=list(cached.keywords) if cached.keywords else None,
     )
-from __future__ import annotations
-
-from dataclasses import dataclass
-import json
-import os
-from pathlib import Path
-import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import yaml
 
 
 def _norm_list(value: Any) -> List[str]:
@@ -138,7 +133,6 @@ def _derive_keywords(text: str, *, max_items: int = 8) -> List[str]:
     out: List[str] = []
     seen: set[str] = set()
 
-    # English-like tokens
     for m in re.findall(r"[A-Za-z][A-Za-z0-9_+\\-]{2,}", text):
         kw = m.lower()
         if kw in stop_en or kw in seen:
@@ -148,7 +142,6 @@ def _derive_keywords(text: str, *, max_items: int = 8) -> List[str]:
         if len(out) >= max_items:
             return out
 
-    # CJK sequences: split into meaningful chunks
     for m in re.findall(r"[\u4e00-\u9fff]{2,}", text):
         if m in stop_zh or m in seen:
             continue
@@ -201,7 +194,6 @@ class TopicNormalizer:
 
     @staticmethod
     def _default_vocab_dir() -> Path:
-        # repo_root/MOYAN_AGENT_INFRA/modules/memory/vocab
         root = Path(__file__).resolve().parents[3]
         return root / "modules" / "memory" / "vocab"
 
@@ -229,7 +221,6 @@ class TopicNormalizer:
         topic_paths = set([str(p.get("path")).strip() for p in topic_data.get("paths", []) if p.get("path")])
         tags = set([str(t).strip() for t in tag_data.get("tags", []) if str(t).strip()])
         rules = list(rules_data.get("rules") or [])
-        # sort by priority desc
         rules.sort(key=lambda r: int(r.get("priority") or 0), reverse=True)
 
         synonyms: Dict[str, str] = {}
@@ -253,12 +244,10 @@ class TopicNormalizer:
         return self._vocab
 
     def _fallback_bucket(self, keywords: Sequence[str], text: str, vocab: TopicVocab) -> str:
-        # lightweight heuristic buckets
         learning_keys = ["学习", "课程", "上课", "作业", "考试", "复习", "阅读", "读书"]
         work_keys = ["工作", "项目", "会议", "任务", "需求", "老板", "同事"]
         lifestyle_keys = ["生活", "日常", "吃饭", "做饭", "睡觉", "锻炼", "运动", "旅行", "家庭"]
-        high_entropy_keys = ["随便聊", "杂谈", "乱七八糟", "胡扯", "闲聊"]
-
+        high_entropy_keys = ["随便聊", "杂谈", "七七八八", "闲聊", "闲谈"]
         if _keywords_hit(keywords, high_entropy_keys) or _contains_any(text, high_entropy_keys):
             return "_uncategorized/high_entropy"
         if _keywords_hit(keywords, learning_keys) or _contains_any(text, learning_keys):
@@ -285,7 +274,6 @@ class TopicNormalizer:
         if topic_path and (topic_path not in vocab.topic_paths or topic_path.startswith("_uncategorized/")):
             topic_path = None
 
-        # rule-based normalization
         if not topic_path:
             for rule in vocab.rules:
                 match = rule.get("match") or {}
@@ -302,15 +290,12 @@ class TopicNormalizer:
                 cand = str(out.get("topic_path") or "").strip()
                 if cand and cand in vocab.topic_paths:
                     topic_path = cand
-                # tags from rule
                 rule_tags = _norm_list(out.get("tags"))
                 if rule_tags:
                     tags = rule_tags
                 break
 
-        # synonym-based mapping
         if not topic_path:
-            # check topic_id first, then keywords
             if topic_id and topic_id in vocab.synonyms:
                 cand = vocab.synonyms.get(topic_id)
                 if cand in vocab.topic_paths:
@@ -330,7 +315,6 @@ class TopicNormalizer:
         if not topic_path:
             topic_path = self._fallback_bucket(keywords, text, vocab)
 
-        # filter tags by vocab
         tags = [t for t in tags if t in vocab.tags]
 
         out = dict(event)
@@ -409,3 +393,5 @@ def get_topic_normalizer() -> TopicNormalizer:
     if _NORMALIZER is None:
         _NORMALIZER = TopicNormalizer()
     return _NORMALIZER
+
+

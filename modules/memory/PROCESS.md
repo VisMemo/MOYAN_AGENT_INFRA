@@ -2,10 +2,6 @@
 
 本文件作为 Memory 模块的“工程日志”，记录从 v0.1 到 v1.0 的演进历程。每项记录需包含：**日期、变更范围（文件级）、技术决策（Why）、验证手段（Test）**。
 
-# PROCESS 鈥?Memory & TKG Graph 婕旇繘璁板綍
-
-鏈枃浠朵綔涓?Memory 妯″潡鐨勨€滃伐绋嬫棩蹇椻€濓紝璁板綍浠?v0.1 鍒?v1.0 鐨勬紨杩涘巻绋嬨€傛瘡椤硅褰曢渶鍖呭惈锛?*鏃ユ湡銆佸彉鏇磋寖鍥达紙鏂囦欢绾э級銆佹妧鏈喅绛栵紙Why锛夈€侀獙璇佹墜娈碉紙Test锛?*銆?
-
 ---
 
 ## 2026-01-29
@@ -71,2190 +67,2186 @@
 ### 备注
 - API/SDK 文档同步更新了 SearchFilters 新字段（见仓库根目录文档）。
 
-## 0. 鍘嗗彶鑳屾櫙锛坢emory_scope / timeline_summary锛?
-- **鐩爣**锛氬湪涓嶇牬鍧?Notebook/鏃ц皟鐢ㄧ殑鍓嶆彁涓嬶紝寮曞叆鏇寸粏绮掑害鐨勯殧绂婚敭 `memory_scope`锛堝缓璁瘡瑙嗛绋冲畾鍝堝笇锛夛紝骞舵柊澧炴椂闂寸嚎鎽樿鑳藉姏銆?
-- **SearchFilters**锛歚user_id`, `memory_domain`, `run_id`, `memory_scope`锛堜负绌鸿涓烘湭鍚敤锛汚ND 鏀剁獎锛夈€?
-- **瀹炵幇缁嗚妭**锛?
-  - `modules/memory/infra/qdrant_store.py`: `_build_filter()` 澧炲姞 `metadata.memory_scope` 绮剧‘鍖归厤銆?
-  - `modules/memory/infra/neo4j_store.py`: 鍐欒妭鐐硅惤搴?`memory_scope`锛沗expand_neighbors()` 鏀寔 `restrict_to_scope`锛堥粯璁?True锛夈€?
-  - `modules/memory/application/service.py`: 灏?`filters.memory_scope` 浼犲叆鍥炬墿灞曪紝鍙厤缃?`restrict_to_scope/allow_cross_scope`銆?
-- **鏂版帴鍙?*锛?
-  - `MemoryService.timeline_summary`: 鎸?timestamp 鑱氬悎浜嬩欢锛屽彲闄勫姞鍥鹃偦灞呫€?
-  - `POST /timeline_summary`: HTTP 绔偣鏆撮湶銆?
-- **楠岃瘉**锛歚tests/unit/test_timeline_summary.py` 楠岃瘉浜嬩欢杈撳嚭涓庨偦灞呴檮鍔犮€?
+---
+
+## 0. 历史背景（memory_scope / timeline_summary）
+- **目标**：在不破坏 Notebook/旧调用的前提下，引入更细粒度的隔离键 `memory_scope`（建议每视频稳定哈希），并新增时间线摘要能力。
+- **SearchFilters**：`user_id`, `memory_domain`, `run_id`, `memory_scope`（为空视为未启用；AND 收窄）。
+- **实现细节**：
+  - `modules/memory/infra/qdrant_store.py`: `_build_filter()` 增加 `metadata.memory_scope` 精确匹配。
+  - `modules/memory/infra/neo4j_store.py`: 写节点落库 `memory_scope`；`expand_neighbors()` 支持 `restrict_to_scope`（默认 True）。
+  - `modules/memory/application/service.py`: 将 `filters.memory_scope` 传入图扩展，可配置 `restrict_to_scope/allow_cross_scope`。
+- **新接口**：
+  - `MemoryService.timeline_summary`: 按 timestamp 聚合事件，可附加图邻居。
+  - `POST /timeline_summary`: HTTP 端点暴露。
+- **验证**：`tests/unit/test_timeline_summary.py` 验证事件输出与邻居附加。
 
 ---
 
-## 1. 宸插畬鎴愰噷绋嬬
+## 1. 已完成里程碑
 
-### P1: Semantic API resolution fixes (2026-01-29)
-- **Scope**: `modules/memory/api/server.py`, `modules/memory/application/graph_service.py`, `modules/memory/infra/neo4j_store.py`, `modules/memory/tests/unit/test_semantic_api_endpoints.py`, `service_鏂癮pi/local_semantic_api_test.ps1`.
-- **Why**: complex_search returned logical_event_id without mapping; entity resolution failed in local tests; repeated ingest reused session_id.
-- **What/How**: map logical_event_id to graph event_id; add unit test for mapping; test script auto-rotates session_id and falls back to explain-derived entity id for relations/quotes/entity-profile.
-- **Test**: `pytest modules/memory/tests/unit/test_semantic_api_endpoints.py -q` (not run locally).
+### P1：Session Marker 'completed_no_llm' 状态修复（2026-01-11）
+- **范围**：
+  - `modules/memory/session_write.py`：当 LLM 配置缺失时设置 marker status 为 `completed_no_llm` 而非 `completed`。
+  - `modules/memory/tests/unit/test_session_write_llm_missing_marker.py`：新增 3 个单测验证新 marker 状态行为。
+  - `scripts/reset_session_markers.py`：新增管理脚本用于重置旧 marker。
+- **决策（Why）**：
+  - 在 BYOK 更新前写入的 session（无 LLM 配置）被标记为 `completed`，导致后续重新写入被跳过（marker check 只跳过 `status='completed'`）。
+  - Entity 抽取永远无法在这些 session 上执行，即使后来配置了 LLM。
+- **实现（What/How）**：
+  - 当 `facts_skipped_reason == 'llm_missing'` 时，将 marker status 设为 `completed_no_llm`。
+  - Marker check（line 439）只跳过 `status='completed'`，因此 `completed_no_llm` 可以通过并触发重新处理。
+  - 管理脚本支持批量重置旧 marker（默认同时重置 `completed` 和 `completed_no_llm` 状态的 marker）。
+- **验证（Test）**：
+  - `pytest modules/memory/tests/unit/test_session_write_llm_missing_marker.py -v`（3 passed）
+  - `pytest modules/memory/tests/unit/test_session_write_llm_required.py modules/memory/tests/unit/test_session_write_api.py -v`（5 passed，无回归）
+- **PR**：https://github.com/VisMemo/MOYAN_AGENT_INFRA/pull/33
 
-### P1锛歋ession Marker 'completed_no_llm' 鐘舵€佷慨澶嶏紙2026-01-11锛?
-- **鑼冨洿**锛?
-  - `modules/memory/session_write.py`锛氬綋 LLM 閰嶇疆缂哄け鏃惰缃?marker status 涓?`completed_no_llm` 鑰岄潪 `completed`銆?
-  - `modules/memory/tests/unit/test_session_write_llm_missing_marker.py`锛氭柊澧?3 涓崟娴嬮獙璇佹柊 marker 鐘舵€佽涓恒€?
-  - `scripts/reset_session_markers.py`锛氭柊澧炵鐞嗚剼鏈敤浜庨噸缃棫 marker銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - 鍦?BYOK 鏇存柊鍓嶅啓鍏ョ殑 session锛堟棤 LLM 閰嶇疆锛夎鏍囪涓?`completed`锛屽鑷村悗缁噸鏂板啓鍏ヨ璺宠繃锛坢arker check 鍙烦杩?`status='completed'`锛夈€?
-  - Entity 鎶藉彇姘歌繙鏃犳硶鍦ㄨ繖浜?session 涓婃墽琛岋紝鍗充娇鍚庢潵閰嶇疆浜?LLM銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 褰?`facts_skipped_reason == 'llm_missing'` 鏃讹紝灏?marker status 璁句负 `completed_no_llm`銆?
-  - Marker check锛坙ine 439锛夊彧璺宠繃 `status='completed'`锛屽洜姝?`completed_no_llm` 鍙互閫氳繃骞惰Е鍙戦噸鏂板鐞嗐€?
-  - 绠＄悊鑴氭湰鏀寔鎵归噺閲嶇疆鏃?marker锛堥粯璁ゅ悓鏃堕噸缃?`completed` 鍜?`completed_no_llm` 鐘舵€佺殑 marker锛夈€?
-- **楠岃瘉锛圱est锛?*锛?
-  - `pytest modules/memory/tests/unit/test_session_write_llm_missing_marker.py -v`锛? passed锛?
-  - `pytest modules/memory/tests/unit/test_session_write_llm_required.py modules/memory/tests/unit/test_session_write_api.py -v`锛? passed锛屾棤鍥炲綊锛?
-- **PR**锛歨ttps://github.com/VisMemo/MOYAN_AGENT_INFRA/pull/33
-
-### P1锛氳姹傜骇 BYOK 璺敱锛坈lient_meta LLM 閰嶇疆锛夛紙2026-01-07锛?
-- **鑼冨洿**锛?
-  - `modules/memory/api/server.py`锛氭柊澧?`client_meta` 瑙ｆ瀽涓?LLM 璺敱锛汼tage2/Stage3/with_answer 鎺ュ叆 BYOK adapter锛泆sage 浜嬩欢琛ュ厖 byok_route/resolver_status銆?
-  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`锛氬厑璁镐紶鍏ュ閮?adapter锛堢敤浜?BYOK锛夈€?
-  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`锛氭柊澧?client_meta 璺敱娴嬭瘯銆?
-  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`锛氭柊澧?retrieval with_answer 浣跨敤 client_meta adapter 鐨勬祴璇曘€?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - SaaS 璇锋眰鍙兘鐩存帴鎼哄甫 LLM 閰嶇疆锛涘彧瑕佸彲瑙ｆ瀽鍗充紭鍏堣蛋 BYOK锛宍llm_mode` 浠呬綔涓烘潵婧愭爣璁般€?
-  - 鏃犳湁鏁?LLM 閰嶇疆鏃跺洖钀藉钩鍙伴粯璁ら厤缃紝閬垮厤鍙敤鎬у洖閫€銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - `_resolve_llm_adapter_from_client_meta` 缁熶竴瑙ｆ瀽 `llm_provider/llm_model/llm_api_key/llm_base_url`銆?
-  - ingest Stage2/Stage3 閫氳繃 adapter 閫夋嫨 LLM锛況etrieval `with_answer` 浼犲叆 `qa_generate`銆?
-  - usage 浜嬩欢璁板綍 `byok_route/resolver_status` 渚夸簬璁￠噺涓庡璁°€?
-- **楠岃瘉锛圱est锛?*锛?
+### P1：请求级 BYOK 路由（client_meta LLM 配置）（2026-01-07）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 `client_meta` 解析与 LLM 路由；Stage2/Stage3/with_answer 接入 BYOK adapter；usage 事件补充 byok_route/resolver_status。
+  - `modules/memory/application/turn_mark_extractor_dialog_v1.py`：允许传入外部 adapter（用于 BYOK）。
+  - `modules/memory/tests/unit/test_client_meta_byok_routing.py`：新增 client_meta 路由测试。
+  - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`：新增 retrieval with_answer 使用 client_meta adapter 的测试。
+- **决策（Why）**：
+  - SaaS 请求可能直接携带 LLM 配置；只要可解析即优先走 BYOK，`llm_mode` 仅作为来源标记。
+  - 无有效 LLM 配置时回落平台默认配置，避免可用性回退。
+- **实现（What/How）**：
+  - `_resolve_llm_adapter_from_client_meta` 统一解析 `llm_provider/llm_model/llm_api_key/llm_base_url`。
+  - ingest Stage2/Stage3 通过 adapter 选择 LLM；retrieval `with_answer` 传入 `qa_generate`。
+  - usage 事件记录 `byok_route/resolver_status` 便于计量与审计。
+- **验证（Test）**：
   - `pytest modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
 
-### P1锛歩ngest 骞傜瓑閿姞鍏ョ鎴烽殧绂伙紙2026-01-10锛?
-- **鑼冨洿**锛歚modules/memory/infra/async_ingest_job_store.py` 鏂板绉熸埛缁村害鐨?`ingest_commit_index_v2`锛屾煡鎵?鎻掑叆/娓呯悊鍏ㄩ儴甯︿笂 `tenant_id`锛屽苟瀵?legacy index 鍋氫竴娆℃€у洖濉€?
-- **鍐崇瓥锛圵hy锛?*锛氶伩鍏嶄笉鍚岀鎴峰湪鐩稿悓 `session_id+commit_id` 涓嬭璇垽涓洪噸澶嶅啓鍏ワ紝瀵艰嚧璺ㄧ鎴锋暟鎹薄鏌撴垨绌烘暟鎹绱€?
-- **瀹炵幇锛圵hat/How锛?*锛氬紩鍏?`(tenant_id, session_id, commit_id)` 涓婚敭琛紝legacy 鍏ュ彛鍥為€€鏃跺己鍒?tenant 鍖归厤锛涙竻鐞嗚矾寰勫悓姝ュ垹闄?v1/v2 绱㈠紩銆?
-- **楠岃瘉锛圱est锛?*锛歚pytest modules/memory/tests/unit/test_ingest_job_store_tenant_dedup.py -q`
+### P1：ingest 幂等键加入租户隔离（2026-01-10）
+- **范围**：`modules/memory/infra/async_ingest_job_store.py` 新增租户维度的 `ingest_commit_index_v2`，查找/插入/清理全部带上 `tenant_id`，并对 legacy index 做一次性回填。
+- **决策（Why）**：避免不同租户在相同 `session_id+commit_id` 下被误判为重复写入，导致跨租户数据污染或空数据检索。
+- **实现（What/How）**：引入 `(tenant_id, session_id, commit_id)` 主键表，legacy 入口回退时强制 tenant 匹配；清理路径同步删除 v1/v2 索引。
+- **验证（Test）**：`pytest modules/memory/tests/unit/test_ingest_job_store_tenant_dedup.py -q`
 
-### P1锛欼ngest 闃熷垪骞跺彂榛樿鍊艰皟浼橈紙2026-01-10锛?
-- **鑼冨洿**锛歚modules/memory/application/config.py` 榛樿鍊硷紱`modules/memory/config/memory.config.yaml`銆乣modules/memory/config/hydra/memory.yaml`銆?
-- **鍐崇瓥锛圵hy锛?*锛氶粯璁ゅ苟鍙戣繃浣庯紙global=2, per_tenant=1, worker=2锛夛紝鎵归噺鍐欏叆鏃跺悶鍚愬彈闄愩€?
-- **瀹炵幇锛圵hat/How锛?*锛氶粯璁ゆ彁鍗囦负 `worker_count=10`銆乣global_concurrency=10`銆乣per_tenant_concurrency=3`锛岄槦鍒椾粛鏃犻檺锛涢厤缃枃浠跺悓姝ユ洿鏂颁负鍩哄噯鍊硷紝鍙湪閮ㄧ讲鏃惰鐩栥€?
-- **楠岃瘉锛圱est锛?*锛氭湭棰濆娣诲姞锛涗緷璧栫幇鏈?ingest executor 鍗曟祴锛堣鏉＄洰 72锛夈€?
+### P1：Ingest 队列并发默认值调优（2026-01-10）
+- **范围**：`modules/memory/application/config.py` 默认值；`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`。
+- **决策（Why）**：默认并发过低（global=2, per_tenant=1, worker=2），批量写入时吞吐受限。
+- **实现（What/How）**：默认提升为 `worker_count=10`、`global_concurrency=10`、`per_tenant_concurrency=3`，队列仍无限；配置文件同步更新为基准值，可在部署时覆盖。
+- **验证（Test）**：未额外添加；依赖现有 ingest executor 单测（见条目 72）。
 
-### P1锛歅G ingest job 璇诲彇 JSON 鍏煎淇锛?026-01-14锛?
-- **鑼冨洿**锛歚modules/memory/infra/pg_ingest_job_store.py`锛宍modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py`銆?
-- **鍐崇瓥锛圵hy锛?*锛歛syncpg 杩斿洖 JSONB 涓哄瓧绗︿覆鏃讹紝_row_to_record 浼氬皢 turns/attempts/last_error 绛夊瓧娈垫竻绌猴紝瀵艰嚧 Stage3 鍒ゅ畾 turns 涓虹┖鐩存帴澶辫触涓旈敊璇俊鎭涪澶便€?
-- **瀹炵幇锛圵hat/How锛?*锛歘safe_list/_safe_dict 鍦ㄩ亣鍒?str 鏃跺皾璇?json.loads锛屼繚鎸?list/dict锛涙柊澧炲崟娴嬭鐩?str JSON 瑙ｆ瀽銆?
-- **楠岃瘉锛圱est锛?*锛歚pytest modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py -q`
+### P1：PG ingest job 读取 JSON 兼容修复（2026-01-14）
+- **范围**：`modules/memory/infra/pg_ingest_job_store.py`，`modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py`。
+- **决策（Why）**：asyncpg 返回 JSONB 为字符串时，_row_to_record 会将 turns/attempts/last_error 等字段清空，导致 Stage3 判定 turns 为空直接失败且错误信息丢失。
+- **实现（What/How）**：_safe_list/_safe_dict 在遇到 str 时尝试 json.loads，保持 list/dict；新增单测覆盖 str JSON 解析。
+- **验证（Test）**：`pytest modules/memory/tests/unit/test_pg_ingest_job_store_json_decode.py -q`
 
-### P1锛歍KG 鍚戦噺缁熶竴瀛樺偍涓?Face Evidence 鍏宠仈淇锛?025-12-30锛?
-- **鑼冨洿**锛?
-  - `modules/memory/application/graph_service.py`锛氭柊澧?`_upsert_tkg_vectors` 鏂规硶锛屽皢 TKG 鑺傜偣鍚戦噺鍐欏叆 Qdrant銆?
-  - `modules/memorization_agent/application/pipeline_steps.py`锛氫慨澶?`clusters` 寰幆涓?Entity 鍒涘缓涓?embeddings 浼犻€掋€?
-  - `modules/memory/contracts/graph_models.py`锛欵ntity 鏂板 `face_embedding`/`voice_embedding` 涓存椂瀛楁銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - 鍘熸湁鏋舵瀯瀛樺湪涓や釜骞惰鏁版嵁绯荤粺锛圡emoryNode 鐢ㄤ簬 /search锛孴KG 鐢ㄤ簬缁撴瀯鍖栨煡璇級锛屽鑷村悜閲忔悳绱㈡棤娉曡繑鍥?TKG 鑺傜偣銆?
-  - Face evidence 涓?Entity 涔嬮棿鐨?`BELONGS_TO_ENTITY` 杈规湭姝ｇ‘鍒涘缓锛屽鑷村墠绔棤娉曟樉绀轰汉鑴告牱鏈€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - **TKG 鍚戦噺鍐欏叆**锛氬湪 `GraphService.upsert` 涓皟鐢?`_upsert_tkg_vectors`锛屽皢 Event/Entity 鐨勬枃鏈?face/voice 鍚戦噺鍐欏叆鐜版湁 Qdrant collections锛宲ayload 涓坊鍔?`node_type`/`node_id` 浠ュ尯鍒?TKG 鑺傜偣銆?
-  - **Embeddings 浼犻€掍慨澶?*锛氬湪 `clusters` 寰幆涔嬪墠鑾峰彇 `person_tag_to_info`锛屼粠涓彁鍙?face/voice embeddings 骞朵紶閫掔粰 Entity銆?
-  - **MemoryEntry.kind 淇**锛氬皢 `kind="identity"` 鏀逛负 `kind="semantic"`锛岀鍚?Pydantic 楠岃瘉銆?
-  - **杈瑰垱寤轰慨澶?*锛氱‘淇?`_add_graph_edge` 鍦?`clusters` 寰幆涓纭垱寤?`BELONGS_TO_ENTITY` 杈广€?
-- **楠岃瘉锛圱est锛?*锛?
-  - Neo4j 鏌ヨ纭 face evidence 姝ｇ‘鍏宠仈鍒?Entity锛?4/39/22/18/15 涓?evidence 鍒嗗埆鍏宠仈鍒颁笉鍚?Person锛夈€?
-  - Qdrant 鍚戦噺鍐欏叆鎴愬姛锛?0 entries锛?2 events + 13 face + 5 voice锛夈€?
-  - 鍓嶇浜鸿劯鏍锋湰姝ｅ父鏄剧ず銆?
+### P1：TKG 向量统一存储与 Face Evidence 关联修复（2025-12-30）
+- **范围**：
+  - `modules/memory/application/graph_service.py`：新增 `_upsert_tkg_vectors` 方法，将 TKG 节点向量写入 Qdrant。
+  - `modules/memorization_agent/application/pipeline_steps.py`：修复 `clusters` 循环中 Entity 创建与 embeddings 传递。
+  - `modules/memory/contracts/graph_models.py`：Entity 新增 `face_embedding`/`voice_embedding` 临时字段。
+- **决策（Why）**：
+  - 原有架构存在两个并行数据系统（MemoryNode 用于 /search，TKG 用于结构化查询），导致向量搜索无法返回 TKG 节点。
+  - Face evidence 与 Entity 之间的 `BELONGS_TO_ENTITY` 边未正确创建，导致前端无法显示人脸样本。
+- **实现（What/How）**：
+  - **TKG 向量写入**：在 `GraphService.upsert` 中调用 `_upsert_tkg_vectors`，将 Event/Entity 的文本/face/voice 向量写入现有 Qdrant collections，payload 中添加 `node_type`/`node_id` 以区分 TKG 节点。
+  - **Embeddings 传递修复**：在 `clusters` 循环之前获取 `person_tag_to_info`，从中提取 face/voice embeddings 并传递给 Entity。
+  - **MemoryEntry.kind 修复**：将 `kind="identity"` 改为 `kind="semantic"`，符合 Pydantic 验证。
+  - **边创建修复**：确保 `_add_graph_edge` 在 `clusters` 循环中正确创建 `BELONGS_TO_ENTITY` 边。
+- **验证（Test）**：
+  - Neo4j 查询确认 face evidence 正确关联到 Entity（74/39/22/18/15 个 evidence 分别关联到不同 Person）。
+  - Qdrant 向量写入成功（40 entries：22 events + 13 face + 5 voice）。
+  - 前端人脸样本正常显示。
 
-### P0锛氫慨澶嶆湇鍔″惎鍔ㄦ閿侊紙2025-12-26锛?
-- **鑼冨洿**锛歚modules/memory/api/server.py`銆?
-- **鍐崇瓥锛圵hy锛?*锛氫慨澶嶅湪瀛樺湪 pending ingest jobs 鏃舵湇鍔℃棤娉曞惎鍔紙hang 鍦?"Waiting for application startup"锛夌殑涓ラ噸 bug銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - **闂鏍瑰洜**锛歚lifespan` 鍚姩鏈熼棿鍚屾璋冪敤 `_schedule_ingest_job`锛岃鍑芥暟鍐呴儴瑙﹀彂 `_run_ingest_job` 骞跺皾璇曡闂?lazy service proxies (`svc`/`graph_svc`)銆傛鏃?event loop 灏氭湭瀹屽叏杩愯涓?lazy proxy 鍒濆鍖栧彲鑳藉寘鍚樆濉炴搷浣滐紙濡?Neo4j/Qdrant 寤鸿仈锛夛紝瀵艰嚧姝婚攣銆?
-  - **淇鏂规**锛氬皢 pending jobs 鐨勮皟搴﹀寘瑁呭湪 `asyncio.create_task` 涓紝骞跺鍔?`await asyncio.sleep(0.1)` 寤惰繜锛岀‘淇濆湪 `lifespan` 涓婁笅鏂囬€€鍑恒€佹湇鍔″畬鍏ㄥ惎鍔ㄥ悗鍐嶆墽琛屼换鍔¤皟搴︺€?
-- **楠岃瘉锛圱est锛?*锛?
-  - 鎵嬪姩楠岃瘉锛氫娇鐢ㄥ寘鍚?17 涓?pending jobs 鐨勬暟鎹簱鍚姩鏈嶅姟锛岄獙璇佷慨澶嶅墠 hang 浣忥紝淇鍚庢甯稿惎鍔ㄤ笖 jobs 琚粠鍚庡彴璋冨害鎵ц銆?
+### P0：修复服务启动死锁（2025-12-26）
+- **范围**：`modules/memory/api/server.py`。
+- **决策（Why）**：修复在存在 pending ingest jobs 时服务无法启动（hang 在 "Waiting for application startup"）的严重 bug。
+- **实现（What/How）**：
+  - **问题根因**：`lifespan` 启动期间同步调用 `_schedule_ingest_job`，该函数内部触发 `_run_ingest_job` 并尝试访问 lazy service proxies (`svc`/`graph_svc`)。此时 event loop 尚未完全运行且 lazy proxy 初始化可能包含阻塞操作（如 Neo4j/Qdrant 建联），导致死锁。
+  - **修复方案**：将 pending jobs 的调度包装在 `asyncio.create_task` 中，并增加 `await asyncio.sleep(0.1)` 延迟，确保在 `lifespan` 上下文退出、服务完全启动后再执行任务调度。
+- **验证（Test）**：
+  - 手动验证：使用包含 17 个 pending jobs 的数据库启动服务，验证修复前 hang 住，修复后正常启动且 jobs 被从后台调度执行。
 
-### P0锛歀LM 鐢ㄩ噺璁￠噺钀藉湴锛圫tage2/Stage3/retrieval_qa锛夛紙2025-12-26锛?
-- **鑼冨洿**锛?
-  - `modules/memory/application/llm_adapter.py`锛氭柊澧?LLM usage hook/context锛屾娊鍙?usage 骞朵笂鎶ワ紙鍚?tokens_missing锛夈€?
-  - `modules/memory/api/server.py`锛氭敞鍏?usage hook锛孲tage2/Stage3/retrieval_qa 璁剧疆涓婁笅鏂囧苟鍐欏叆 WAL銆?
-  - `modules/memory/tests/unit/test_llm_usage_hook.py`锛氭柊澧?usage hook 涓庝簨浠惰惤搴撳崟娴嬨€?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - SaaS 璁¤垂闂幆蹇呴』绮剧‘璁板綍 LLM tokens锛屼笖 tokens 缂哄け涓嶈兘瀵艰嚧婕忚处锛?
-  - request 鐢ㄩ噺鐢辩綉鍏宠礋璐ｏ紝鏁版嵁闈㈠彧璁板綍 llm/write锛岄伩鍏嶅弻璁°€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - LLMAdapter 鍦ㄦ垚鍔熷搷搴斿悗鎻愬彇 `usage/usage_metadata` 骞惰Е鍙?hook锛?
-  - Server 渚т互 `tenant_id + api_key_id + job_id/request_id + stage + call_index` 鐢熸垚骞傜瓑 `event_id`锛屽啓鍏?Usage WAL锛?
-  - `with_answer=true` 鏃剁粺涓€璁颁负 `retrieval_qa`锛屼粎鍦?QA 瑙﹀彂鏃惰閲忋€?
-- **楠岃瘉锛圱est锛?*锛?
+### P0：LLM 用量计量落地（Stage2/Stage3/retrieval_qa）（2025-12-26）
+- **范围**：
+  - `modules/memory/application/llm_adapter.py`：新增 LLM usage hook/context，抽取 usage 并上报（含 tokens_missing）。
+  - `modules/memory/api/server.py`：注入 usage hook，Stage2/Stage3/retrieval_qa 设置上下文并写入 WAL。
+  - `modules/memory/tests/unit/test_llm_usage_hook.py`：新增 usage hook 与事件落库单测。
+- **决策（Why）**：
+  - SaaS 计费闭环必须精确记录 LLM tokens，且 tokens 缺失不能导致漏账；
+  - request 用量由网关负责，数据面只记录 llm/write，避免双计。
+- **实现（What/How）**：
+  - LLMAdapter 在成功响应后提取 `usage/usage_metadata` 并触发 hook；
+  - Server 侧以 `tenant_id + api_key_id + job_id/request_id + stage + call_index` 生成幂等 `event_id`，写入 Usage WAL；
+  - `with_answer=true` 时统一记为 `retrieval_qa`，仅在 QA 触发时计量。
+- **验证（Test）**：
   - `python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
-  - **缁撴灉**锛? passed, 2 skipped锛坒astapi 鏈畨瑁呭鑷?HTTP 绔偣鐩稿叧鐢ㄤ緥璺宠繃锛?
+  - **结果**：1 passed, 2 skipped（fastapi 未安装导致 HTTP 端点相关用例跳过）
 
-### P0锛歋aaS Phase2 閫傞厤锛圫cope/X-Request-ID/Usage WAL锛夛紙2025-12-25锛?
-- **鑼冨洿**锛?
-  - `modules/memory/api/server.py`锛氭柊澧?scope 瑙ｆ瀽/鏍￠獙銆乆-Request-ID 閫忎紶銆乽sage WAL 鍚仠涓庡啓鍏ヤ簨浠惰惤鍦般€?
-  - `modules/memory/infra/usage_wal.py`锛氭柊澧?SQLite WAL 涓庡紓姝?flush銆?
-  - `modules/memory/infra/ingest_job_store.py`锛氭柊澧?`api_key_id`/`request_id` 瀛楁涓?schema 鎵╁睍銆?
-  - `modules/memory/scripts/e2e_ingest_contracts.py`锛氶€傞厤鏂扮殑 create_job 鍏ュ弬銆?
-  - `modules/memory/tests/unit/test_api_auth_security.py`锛氭柊澧?JWT scope 绾︽潫鐢ㄤ緥銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - SaaS 鎺у埗闈㈤渶瑕佸彲闈犵敤閲忚閲忥紙at-least-once锛夛紝涓嶈兘 best-effort锛?
-  - 浣滅敤鍩熷繀椤荤敱鏈嶅姟绔粺涓€瑁佸喅锛岄伩鍏?SDK 浼€犳潈闄愶紱
-  - X-Request-ID 璐┛缃戝叧涓庢暟鎹潰锛屼究浜庨摼璺拷韪€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - JWT claims 涓В鏋?`scopes`/`scope` 骞跺湪璺敱绾у仛鏈€灏忔潈闄愭牎楠岋紙legacy token 鍏煎锛夛紱
-  - 涓棿浠剁敓鎴?閫忎紶 `X-Request-ID`锛?
-  - Stage3 瀹屾垚鏃跺啓鍏?usage WAL锛屽悗鍙版壒閲?flush 鑷虫帶鍒堕潰銆?
-- **楠岃瘉锛圱est锛?*锛?
+### P0：SaaS Phase2 适配（Scope/X-Request-ID/Usage WAL）（2025-12-25）
+- **范围**：
+  - `modules/memory/api/server.py`：新增 scope 解析/校验、X-Request-ID 透传、usage WAL 启停与写入事件落地。
+  - `modules/memory/infra/usage_wal.py`：新增 SQLite WAL 与异步 flush。
+  - `modules/memory/infra/ingest_job_store.py`：新增 `api_key_id`/`request_id` 字段与 schema 扩展。
+  - `modules/memory/scripts/e2e_ingest_contracts.py`：适配新的 create_job 入参。
+  - `modules/memory/tests/unit/test_api_auth_security.py`：新增 JWT scope 约束用例。
+- **决策（Why）**：
+  - SaaS 控制面需要可靠用量计量（at-least-once），不能 best-effort；
+  - 作用域必须由服务端统一裁决，避免 SDK 伪造权限；
+  - X-Request-ID 贯穿网关与数据面，便于链路追踪。
+- **实现（What/How）**：
+  - JWT claims 中解析 `scopes`/`scope` 并在路由级做最小权限校验（legacy token 兼容）；
+  - 中间件生成/透传 `X-Request-ID`；
+  - Stage3 完成时写入 usage WAL，后台批量 flush 至控制面。
+- **验证（Test）**：
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_http.py modules/memory/tests/unit/test_api_auth_security.py modules/memory/tests/unit/test_api_scope_coverage.py -q`
-  - **缁撴灉**锛氶€氳繃锛?9 passed锛夈€?
+  - **结果**：通过（19 passed）。
 
-### P0锛歎sage WAL 涓婃姤閴存潈澶磋ˉ榻愶紙2025-12-29锛?
-- **鑼冨洿**锛?
-  - `modules/memory/infra/usage_wal.py`锛歠lush 璇锋眰鏀寔 `X-Internal-Key`/`Authorization`锛堥伩鍏嶆帶鍒堕潰寮€鍚壌鏉冨悗 WAL 姘镐箙 403 鍫嗙Н锛夈€?
-  - `modules/memory/tests/unit/test_usage_wal_sink_auth.py`锛氭柊澧炲崟娴嬭鐩?internal key 涓?authorization 涓ょ璺緞銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - SaaS 璁¤垂鏁版嵁鈥滀涪澶扁€濇槸涓嶅彲鎺ュ彈鐨?Bug锛涙帶鍒堕潰鍚敤 internal key 鍚庯紝鏁版嵁闈㈠繀椤昏兘甯﹂壌鏉冨ご瀹屾垚 at-least-once 鎶曢€掞紱
-  - 涓嶈兘鎶婅繖绉嶉闄╀氦缁欒繍缁粹€滈潬閰嶇疆纰拌繍姘斺€濓紝蹇呴』鍦ㄤ唬鐮侀噷鍐欐鍙敤璺緞銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - `UsageWALSettings` 澧炲姞 sink 閴存潈閰嶇疆锛?
-    - `MEMORY_USAGE_SINK_INTERNAL_KEY`锛堜紭鍏堬級/`MEMORY_INTERNAL_KEY`/`MEMA_INTERNAL_KEY`锛坒allback锛?
-    - `MEMORY_USAGE_SINK_INTERNAL_HEADER`锛堥粯璁?`X-Internal-Key`锛?
-    - `MEMORY_USAGE_SINK_AUTHORIZATION`锛堝彲閫夛紝鐩存帴閫忎紶鍒?`Authorization`锛?
-  - flush 鏃剁粺涓€鎼哄甫 `Content-Type: application/json`锛屽苟鎸夐厤缃敞鍏ラ壌鏉冨ご銆?
-- **楠岃瘉锛圱est锛?*锛?
+### P0：Usage WAL 上报鉴权头补齐（2025-12-29）
+- **范围**：
+  - `modules/memory/infra/usage_wal.py`：flush 请求支持 `X-Internal-Key`/`Authorization`（避免控制面开启鉴权后 WAL 永久 403 堆积）。
+  - `modules/memory/tests/unit/test_usage_wal_sink_auth.py`：新增单测覆盖 internal key 与 authorization 两种路径。
+- **决策（Why）**：
+  - SaaS 计费数据“丢失”是不可接受的 Bug；控制面启用 internal key 后，数据面必须能带鉴权头完成 at-least-once 投递；
+  - 不能把这种风险交给运维“靠配置碰运气”，必须在代码里写死可用路径。
+- **实现（What/How）**：
+  - `UsageWALSettings` 增加 sink 鉴权配置：
+    - `MEMORY_USAGE_SINK_INTERNAL_KEY`（优先）/`MEMORY_INTERNAL_KEY`/`MEMA_INTERNAL_KEY`（fallback）
+    - `MEMORY_USAGE_SINK_INTERNAL_HEADER`（默认 `X-Internal-Key`）
+    - `MEMORY_USAGE_SINK_AUTHORIZATION`（可选，直接透传到 `Authorization`）
+  - flush 时统一携带 `Content-Type: application/json`，并按配置注入鉴权头。
+- **验证（Test）**：
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_usage_wal_sink_auth.py -q`
-  - **缁撴灉**锛氶€氳繃锛? passed锛夈€?
+  - **结果**：通过（2 passed）。
 
-### P0锛氬妯℃€?LLM 妯″瀷瀵归綈锛?025-12-24锛?
-- **鑼冨洿**锛歚modules/memory/config/memory.config.yaml`锛坢ultimodal 妯″瀷鏇存柊锛夈€?
-- **鍐崇瓥锛圵hy锛?*锛氱粺涓€ demo 涓?pipeline 鎺ㄨ崘妯″瀷锛屽噺灏戔€滆窇鍑烘潵涓嶄竴鑷粹€濈殑澶嶇幇鎴愭湰銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - `llm.multimodal.model` 鍒囨崲涓?OpenRouter `qwen/qwen3-vl-8b-instruct`銆?
-- **楠岃瘉锛圱est锛?*锛氭湭杩愯锛堥厤缃彉鏇达級銆?
+### P0：多模态 LLM 模型对齐（2025-12-24）
+- **范围**：`modules/memory/config/memory.config.yaml`（multimodal 模型更新）。
+- **决策（Why）**：统一 demo 与 pipeline 推荐模型，减少“跑出来不一致”的复现成本。
+- **实现（What/How）**：
+  - `llm.multimodal.model` 切换为 OpenRouter `qwen/qwen3-vl-8b-instruct`。
+- **验证（Test）**：未运行（配置变更）。
 
-### P1锛歏LM 瑙嗛璇箟瀵归綈涓庨厤缃慨姝ｏ紙2025-12-26锛?
-- **鑼冨洿**锛歚modules/memory/config/memory.config.yaml`銆乣modules/memorization_agent/api/server.py`銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - Text Embedding Latency锛氬師閰嶇疆浣跨敤 OpenRouter 瀵艰嚧鍗曟 embedding 鑰楁椂杩囬暱锛?600ms锛夛紝涓ラ噸鎷栨參 pipeline锛涘垏鎹负鏈湴 `jina-embeddings-v2-base-zh`銆?
-  - VLM 0ms 寮傚父锛氬彂鐜?`MEMA_CONFIG` 鐜鍙橀噺鏈缃鑷?server 鍔犺浇榛樿閰嶇疆锛坄llm_semantic.enable=False`锛夛紝鑷翠娇 VLM 姝ラ琚烦杩囥€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - **Embedding 鏈湴鍖?*锛歚memory.config.yaml` 涓?`text_embedding` 鍒囨崲涓?`local/jina`锛岄噸鏂板垱寤哄搴旂殑 Qdrant collection锛?68 dim锛夈€?
-  - **鐜閰嶇疆**锛氭槑纭惎鍔?Memorization Server 鏃跺繀椤绘寚瀹?`MEMA_CONFIG` 鎸囧悜鐢ㄦ埛閰嶇疆鏂囦欢銆?
-  - **Neo4j 闄嶅櫔**锛氳皟鏁?`neo4j.notifications` 鏃ュ織绾у埆鑷?ERROR锛屾姂鍒堕潪鍏抽敭璀﹀憡銆?
-- **楠岃瘉锛圫tatus锛?*锛?
-  - Embedding 鍒囨崲宸查獙璇佹湁鏁堬紙latency 闄嶄綆锛夈€?
-  - VLM 鍚敤鍙楅樆浜?Server 鍚姩绫诲瀷閿欒锛堢敤鎴疯杩愯 Chat Memory Server 鑰岄潪 Video Memorization Server锛夛紝宸插湪 `task.md` 涓爣璁?BLOCKER銆?
+### P1：VLM 视频语义对齐与配置修正（2025-12-26）
+- **范围**：`modules/memory/config/memory.config.yaml`、`modules/memorization_agent/api/server.py`。
+- **决策（Why）**：
+  - Text Embedding Latency：原配置使用 OpenRouter 导致单次 embedding 耗时过长（>600ms），严重拖慢 pipeline；切换为本地 `jina-embeddings-v2-base-zh`。
+  - VLM 0ms 异常：发现 `MEMA_CONFIG` 环境变量未设置导致 server 加载默认配置（`llm_semantic.enable=False`），致使 VLM 步骤被跳过。
+- **实现（What/How）**：
+  - **Embedding 本地化**：`memory.config.yaml` 中 `text_embedding` 切换为 `local/jina`，重新创建对应的 Qdrant collection（768 dim）。
+  - **环境配置**：明确启动 Memorization Server 时必须指定 `MEMA_CONFIG` 指向用户配置文件。
+  - **Neo4j 降噪**：调整 `neo4j.notifications` 日志级别至 ERROR，抑制非关键警告。
+- **验证（Status）**：
+  - Embedding 切换已验证有效（latency 降低）。
+  - VLM 启用受阻于 Server 启动类型错误（用户误运行 Chat Memory Server 而非 Video Memorization Server），已在 `task.md` 中标记 BLOCKER。
 
-### P2锛氬疄楠岃緭鍑鸿鑼冨寲涓庢牳蹇冩礊瀵熸枃妗ｅ寲锛?025-12-21锛?
-- **鑼冨洿**锛歚modules/memory/outputs/readme.md`锛堜紭鍖栵紝浠庨殢鎵嬬瑪璁板崌绾т负瀹為獙鍐崇瓥鎸囧崡锛夈€?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - 瀹為獙杈撳嚭涓嶄粎鏄€滃垎鏁扮殑鍫嗙爩鈥濓紝鏇存槸鈥滃喅绛栫殑搴曞骇鈥濄€傞殢鎵嬭褰曠殑绗旇闅句互琚柊鍔犲叆鐨勫紑鍙戣€咃紙鎴?AI Agent锛夐珮鏁堟紨缁庯紱
-  - 蹇呴』鏄庣‘鈥淨A 妯″瀷鈥濅笌鈥淭op-K鈥濊繖涓ゅぇ鏍稿績鍙橀噺鐨?Trade-off锛屽皢鍏舵矇娣€涓哄伐绋嬪叡璇嗭紝鑰岄潪闅愯棌鍦ㄤ唬鐮佹敞閲婃垨涓汉澶磋剳涓€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - **鏉冭　浣撶郴鍖?*锛氬皢 QA 妯″瀷锛坬wen-flash vs grok-fast锛夌殑璐ㄩ噺涓庡欢鏃舵潈琛★紝浠ュ強 Top-K锛?0 vs 15锛夌殑绮惧害涓?Token 鏁堢巼鏉冭　姝ｅ紡鏂囨。鍖栵紱
-  - **瑙勮寖钀藉湴**锛氬畾涔変簡 `e2e_[dataset]_[model]_[config]_[version]` 鐨勭洰褰曞懡鍚嶈鑼冿紝闃叉杈撳嚭鐩綍娌︿负娣蜂贡鐨勫瀮鍦惧満锛?
-  - **浜у嚭鏍囧噯鍖?*锛氭槑纭簡姣忎釜瀹為獙蹇呴』鍖呭惈 `results_*.jsonl`锛圱race锛夈€乣aggregate_*.json`锛圡etrics锛夊拰 `report_*.md`锛圓nalysis锛夈€?
-- **楠岃瘉锛圱est锛?*锛?
-  - 妫€鏌?`modules/memory/outputs/` 涓嬬幇鏈夋枃浠跺す鐨勫懡鍚嶅鍚堝害锛?
-  - 纭繚 README 鍐呭鍑嗙‘鍙嶆槧浜嗚繎鏈?`conv26` 鏁版嵁闆嗙殑瀹為獙缁撹銆?
+### P2：实验输出规范化与核心洞察文档化（2025-12-21）
+- **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
+- **决策（Why）**：
+  - 实验输出不仅是“分数的堆砌”，更是“决策的底座”。随手记录的笔记难以被新加入的开发者（或 AI Agent）高效演绎；
+  - 必须明确“QA 模型”与“Top-K”这两大核心变量的 Trade-off，将其沉淀为工程共识，而非隐藏在代码注释或个人头脑中。
+- **实现（What/How）**：
+  - **权衡体系化**：将 QA 模型（qwen-flash vs grok-fast）的质量与延时权衡，以及 Top-K（30 vs 15）的精度与 Token 效率权衡正式文档化；
+  - **规范落地**：定义了 `e2e_[dataset]_[model]_[config]_[version]` 的目录命名规范，防止输出目录沦为混乱的垃圾场；
+  - **产出标准化**：明确了每个实验必须包含 `results_*.jsonl`（Trace）、`aggregate_*.json`（Metrics）和 `report_*.md`（Analysis）。
+- **验证（Test）**：
+  - 检查 `modules/memory/outputs/` 下现有文件夹的命名契合度；
+  - 确保 README 内容准确反映了近期 `conv26` 数据集的实验结论。
 
 ---
 
-### P0锛歞ialog_v2 骞惰鍙洖涓庡浘渚ц兘鍔涙墿灞曪紙2025-12-20锛?
-- **鑼冨洿**锛?
-  - `modules/memory/retrieval.py`锛氭柊澧?`dialog_v2`锛圗vent-first + 涓夎矾骞惰 + 鍔ㄦ€佽ˉ浣?+ 鏈夌晫 explain锛夈€?
-  - `modules/memory/contracts/graph_models.py`锛歚Entity.name` 瀛楁琛ラ綈銆?
-  - `modules/memory/domain/dialog_tkg_graph_v1.py`锛欵ntity 鍐欏叆琛ラ綈 `name`锛堜笌 speaker label 瀵归綈锛夈€?
-  - `modules/memory/infra/neo4j_store.py`锛氭柊澧?Entity name fulltext 绱㈠紩涓?`query_entities_by_name` / `query_time_slices_by_range`銆?
-  - `modules/memory/application/graph_service.py` / `modules/memory/application/service.py`锛氭柊澧炲疄浣撹В鏋愩€佹椂闂寸墖鑼冨洿涓?graph-first 鏌ヨ鍏ュ彛銆?
-  - `modules/memory/api/server.py`锛氭柊澧?`/graph/v0/entities/resolve` 涓?`/graph/v0/timeslices/range`銆?
-  - `modules/memory/adapters/http_memory_port.py` / `modules/memory/ports/memory_port.py`锛氭墿灞曞璇濇绱㈡墍闇€鍥?API銆?
-  - 娴嬭瘯锛歚modules/memory/tests/unit/test_retrieval_dialog_v2.py`銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - 浠呴潬鍚戦噺鈥滃崟璺紡鏂椻€濇棤娉曡〃杈?Event/Entity/TimeSlice 鐨勭粨鏋勫亸濂斤紱蹇呴』骞惰鍙洖骞跺湪 Event 缁村害缁熶竴鍊欓€夋睜锛?
-  - Neo4j graph-first 渚濊禆 fulltext锛堝瓧闈㈤敋鐐瑰己锛夎€岄潪鍚戦噺璇箟锛屽洜姝ら渶瑕佷笌 utterance 鍚戦噺绱㈠紩骞惰浜掕ˉ锛?
-  - TimeSlice 缁濆鏃堕棿鍦ㄥ璇濇暟鎹腑鍙兘缂哄け锛屽繀椤诲厑璁?Route_T 鑷€傚簲闄嶇骇锛岄伩鍏嶆壂搴撲笌璇尮閰嶃€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - `dialog_v2`锛欵_event_vec锛?search source=tkg_dialog_event_index_v1锛夌‖淇濈暀 + E_vec锛坲tterance index锛夊姩鎬佽ˉ浣嶏紝涓夎矾骞惰姹囪仛 Event 鍊欓€夋睜锛圞=50锛夛紝鍘婚噸鍚?topN seeds 鍋?explain锛?
-  - Entity 璺細浼樺厛璧?`entities/resolve` fulltext锛涙棤缁撴灉鏃剁敤 deterministic ID 鍏滃簳锛?
-  - Time 璺細浠呭綋鏈夊彲闈犵粷瀵规椂闂寸獥鍙ｆ墠瑙﹀彂 `/graph/v0/timeslices/range`锛屽惁鍒欑洿鎺ラ檷绾т负绌猴紱
-  - 杈撳嚭淇濇寔 benchmark 鍏煎缁撴瀯锛坋vidence/evidence_details/debug锛夛紝涓嶇牬鍧?dialog_v1銆?
-- **楠岃瘉锛圱est锛?*锛?
+### P0：dialog_v2 并行召回与图侧能力扩展（2025-12-20）
+- **范围**：
+  - `modules/memory/retrieval.py`：新增 `dialog_v2`（Event-first + 三路并行 + 动态补位 + 有界 explain）。
+  - `modules/memory/contracts/graph_models.py`：`Entity.name` 字段补齐。
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`：Entity 写入补齐 `name`（与 speaker label 对齐）。
+  - `modules/memory/infra/neo4j_store.py`：新增 Entity name fulltext 索引与 `query_entities_by_name` / `query_time_slices_by_range`。
+  - `modules/memory/application/graph_service.py` / `modules/memory/application/service.py`：新增实体解析、时间片范围与 graph-first 查询入口。
+  - `modules/memory/api/server.py`：新增 `/graph/v0/entities/resolve` 与 `/graph/v0/timeslices/range`。
+  - `modules/memory/adapters/http_memory_port.py` / `modules/memory/ports/memory_port.py`：扩展对话检索所需图 API。
+  - 测试：`modules/memory/tests/unit/test_retrieval_dialog_v2.py`。
+- **决策（Why）**：
+  - 仅靠向量“单路漏斗”无法表达 Event/Entity/TimeSlice 的结构偏好；必须并行召回并在 Event 维度统一候选池；
+  - Neo4j graph-first 依赖 fulltext（字面锚点强）而非向量语义，因此需要与 utterance 向量索引并行互补；
+  - TimeSlice 绝对时间在对话数据中可能缺失，必须允许 Route_T 自适应降级，避免扫库与误匹配。
+- **实现（What/How）**：
+  - `dialog_v2`：E_event_vec（/search source=tkg_dialog_event_index_v1）硬保留 + E_vec（utterance index）动态补位，三路并行汇聚 Event 候选池（K=50），去重后 topN seeds 做 explain；
+  - Entity 路：优先走 `entities/resolve` fulltext；无结果时用 deterministic ID 兜底；
+  - Time 路：仅当有可靠绝对时间窗口才触发 `/graph/v0/timeslices/range`，否则直接降级为空；
+  - 输出保持 benchmark 兼容结构（evidence/evidence_details/debug），不破坏 dialog_v1。
+- **验证（Test）**：
   - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py`
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py`
 
-### P0锛氭绱?API 涓庘€淨drant鈫擭eo4j 鑺傜偣鏄犲皠鈥濇枃妗ｅ寲锛?025-12-19锛?
-- **鑼冨洿**锛歚modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`锛堟柊澧烇紝缁熶竴姊崇悊 API 娓呭崟 + 瀛樺偍褰㈡€?+ 绔埌绔祦绋嬶級銆?
-- **鍐崇瓥锛圵hy锛?*锛氬伐绋嬫帹杩涚殑鐡堕涓嶆槸鈥滅己浠ｇ爜鈥濓紝鑰屾槸鈥滅己鍙紨缁庣殑浜嬪疄鎻忚堪鈥濄€傚繀椤绘妸 Qdrant 鐐广€丯eo4j 涓ゅ紶鍥俱€佸敮涓€ ID 鏄犲皠銆佷互鍙?`/search` 涓?`/graph/v1/search` 鐨勭湡瀹炲伐浣滄柟寮忎竴娆¤娓呮锛岄伩鍏嶅洟闃熷湪鍙ｅご鍏辫瘑閲屽弽澶嶅彂鏄庝笉鍚岀増鏈殑绯荤粺銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 鏄庣‘鈥淨drant=鍚戦噺鍙洖绉嶅瓙锛汵eo4j=:MemoryNode 閭诲煙鎵╁睍锛泃yped TKG Graph=璇佹嵁閾剧湡鐩告簮鈥濈殑鑱岃矗鍒囧垎锛?
-  - 鐢ㄤ唬鐮侀敋鐐归€愭潯鍒楀嚭 HTTP 璺敱銆侀壌鏉?绛惧悕鍓嶆彁銆丳ython 鍏叡鍑哄彛涓庢渶灏?MemoryPort 鍗忚锛?
-  - 鎶娾€滃悜閲忓懡涓?鈫?id 鏄犲皠 鈫?鍥炬墿灞?鈫?閲嶆帓 鈫?杈撳嚭鈥濇祦绋嬮檷缁存垚鍙鐜扮殑璇█鎻忚堪涓庢椂搴忓浘銆?
-- **楠岃瘉锛圱est锛?*锛氭湰鍙樻洿涓虹函鏂囨。锛屼笉鏀瑰彉琛屼负锛涘洖褰掑缓璁繍琛?`python -m pytest -q modules/memory/tests/unit/test_graph_search_v1.py modules/memory/tests/unit/test_neo4j_expand_neighbors.py`銆?
+### P0：检索 API 与“Qdrant↔Neo4j 节点映射”文档化（2025-12-19）
+- **范围**：`modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`（新增，统一梳理 API 清单 + 存储形态 + 端到端流程）。
+- **决策（Why）**：工程推进的瓶颈不是“缺代码”，而是“缺可演绎的事实描述”。必须把 Qdrant 点、Neo4j 两张图、唯一 ID 映射、以及 `/search` 与 `/graph/v1/search` 的真实工作方式一次讲清楚，避免团队在口头共识里反复发明不同版本的系统。
+- **实现（What/How）**：
+  - 明确“Qdrant=向量召回种子；Neo4j=:MemoryNode 邻域扩展；typed TKG Graph=证据链真相源”的职责切分；
+  - 用代码锚点逐条列出 HTTP 路由、鉴权/签名前提、Python 公共出口与最小 MemoryPort 协议；
+  - 把“向量命中 → id 映射 → 图扩展 → 重排 → 输出”流程降维成可复现的语言描述与时序图。
+- **验证（Test）**：本变更为纯文档，不改变行为；回归建议运行 `python -m pytest -q modules/memory/tests/unit/test_graph_search_v1.py modules/memory/tests/unit/test_neo4j_expand_neighbors.py`。
 
-### P0锛氫袱濂楀浘鏍囩闅旂锛?025-12-16锛?
-- **鑼冨洿**锛歚modules/memory/infra/neo4j_store.py`锛圡emoryEntry 鍥惧啓鍏?璺緞鏌ヨ锛夈€乣modules/memory/tests/unit/test_neo4j_batch_and_paths.py`锛堝洖褰掞級銆?
-- **鍐崇瓥锛圵hy锛?*锛歵yped TKG Graph锛坄/graph/v0/*`锛変笌 MemoryEntry 鎶曞奖鍥撅紙`/search` 鐨勯偦鍩熸墿灞曪級鍦ㄥ悓涓€涓?Neo4j 瀹炰緥鍐呭叡瀛樻椂锛岃嫢鍏辩敤 `:Entity` 鏍囩浼氫笌 Graph v0 鐨?node-key 绾︽潫 `(tenant_id,id)` 鍐茬獊锛屽苟閫犳垚璇箟涓庢不鐞嗚竟鐣屾贩涔憋紱蹇呴』鍏堟妸鈥滅湡鐩稿浘鈥濆拰鈥滅储寮曟姇褰卞浘鈥濆垎寮€銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 寮曞叆 `:MemoryNode` 浣滀负 MemoryEntry 鎶曞奖鍥剧殑鍩虹被鏍囩锛宍merge_nodes_edges* / merge_rel* / find_paths / repair_node_labels / EQUIVALENCE` 鍏ㄩ儴鏀圭敤璇ユ爣绛撅紱
-  - 鍦?`ensure_schema_v0()` 寮€澶村姞鍏?best-effort 杩佺Щ锛氭妸鍘嗗彶涓婅鍐欐垚 `:Entity` 涓旂己澶?`tenant_id` 鐨?Memory 鑺傜偣杩佺Щ涓?`:MemoryNode`锛屽啀鍒涘缓 Graph v0.x 绾︽潫锛岄伩鍏嶁€滃厛鍐欒剰鏁版嵁 鈫?绾︽潫姘歌繙寤轰笉涓娾€濈殑姝诲眬锛?
-  - 涓?`:MemoryNode(id)` 澧炲姞鍞竴绾︽潫锛坆est-effort锛夈€?
-- **楠岃瘉锛圱est锛?*锛歚PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_neo4j_batch_and_paths.py -q`
-- **澶囨敞**锛氭矙绠辩幆澧冪姝㈢粦瀹氭湰鍦扮鍙ｏ紝`tests/unit/test_api_auth_security.py` 涓殑 JWKS 鏈湴 HTTPServer 鐢ㄤ緥浼氳Е鍙?`PermissionError`锛屼笌鏈彉鏇存棤鍏炽€?
+### P0：两套图标签隔离（2025-12-16）
+- **范围**：`modules/memory/infra/neo4j_store.py`（MemoryEntry 图写入/路径查询）、`modules/memory/tests/unit/test_neo4j_batch_and_paths.py`（回归）。
+- **决策（Why）**：typed TKG Graph（`/graph/v0/*`）与 MemoryEntry 投影图（`/search` 的邻域扩展）在同一个 Neo4j 实例内共存时，若共用 `:Entity` 标签会与 Graph v0 的 node-key 约束 `(tenant_id,id)` 冲突，并造成语义与治理边界混乱；必须先把“真相图”和“索引投影图”分开。
+- **实现（What/How）**：
+  - 引入 `:MemoryNode` 作为 MemoryEntry 投影图的基类标签，`merge_nodes_edges* / merge_rel* / find_paths / repair_node_labels / EQUIVALENCE` 全部改用该标签；
+  - 在 `ensure_schema_v0()` 开头加入 best-effort 迁移：把历史上误写成 `:Entity` 且缺失 `tenant_id` 的 Memory 节点迁移为 `:MemoryNode`，再创建 Graph v0.x 约束，避免“先写脏数据 → 约束永远建不上”的死局；
+  - 为 `:MemoryNode(id)` 增加唯一约束（best-effort）。
+- **验证（Test）**：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_neo4j_batch_and_paths.py -q`
+- **备注**：沙箱环境禁止绑定本地端口，`tests/unit/test_api_auth_security.py` 中的 JWKS 本地 HTTPServer 用例会触发 `PermissionError`，与本变更无关。
 
-### P0锛歍KG Graph-first 鎼滅储锛?graph/v1/search锛夛紙2025-12-16锛?
-- **鑼冨洿**锛?
-  - `modules/memory/infra/neo4j_store.py`锛氭柊澧?`search_event_candidates` + best-effort fulltext 绱㈠紩鍒涘缓锛?
-  - `modules/memory/application/graph_service.py`锛氭柊澧?`search_events_v1`锛堝€欓€変簨浠?鈫?璇佹嵁閾撅級锛?
-  - `modules/memory/api/server.py`锛氭柊澧?`POST /graph/v1/search`锛堝甫鐔旀柇+瓒呮椂锛夛紱娉ㄥ唽 `graph_search` breaker锛?
-  - `modules/memory/docs/GRAPH_v1.md`锛氳ˉ鍏?Graph-first 妫€绱㈣鏄庯紱
-  - 鍗曟祴锛歚modules/memory/tests/unit/test_graph_search_v1.py`銆乣modules/memory/tests/unit/test_neo4j_search_event_candidates.py`銆?
-- **鍐崇瓥锛圵hy锛?*锛?
-  - L1鈥揕5 闂瓟闇€瑕佸彲杩芥函璇佹嵁閾撅紙Utterance/Evidence/Segment锛夛紝鍥犳妫€绱㈠簲浼樺厛钀藉湪 typed TKG Graph锛堢湡鐩告簮锛夎€屼笉鏄?MemoryEntry 鎶曞奖鍥撅紱
-  - 鍏佽 fulltext 缂哄け鏃堕檷绾э紙CONTAINS锛夛紝淇濊瘉寮€鍙?灏忕幆澧冨彲鐢紱鍚屾椂缁欑敓浜у噯澶囧ソ绱㈠紩浠ヤ繚璇佹€ц兘銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - Neo4j 灞傦細鎸?`Event.summary` + `UtteranceEvidence.raw_text` + `Evidence.text` 鍋氬€欓€夊彫鍥烇紝缁撴灉鍘婚噸骞舵寜 `score/recency` 鎺掑簭锛?
-  - Service 灞傦細瀵瑰€欓€?Event 璋冪敤 `explain_event_evidence` 鎷艰缁撴瀯鍖栬瘉鎹寘锛堝鐢?explain LRU 缂撳瓨锛夛紱
-  - API 灞傦細`POST /graph/v1/search` 杩斿洖 `items[]`锛堟瘡椤瑰寘鍚?`event_id/score` + `event/entities/places/timeslices/evidences/utterances`锛夈€?
-- **楠岃瘉锛圱est锛?*锛?
+### P0：TKG Graph-first 搜索（/graph/v1/search）（2025-12-16）
+- **范围**：
+  - `modules/memory/infra/neo4j_store.py`：新增 `search_event_candidates` + best-effort fulltext 索引创建；
+  - `modules/memory/application/graph_service.py`：新增 `search_events_v1`（候选事件 → 证据链）；
+  - `modules/memory/api/server.py`：新增 `POST /graph/v1/search`（带熔断+超时）；注册 `graph_search` breaker；
+  - `modules/memory/docs/GRAPH_v1.md`：补充 Graph-first 检索说明；
+  - 单测：`modules/memory/tests/unit/test_graph_search_v1.py`、`modules/memory/tests/unit/test_neo4j_search_event_candidates.py`。
+- **决策（Why）**：
+  - L1–L5 问答需要可追溯证据链（Utterance/Evidence/Segment），因此检索应优先落在 typed TKG Graph（真相源）而不是 MemoryEntry 投影图；
+  - 允许 fulltext 缺失时降级（CONTAINS），保证开发/小环境可用；同时给生产准备好索引以保证性能。
+- **实现（What/How）**：
+  - Neo4j 层：按 `Event.summary` + `UtteranceEvidence.raw_text` + `Evidence.text` 做候选召回，结果去重并按 `score/recency` 排序；
+  - Service 层：对候选 Event 调用 `explain_event_evidence` 拼装结构化证据包（复用 explain LRU 缓存）；
+  - API 层：`POST /graph/v1/search` 返回 `items[]`（每项包含 `event_id/score` + `event/entities/places/timeslices/evidences/utterances`）。
+- **验证（Test）**：
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_search_v1.py modules/memory/tests/unit/test_neo4j_search_event_candidates.py -q`
 
-### 瀹夊叏涓庤竟鐣岄槻鎶わ紙2025-12-05锛?
-- **鑼冨洿**锛歚api/server.py` 澧炲姞璇锋眰浣撳ぇ灏忛檺鍒朵笌鎸夌鎴蜂护鐗屾《闄愭祦涓棿浠讹紱`config/memory.config.production.yaml` 鎻愪緵鐢熶骇濮挎€侊紱`config/ingress/nginx.production.conf` 鎻愪緵甯?TLS/CORS/閫熺巼闄愬埗鐨勮竟鐣屾ā鏉匡紱`tests/unit/test_api_limits.py` 楠岃瘉闃叉姢閫昏緫锛沗application/config.py` 鏀寔 `MEMORY_CONFIG_PROFILE` 閫夋嫨閰嶇疆鏂囦欢銆?
-- **鍐崇瓥锛圵hy锛?*锛氳惤瀹?Week 1 鈥滈粯璁ゅ畨鍏ㄥЭ鎬佲€?浜や粯椤癸紝鍦ㄥ簲鐢ㄥ眰闃绘柇瓒呭ぇ payload 涓庢互鐢ㄧ獊鍙戞祦閲忥紝涓哄绉熸埛閮ㄧ讲鍑嗗榛樿鍚敤鐨勯壌鏉?鑺傛祦閰嶇疆銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 鏂板璇锋眰浣撳ぇ灏忔鏌ワ紙Content-Length 浼樺厛锛岀己澶卞垯璇诲彇涓€娆?body锛変互鍙婄獊鍙?鎸佺画閫熺巼鐨勪护鐗屾《闄愭祦锛屽鍐?鍒?杩炶竟/鍥?admin 绛夋晱鎰熺鐐圭敓鏁堬紱
-  - 寮曞叆 `MEMORY_CONFIG_PROFILE=production`锛岄粯璁ゆ墦寮€ token 閴存潈銆侀€熺巼闄愬埗涓?10MB 璇锋眰涓婇檺锛?
-  - 鎻愪緵 Nginx ingress 绀轰緥锛屾兜鐩?TLS銆丆ORS 鐧藉悕鍗曘€乸er-token 閫熺巼+杩炴帴闄愬埗鍙婄粨鏋勫寲璁块棶鏃ュ織锛?
-  - 鍗曟祴瑕嗙洊瓒呴檺 413 涓庨檺娴?429 琛屼负銆?
-- **楠岃瘉锛圱est锛?*锛歚python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
+### 安全与边界防护（2025-12-05）
+- **范围**：`api/server.py` 增加请求体大小限制与按租户令牌桶限流中间件；`config/memory.config.production.yaml` 提供生产姿态；`config/ingress/nginx.production.conf` 提供带 TLS/CORS/速率限制的边界模板；`tests/unit/test_api_limits.py` 验证防护逻辑；`application/config.py` 支持 `MEMORY_CONFIG_PROFILE` 选择配置文件。
+- **决策（Why）**：落实 Week 1 “默认安全姿态” 交付项，在应用层阻断超大 payload 与滥用突发流量，为多租户部署准备默认启用的鉴权+节流配置。
+- **实现（What/How）**：
+  - 新增请求体大小检查（Content-Length 优先，缺失则读取一次 body）以及突发/持续速率的令牌桶限流，对写/删/连边/图 admin 等敏感端点生效；
+  - 引入 `MEMORY_CONFIG_PROFILE=production`，默认打开 token 鉴权、速率限制与 10MB 请求上限；
+  - 提供 Nginx ingress 示例，涵盖 TLS、CORS 白名单、per-token 速率+连接限制及结构化访问日志；
+  - 单测覆盖超限 413 与限流 429 行为。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_limits.py -q`
 
-### JWT/璇锋眰绛惧悕/鐔旀柇寮哄寲锛?025-12-06锛?
-- **鑼冨洿**锛歚api/server.py` 鎺ュ叆 JWKS/JWT 鏍￠獙銆佺鍚嶆牎楠屻€佹寜绉熸埛閫熺巼閰嶇疆銆佹悳绱?鏃堕棿绾跨啍鏂?瓒呮椂锛沗config/memory.config*.yaml`/`config/hydra/memory.yaml` 澧炲姞 jwt/signing/high_cost_timeout 閰嶇疆锛涙柊澧炲畨鍏ㄥ崟娴?`tests/unit/test_api_auth_security.py`锛沗docs/memory_improvement_priorities.md` 琛ュ厖 Week2-3 浜や粯鐘舵€併€?
-- **鍐崇瓥锛圵hy锛?*锛氬畬鎴愮‖鍖栬鍒掔殑 Week2-Week3 浠诲姟锛氶粯璁ら獙璇?OIDC 浠ょ墝涓庣鎴峰０鏄庯紝鎵€鏈夊彉鏇寸被璇锋眰蹇呴』绛惧悕锛岀儹鐐硅矾寰勫叿澶囪秴鏃?鐔旀柇淇濇姢锛屾墍鏈夌鐞嗙鐐瑰己鍒惰璇佺鍚嶃€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - `_enforce_security` 缁熶竴璁よ瘉涓婁笅鏂囷紝鏀寔 JWKS 鏍￠獙 issuer/audience/tenant_claim锛岃褰曞畨鍏ㄥ璁℃棩蹇楀苟杈撳嚭 auth/signature/throttle/oversize 鎸囨爣锛?
-  - 鍙樻洿/鍥?admin/閰嶇疆绔偣榛樿瑕佹眰绛惧悕锛圚MAC-SHA256 ts.path.body锛夛紝鏀寔姣忕鎴风嫭绔嬪瘑閽ヤ笌鏃堕挓鍋忓樊闃叉姢锛?
-  - 鎼滅储/鏃堕棿绾垮姞鍏ュ彲閰嶇疆瓒呮椂涓庣畝鍗曠啍鏂櫒锛岃繛缁秴鏃跺悗鐩存帴 503锛屽噺灏戠儹鐐硅矾鐢辨嫋鍨湇鍔￠闄╋紱
-  - 閰嶇疆/绠＄悊绔偣缁熶竴瑕佹眰璁よ瘉锛圙ET锛変笌绛惧悕锛圥OST锛夛紝闃叉鏈巿鏉冧慨鏀硅繍琛屾椂鍙傛暟銆?
-- **楠岃瘉锛圱est锛?*锛歚python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
+### JWT/请求签名/熔断强化（2025-12-06）
+- **范围**：`api/server.py` 接入 JWKS/JWT 校验、签名校验、按租户速率配置、搜索/时间线熔断+超时；`config/memory.config*.yaml`/`config/hydra/memory.yaml` 增加 jwt/signing/high_cost_timeout 配置；新增安全单测 `tests/unit/test_api_auth_security.py`；`docs/memory_improvement_priorities.md` 补充 Week2-3 交付状态。
+- **决策（Why）**：完成硬化计划的 Week2-Week3 任务：默认验证 OIDC 令牌与租户声明，所有变更类请求必须签名，热点路径具备超时+熔断保护，所有管理端点强制认证签名。
+- **实现（What/How）**：
+  - `_enforce_security` 统一认证上下文，支持 JWKS 校验 issuer/audience/tenant_claim，记录安全审计日志并输出 auth/signature/throttle/oversize 指标；
+  - 变更/图 admin/配置端点默认要求签名（HMAC-SHA256 ts.path.body），支持每租户独立密钥与时钟偏差防护；
+  - 搜索/时间线加入可配置超时与简单熔断器，连续超时后直接 503，减少热点路由拖垮服务风险；
+  - 配置/管理端点统一要求认证（GET）与签名（POST），防止未授权修改运行时参数。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_api_auth_security.py -q`
 
-### 瀹夊叏闆嗘垚鍥炲綊琛ュ己锛?025-12-08锛?
-- **鑼冨洿**锛氬湪闆嗘垚娴嬭瘯灞傞獙璇?HTTP 灞傚畨鍏ㄦ姢鏍忕殑缁勫悎琛屼负锛氭柊澧?`tests/integration/test_api_security_integration.py`锛岃鐩栧甫鐢熶骇閰嶇疆鐨勯壌鏉冦€佺鍚嶆牎楠屼笌鎸囨爣缁熻锛涚淮鎸佸崟娴嬪悓绛夌殑 stub service 閬垮厤鐪熷疄鍚庣渚濊禆銆?
-- **鍐崇瓥锛圵hy锛?*锛氳ˉ榻?Week4 璁″垝涓殑鈥滃畨鍏ㄥ洖褰掆€濋獙鏀讹紝鐢ㄧ鍒扮鏂瑰紡楠岃瘉 FastAPI 璺敱 + 鐜閰嶇疆 + metrics 杈撳嚭鐨勭湡瀹炵粍鍚堟晥鏋滐紝闄嶄綆閰嶇疆鍥炲綊涓庢湭鎺堟潈鍐欏叆椋庨櫓銆?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 浣跨敤 `MEMORY_CONFIG_PROFILE=production` + env 瑕嗙洊鍚姩搴旂敤锛岄獙璇?search 鍦ㄥ紑鍚壌鏉冨悗鎷掔粷鏃?token 璇锋眰銆佹斁琛屽悎娉?token锛?
-  - 瀵?write 璺敱鎵ц涓€娆＄己澶辩鍚嶈姹傦紝纭 signature_failures_total 璁℃暟澧為暱涓旇繑鍥?401锛屽啀鍙戦€佹纭?HMAC 鐨勮姹傞獙璇?200 鍝嶅簲锛?
-  - 閫氳繃 TestClient 灏佽淇濇寔 HTTP 琛屼负涓€鑷达紝浣跨敤 stubbed MemoryService 闃绘澶栭儴瀛樺偍杩炴帴銆?
-- **楠岃瘉锛圱est锛?*锛歚python -m pytest modules/memory/tests/integration/test_api_security_integration.py -q`
+### 安全集成回归补强（2025-12-08）
+- **范围**：在集成测试层验证 HTTP 层安全护栏的组合行为：新增 `tests/integration/test_api_security_integration.py`，覆盖带生产配置的鉴权、签名校验与指标统计；维持单测同等的 stub service 避免真实后端依赖。
+- **决策（Why）**：补齐 Week4 计划中的“安全回归”验收，用端到端方式验证 FastAPI 路由 + 环境配置 + metrics 输出的真实组合效果，降低配置回归与未授权写入风险。
+- **实现（What/How）**：
+  - 使用 `MEMORY_CONFIG_PROFILE=production` + env 覆盖启动应用，验证 search 在开启鉴权后拒绝无 token 请求、放行合法 token；
+  - 对 write 路由执行一次缺失签名请求，确认 signature_failures_total 计数增长且返回 401，再发送正确 HMAC 的请求验证 200 响应；
+  - 通过 TestClient 封装保持 HTTP 行为一致，使用 stubbed MemoryService 阻止外部存储连接。
+- **验证（Test）**：`python -m pytest modules/memory/tests/integration/test_api_security_integration.py -q`
 
-### 閰嶇疆鍔犺浇 Hydra 鍖栵紙2025-12-xx锛?
-- **鑼冨洿**锛歚application/config.py`锛涙柊澧炲崟娴?`tests/unit/test_config_hydra_loader.py`锛涙枃妗?`README.md` 琛ュ厖浣跨敤璇存槑锛涙柊澧?Hydra 閰嶇疆鐩綍 `config/hydra/{defaults.yaml,memory.yaml}`銆?
-- **鍐崇瓥锛圵hy锛?*锛氶噰鐢?Hydra(OmegaConf) 浠ユ敮鎸佺粨鏋勫寲瑕嗙洊涓?CLI dotlist override锛屼繚鎸佸鐜版湁 YAML/env 鐨勫悜鍚庡吋瀹癸紙Never break userspace锛夈€?
-- **瀹炵幇锛圵hat/How锛?*锛?
-  - 寮曞叆 `USE_HYDRA_CONFIG` 寮€鍏充笌 `load_memory_config(use_hydra=True, overrides=[...])`锛涚幆澧冨彉閲忎粛鐢?`os.path.expandvars` 灞曞紑锛岄伩鍏嶇幇鏈?`${VAR}` 璇硶澶辨晥銆?
-  - 浣跨敤 OmegaConf merge 鏀寔 dotlist 瑕嗙洊锛岃繑鍥?plain dict 浠ュ睆钄借皟鐢ㄦ柟宸紓銆?
-  - 澧炲姞渚濊禆 `hydra-core>=1.3.2`銆?
-- **楠岃瘉锛圱est锛?*锛歚python -m pytest modules/memory/tests/unit/test_config_hydra_loader.py -q` 瑕嗙洊 env 灞曞紑銆佸紑鍏抽粯璁よ涓恒€佷复鏃舵枃浠惰鐩栥€?
+### 配置加载 Hydra 化（2025-12-xx）
+- **范围**：`application/config.py`；新增单测 `tests/unit/test_config_hydra_loader.py`；文档 `README.md` 补充使用说明；新增 Hydra 配置目录 `config/hydra/{defaults.yaml,memory.yaml}`。
+- **决策（Why）**：采用 Hydra(OmegaConf) 以支持结构化覆盖与 CLI dotlist override，保持对现有 YAML/env 的向后兼容（Never break userspace）。
+- **实现（What/How）**：
+  - 引入 `USE_HYDRA_CONFIG` 开关与 `load_memory_config(use_hydra=True, overrides=[...])`；环境变量仍由 `os.path.expandvars` 展开，避免现有 `${VAR}` 语法失效。
+  - 使用 OmegaConf merge 支持 dotlist 覆盖，返回 plain dict 以屏蔽调用方差异。
+  - 增加依赖 `hydra-core>=1.3.2`。
+- **验证（Test）**：`python -m pytest modules/memory/tests/unit/test_config_hydra_loader.py -q` 覆盖 env 展开、开关默认行为、临时文件覆盖。
 
-### v0.1 鍩虹鍥捐氨钀藉湴锛?025-11锛?
-- **鏍稿績濂戠害**锛?
-  - `contracts/graph_models.py`: 瀹氫箟 `MediaSegment`, `Evidence`, `Entity`, `Event`, `Place` 鍙?`GraphEdge`, `GraphUpsertRequest`銆?
-- **瀛樺偍灞?(Neo4jStore)**锛?
-  - `ensure_schema_v0`: 寤虹珛鍩虹鍞竴绾︽潫 `(tenant_id, id)`銆?
-  - `upsert_graph_v0`: 鎵归噺 MERGE 鑺傜偣涓庤竟锛屽己鍒舵敞鍏?`tenant_id`銆?
-  - 鏌ヨ鏂规硶: `query_segments_by_time`, `query_entity_timeline`銆?
-- **API 灞?*锛?
-  - `/graph/v0/upsert`: 鎺ユ敹鍥炬暟鎹紝鏈嶅姟绔己鍒舵敞鍏ョ鎴?ID锛堥槻瓒婃潈锛夈€?
-  - `/graph/v0/segments`, `/graph/v0/entities/{id}/timeline`: 鍩虹鏌ヨ绔偣銆?
-- **绔埌绔獙璇?(2025-11-28)**锛?
-  - 淇 `INVOLVES` 鍏崇郴鏂瑰悜 (`Event -> Entity`)銆?
-  - 浣跨敤 Docker Neo4j 璺戦€氬叏閾捐矾璇诲啓銆?
+### v0.1 基础图谱落地（2025-11）
+- **核心契约**：
+  - `contracts/graph_models.py`: 定义 `MediaSegment`, `Evidence`, `Entity`, `Event`, `Place` 及 `GraphEdge`, `GraphUpsertRequest`。
+- **存储层 (Neo4jStore)**：
+  - `ensure_schema_v0`: 建立基础唯一约束 `(tenant_id, id)`。
+  - `upsert_graph_v0`: 批量 MERGE 节点与边，强制注入 `tenant_id`。
+  - 查询方法: `query_segments_by_time`, `query_entity_timeline`。
+- **API 层**：
+  - `/graph/v0/upsert`: 接收图数据，服务端强制注入租户 ID（防越权）。
+  - `/graph/v0/segments`, `/graph/v0/entities/{id}/timeline`: 基础查询端点。
+- **端到端验证 (2025-11-28)**：
+  - 修正 `INVOLVES` 关系方向 (`Event -> Entity`)。
+  - 使用 Docker Neo4j 跑通全链路读写。
 
-### v0.2 鎵╁睍涓庡寮猴紙2025-11-29锛?
-- **Schema 鎵╁睍**锛?
-  - `contracts/graph_models.py`: 鏂板 `TimeSlice` 妯″瀷锛涜竟灞炴€у鍔?`layer`, `kind`, `source`, `status`銆?
-  - 鍏崇郴鎵╁睍: `NEXT_EVENT`, `CO_OCCURS_WITH`, `CAUSES`, `SUPPORTED_BY`, `COVERS_SEGMENT`, `COVERS_EVENT`銆?
-- **鍔熻兘澧炲己**锛?
-  - **TimeSlice**: `Neo4jStore.build_time_slices_from_segments` 鏀寔鎸?`media_window` (榛樿 3600s), `day`, `hour` 鍒嗘《銆?
-  - **Co-occurrence**: `Neo4jStore.build_cooccurs_from_timeslices` 鍩轰簬 TimeSlice 瑕嗙洊璁＄畻瀹炰綋鍏辩幇鏉冮噸锛堥娆★級銆?
-  - **Event Chains**: `Neo4jStore.build_event_relations` 鍩轰簬鏃堕棿鎺掑簭鐢熸垚 `NEXT_EVENT`锛屽熀浜庡湴鐐圭敓鎴?`CAUSES` (candidate)銆?
-- **API 澧炲己**锛?
-  - `/graph/v0/timeslices`: 鏀寔澶氱淮杩囨护銆?
-  - `/graph/v0/admin/*`: 鏂板 `build_event_relations`, `build_timeslices`, `build_cooccurs` 绠＄悊绔偣銆?
-- **鎶€鏈喅绛?*锛?
-  - **Pydantic 搴忓垪鍖?*: 淇 `model_dump` 榛樿灏?datetime 杞?string 瀵艰嚧 Neo4j 鎺掑簭澶辨晥鐨勯棶棰橈紝鏀逛负 `model_dump(mode='python')`銆?
-  - **Cypher 鑱氬悎**: 淇 `CO_OCCURS` 璁＄畻鏃剁殑鑱氬悎閫昏緫閿欒锛岀‘淇濊法 TimeSlice 姝ｇ‘绱姞鏉冮噸銆?
-  - **MERGE 绾︽潫**: 淇 `MERGE` 瀵艰嚧杩濆弽鍞竴绾︽潫鐨勯棶棰橈紝鏀逛负 `MATCH` 鐜版湁鑺傜偣 + `MERGE` 鍏崇郴銆?
-  - **Auth**: 淇 `_require_auth` 閫昏緫锛屾敮鎸?Token 鏄犲皠锛岀‘淇濆绉熸埛闅旂銆?
-- **楠岃瘉璁板綍**锛?
-  - `scripts/test_neo4j_integration.py`: 鍩虹璇诲啓鍥炲綊 鉁呫€?
-  - `scripts/test_neo4j_event_relations.py`: 浜嬩欢閾剧敓鎴愰獙璇?鉁呫€?
-  - `scripts/test_neo4j_timeslice_cooccurs.py`: TimeSlice 涓庡叡鐜伴獙璇?鉁呫€?
-  - `modules/memory/tests/unit/test_graph_api_endpoints.py`: API 鏍￠獙涓?Auth 楠岃瘉 鉁呫€?
-### v0.3 Schema 瀹氫箟 (2025-11-29)
-- **Schema 鎵╁睍**: `contracts/graph_models.py` 寮曞叆 `Provenanced` 鍩虹被锛堢粺涓€ `provenance`, `time_origin`, `ttl`, `importance` 绛夊璁″瓧娈碉級锛屾柊澧?`UtteranceEvidence`, `SpatioTemporalRegion`, `State`, `Knowledge` 鑺傜偣銆?
-- **API 閫傞厤**: `GraphUpsertRequest` 鎵╁睍鏀寔鏂拌妭鐐瑰垪琛紝鍖呭叆鍙ｅ鍑烘柊妯″瀷銆?
-- **瀛樺偍/鏈嶅姟鎵╁睍**: `infra/neo4j_store.py` 绾︽潫鎵╁睍鍒?`UtteranceEvidence/SpatioTemporalRegion/State/Knowledge`锛岃妭鐐?MERGE 缁熶竴 `SET n += map`锛寀psert 鏀寔 v0.3 鍏崇郴锛圫POKEN_BY/TEMPORALLY_CONTAINS/SPATIALLY_CONTAINS/HAS_STATE/DERIVED_FROM/EQUIV锛夛紝鍏崇郴鍐欏叆 provenance/time_origin/ttl/importance锛沗GraphService` upsert/tenant 鏍￠獙瑕嗙洊鏂拌妭鐐瑰垪琛ㄣ€?
-- **楠岃瘉**:
-  - 鍗曟祴锛歚test_graph_models_v03.py` (7/7) + `test_graph_v0_upsert.py` (4/4) 100% 閫氳繃锛堝懡浠わ細`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_models_v03.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`锛?.05s锛夛紝瑕嗙洊 v0.3 鏂拌妭鐐?鍏崇郴 MERGE銆?
-  - 闆嗘垚锛歚scripts/test_neo4j_v03_schema.py` 鍦ㄧ湡瀹?Neo4j 鐜 100% 閫氳繃锛?.05s锛孉LL TESTS PASSED锛夛紝瑕嗙洊 Utterance/Region/State/Knowledge 鑺傜偣涓?v0.3 鍏崇郴锛圫POKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV锛夛紝楠岃瘉鍏冨瓧娈靛啓鍏ワ紱v0.3 楠屾敹瀹屾垚銆?
-  - 鍏ㄩ噺 unit suite锛?10/158 閫氳繃锛涗綑涓?48 澶辫触闆嗕腑鍦ㄩ厤缃?鏃х瓥鐣ュ亸宸紝鏈湪鏈懆鏈熷鐞嗐€?
-  - 琛ュ厖锛坴0.4 鍑嗗锛夛細鏂板 `PendingEquiv` 妯″瀷鍙婄害鏉燂紝GraphUpsertRequest 鏀寔 pending_equivs锛涘崟娴?`test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 閫氳繃锛堝懡浠わ細`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`锛?.05s锛夛紱鏂板 `infra/equiv_store.py` + GraphService 鎸傝浇锛孉PI 澧炶ˉ `/graph/v0/admin/equiv/pending|approve|reject|list`锛涙柊澧?EquivStore 鍗曟祴瑕嗙洊 list/upsert/approve/reject锛堟矙绠变緷鏃?segfault锛岀敤鎴风幆澧?6/6 閫氳繃锛夈€?
-  - 琛ュ厖锛坴0.4 鍑嗗锛夛細鏂板 `PendingEquiv` 妯″瀷鍙婄害鏉燂紝GraphUpsertRequest 鏀寔 pending_equivs锛涘崟娴?`test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 閫氳繃锛堝懡浠わ細`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`锛?.05s锛夛紱鏂板 `infra/equiv_store.py` + GraphService 鎸傝浇锛孉PI 澧炶ˉ `/graph/v0/admin/equiv/pending|approve|reject|list`锛涙柊澧?EquivStore/API 鍗曟祴 `test_graph_equiv_api.py`锛堣鐩?pending/list/approve/reject 娴佺▼锛夛紝鐢ㄦ埛鐜 100% 閫氳繃锛屾矙绠变粛鏈?segfault銆?
-  - 闆嗘垚鎵╁睍锛歚scripts/test_neo4j_equiv_pending.py` 鍦ㄧ湡瀹?Neo4j 閫氳繃锛圓LL TESTS PASSED锛夛紝楠岃瘉 PendingEquiv鈫抋pprove鈫扙QUIV 钀藉湴锛寁0.4 韬唤娌荤悊鍒濇楠屾敹瀹屾垚銆?
+### v0.2 扩展与增强（2025-11-29）
+- **Schema 扩展**：
+  - `contracts/graph_models.py`: 新增 `TimeSlice` 模型；边属性增加 `layer`, `kind`, `source`, `status`。
+  - 关系扩展: `NEXT_EVENT`, `CO_OCCURS_WITH`, `CAUSES`, `SUPPORTED_BY`, `COVERS_SEGMENT`, `COVERS_EVENT`。
+- **功能增强**：
+  - **TimeSlice**: `Neo4jStore.build_time_slices_from_segments` 支持按 `media_window` (默认 3600s), `day`, `hour` 分桶。
+  - **Co-occurrence**: `Neo4jStore.build_cooccurs_from_timeslices` 基于 TimeSlice 覆盖计算实体共现权重（频次）。
+  - **Event Chains**: `Neo4jStore.build_event_relations` 基于时间排序生成 `NEXT_EVENT`，基于地点生成 `CAUSES` (candidate)。
+- **API 增强**：
+  - `/graph/v0/timeslices`: 支持多维过滤。
+  - `/graph/v0/admin/*`: 新增 `build_event_relations`, `build_timeslices`, `build_cooccurs` 管理端点。
+- **技术决策**：
+  - **Pydantic 序列化**: 修复 `model_dump` 默认将 datetime 转 string 导致 Neo4j 排序失效的问题，改为 `model_dump(mode='python')`。
+  - **Cypher 聚合**: 修复 `CO_OCCURS` 计算时的聚合逻辑错误，确保跨 TimeSlice 正确累加权重。
+  - **MERGE 约束**: 修复 `MERGE` 导致违反唯一约束的问题，改为 `MATCH` 现有节点 + `MERGE` 关系。
+  - **Auth**: 修正 `_require_auth` 逻辑，支持 Token 映射，确保多租户隔离。
+- **验证记录**：
+  - `scripts/test_neo4j_integration.py`: 基础读写回归 ✅。
+  - `scripts/test_neo4j_event_relations.py`: 事件链生成验证 ✅。
+  - `scripts/test_neo4j_timeslice_cooccurs.py`: TimeSlice 与共现验证 ✅。
+  - `modules/memory/tests/unit/test_graph_api_endpoints.py`: API 校验与 Auth 验证 ✅。
+### v0.3 Schema 定义 (2025-11-29)
+- **Schema 扩展**: `contracts/graph_models.py` 引入 `Provenanced` 基类（统一 `provenance`, `time_origin`, `ttl`, `importance` 等审计字段），新增 `UtteranceEvidence`, `SpatioTemporalRegion`, `State`, `Knowledge` 节点。
+- **API 适配**: `GraphUpsertRequest` 扩展支持新节点列表，包入口导出新模型。
+- **存储/服务扩展**: `infra/neo4j_store.py` 约束扩展到 `UtteranceEvidence/SpatioTemporalRegion/State/Knowledge`，节点 MERGE 统一 `SET n += map`，upsert 支持 v0.3 关系（SPOKEN_BY/TEMPORALLY_CONTAINS/SPATIALLY_CONTAINS/HAS_STATE/DERIVED_FROM/EQUIV），关系写入 provenance/time_origin/ttl/importance；`GraphService` upsert/tenant 校验覆盖新节点列表。
+- **验证**:
+  - 单测：`test_graph_models_v03.py` (7/7) + `test_graph_v0_upsert.py` (4/4) 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_models_v03.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s），覆盖 v0.3 新节点/关系 MERGE。
+  - 集成：`scripts/test_neo4j_v03_schema.py` 在真实 Neo4j 环境 100% 通过（0.05s，ALL TESTS PASSED），覆盖 Utterance/Region/State/Knowledge 节点与 v0.3 关系（SPOKEN_BY, TEMPORALLY_CONTAINS, SPATIALLY_CONTAINS, HAS_STATE, DERIVED_FROM, EQUIV），验证元字段写入；v0.3 验收完成。
+  - 全量 unit suite：110/158 通过；余下 48 失败集中在配置/旧策略偏差，未在本周期处理。
+  - 补充（v0.4 准备）：新增 `PendingEquiv` 模型及约束，GraphUpsertRequest 支持 pending_equivs；单测 `test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s）；新增 `infra/equiv_store.py` + GraphService 挂载，API 增补 `/graph/v0/admin/equiv/pending|approve|reject|list`；新增 EquivStore 单测覆盖 list/upsert/approve/reject（沙箱依旧 segfault，用户环境 6/6 通过）。
+  - 补充（v0.4 准备）：新增 `PendingEquiv` 模型及约束，GraphUpsertRequest 支持 pending_equivs；单测 `test_graph_equiv_pending.py`/`test_graph_v0_upsert.py` 100% 通过（命令：`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_graph_equiv_pending.py modules/memory/tests/unit/test_graph_v0_upsert.py -q --disable-warnings`，0.05s）；新增 `infra/equiv_store.py` + GraphService 挂载，API 增补 `/graph/v0/admin/equiv/pending|approve|reject|list`；新增 EquivStore/API 单测 `test_graph_equiv_api.py`（覆盖 pending/list/approve/reject 流程），用户环境 100% 通过，沙箱仍有 segfault。
+  - 集成扩展：`scripts/test_neo4j_equiv_pending.py` 在真实 Neo4j 通过（ALL TESTS PASSED），验证 PendingEquiv→approve→EQUIV 落地，v0.4 身份治理初步验收完成。
 
-### v0.4 韬唤娌荤悊锛?025-11-29锛?
-- **妯″瀷/绾︽潫**锛歚PendingEquiv` 鑺傜偣绾冲叆 GraphUpsertRequest锛汵eo4j 鍞竴绾︽潫 `(tenant_id,id)`銆?
-- **瀛樺偍/鏈嶅姟**锛歚infra/equiv_store.py` 鎻愪緵 list/upsert/approve/reject锛沗GraphService` 鎸傝浇 EquivStore 骞跺湪 upsert 鏃跺啓鍏?pending_equivs銆?
-- **API**锛氭柊澧?`/graph/v0/admin/equiv/pending` (POST/GET)銆乣/graph/v0/admin/equiv/approve`銆乣/graph/v0/admin/equiv/reject`锛岀粺涓€绉熸埛娉ㄥ叆涓?auth銆?
-- **楠岃瘉**锛?
-  - 鍗曟祴锛歚test_graph_equiv_pending.py`銆乣test_graph_equiv_api.py`銆乣test_graph_v0_upsert.py` 鎵╁睍鐢ㄤ緥 100% 閫氳繃銆?
-  - 闆嗘垚锛歚scripts/test_neo4j_equiv_pending.py` 閫氳繃锛堢湡瀹?Neo4j锛夛紝纭 pending鈫抋pprove鈫扙QUIV 钀藉湴銆?
+### v0.4 身份治理（2025-11-29）
+- **模型/约束**：`PendingEquiv` 节点纳入 GraphUpsertRequest；Neo4j 唯一约束 `(tenant_id,id)`。
+- **存储/服务**：`infra/equiv_store.py` 提供 list/upsert/approve/reject；`GraphService` 挂载 EquivStore 并在 upsert 时写入 pending_equivs。
+- **API**：新增 `/graph/v0/admin/equiv/pending` (POST/GET)、`/graph/v0/admin/equiv/approve`、`/graph/v0/admin/equiv/reject`，统一租户注入与 auth。
+- **验证**：
+  - 单测：`test_graph_equiv_pending.py`、`test_graph_equiv_api.py`、`test_graph_v0_upsert.py` 扩展用例 100% 通过。
+  - 集成：`scripts/test_neo4j_equiv_pending.py` 通过（真实 Neo4j），确认 pending→approve→EQUIV 落地。
 
-### v0.5 鐗╁寲闂ㄦ帶/TTL/瀵煎嚭锛堝畬鎴愶級
-- **闂ㄦ帶**锛歟nv 閰嶇疆缃俊/閲嶈搴﹂槇鍊间笌鍏崇郴 top-K锛屼綆缃俊/浣庨噸瑕佸害浜嬩欢/鍏崇郴杩囨护锛沗test_graph_gating.py` 閫氳繃銆?
-- **杞?TTL/琛板噺**锛氶粯璁?TTL 濉厖锛孨eo4j/Qdrant 杞繃婊わ紱琛板噺鎺掑簭鏀寔鍗婅“鏈?env锛坄GRAPH_DECAY_HALF_LIFE_DAYS`锛夊拰 `memory_strength` 鏀惧ぇ銆?
-- **瑙﹁揪寤跺**锛氭悳绱㈠懡涓Е鍙戣Е杈撅紝鑺傛祦/鎵归噺涓婇檺/鍙€夊欢瀵匡紙`GRAPH_TOUCH_*`锛夛紝闇€閰嶇疆瑙﹁揪绉熸埛銆?
-- **娓呯悊/瀵煎嚭**锛歍TL cleanup 鏀寔 dry_run/buffer/limit锛?s,r,o,t) 瀵煎嚭鏀寔 rel/min_conf 杩囨护銆?
-- **楠岃瘉**锛歚test_graph_ttl_export_api.py`銆乣test_memory_touch_reinforce.py`銆乣test_graph_decay.py` 绛夊崟娴嬪叏缁裤€?
+### v0.5 物化门控/TTL/导出（完成）
+- **门控**：env 配置置信/重要度阈值与关系 top-K，低置信/低重要度事件/关系过滤；`test_graph_gating.py` 通过。
+- **软 TTL/衰减**：默认 TTL 填充，Neo4j/Qdrant 软过滤；衰减排序支持半衰期 env（`GRAPH_DECAY_HALF_LIFE_DAYS`）和 `memory_strength` 放大。
+- **触达延寿**：搜索命中触发触达，节流/批量上限/可选延寿（`GRAPH_TOUCH_*`），需配置触达租户。
+- **清理/导出**：TTL cleanup 支持 dry_run/buffer/limit；(s,r,o,t) 导出支持 rel/min_conf 过滤。
+- **验证**：`test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 等单测全绿。
 
 
 ---
 
-## 2. 闃舵鎬ч獙鏀舵竻鍗曪紙v0.2 宸查€氳繃锛?
+## 2. 阶段性验收清单（v0.2 已通过）
 
-| 楠屾敹椤?                            | 鐘舵€? | 瀹屾垚鏃堕棿    | 鍏抽敭浜у嚭/淇                                                                                                                                                                                                                                                                                                                                                               |
+| 验收项                             | 状态  | 完成时间    | 关键产出/修复                                                                                                                                                                                                                                                                                                                                                               |
 | :--------------------------------- | :---: | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1) 鐪熷疄 Neo4j 闆嗘垚鍥炲綊**         |   鉁?  | 11-29 14:32 | 淇 `datetime` 搴忓垪鍖栵紱`test_neo4j_integration.py` 鍏ㄧ豢                                                                                                                                                                                                                                                                                                                    |
-| **2) 浜嬩欢閾?鍥犳灉鐢熸垚**             |   鉁?  | 11-29 14:42 | 瀹炵幇 `build_event_relations`锛沗test_neo4j_event_relations.py` 鍏ㄧ豢                                                                                                                                                                                                                                                                                                          |
-| **3) TimeSlice 涓庡叡鐜?*            |   鉁?  | 11-29 14:48 | 瀹炵幇澶氱矑搴﹀垎妗朵笌鍏辩幇鑱氬悎锛涗慨澶?Cypher 閫昏緫锛沗test_neo4j_timeslice_cooccurs.py` 鍏ㄧ豢                                                                                                                                                                                                                                                                                         |
-| **4) OpenAPI/鏍￠獙涓€鑷存€?*          |   鉁?  | 11-29 15:15 | 寮曞叆 `GraphUpsertBody`锛汚PI 鍗曟祴瑕嗙洊绉熸埛娉ㄥ叆涓?Auth                                                                                                                                                                                                                                                                                                                         |
-| **5) 鐢熶骇椋庢帶涓庤繍琛屾寚鍗?*          |   鉁?  | 11-29 15:15 | 鏄庣‘ Auth 閰嶇疆锛涢泦鎴愭祴璇曡剼鏈綔涓轰笂绾挎鏌ヨ〃                                                                                                                                                                                                                                                                                                                                  |
-| **6) v0.3 Schema 瀹氫箟**            |   鉁?  | 11-29 16:15 | `test_graph_models_v03.py` 鍏ㄧ豢锛涙ā鍨嬪绾﹀凡閿佸畾                                                                                                                                                                                                                                                                                                                             |
-| **7) v0.4 韬唤娌荤悊鍒濋獙**           |   鉁?  | 11-29 17:20 | PendingEquiv 妯″瀷/绾︽潫/Store/Service/API锛沗test_graph_equiv_*` 鍗曟祴鍏ㄧ豢锛沗scripts/test_neo4j_equiv_pending.py` 闆嗘垚閫氳繃锛宎pprove鈫扙QUIV 钀藉湴                                                                                                                                                                                                                                 |
-| **8) v0.5 鐗╁寲闂ㄦ帶/TTL/琛板噺 鏀跺熬** |   鉁?  | 11-30 13:10 | 闂ㄦ帶棰勮繃婊わ紙confidence/importance/topK锛夛紱Soft TTL 榛樿濉厖 + Neo4j/Qdrant 杩囨护锛涜“鍑忔帓搴忓彲閰嶇疆鍗婅“鏈燂紙`GRAPH_DECAY_HALF_LIFE_DAYS`锛宍memory_strength` 鏀惧ぇ锛夛紱鎼滅储瑙﹁揪鑺傛祦/鎵归噺涓婇檺/鍙€夊欢瀵匡紙`GRAPH_TOUCH_*`锛夛紱TTL 娓呯悊鏀寔 dry_run锛?s,r,o,t) 瀵煎嚭淇濇寔 rel/conf 杩囨护锛涘崟娴?`test_graph_ttl_export_api.py`銆乣test_memory_touch_reinforce.py`銆乣test_graph_decay.py` 鍏ㄧ豢 |
+| **1) 真实 Neo4j 集成回归**         |   ✅   | 11-29 14:32 | 修复 `datetime` 序列化；`test_neo4j_integration.py` 全绿                                                                                                                                                                                                                                                                                                                    |
+| **2) 事件链/因果生成**             |   ✅   | 11-29 14:42 | 实现 `build_event_relations`；`test_neo4j_event_relations.py` 全绿                                                                                                                                                                                                                                                                                                          |
+| **3) TimeSlice 与共现**            |   ✅   | 11-29 14:48 | 实现多粒度分桶与共现聚合；修复 Cypher 逻辑；`test_neo4j_timeslice_cooccurs.py` 全绿                                                                                                                                                                                                                                                                                         |
+| **4) OpenAPI/校验一致性**          |   ✅   | 11-29 15:15 | 引入 `GraphUpsertBody`；API 单测覆盖租户注入与 Auth                                                                                                                                                                                                                                                                                                                         |
+| **5) 生产风控与运行指南**          |   ✅   | 11-29 15:15 | 明确 Auth 配置；集成测试脚本作为上线检查表                                                                                                                                                                                                                                                                                                                                  |
+| **6) v0.3 Schema 定义**            |   ✅   | 11-29 16:15 | `test_graph_models_v03.py` 全绿；模型契约已锁定                                                                                                                                                                                                                                                                                                                             |
+| **7) v0.4 身份治理初验**           |   ✅   | 11-29 17:20 | PendingEquiv 模型/约束/Store/Service/API；`test_graph_equiv_*` 单测全绿；`scripts/test_neo4j_equiv_pending.py` 集成通过，approve→EQUIV 落地                                                                                                                                                                                                                                 |
+| **8) v0.5 物化门控/TTL/衰减 收尾** |   ✅   | 11-30 13:10 | 门控预过滤（confidence/importance/topK）；Soft TTL 默认填充 + Neo4j/Qdrant 过滤；衰减排序可配置半衰期（`GRAPH_DECAY_HALF_LIFE_DAYS`，`memory_strength` 放大）；搜索触达节流/批量上限/可选延寿（`GRAPH_TOUCH_*`）；TTL 清理支持 dry_run，(s,r,o,t) 导出保持 rel/conf 过滤；单测 `test_graph_ttl_export_api.py`、`test_memory_touch_reinforce.py`、`test_graph_decay.py` 全绿 |
 
 ---
 
-## 3. 杩愯/娴嬭瘯璁板綍锛堢幇鏈夎剼鏈笌鍗曟祴锛?
+## 3. 运行/测试记录（现有脚本与单测）
 
-### 鍗曞厓娴嬭瘯 (Unit Tests)
-| 娴嬭瘯鏂囦欢                                                   |  閫氳繃鏁?  | 瑕嗙洊鍔熻兘鐐?                                                                                                                                                                                                                         |
+### 单元测试 (Unit Tests)
+| 测试文件                                                   |  通过数   | 覆盖功能点                                                                                                                                                                                                                          |
 | :--------------------------------------------------------- | :-------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modules/memory/tests/unit/test_graph_api_endpoints.py`    | **13/13** | - **Auth**: 绉熸埛娉ㄥ叆 (`_inject_tenant`)銆乀oken 鏄犲皠 (`token_map`)<br>- **CRUD**: Segments, Events, Places, Timeline, TimeSlices 鏌ヨ鎺ュ彛<br>- **Admin**: `build_event_relations`, `build_timeslices`, `build_cooccurs` 鎺ュ彛鍙傛暟閫忎紶 |
-| `modules/memory/tests/unit/test_graph_v0_upsert.py`        |  **4/4**  | - **Service**: `GraphService.upsert` 閫昏緫鏍￠獙<br>- **Payload**: 楠岃瘉 `GraphUpsertRequest` 缁撴瀯瑙ｆ瀽锛泇0.3 鏂拌妭鐐?鍏崇郴 MERGE 瑕嗙洊                                                                                                     |
-| `modules/memory/tests/unit/test_timeslice_cooccurs.py`     |  **1/1**  | - **Logic**: TimeSlice 鍒嗘《绠楁硶涓?Co-occurrence 鑱氬悎閫昏緫 (Mock Driver)                                                                                                                                                              |
-| `modules/memory/tests/unit/test_graph_models_v03.py`       |  **7/7**  | - **Schema**: v0.3 鏂板鑺傜偣 (`Utterance`, `Region`, `State`, `Knowledge`) 涓?`Provenanced` 鍩虹被瀛楁楠岃瘉                                                                                                                             |
-| `modules/memory/tests/unit/test_graph_gating.py`           |  **1/1**  | - **Gating**: 缃俊/閲嶈搴﹁繃婊や笌 top-K 鍏崇郴淇濈暀锛圙raphService 棰勮繃婊わ級                                                                                                                                                               |
-| `modules/memory/tests/unit/test_graph_equiv_pending.py`    |  **3/3**  | - **Identity**: PendingEquiv 妯″瀷/绾︽潫/approve/reject 娴佺▼                                                                                                                                                                          |
-| `modules/memory/tests/unit/test_graph_equiv_api.py`        |  **1/1**  | - **Identity API**: pending/list/approve/reject 绔偣锛坰tub store锛?                                                                                                                                                                 |
-| `modules/memory/tests/unit/test_graph_soft_ttl_filters.py` |  **1/1**  | - **TTL**: Neo4j 鏌ヨ鍖呭惈 `expires_at > datetime()` 杞繃婊?                                                                                                                                                                         |
-| `modules/memory/tests/unit/test_graph_ttl_defaults.py`     |  **1/1**  | - **TTL**: GraphService 濉厖 ttl/created_at/expires_at 榛樿鍊?                                                                                                                                                                      |
-| `modules/memory/tests/unit/test_graph_ttl_export_api.py`   |  **1/1**  | - **Admin**: TTL 娓呯悊涓庡鍑虹鐐?stub 瑕嗙洊锛堝惈 dry_run锛?                                                                                                                                                                            |
-| `modules/memory/tests/unit/test_graph_touch.py`            |  **1/1**  | - **Reinforce**: GraphService.touch 璋冪敤 store 鏇存柊 last_accessed_at/鎵╁睍杩囨湡                                                                                                                                                       |
-| `modules/memory/tests/unit/test_memory_touch_reinforce.py` |  **1/1**  | - **Reinforce**: MemoryService 瑙﹁揪鑺傛祦/鎵归噺涓婇檺/寤跺鍙傛暟杩囨护                                                                                                                                                                       |
-| `modules/memory/tests/unit/test_graph_decay.py`            |  **2/2**  | - **Decay**: `GRAPH_DECAY_HALF_LIFE_DAYS` 鍗婅“鏈熼厤缃敓鏁堬紱闀垮崐琛版湡闄嶄綆琛板噺锛岄『搴忎繚鎸佹渶杩戜紭鍏?                                                                                                                                       |
+| `modules/memory/tests/unit/test_graph_api_endpoints.py`    | **13/13** | - **Auth**: 租户注入 (`_inject_tenant`)、Token 映射 (`token_map`)<br>- **CRUD**: Segments, Events, Places, Timeline, TimeSlices 查询接口<br>- **Admin**: `build_event_relations`, `build_timeslices`, `build_cooccurs` 接口参数透传 |
+| `modules/memory/tests/unit/test_graph_v0_upsert.py`        |  **4/4**  | - **Service**: `GraphService.upsert` 逻辑校验<br>- **Payload**: 验证 `GraphUpsertRequest` 结构解析；v0.3 新节点/关系 MERGE 覆盖                                                                                                     |
+| `modules/memory/tests/unit/test_timeslice_cooccurs.py`     |  **1/1**  | - **Logic**: TimeSlice 分桶算法与 Co-occurrence 聚合逻辑 (Mock Driver)                                                                                                                                                              |
+| `modules/memory/tests/unit/test_graph_models_v03.py`       |  **7/7**  | - **Schema**: v0.3 新增节点 (`Utterance`, `Region`, `State`, `Knowledge`) 与 `Provenanced` 基类字段验证                                                                                                                             |
+| `modules/memory/tests/unit/test_graph_gating.py`           |  **1/1**  | - **Gating**: 置信/重要度过滤与 top-K 关系保留（GraphService 预过滤）                                                                                                                                                               |
+| `modules/memory/tests/unit/test_graph_equiv_pending.py`    |  **3/3**  | - **Identity**: PendingEquiv 模型/约束/approve/reject 流程                                                                                                                                                                          |
+| `modules/memory/tests/unit/test_graph_equiv_api.py`        |  **1/1**  | - **Identity API**: pending/list/approve/reject 端点（stub store）                                                                                                                                                                  |
+| `modules/memory/tests/unit/test_graph_soft_ttl_filters.py` |  **1/1**  | - **TTL**: Neo4j 查询包含 `expires_at > datetime()` 软过滤                                                                                                                                                                          |
+| `modules/memory/tests/unit/test_graph_ttl_defaults.py`     |  **1/1**  | - **TTL**: GraphService 填充 ttl/created_at/expires_at 默认值                                                                                                                                                                       |
+| `modules/memory/tests/unit/test_graph_ttl_export_api.py`   |  **1/1**  | - **Admin**: TTL 清理与导出端点 stub 覆盖（含 dry_run）                                                                                                                                                                             |
+| `modules/memory/tests/unit/test_graph_touch.py`            |  **1/1**  | - **Reinforce**: GraphService.touch 调用 store 更新 last_accessed_at/扩展过期                                                                                                                                                       |
+| `modules/memory/tests/unit/test_memory_touch_reinforce.py` |  **1/1**  | - **Reinforce**: MemoryService 触达节流/批量上限/延寿参数过滤                                                                                                                                                                       |
+| `modules/memory/tests/unit/test_graph_decay.py`            |  **2/2**  | - **Decay**: `GRAPH_DECAY_HALF_LIFE_DAYS` 半衰期配置生效；长半衰期降低衰减，顺序保持最近优先                                                                                                                                        |
 
-### 闆嗘垚娴嬭瘯 (Integration Scripts - Real Neo4j)
-| 鑴氭湰鏂囦欢                                   |    鐘舵€?   | 楠岃瘉鍦烘櫙璇︽儏                                                                                                                                                    |
+### 集成测试 (Integration Scripts - Real Neo4j)
+| 脚本文件                                   |    状态    | 验证场景详情                                                                                                                                                    |
 | :----------------------------------------- | :--------: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scripts/test_neo4j_integration.py`        | **Passed** | **[鍩虹嚎]**<br>- **Upsert**: v0.1 鑺傜偣 (Segment/Entity/Event/Place) 鍐欏叆<br>- **Query**: 鎸夋椂闂存煡 Segment銆佸疄浣撴椂闂寸嚎銆佸缁磋繃婊ゆ煡 Event/Place                    |
-| `scripts/test_neo4j_event_relations.py`    | **Passed** | **[閫昏緫]**<br>- **NEXT_EVENT**: 楠岃瘉 4 涓簨浠舵寜 `t_abs_start` 鎺掑簭鐢熸垚 3 鏉￠摼寮忚竟<br>- **CAUSES**: 楠岃瘉鍚屽湴鐐?(`place_id`) 浜嬩欢鎺ㄦ柇鐢熸垚 1 鏉″洜鏋滆竟              |
-| `scripts/test_neo4j_timeslice_cooccurs.py` | **Passed** | **[鑱氬悎]**<br>- **TimeSlice**: 楠岃瘉 3600s 绐楀彛鐢熸垚 2 涓?TimeSlice 鑺傜偣<br>- **Co-occurrence**: 楠岃瘉璺ㄥ垏鐗囧疄浣撳叡鐜帮紝鑱氬悎鐢熸垚 1 鏉?`CO_OCCURS_WITH` 杈?(weight=1) |
+| `scripts/test_neo4j_integration.py`        | **Passed** | **[基线]**<br>- **Upsert**: v0.1 节点 (Segment/Entity/Event/Place) 写入<br>- **Query**: 按时间查 Segment、实体时间线、多维过滤查 Event/Place                    |
+| `scripts/test_neo4j_event_relations.py`    | **Passed** | **[逻辑]**<br>- **NEXT_EVENT**: 验证 4 个事件按 `t_abs_start` 排序生成 3 条链式边<br>- **CAUSES**: 验证同地点 (`place_id`) 事件推断生成 1 条因果边              |
+| `scripts/test_neo4j_timeslice_cooccurs.py` | **Passed** | **[聚合]**<br>- **TimeSlice**: 验证 3600s 窗口生成 2 个 TimeSlice 节点<br>- **Co-occurrence**: 验证跨切片实体共现，聚合生成 1 条 `CO_OCCURS_WITH` 边 (weight=1) |
 
-> **鎵ц璇存槑**:
-> - 鍗曞厓娴嬭瘯: `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest <file>`
-> - 闆嗘垚娴嬭瘯: 闇€鏈湴鍚姩 Neo4j (Docker)锛岀劧鍚庤繍琛?`PYTHONPATH=. python scripts/<script_name>.py`
+> **执行说明**:
+> - 单元测试: `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest <file>`
+> - 集成测试: 需本地启动 Neo4j (Docker)，然后运行 `PYTHONPATH=. python scripts/<script_name>.py`
 
 ---
 
-## 4. 涓嬩竴闃舵瑙勫垝锛堝榻?TKG-Graph-v1.0-Ultimate锛?
+## 4. 下一阶段规划（对齐 TKG-Graph-v1.0-Ultimate）
 
-### v0.5 鐗╁寲闂ㄦ帶 / TTL / 瀵煎嚭锛堝畬鎴愶級
-鍙傝€冩枃妗ｏ細docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/2. 瑙勫垝灞傦紙How over time锛?璁板繂閬楀繕涓庡寮烘満鍒惰璁?md
-- v0.5a Schema/閰嶇疆 + Soft TTL锛堚渽锛? 
-  - 瀛楁琛ラ綈锛歅rovenanced 澧?`memory_strength/last_accessed_at/expires_at/forgetting_policy`锛孏raphService 榛樿 TTL 濉厖锛汵eo4j/Qdrant 杞繃婊ゆ帴鍏ャ€? 
-  - 楠屾敹锛歚test_graph_models_v03`銆乣test_graph_soft_ttl_filters`銆乣test_graph_ttl_defaults`銆?
-- v0.5b Lazy Decay + Reinforce锛堚渽锛? 
-  - 琛板噺鎺掑簭锛氬崐琛版湡 env `GRAPH_DECAY_HALF_LIFE_DAYS` + 涓綋 `memory_strength`锛沗_decay_score` 鎻愬彇銆? 
-  - 瑙﹁揪寤跺锛歚GRAPH_TOUCH_MIN_INTERVAL_S`銆乣GRAPH_TOUCH_MAX_BATCH`銆乣GRAPH_TOUCH_EXTEND_SECONDS`锛岄渶閰嶇疆瑙﹁揪绉熸埛 `GRAPH_TOUCH_TENANT_ID` 鎴栨墜鍔?`set_graph_tenant`銆? 
-  - 楠屾敹锛歚test_memory_touch_reinforce.py`銆乣test_graph_decay.py`銆?
-- v0.5c Reaper/瀵煎嚭锛堚渽 鍩虹鐗堬級  
-  - 娓呯悊锛歚/graph/v0/admin/ttl/cleanup` 鏀寔 dry_run/buffer/limit锛?s,r,o,t) 瀵煎嚭淇濇寔 rel/min_conf 杩囨护銆? 
-  - 楠屾敹锛歚test_graph_ttl_export_api.py`锛坰tub锛夛紱寰呰ˉ鐢熶骇闃叉姢/褰掓。/闆嗘垚鑴氭湰锛堝垪鍏?v0.6+锛夈€?
+### v0.5 物化门控 / TTL / 导出（完成）
+参考文档：docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆遗忘与增强机制设计.md
+- v0.5a Schema/配置 + Soft TTL（✅）  
+  - 字段补齐：Provenanced 增 `memory_strength/last_accessed_at/expires_at/forgetting_policy`，GraphService 默认 TTL 填充；Neo4j/Qdrant 软过滤接入。  
+  - 验收：`test_graph_models_v03`、`test_graph_soft_ttl_filters`、`test_graph_ttl_defaults`。
+- v0.5b Lazy Decay + Reinforce（✅）  
+  - 衰减排序：半衰期 env `GRAPH_DECAY_HALF_LIFE_DAYS` + 个体 `memory_strength`；`_decay_score` 提取。  
+  - 触达延寿：`GRAPH_TOUCH_MIN_INTERVAL_S`、`GRAPH_TOUCH_MAX_BATCH`、`GRAPH_TOUCH_EXTEND_SECONDS`，需配置触达租户 `GRAPH_TOUCH_TENANT_ID` 或手动 `set_graph_tenant`。  
+  - 验收：`test_memory_touch_reinforce.py`、`test_graph_decay.py`。
+- v0.5c Reaper/导出（✅ 基础版）  
+  - 清理：`/graph/v0/admin/ttl/cleanup` 支持 dry_run/buffer/limit；(s,r,o,t) 导出保持 rel/min_conf 过滤。  
+  - 验收：`test_graph_ttl_export_api.py`（stub）；待补生产防护/归档/集成脚本（列入 v0.6+）。
 
-> v0.5 鎬荤粨锛氬畬鎴愰棬鎺э紙缃俊/閲嶈搴﹂槇鍊?+ rel top-K锛夈€佽蒋 TTL锛堥粯璁?TTL 濉厖 + Neo4j/Qdrant 杩囨护锛夈€佽“鍑忔帓搴忥紙鍗婅“鏈熷彲閰嶏紝memory_strength 鍙犲姞锛夈€佹悳绱㈣Е杈捐妭娴?鎵归噺涓婇檺/鍙€夊欢瀵裤€乀TL 娓呯悊 dry_run銆?s,r,o,t) 瀵煎嚭銆傚崟娴嬭鐩栨牳蹇冭矾寰勶紙gating/TTL defaults/soft TTL/decay/touch/cleanup/export锛夈€?
+> v0.5 总结：完成门控（置信/重要度阈值 + rel top-K）、软 TTL（默认 TTL 填充 + Neo4j/Qdrant 过滤）、衰减排序（半衰期可配，memory_strength 叠加）、搜索触达节流/批量上限/可选延寿、TTL 清理 dry_run、(s,r,o,t) 导出。单测覆盖核心路径（gating/TTL defaults/soft TTL/decay/touch/cleanup/export）。
 
-### v0.6 闃叉姢涓庢不鐞嗗己鍖栵紙瀹屾垚锛?
-- 闇€姹傦紙What锛夛細鍥哄寲璁块棶涓婇檺涓庣櫧鍚嶅崟锛岄伩鍏嶆煡璇?鎵╁睍婊ョ敤锛涢厤缃樉寮忓寲锛岀‘淇?Neo4j/Qdrant 鍚屾鐢熸晥銆?
-  - 榛樿瀹夊叏闃堝€艰惤鍦帮細鍒嗛〉 `limit`銆佸浘閭诲眳 hop 涓?fanout銆佸叧绯?`rel_whitelist`銆佹渶灏忕疆淇?閲嶈搴︺€?
-  - 閰嶇疆缁熶竴锛歄penAPI/pyproject/env 绀轰緥/README 鍚屾锛涜繍琛屾椂 overrides 鏀寔鐑洿鏂般€?
-  - 瀹¤锛氭嫆缁?瑁佸壀璺緞鍐欏叆鏃ュ織/鎸囨爣锛堣秴闄愩€侀潪鐧藉悕鍗曞叧绯伙級銆?
-- 涓庢绱㈠鏍囨竻鍗曠殑鍏崇郴锛? 
-  - v0.6 鑱氱劍 **L1/L2 鍦烘櫙**锛堝熀纭€浜嬪疄 + 鏃跺簭/鐘舵€侊級锛岃姹傚湪榛樿闃堝€间笅閫氳繃 Memory/Graph API 绋冲畾鍥炵瓟锛屼笉渚濊禆鈥滃叧闂棬鎺?鏀惧紑 hop鈥濄€? 
-  - 涓哄悗缁?L3/L4 鎺ㄧ悊淇濈暀瀹夊叏浣欓噺锛屼笉鍦?v0.6 寮曞叆鏂版帹鐞嗘ā寮忥紝浠呬繚璇佸簳搴ф煡璇㈠畨鍏ㄥ彲鎺с€?
-- 楠屾敹锛圚ow/Done锛夛細  
-  - 鍗曟祴锛氭柊澧?API/Service 灞傜敤渚嬭鐩栬秴闄愭嫆缁濅笌鐧藉悕鍗曡繃婊わ紙鍚ぇ灏忓啓銆乻cope锛夛紝Qdrant/Neo4j 鏌ヨ閮介檮甯﹂槇鍊硷紱瀵规爣娓呭崟涓?L1/L2 鐨勫吀鍨嬫煡璇㈣嚦灏戝悇钀戒竴涓崟鍏?闆嗘垚鐢ㄤ緥銆? 
-  - 闆嗘垚锛氱湡瀹?Neo4j 灏忓浘楠岃瘉 hop/fanout/paging 鐢熸晥锛屾棤瓒婄晫锛涢厤缃垏鎹㈢儹鍔犺浇鐢熸晥銆? 
-  - 鏂囨。锛歅ROCESS/README/OpenAPI 鏇存柊榛樿鍊间笌椋庢帶璇存槑锛屽苟鏍囨敞 v0.6 宸茶鐩栫殑 L1/L2 妫€绱㈠満鏅瓙闆嗐€?
+### v0.6 防护与治理强化（完成）
+- 需求（What）：固化访问上限与白名单，避免查询/扩展滥用；配置显式化，确保 Neo4j/Qdrant 同步生效。
+  - 默认安全阈值落地：分页 `limit`、图邻居 hop 与 fanout、关系 `rel_whitelist`、最小置信/重要度。
+  - 配置统一：OpenAPI/pyproject/env 示例/README 同步；运行时 overrides 支持热更新。
+  - 审计：拒绝/裁剪路径写入日志/指标（超限、非白名单关系）。
+- 与检索对标清单的关系：  
+  - v0.6 聚焦 **L1/L2 场景**（基础事实 + 时序/状态），要求在默认阈值下通过 Memory/Graph API 稳定回答，不依赖“关闭门控/放开 hop”。  
+  - 为后续 L3/L4 推理保留安全余量，不在 v0.6 引入新推理模式，仅保证底座查询安全可控。
+- 验收（How/Done）：  
+  - 单测：新增 API/Service 层用例覆盖超限拒绝与白名单过滤（含大小写、scope），Qdrant/Neo4j 查询都附带阈值；对标清单中 L1/L2 的典型查询至少各落一个单元/集成用例。  
+  - 集成：真实 Neo4j 小图验证 hop/fanout/paging 生效，无越界；配置切换热加载生效。  
+  - 文档：PROCESS/README/OpenAPI 更新默认值与风控说明，并标注 v0.6 已覆盖的 L1/L2 检索场景子集。
 
-- 褰撳墠杩涘睍锛?025-11-30锛夛細  
-  - 閰嶇疆涓庤繍琛屾椂锛歚config/memory.config.yaml` 涓?`config/runtime_overrides.json` 宸茬粰鍑哄浘鎵╁睍瀹夊叏榛樿鍊硷細`max_hops`=2锛坥verride锛夈€乣neighbor_cap_per_seed`鈮?銆乣rel_whitelist` 绮剧畝鍒?APPEARS_IN/SAID_BY/LOCATED_IN/DESCRIBES/TEMPORAL_NEXT/EQUIVALENCE/EXECUTED/CO_OCCURS锛屼笖榛樿 `restrict_to_domain=True`锛沗application.config.get_graph_settings` 涓?`MemoryService.search`/`_graph.expand_neighbors` 宸茬粺涓€浣跨敤杩欎簺鍙傛暟锛屽苟绾冲叆鎼滅储缂撳瓨绛惧悕锛屼繚璇佸垏鎹㈡椂鏃犺剰缂撳瓨銆? 
-  - 闅旂涓庨鎺э細`memory.config.yaml` 涓?search.scoping 榛樿 `default_scope=global`锛屼絾閫氳繃 `runtime_overrides.scoping` 灏嗚繍琛屾椂榛樿鏀剁揣涓?domain 绾э紱鍥炬墿灞曢粯璁?`restrict_to_user=True/restrict_to_domain=True`锛岀粨鍚?overrides 涓?`allow_cross_*` 鎺у埗鐗规畩璇婃柇鍦烘櫙锛涘崟娴?`test_qdrant_filter_user_domain.py`銆乣test_graph_scope_restriction_inmem.py`銆乣test_scoping_fallback.py` 宸查獙璇?user/domain/scope 琛屼负鏃犲洖褰掋€? 
-  - L1/L2 Retrieval 瑕嗙洊鏄犲皠锛? 
-    - L1 绫伙紙鍩虹浜嬪疄锛夛細  
-      - 鈥滄垜鍘讳簡鍝簺鍦版柟鈥濈被 鈫?鏂板 `MemoryService.list_places_by_time_range` 鑱氬悎鎺ュ彛锛屽崟娴?`tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l1_list_places_by_time_range_basic` 浣跨敤 InMemVectorStore 鏋勯€犱笉鍚屾椂鍒?鍦扮偣鐨?episodic 璁板繂锛岄獙璇佸湪缁欏畾鏃堕棿绐楀彛鍐呬粎杩斿洖瓒呭競/瀹惰€屼笉鍖呭惈鏇存棭鐨勯厭搴楋紱  
-      - 鍏朵粬鍩虹妫€绱?鈫?`test_graph_api_endpoints.py`锛坰egments/events/places/timeslices/timeline 绔偣锛夈€乣test_object_search.py`锛堟寜瀵硅薄妫€绱㈢墖娈碉級銆乣test_filters_time_entities.py`锛堟椂闂?瀹炰綋杩囨护锛夈€? 
-    - L2 绫伙紙鏃跺簭/鐘舵€侊級锛? 
-      - 鈥滃洖瀹跺悗鍋氱殑绗竴浠朵簨/鐜╂墜鏈哄涔呪€濈被 鈫?鍦ㄥ師鏈?`test_timeline_summary.py::test_timeline_summary_basic`锛堟椂闂撮『搴忔憳瑕?+ 閭诲眳锛夈€乣test_graph_event_relations.py`锛圢EXT_EVENT 閾撅級銆乣test_graph_decay.py`锛堟椂闂磋“鍑忔帓搴忥級鍩虹涓婏紝鏂板 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l2_timeline_summary_respects_time_range`锛岄獙璇?`MemoryService.timeline_summary` 鍚堝苟 `start_time/end_time` 鍚庝粎鎽樿鏈€杩戜袱灏忔椂鍐呯殑浜嬩欢锛堟帓闄ゆ棭浜庣獥鍙ｇ殑鈥滄棭涓?璧峰簥鈥濓級銆? 
-  - v0.6 鏂板瀹夊叏鎶ゆ爮瀹炵幇锛堜唬鐮?+ 娴嬭瘯宸茶惤鍦帮級锛? 
-      - 鍦?`application/config.py` 涓紩鍏ョ‖涓婇檺甯搁噺锛歚SEARCH_TOPK_HARD_LIMIT`銆乣GRAPH_MAX_HOPS_HARD_LIMIT`銆乣GRAPH_NEIGHBOR_CAP_HARD_LIMIT`锛屽苟鍦?`get_graph_settings` 涓 YAML 涓殑 `max_hops`/`neighbor_cap_per_seed` 鍋?clamp锛岄槻姝㈤厤缃璁捐繃澶э紱  
-      - 鍦?`application/runtime_config.py.set_graph_params` 涓杩愯鏃惰鐩栫殑 `max_hops`/`neighbor_cap_per_seed` 鍋氬悓鏍?clamp锛岀‘淇?API `/config/graph` 鏃犳硶绐佺牬瀹夊叏涓婇檺锛? 
-      - 鍦?`MemoryService.search` 涓鍏ュ弬 `topk` 鍋氱‖涓婇檺瑁佸壀锛堟渶浣?1锛屾渶楂?`SEARCH_TOPK_HARD_LIMIT`锛夛紝閬垮厤鍗曟鏌ヨ鎷夊彇杩囧缁撴灉鍘嬪灝涓嬫父锛? 
-      - 鏂板鍗曟祴 `tests/unit/test_v06_safety_limits.py` 楠岃瘉 topk clamp 涓?graph override clamp 琛屼负锛屼綔涓?v0.6 闃叉姢灞傜殑鍥炲綊閿氱偣銆? 
-  - 鐞嗚瀵归綈锛氭柊澧?`docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/2. 瑙勫垝灞傦紙How over time锛?璁板繂妫€绱笌鎺ㄧ悊瀵规爣娓呭崟.md`锛屽皢 L1鈥揕5 22 涓绱?鎺ㄧ悊鍦烘櫙浣滀负 v1.0 瀵规爣閿氱偣锛涙湰妯″潡 PROCESS 宸插紩鐢ㄨ娓呭崟浣滀负缁堟€侀獙鏀舵爣鍑嗐€? 
-  - 鍏ㄩ噺娴嬭瘯锛?025-11-30锛夛細鍦ㄦ湰鍦?`.venv` 鐜涓嬭繍琛?`PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 ../../.venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`锛岀粨鏋滀负 **188 passed, 1 skipped, 3 warnings**锛屽寘鎷柊鍔犵殑 v0.6 瀹夊叏涓庢绱㈢敤渚嬩互鍙婄湡瀹炴湰鍦?embedding 妯″瀷杩為€氭€ф祴璇曪紙`test_embedding_connectivity`锛夊潎涓虹豢鑹诧紝鏍囪 v0.6 闃舵宸ョ▼鏀跺熬瀹屾垚銆?
+- 当前进展（2025-11-30）：  
+  - 配置与运行时：`config/memory.config.yaml` 与 `config/runtime_overrides.json` 已给出图扩展安全默认值：`max_hops`=2（override）、`neighbor_cap_per_seed`≈9、`rel_whitelist` 精简到 APPEARS_IN/SAID_BY/LOCATED_IN/DESCRIBES/TEMPORAL_NEXT/EQUIVALENCE/EXECUTED/CO_OCCURS，且默认 `restrict_to_domain=True`；`application.config.get_graph_settings` 与 `MemoryService.search`/`_graph.expand_neighbors` 已统一使用这些参数，并纳入搜索缓存签名，保证切换时无脏缓存。  
+  - 隔离与风控：`memory.config.yaml` 中 search.scoping 默认 `default_scope=global`，但通过 `runtime_overrides.scoping` 将运行时默认收紧为 domain 级；图扩展默认 `restrict_to_user=True/restrict_to_domain=True`，结合 overrides 与 `allow_cross_*` 控制特殊诊断场景；单测 `test_qdrant_filter_user_domain.py`、`test_graph_scope_restriction_inmem.py`、`test_scoping_fallback.py` 已验证 user/domain/scope 行为无回归。  
+  - L1/L2 Retrieval 覆盖映射：  
+    - L1 类（基础事实）：  
+      - “我去了哪些地方”类 → 新增 `MemoryService.list_places_by_time_range` 聚合接口，单测 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l1_list_places_by_time_range_basic` 使用 InMemVectorStore 构造不同时刻/地点的 episodic 记忆，验证在给定时间窗口内仅返回超市/家而不包含更早的酒店；  
+      - 其他基础检索 → `test_graph_api_endpoints.py`（segments/events/places/timeslices/timeline 端点）、`test_object_search.py`（按对象检索片段）、`test_filters_time_entities.py`（时间+实体过滤）。  
+    - L2 类（时序/状态）：  
+      - “回家后做的第一件事/玩手机多久”类 → 在原有 `test_timeline_summary.py::test_timeline_summary_basic`（时间顺序摘要 + 邻居）、`test_graph_event_relations.py`（NEXT_EVENT 链）、`test_graph_decay.py`（时间衰减排序）基础上，新增 `tests/unit/test_v06_retrieval_l1_l2.py::test_v06_l2_timeline_summary_respects_time_range`，验证 `MemoryService.timeline_summary` 合并 `start_time/end_time` 后仅摘要最近两小时内的事件（排除早于窗口的“早上 起床”）。  
+  - v0.6 新增安全护栏实现（代码 + 测试已落地）：  
+      - 在 `application/config.py` 中引入硬上限常量：`SEARCH_TOPK_HARD_LIMIT`、`GRAPH_MAX_HOPS_HARD_LIMIT`、`GRAPH_NEIGHBOR_CAP_HARD_LIMIT`，并在 `get_graph_settings` 中对 YAML 中的 `max_hops`/`neighbor_cap_per_seed` 做 clamp，防止配置误设过大；  
+      - 在 `application/runtime_config.py.set_graph_params` 中对运行时覆盖的 `max_hops`/`neighbor_cap_per_seed` 做同样 clamp，确保 API `/config/graph` 无法突破安全上限；  
+      - 在 `MemoryService.search` 中对入参 `topk` 做硬上限裁剪（最低 1，最高 `SEARCH_TOPK_HARD_LIMIT`），避免单次查询拉取过多结果压垮下游；  
+      - 新增单测 `tests/unit/test_v06_safety_limits.py` 验证 topk clamp 与 graph override clamp 行为，作为 v0.6 防护层的回归锚点。  
+  - 理论对齐：新增 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md`，将 L1–L5 22 个检索/推理场景作为 v1.0 对标锚点；本模块 PROCESS 已引用该清单作为终态验收标准。  
+  - 全量测试（2025-11-30）：在本地 `.venv` 环境下运行 `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 ../../.venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`，结果为 **188 passed, 1 skipped, 3 warnings**，包括新加的 v0.6 安全与检索用例以及真实本地 embedding 模型连通性测试（`test_embedding_connectivity`）均为绿色，标记 v0.6 阶段工程收尾完成。
 
-### v0.7 鎬ц兘涓庢帹鐞嗗嚭鍙ｏ紙瀹屾垚锛?
-- 鐩爣锛圵hy锛夛細鍦?v0.6 宸插畨鍏ㄥ彲鎺х殑鍓嶆彁涓嬶紝闀垮嚭**灏戦噺楂樹环鍊肩殑瑙ｉ噴鍨?API**锛屽苟涓鸿繖浜涙帹鐞嗚鍥惧鍔犺交閲忕紦瀛樹笌鍩烘湰鎸囨爣锛岄伩鍏嶅皬瑙勬ā瀹㈡埛鍦烘櫙涓嬬殑鎬ц兘/鎴愭湰澶辨帶銆? 
-- 瑙勫垝鎷嗗垎锛?
-  - **v0.7a 瑙ｉ噴鍨?API锛圠3 鏈€灏忛棴鐜級**  
-    - 鍦烘櫙 A锛氥€屾垜鍜?Alice 鏄€庝箞璁よ瘑鐨勶紵銆? 
-      - GraphService 鏂板 `explain_first_meeting(tenant_id, me_id, other_id)`锛氬熀浜?Neo4j 鏌ヨ涓や汉鏈€鏃╁叡鍚屽嚭鐜扮殑 Event锛坄(me)-[:INVOLVES]->(e)<-[:INVOLVES]-(other)`锛屾寜鏃堕棿鎺掑簭锛夛紝杩斿洖 `{event_id, t_abs_start, place_id, summary, evidence_ids}`銆? 
-      - API 灞傛柊澧?`/graph/v0/explain/first_meeting` 绔偣锛屼緵涓婂眰 LLM/UI 璋冪敤銆? 
-      - 娴嬭瘯锛? 
-        - 鍗曞厓锛氫娇鐢?MockNeo4jStore 鏋勯€犲皯閲?Event/INVOLVES锛岄獙璇佹壘鍒版渶鏃╁叡鍚屼簨浠躲€佹棤鍏卞悓浜嬩欢鏃惰繑鍥炵ǔ瀹氱殑鈥滄棤缁撴灉鈥濈粨鏋勩€? 
-        - 闆嗘垚锛氬皬鍨?Neo4j 鑴氭湰锛坄scripts/test_neo4j_explain_first_meeting.py`锛夊啓鍏ユ牱渚嬪浘骞堕獙璇?explain 杈撳嚭銆? 
-    - 鍦烘櫙 B锛氥€岃繖涓簨浠?缁撹鐨勮瘉鎹摼鏄粈涔堬紵銆? 
-      - GraphService 鏂板 `explain_event_evidence(tenant_id, event_id)`锛氭部 `SUPPORTED_BY`/`INVOLVES`/`OCCURS_AT`/`COVERS_*` 绛夎竟锛岃繑鍥?`{event, entities, place, timeslices, evidences, utterances}` 缁撴瀯鍖栬瘉鎹摼銆? 
-      - API 灞傛柊澧?`/graph/v0/explain/event` 绔偣锛屼綔涓衡€滆瘉鎹摼瑙ｉ噴鈥濇爣鍑嗗叆鍙ｃ€? 
-      - 娴嬭瘯锛? 
-        - 鍗曞厓锛歁ock 鍥句腑鏋勯€犵畝鍗曚簨浠?+ 璇佹嵁鍏崇郴锛岄獙璇?explain 缁撴灉涓庡簳灞傝矾寰勪竴鑷淬€? 
-        - 闆嗘垚锛歂eo4j 灏忓浘鑴氭湰鍐欏叆涓€鏉′簨浠堕摼锛岄獙璇?explain 杈撳嚭瀹屾暣銆佸彲鍥炴函銆? 
-  - **v0.7b 瑙ｉ噴瑙嗗浘缂撳瓨涓庢寚鏍囷紙Explain 缂撳瓨锛?*  
-    - 涓轰笂杩拌В閲?API 澧炲姞鐙珛鐨?LRU 鍐呭瓨缂撳瓨锛歬ey 浣跨敤 `(tenant_id, me_id, other_id)` 鎴?`(tenant_id, event_id)` + 鐗堟湰鍙凤紝TTL 榛樿涓?5鈥?5 鍒嗛挓锛屽彲鐢辩幆澧冨彉閲忔帶鍒讹紱浠呭 explain API 鐢熸晥锛屼笉淇敼鎼滅储/鍥炬墿灞曠紦瀛樸€? 
-    - 鍦?`application/metrics` 涓柊澧炴寚鏍囷細  
-      - `explain_first_meeting_total{status}`銆乣explain_event_evidence_total{status}`锛? 
-      - `explain_cache_hits_total`/`explain_cache_misses_total`锛? 
-      - 寤惰繜鍒嗗竷锛歚explain_latency_ms_bucket`銆? 
-    - 娴嬭瘯锛? 
-      - 鍗曞厓锛氭瀯閫犳槀璐?store stub锛岄噸澶嶈皟鐢?explain锛岄獙璇佺浜屾璧峰懡涓紦瀛樹笖搴曞眰鍙璋冪敤涓€娆★紱TTL 鍒版湡鍚庨噸鏂拌闂細鍐嶆瑙﹀彂搴曞眰鏌ヨ銆? 
-      - 鎬ц兘锛氬湪灏忓浘涓婃祴 explain 鍦ㄦ湁/鏃犵紦瀛樻儏鍐典笅鐨勫钩鍧囧欢杩燂紝璁板綍涓?v0.7 鎬ц兘鍩虹嚎銆? 
-  - **v0.7c 瀵煎嚭/娓呯悊瑙嗗浘鐨勮交閲忔€ц兘涓庡彲闈犳€?*  
-    - 瀵煎嚭锛氬湪宸叉湁 TTL/瀵煎嚭 API 鍩虹涓婂鍔犳父鏍囧紡鎵瑰鐞嗗鍑?(s,r,o,t)锛屾敮鎸?`batch_size/cursor/max_duration_ms`锛岄伩鍏嶅ぇ鍥句竴娆℃€ф壂鍏ㄥ簱锛涘厑璁?tenant/time_range/rel_whitelist 杩囨护锛屾湇鍔′簬绂荤嚎鎺ㄧ悊璁粌銆? 
-    - 娓呯悊锛氫负 TTL 娓呯悊浠诲姟澧炲姞鍗曟鍒犻櫎涓婇檺涓庣畝鍗曢噸璇?鍥為€€绛栫暐锛岄伩鍏嶆竻鐞嗕綔涓氶暱鏃堕棿閿佽〃鎴栧紓甯镐腑鏂€? 
-    - 鎸囨爣锛歚ttl_cleanup_total{status}`銆乣ttl_cleanup_duration_ms`銆乣graph_export_batches_total`銆乣graph_export_last_batch_size`銆? 
-  - 楠屾敹锛圚ow/Done锛夛細  
-  - v0.7a锛氫袱鏉¤В閲婂瀷 API 鍦ㄥ崟鍏?+ Neo4j 灏忓浘闆嗘垚娴嬭瘯涓嬪潎閫氳繃锛岃兘绋冲畾鍥炵瓟 L3 鍦烘櫙锛堥娆＄浉閬囥€佽瘉鎹摼瑙ｉ噴锛夛紱  
-  - v0.7b锛欵xplain 缂撳瓨鍛戒腑鐜囦笌寤惰繜鎸囨爣娓呮櫚鍙锛岀紦瀛樺叧闂椂琛屼负涓?v0.6 瀹屽叏涓€鑷达紱  
-  - v0.7c锛氬鍑?娓呯悊鑴氭湰鍦ㄥ皬鍥句笂閫氳繃锛屽鍑烘敮鎸佹父鏍囦笌杩囨护锛屾竻鐞嗕换鍔℃湁涓婇檺涓庨噸璇曪紝涓嶅嚭鐜版槑鏄炬€ц兘鍥為€€鎴栬祫婧愬嘲鍊煎紓甯搞€? 
-- 闃舵杩涘睍锛?025-12-01锛夛細  
-  - 宸插畬鎴?v0.7a 瑙ｉ噴鍨?API锛? 
-    - GraphService 鏂板 `explain_first_meeting` 涓?`explain_event_evidence`锛屽苟鍦?`Neo4jStore` 涓疄鐜板搴旂殑 `query_first_meeting` / `query_event_evidence` 鏌ヨ锛? 
-    - API 灞傛柊澧?`/graph/v0/explain/first_meeting` 涓?`/graph/v0/explain/event/{event_id}` 绔偣锛岄泦鎴愮粺涓€閴存潈涓庡浘鎸囨爣涓婃姤锛? 
-  - 娴嬭瘯楠岃瘉锛? 
-    - 鍗曞厓娴嬭瘯锛歚tests/unit/test_graph_explain_service.py` 涓庢墿灞曞悗鐨?`tests/unit/test_graph_api_endpoints.py` 鍏?20 涓敤渚嬶紝鍦ㄦ湰鍦?`.venv` 鐜涓嬭繍琛? 
-      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 鍏ㄩ儴閫氳繃锛? 
-    - 闆嗘垚鑴氭湰锛歚scripts/test_neo4j_explain_first_meeting.py` 鍦ㄧ湡瀹?Neo4j 鐜涓嬫瀯閫犳渶灏忓浘锛堥娆＄浉閬?+ 璇佹嵁閾撅級锛岄獙璇?`GraphService` explain 绯诲垪鏂规硶鍦ㄧ鍒扮閾捐矾涓婄殑姝ｇ‘鎬э紙闇€鎵嬪姩杩愯锛夈€?
-  - 宸插惎鍔ㄥ苟鎺ㄨ繘 v0.7b Explain 缂撳瓨涓庢寚鏍囷細  
-    - 鍦?`GraphService` 鍐呴儴鏂板 explain 涓撶敤 LRU 缂撳瓨锛? 
-      - 閫氳繃鐜鍙橀噺 `GRAPH_EXPLAIN_CACHE_ENABLED`銆乣GRAPH_EXPLAIN_CACHE_TTL_SECONDS`銆乣GRAPH_EXPLAIN_CACHE_MAX_ENTRIES` 鎺у埗寮€鍏炽€乀TL 涓庡閲忥紱  
-      - 缂撳瓨閿尯鍒嗛娆＄浉閬囦笌浜嬩欢璇佹嵁閾撅紙`first_meeting|tenant=...|me=...|other=...` / `event_evidence|tenant=...|event=...`锛夛紝閲囩敤绾跨▼瀹夊叏鐨?`OrderedDict` + `RLock` 瀹炵幇 LRU锛? 
-    - Explain 鍏ュ彛鍦ㄥ懡涓紦瀛樻椂涓嶅啀璁块棶 Neo4jStore锛屼粎杩斿洖缁撴瀯鍖栫粨鏋滃壇鏈紝鍚屾椂閫氳繃 `metrics.inc` 璁板綍 `explain_cache_hits_total`銆乣explain_cache_misses_total` 涓?`explain_cache_evictions_total`锛岀粨鍚堟棦鏈?`memory_graph_requests_endpoint_total` 涓?`memory_graph_latency_ms_*` 鎸囨爣锛屽彲浠ユ帹瀵?explain 瑙嗗浘鐨勫懡涓巼涓庡欢杩熷垎甯冿紱  
-    - 鍗曞厓娴嬭瘯鎵╁睍锛歚tests/unit/test_graph_explain_service.py` 鏂板缂撳瓨鐩稿叧鐢ㄤ緥锛屽湪鏈湴 `.venv` 鐜涓嬭繍琛? 
-      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 鐜版湁 22 涓敤渚嬪叏閮ㄩ€氳繃锛岄獙璇?explain 鍦ㄥ惎鐢ㄧ紦瀛樻椂绗簩娆¤皟鐢ㄤ笉浼氶噸澶嶈Е鍙戝簳灞?store 鏌ヨ銆?
-  - 宸插畬鎴?v0.7c 瀵煎嚭/娓呯悊澧炲己锛?025-12-01锛夛細  
-    - 瀵煎嚭瑙嗗浘澧炲己锛? 
-      - 鍦?`Neo4jStore.export_srot` 涓鍔犳父鏍囧紡鍒嗛〉鑳藉姏鍜岀畝鍗曡繃婊わ細鏀寔 `cursor`锛堝熀浜?`subject` id 鐨勭畝鍗曟父鏍囷級銆乣limit`銆乣rel_types` 涓?`min_confidence`锛岃繑鍥?`{"items": [...], "next_cursor": str|None}`锛屽苟鍦?API `/graph/v0/admin/export_srot` 涓€忓嚭锛? 
-      - 褰撳墠瀹炵幇涓衡€滄寜 subject 鍗囧簭瀵煎嚭銆佹瘡娆℃渶澶?limit 鏉♀€濈殑杞婚噺杩唬鐗堬紝婊¤冻灏忚妯″浘璋辩殑绂荤嚎瀵煎嚭涓庡鐢紝鍦ㄥ悗缁?v1.0 闃舵鍙寜闇€瑕佽ˉ鍏呮椂闂寸獥鍙ｇ瓑鏇寸粏绮掑害杩囨护锛? 
-    - TTL 娓呯悊涓庢寚鏍囷細  
-      - 淇濇寔 `cleanup_expired` 鍗曟鍒犻櫎涓婇檺锛堣妭鐐?杈瑰垎鍒彈 `limit` 绾︽潫锛夛紝閬垮厤涓€娆℃€у垹闄よ繃澶氳褰曪紱  
-      - 鍦?API 灞?`graph_ttl_cleanup` 涓紩鍏?`record_ttl_cleanup` + `add_graph_latency("ttl.cleanup", ...)`锛岃褰?dry_run / 姝ｅ父 / error 涓夌鐘舵€佺殑娆℃暟鍙婄疮璁″垹闄ょ殑鑺傜偣/杈规暟閲忥紱  
-      - `metrics.as_prometheus_text` 涓鍔?`memory_ttl_cleanup_total{status=...}`銆乣memory_ttl_cleanup_nodes_total`銆乣memory_ttl_cleanup_edges_total` 鎸囨爣瀵煎嚭锛屼究浜庡湪 Prometheus/Grafana 涓瀵?TTL 娓呯悊鐨勯鐜囧拰寮哄害锛? 
-    - 娴嬭瘯锛? 
-      - 鏇存柊 `tests/unit/test_graph_ttl_export_api.py` 浠ラ€傞厤鏂扮殑 `export_srot` 杩斿洖缁撴瀯锛堝寘鍚?`items` 鍜?`next_cursor`锛夛紝骞跺湪鏈湴 `.venv` 鐜涓嬬敤  
-        `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_ttl_export_api.py -q --disable-warnings` 楠岃瘉 API 灞傚吋瀹规€э紙褰撳墠 2/2 鐢ㄤ緥閫氳繃锛夈€? 
-  - 鍏ㄩ噺鍥炲綊锛?025-12-01锛夛細  
-    - 鍦ㄦ湰鍦?`.venv` 鐜涓嬫墽琛? 
-      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`锛岀粨鏋?**197 passed, 1 skipped, 3 warnings**锛? 
-    - 璺宠繃鐢ㄤ緥涓洪泦鎴?LLM/澶栭儴鏈嶅姟鐩稿叧鏍囪锛堥渶鐪熷疄瀵嗛挜鐜锛夛紝鍏朵綑 Graph/Neo4j/Qdrant/TTL/瀵煎嚭/Explain 鐩稿叧鍗曞厓涓庨泦鎴愭祴璇曞叏閮ㄩ€氳繃锛屾爣璁?v0.7 闃舵鎬ц兘涓庢帹鐞嗗嚭鍙ｈ兘鍔涢獙鏀跺畬鎴愩€?
+### v0.7 性能与推理出口（完成）
+- 目标（Why）：在 v0.6 已安全可控的前提下，长出**少量高价值的解释型 API**，并为这些推理视图增加轻量缓存与基本指标，避免小规模客户场景下的性能/成本失控。  
+- 规划拆分：
+  - **v0.7a 解释型 API（L3 最小闭环）**  
+    - 场景 A：「我和 Alice 是怎么认识的？」  
+      - GraphService 新增 `explain_first_meeting(tenant_id, me_id, other_id)`：基于 Neo4j 查询两人最早共同出现的 Event（`(me)-[:INVOLVES]->(e)<-[:INVOLVES]-(other)`，按时间排序），返回 `{event_id, t_abs_start, place_id, summary, evidence_ids}`。  
+      - API 层新增 `/graph/v0/explain/first_meeting` 端点，供上层 LLM/UI 调用。  
+      - 测试：  
+        - 单元：使用 MockNeo4jStore 构造少量 Event/INVOLVES，验证找到最早共同事件、无共同事件时返回稳定的“无结果”结构。  
+        - 集成：小型 Neo4j 脚本（`scripts/test_neo4j_explain_first_meeting.py`）写入样例图并验证 explain 输出。  
+    - 场景 B：「这个事件/结论的证据链是什么？」  
+      - GraphService 新增 `explain_event_evidence(tenant_id, event_id)`：沿 `SUPPORTED_BY`/`INVOLVES`/`OCCURS_AT`/`COVERS_*` 等边，返回 `{event, entities, place, timeslices, evidences, utterances}` 结构化证据链。  
+      - API 层新增 `/graph/v0/explain/event` 端点，作为“证据链解释”标准入口。  
+      - 测试：  
+        - 单元：Mock 图中构造简单事件 + 证据关系，验证 explain 结果与底层路径一致。  
+        - 集成：Neo4j 小图脚本写入一条事件链，验证 explain 输出完整、可回溯。  
+  - **v0.7b 解释视图缓存与指标（Explain 缓存）**  
+    - 为上述解释 API 增加独立的 LRU 内存缓存：key 使用 `(tenant_id, me_id, other_id)` 或 `(tenant_id, event_id)` + 版本号，TTL 默认为 5–15 分钟，可由环境变量控制；仅对 explain API 生效，不修改搜索/图扩展缓存。  
+    - 在 `application/metrics` 中新增指标：  
+      - `explain_first_meeting_total{status}`、`explain_event_evidence_total{status}`；  
+      - `explain_cache_hits_total`/`explain_cache_misses_total`；  
+      - 延迟分布：`explain_latency_ms_bucket`。  
+    - 测试：  
+      - 单元：构造昂贵 store stub，重复调用 explain，验证第二次起命中缓存且底层只被调用一次；TTL 到期后重新访问会再次触发底层查询。  
+      - 性能：在小图上测 explain 在有/无缓存情况下的平均延迟，记录为 v0.7 性能基线。  
+  - **v0.7c 导出/清理视图的轻量性能与可靠性**  
+    - 导出：在已有 TTL/导出 API 基础上增加游标式批处理导出 (s,r,o,t)，支持 `batch_size/cursor/max_duration_ms`，避免大图一次性扫全库；允许 tenant/time_range/rel_whitelist 过滤，服务于离线推理训练。  
+    - 清理：为 TTL 清理任务增加单次删除上限与简单重试/回退策略，避免清理作业长时间锁表或异常中断。  
+    - 指标：`ttl_cleanup_total{status}`、`ttl_cleanup_duration_ms`、`graph_export_batches_total`、`graph_export_last_batch_size`。  
+  - 验收（How/Done）：  
+  - v0.7a：两条解释型 API 在单元 + Neo4j 小图集成测试下均通过，能稳定回答 L3 场景（首次相遇、证据链解释）；  
+  - v0.7b：Explain 缓存命中率与延迟指标清晰可见，缓存关闭时行为与 v0.6 完全一致；  
+  - v0.7c：导出/清理脚本在小图上通过，导出支持游标与过滤，清理任务有上限与重试，不出现明显性能回退或资源峰值异常。  
+- 阶段进展（2025-12-01）：  
+  - 已完成 v0.7a 解释型 API：  
+    - GraphService 新增 `explain_first_meeting` 与 `explain_event_evidence`，并在 `Neo4jStore` 中实现对应的 `query_first_meeting` / `query_event_evidence` 查询；  
+    - API 层新增 `/graph/v0/explain/first_meeting` 与 `/graph/v0/explain/event/{event_id}` 端点，集成统一鉴权与图指标上报；  
+  - 测试验证：  
+    - 单元测试：`tests/unit/test_graph_explain_service.py` 与扩展后的 `tests/unit/test_graph_api_endpoints.py` 共 20 个用例，在本地 `.venv` 环境下运行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 全部通过；  
+    - 集成脚本：`scripts/test_neo4j_explain_first_meeting.py` 在真实 Neo4j 环境下构造最小图（首次相遇 + 证据链），验证 `GraphService` explain 系列方法在端到端链路上的正确性（需手动运行）。 
+  - 已启动并推进 v0.7b Explain 缓存与指标：  
+    - 在 `GraphService` 内部新增 explain 专用 LRU 缓存：  
+      - 通过环境变量 `GRAPH_EXPLAIN_CACHE_ENABLED`、`GRAPH_EXPLAIN_CACHE_TTL_SECONDS`、`GRAPH_EXPLAIN_CACHE_MAX_ENTRIES` 控制开关、TTL 与容量；  
+      - 缓存键区分首次相遇与事件证据链（`first_meeting|tenant=...|me=...|other=...` / `event_evidence|tenant=...|event=...`），采用线程安全的 `OrderedDict` + `RLock` 实现 LRU；  
+    - Explain 入口在命中缓存时不再访问 Neo4jStore，仅返回结构化结果副本，同时通过 `metrics.inc` 记录 `explain_cache_hits_total`、`explain_cache_misses_total` 与 `explain_cache_evictions_total`，结合既有 `memory_graph_requests_endpoint_total` 与 `memory_graph_latency_ms_*` 指标，可以推导 explain 视图的命中率与延迟分布；  
+    - 单元测试扩展：`tests/unit/test_graph_explain_service.py` 新增缓存相关用例，在本地 `.venv` 环境下运行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_explain_service.py modules/memory/tests/unit/test_graph_api_endpoints.py -q --disable-warnings` 现有 22 个用例全部通过，验证 explain 在启用缓存时第二次调用不会重复触发底层 store 查询。 
+  - 已完成 v0.7c 导出/清理增强（2025-12-01）：  
+    - 导出视图增强：  
+      - 在 `Neo4jStore.export_srot` 中增加游标式分页能力和简单过滤：支持 `cursor`（基于 `subject` id 的简单游标）、`limit`、`rel_types` 与 `min_confidence`，返回 `{"items": [...], "next_cursor": str|None}`，并在 API `/graph/v0/admin/export_srot` 中透出；  
+      - 当前实现为“按 subject 升序导出、每次最多 limit 条”的轻量迭代版，满足小规模图谱的离线导出与复用，在后续 v1.0 阶段可按需要补充时间窗口等更细粒度过滤；  
+    - TTL 清理与指标：  
+      - 保持 `cleanup_expired` 单次删除上限（节点/边分别受 `limit` 约束），避免一次性删除过多记录；  
+      - 在 API 层 `graph_ttl_cleanup` 中引入 `record_ttl_cleanup` + `add_graph_latency("ttl.cleanup", ...)`，记录 dry_run / 正常 / error 三种状态的次数及累计删除的节点/边数量；  
+      - `metrics.as_prometheus_text` 中增加 `memory_ttl_cleanup_total{status=...}`、`memory_ttl_cleanup_nodes_total`、`memory_ttl_cleanup_edges_total` 指标导出，便于在 Prometheus/Grafana 中观察 TTL 清理的频率和强度；  
+    - 测试：  
+      - 更新 `tests/unit/test_graph_ttl_export_api.py` 以适配新的 `export_srot` 返回结构（包含 `items` 和 `next_cursor`），并在本地 `.venv` 环境下用  
+        `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_graph_ttl_export_api.py -q --disable-warnings` 验证 API 层兼容性（当前 2/2 用例通过）。  
+  - 全量回归（2025-12-01）：  
+    - 在本地 `.venv` 环境下执行  
+      `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests -q --disable-warnings`，结果 **197 passed, 1 skipped, 3 warnings**；  
+    - 跳过用例为集成 LLM/外部服务相关标记（需真实密钥环境），其余 Graph/Neo4j/Qdrant/TTL/导出/Explain 相关单元与集成测试全部通过，标记 v0.7 阶段性能与推理出口能力验收完成。 
 
-### v0.8 妫€绱㈠鏍?L1鈥揕3锛堝畬鎴愶紝2025-12-02锛?
-- **鑼冨洿**锛氬湪涓嶆柊澧為噸鍨?API 鐨勫墠鎻愪笅锛屽埄鐢ㄧ幇鏈?MemoryService helper锛坄list_places_by_time_range` / `entity_event_anchor` / `search` / `search_graph`锛変笌 InMem 瀛樺偍锛屼负 L1鈥揕3 涓殑浠ｈ〃鎬ч棶棰樻瀯閫犳渶灏忓悎鎴愬浘鏁版嵁骞跺仛闆嗘垚楠岃瘉銆? 
-- **瀹炵幇锛圵hat/How锛?*锛? 
-  - 鏂板闆嗘垚娴嬭瘯 `modules/memory/tests/integration/test_retrieval_l1_l3_scenarios.py`锛岃鐩栵細  
-    - **L1-1銆屾煇涓椂闂磋寖鍥村唴鎴戝幓浜嗗摢浜涘湴鏂癸紵銆?*  
-      - `test_l1_places_by_time_range_basic`锛氬啓鍏?3 鏉?episodic 鏂囨湰锛堝叾涓?2 鏉″湪鏃堕棿绐楀唴锛夛紝璋冪敤 `MemoryService.list_places_by_time_range(...)`锛屽熀浜?`metadata.entities` 涓殑 `place:*` 鏍囩鑱氬悎骞跺幓閲嶏紝楠岃瘉鍙繑鍥炴椂闂寸獥鍐呯殑鍦扮偣銆? 
-    - **L1-4銆屾槰澶╀笅鍗堣窡鎴戝紑浼氱殑浜烘槸璋侊紵銆?*  
-      - `test_l1_meeting_participants_via_search`锛氬啓鍏ヤ竴鏉″甫 `event_type="meeting"` 涓?`entities=["person:me","person:alice","person:bob"]` 鐨勪簨浠讹紝浣跨敤 `search(...)` + `SearchFilters(time_range, user_id, memory_domain)` 鍙洖绉嶅瓙浜嬩欢锛岀劧鍚庡湪娴嬭瘯涓粠 `metadata.entities` 涓娊鍙栧弬浼氫汉闆嗗悎锛岄獙璇佺粨鏋滀笌棰勬湡涓€鑷淬€? 
-    - **L2锛堟椂搴?鐘舵€侀敋瀹氾級浠ｈ〃鍦烘櫙**  
-      - `test_l2_entity_event_anchor_inmem`锛氬湪鐪熷疄 `InMemVectorStore` 涓婂啓鍏?鈥滅敺瀛愪笅鐝洖鍒板鈥濃€滅敺瀛愬洖瀹跺悗鎵撳紑鐢佃鈥?涓ゆ潯 episodic 鏂囨湰锛岃皟鐢?`entity_event_anchor(entity="鐢峰瓙", action="鍥炲埌瀹?)`锛岄獙璇佽繑鍥?triples 涓?`time_range` 瀛楁鍙敤锛堜粠 episodic metadata 娲剧敓锛夛紝璇佹槑瀹炰綋+鍔ㄤ綔鍙鏃堕棿閿氬畾銆? 
-    - **L3-11銆岀粡甯稿拰 Bob 涓€璧峰嚭鐜扮殑鎴寸溂闀滅殑鐢蜂汉銆?*  
-      - `test_l3_cooccurs_partner_for_bob`锛氬啓鍏?3 涓鑹茶妭鐐癸紙Bob/鎴寸溂闀滅殑鐢蜂汉/鍏朵粬鏈嬪弸锛変笌涓ゆ潯 `co_occurs` 杈癸紙鏉冮噸 3.0 vs 1.0锛夛紝閫氳繃 `MemoryService.search_graph(...)` 浠?Bob 浣滀负绉嶅瓙銆乣rel_whitelist=["CO_OCCURS"]` 灞曞紑閭诲眳锛岄獙璇佹潈閲嶆渶楂樼殑閭诲眳瀵瑰簲鈥滄埓鐪奸暅鐨勭敺浜衡€濄€? 
-- **楠岃瘉锛圱est锛?*锛? 
-  - 鍦ㄦ湰鍦?`.venv` 鐜涓嬫墽琛岋細  
+### v0.8 检索对标 L1–L3（完成，2025-12-02）
+- **范围**：在不新增重型 API 的前提下，利用现有 MemoryService helper（`list_places_by_time_range` / `entity_event_anchor` / `search` / `search_graph`）与 InMem 存储，为 L1–L3 中的代表性问题构造最小合成图数据并做集成验证。  
+- **实现（What/How）**：  
+  - 新增集成测试 `modules/memory/tests/integration/test_retrieval_l1_l3_scenarios.py`，覆盖：  
+    - **L1-1「某个时间范围内我去了哪些地方？」**  
+      - `test_l1_places_by_time_range_basic`：写入 3 条 episodic 文本（其中 2 条在时间窗内），调用 `MemoryService.list_places_by_time_range(...)`，基于 `metadata.entities` 中的 `place:*` 标签聚合并去重，验证只返回时间窗内的地点。  
+    - **L1-4「昨天下午跟我开会的人是谁？」**  
+      - `test_l1_meeting_participants_via_search`：写入一条带 `event_type="meeting"` 与 `entities=["person:me","person:alice","person:bob"]` 的事件，使用 `search(...)` + `SearchFilters(time_range, user_id, memory_domain)` 召回种子事件，然后在测试中从 `metadata.entities` 中抽取参会人集合，验证结果与预期一致。  
+    - **L2（时序/状态锚定）代表场景**  
+      - `test_l2_entity_event_anchor_inmem`：在真实 `InMemVectorStore` 上写入 “男子下班回到家”“男子回家后打开电视” 两条 episodic 文本，调用 `entity_event_anchor(entity="男子", action="回到家")`，验证返回 triples 中 `time_range` 字段可用（从 episodic metadata 派生），证明实体+动作可被时间锚定。  
+    - **L3-11「经常和 Bob 一起出现的戴眼镜的男人」**  
+      - `test_l3_cooccurs_partner_for_bob`：写入 3 个角色节点（Bob/戴眼镜的男人/其他朋友）与两条 `co_occurs` 边（权重 3.0 vs 1.0），通过 `MemoryService.search_graph(...)` 以 Bob 作为种子、`rel_whitelist=["CO_OCCURS"]` 展开邻居，验证权重最高的邻居对应“戴眼镜的男人”。  
+- **验证（Test）**：  
+  - 在本地 `.venv` 环境下执行：  
     - `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/integration/test_retrieval_l1_l3_scenarios.py -q --disable-warnings`  
-  - 缁撴灉锛?*4 passed, 0 failed**锛岀敤鏃剁害 0.12s锛屼緷璧栦粎涓?InMemVectorStore / InMemGraphStore / InMemAuditStore锛堟棤闇€鐪熷疄 Neo4j/Qdrant锛夈€? 
-- **闃舵璇勪及锛圵hy OK & 椋庨櫓鐐癸級**锛? 
-  - 瀵规爣娓呭崟涓?L1鈥揕3 鐨勪唬琛ㄦ€ч棶棰橈紝宸茬粡鍦ㄢ€滃皬鍥?+ 绾?Python鈥濈幆澧冧笅璇佹槑锛? 
-    - Schema + MemoryService 鐜版湁瀛楁瓒充互琛ㄨ揪杩欎簺妫€绱?鎺ㄧ悊璺緞锛? 
-    - 鏃犻渶淇敼鏍稿績涓氬姟閫昏緫锛屼粎閫氳繃缁勫悎宸叉湁 API 鍗冲彲瀹屾垚妫€绱€? 
-  - 宸叉樉寮忓姞鍏モ€滃惁瀹氶€昏緫鈥濇柇瑷€锛堜緥濡傛椂闂寸獥澶栧湴鐐逛笉搴斿嚭鐜帮級锛岄槻姝㈣繃婊ら€昏緫鈥滄斁姘粹€濄€? 
-  - 椋庨櫓涓庢敼杩涙柟鍚戯紙鍦?v0.9 鍙婁箣鍚庡鐞嗭級锛? 
-    - 褰撳墠 L2 娴嬭瘯浠嶅亸鍚戔€滅粷瀵规椂闂存彁鍙栤€濓紙鍩轰簬鏂囨湰 + timestamp锛夛紝灏氭湭楠岃瘉鈥滃洖瀹朵箣鍚庣殑绗竴浠朵簨鈥濊繖绫荤浉瀵规椂搴忔帹鐞嗭紱  
-    - InMemGraphStore 鐨?`expand_neighbors` 鐜板湪琚涓烘潈閲嶆帓搴忕殑鍙傝€冨疄鐜帮紝鍏惰涔夛紙鎸夋潈閲嶉檷搴忋€佸悓鑺傜偣淇濈暀鏈€澶ф潈閲嶈竟锛夊凡缁忓湪浠ｇ爜娉ㄩ噴涓啓姝伙紝鍚庣画 Neo4j 渚у疄鐜板繀椤诲榻愶紱  
-    - L3/L4/L5 鍦烘櫙闇€瑕佹洿澶氣€滄壘涓嶅埌/涓嶅瓨鍦ㄢ€濈殑璐熷悜鏂█锛屼互淇濊瘉鍚﹀畾鎺ㄧ悊璺緞鐨勫彲闈犳€с€? 
+  - 结果：**4 passed, 0 failed**，用时约 0.12s，依赖仅为 InMemVectorStore / InMemGraphStore / InMemAuditStore（无需真实 Neo4j/Qdrant）。  
+- **阶段评估（Why OK & 风险点）**：  
+  - 对标清单中 L1–L3 的代表性问题，已经在“小图 + 纯 Python”环境下证明：  
+    - Schema + MemoryService 现有字段足以表达这些检索/推理路径；  
+    - 无需修改核心业务逻辑，仅通过组合已有 API 即可完成检索。  
+  - 已显式加入“否定逻辑”断言（例如时间窗外地点不应出现），防止过滤逻辑“放水”。  
+  - 风险与改进方向（在 v0.9 及之后处理）：  
+    - 当前 L2 测试仍偏向“绝对时间提取”（基于文本 + timestamp），尚未验证“回家之后的第一件事”这类相对时序推理；  
+    - InMemGraphStore 的 `expand_neighbors` 现在被视为权重排序的参考实现，其语义（按权重降序、同节点保留最大权重边）已经在代码注释中写死，后续 Neo4j 侧实现必须对齐；  
+    - L3/L4/L5 场景需要更多“找不到/不存在”的负向断言，以保证否定推理路径的可靠性。  
 
-### v0.9 妫€绱㈠鏍?L4鈥揕5 + 鎺ㄧ悊 Harness锛堣繘琛屼腑锛岀涓€鎵瑰満鏅畬鎴愶紝2025-12-02锛?
-- **鑼冨洿**锛氫负楂橀樁璇箟涓庡惁瀹?缂哄け鍦烘櫙鏋勯€犲彲閲嶅鐨勫皬鍥撅紝鐢?Cypher + Service/API 楠岃瘉妫€绱㈣矾寰勬槸鍚﹂棴鍚堛€? 
-- **褰撳墠钀藉湴鍦烘櫙锛堢涓€鎵癸級**锛? 
-  1. **鑱氫細涓槸鍚︿笌鏌愪汉鏈夊璇濓紙L4/L5 娣峰悎锛?*  
-     - 瀵规爣闂锛?鈥滃湪閭ｆ鑱氫細涓婏紝鎴戞湁娌℃湁鍜屾潕鍥涜璇濓紵鈥?  
-     - Neo4j harness锛歚scripts/test_neo4j_retrieval_l4_l5_basic.py`  
-       - `test_party_talk_to_scenario`锛? 
-         - 鏋勯€犲浘锛歚(me)-[:INVOLVES]->(party-1)<-[:INVOLVES]-(li-si|wang-wu)`锛屽苟鍦?party 涓婃寕 `TALK_TO` 杈癸紱  
-         - Cypher Q1锛氭鏌?party-1 涓婃槸鍚﹀瓨鍦?`(party)-[:TALK_TO]->(li-si)`锛屾柇瑷€涓?True锛? 
-         - Cypher Q2锛氭煡鎵锯€滃弬涓庝絾鏈 TALK_TO 鐨勫疄浣撯€濓紝褰撳墠鏋勯€犱笅搴旇繑鍥炵┖闆嗭紙鏄惧紡鍚﹀畾閫昏緫锛夈€? 
-     - InMem 閫昏緫鍥炲綊锛歚modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py::test_l4_l5_party_talk_to_inmem`  
-       - 浣跨敤 `MemoryService + InMemVectorStore + InMemGraphStore`锛屽啓鍏?party 涓庡弬涓庤€呰妭鐐瑰強 `appears_in/said_by` 杈癸紱  
-       - 璋冪敤 `search_graph(seeds=['party-1'], rel_whitelist=['SAID_BY'])`锛岄獙璇佸浘鎵╁睍閭诲眳涓寘鍚?`li-si` 涓?`wang-wu`銆? 
-     - 杩愯锛圛nMem 閮ㄥ垎锛夛細  
-       - `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py -q --disable-warnings` 鈫?**1 passed**銆? 
-  2. **瀹屽叏娌″嚭闂ㄧ殑鏃ユ湡锛圠5 鍚﹀畾閫昏緫锛?*  
-     - 瀵规爣闂锛?鈥滀笂鍛ㄦ垜鏈夊摢澶╁畬鍏ㄦ病鏈夊嚭闂紵鈥?  
-     - Neo4j harness锛歚scripts/test_neo4j_retrieval_l4_l5_basic.py::test_days_without_outdoor`  
-       - 鏋勯€犱袱澶╃殑 TimeSlice + Event锛? 
-         - `day1` 閫氳繃 `COVERS_EVENT` 杩炴帴涓€涓甫 `tags:['OUTDOOR']` 鐨?Event锛? 
-         - `day2` 鍙繛鎺?`tags:['INDOOR']` 鐨?Event锛? 
-       - Cypher 鏌ヨ锛氭寜 TimeSlice 鑱氬悎锛屼娇鐢?`ALL(e IN evs WHERE e IS NULL OR NOT ('OUTDOOR' IN e.tags))` 杩囨护鍑衡€滄棤 OUTDOOR 浜嬩欢鈥濈殑澶╋紱  
-       - 鏂█锛氳繑鍥為泦鍚堝寘鍚?`day2`锛屼笉鍖呭惈 `day1`銆? 
-- **鐘舵€佷笌鍚庣画璁″垝**锛? 
-  - InMem 渚у凡鎻愪緵瀵瑰簲鐨?graph 鎵╁睍鍥炲綊锛坧arty 瀵硅瘽鍦烘櫙锛夛紝鐢ㄤ簬楠岃瘉 Service 绾х粍鍚堥€昏緫锛? 
-  - Neo4j harness 鑴氭湰鍙湪鏈湴 Neo4j 鐜涓嬭繍琛岋紝浣滀负 L4/L5 鐨勭湡瀹炲浘绾ч獙璇侊紱  
-  - 鍚庣画 v0.9 杩唬灏嗙户缁ˉ鍏咃細  
-    - 鎯呯华 + 琛屼负鑱斿悎锛堚€滅湅璧锋潵寰堢劍铏戞椂鍦ㄥ仛浠€涔堚€濓級锛? 
-    - 鎰忓/鎽斿€掔被鐗囨锛? 
-    - 鏇村鈥滃彧鍑虹幇 A/B 涓や釜浜衡€濃€滄湁/鏃犵涓変汉鈥濈瓑鎺掍粬鎬у満鏅€? 
+### v0.9 检索对标 L4–L5 + 推理 Harness（进行中，第一批场景完成，2025-12-02）
+- **范围**：为高阶语义与否定/缺失场景构造可重复的小图，用 Cypher + Service/API 验证检索路径是否闭合。  
+- **当前落地场景（第一批）**：  
+  1. **聚会中是否与某人有对话（L4/L5 混合）**  
+     - 对标问题：*“在那次聚会上，我有没有和李四说话？”*  
+     - Neo4j harness：`scripts/test_neo4j_retrieval_l4_l5_basic.py`  
+       - `test_party_talk_to_scenario`：  
+         - 构造图：`(me)-[:INVOLVES]->(party-1)<-[:INVOLVES]-(li-si|wang-wu)`，并在 party 上挂 `TALK_TO` 边；  
+         - Cypher Q1：检查 party-1 上是否存在 `(party)-[:TALK_TO]->(li-si)`，断言为 True；  
+         - Cypher Q2：查找“参与但未被 TALK_TO 的实体”，当前构造下应返回空集（显式否定逻辑）。  
+     - InMem 逻辑回归：`modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py::test_l4_l5_party_talk_to_inmem`  
+       - 使用 `MemoryService + InMemVectorStore + InMemGraphStore`，写入 party 与参与者节点及 `appears_in/said_by` 边；  
+       - 调用 `search_graph(seeds=['party-1'], rel_whitelist=['SAID_BY'])`，验证图扩展邻居中包含 `li-si` 与 `wang-wu`。  
+     - 运行（InMem 部分）：  
+       - `PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest modules/memory/tests/integration/test_retrieval_l4_l5_inmem_harness.py -q --disable-warnings` → **1 passed**。  
+  2. **完全没出门的日期（L5 否定逻辑）**  
+     - 对标问题：*“上周我有哪天完全没有出门？”*  
+     - Neo4j harness：`scripts/test_neo4j_retrieval_l4_l5_basic.py::test_days_without_outdoor`  
+       - 构造两天的 TimeSlice + Event：  
+         - `day1` 通过 `COVERS_EVENT` 连接一个带 `tags:['OUTDOOR']` 的 Event；  
+         - `day2` 只连接 `tags:['INDOOR']` 的 Event；  
+       - Cypher 查询：按 TimeSlice 聚合，使用 `ALL(e IN evs WHERE e IS NULL OR NOT ('OUTDOOR' IN e.tags))` 过滤出“无 OUTDOOR 事件”的天；  
+       - 断言：返回集合包含 `day2`，不包含 `day1`。  
+- **状态与后续计划**：  
+  - InMem 侧已提供对应的 graph 扩展回归（party 对话场景），用于验证 Service 级组合逻辑；  
+  - Neo4j harness 脚本可在本地 Neo4j 环境下运行，作为 L4/L5 的真实图级验证；  
+  - 后续 v0.9 迭代将继续补充：  
+    - 情绪 + 行为联合（“看起来很焦虑时在做什么”）；  
+    - 意外/摔倒类片段；  
+    - 更多“只出现 A/B 两个人”“有/无第三人”等排他性场景。  
 
-### v1.0 鍩哄噯瀹為獙 L1鈥揕3锛圦drant + Neo4j + 鏈湴 Embedding锛屽畬鎴愶紝2025-12-xx锛?
-- **鐩爣**锛氬湪鐪熷疄 Qdrant + Neo4j 鐜涓嬶紝鐢ㄥ皬瑙勬ā浣嗙粨鏋勫畬澶囩殑鍚堟垚鏁版嵁锛屽 v1.0 鍏冲績鐨勪笁浠朵簨鍋氱鍒扮楠屾敹锛? 
-  1锛塎emoryService/GraphService 鍦ㄧ湡瀹炲悗绔笂鑳界ǔ瀹氳窇閫氾紱  
-  2锛夌鎴烽殧绂伙紙tenant_id + user_id + domain锛夊湪鍚戦噺鍙洖闃舵纭害鏉燂紱  
-  3锛夐€氳繃璇箟闃堝€煎尯鍒嗏€滄湰绉熸埛鐩稿叧鍐呭鈥濅笌鈥滃叾浠栫鎴峰櫔澹扳€濓紝鏀拺 L1鈥揕3 绾ф绱㈠鏍囥€? 
-- **鏁版嵁闆嗕笌鍐欏叆锛圫tep 1 鈥?`scripts/benchmark_v1_dataset_ingest.py`锛?*锛? 
-  - 涓轰袱涓鎴锋瀯閫犲悎鎴愭暟鎹細  
-    - `tenant_home`锛歚user_home`锛宍memory_domain="home"`锛屽湴鐐?`place:living_room`锛? 
-    - `tenant_work`锛歚user_work`锛宍memory_domain="work"`锛屽湴鐐?`place:meeting_room`锛? 
-  - 姣忎釜绉熸埛鐢熸垚绾?25 鏉?episodic 鏂囨湰浜嬩欢锛? 澶?脳 5 浜嬩欢/澶╋級锛屽甫榻愶細`timestamp`銆乣clip_id`銆乣tenant_id`銆乣user_id`銆乣memory_domain`銆乣room`銆乣entities=["place:<room>"]` 绛夊厓鏁版嵁锛? 
-  - 鍐欏叆鍚庣锛? 
-    - **Qdrant**锛氶€氳繃 `QdrantStore.upsert_vectors` 鍐欏叆 `memory_text` 闆嗗悎锛屼娇鐢ㄦ湰鍦?Jina 鏂囨湰鍚戦噺妯″瀷锛涗负婊¤冻 Qdrant 绾︽潫锛屽皢涓氬姟 ID 鏄犲皠涓?UUID5锛? 
-    - **Neo4j**锛氶€氳繃 `GraphService` / `Neo4jStore` 鍒涘缓 `Entity(me)`銆乣Place(living_room/meeting_room)`銆乣Event` 涓?`TimeSlice(kind='day')` 鑺傜偣锛屽苟寤虹珛 `INVOLVES` / `OCCURS_AT` / `COVERS_EVENT` 杈癸紱  
-  - 杩愯鏂瑰紡锛? 
-    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`锛? 
-  - 缁撴灉锛氬湪鐢ㄦ埛鏈湴鐜涓垚鍔熷啓鍏ワ紝Qdrant `memory_text` 闆嗗悎涓?Neo4j 鍥惧潎鍙€氳繃妫€鏌ヨ剼鏈‘璁わ紙渚嬪 `scripts/check_qdrant_data.py`锛夈€? 
-- **L1鈥揕3 鏌ヨ涓庣鎴烽殧绂伙紙Step 2 鈥?`scripts/benchmark_v1_queries.py`锛?*锛? 
-  - **L1锛氬熀纭€浜嬪疄妫€绱紙鍦版柟鍒楄〃锛?*  
-    - `_test_l1_places_memory`锛氳皟鐢?`MemoryService.list_places_by_time_range(...)`锛岃繃婊?`user_id` / `memory_domain` / `modality=["text"]` / `memory_type=["episodic"]`锛岃仛鍚?`place:*` 瀹炰綋锛岄獙璇侊細  
-      - `tenant_home` 杩斿洖鐨勫湴鐐归泦鍚堝寘鍚?`place:living_room`锛? 
-      - `tenant_work` 杩斿洖鐨勫湴鐐归泦鍚堝寘鍚?`place:meeting_room`锛? 
-    - `_test_l1_places_graph`锛氳皟鐢?`GraphService.list_places(tenant_id=...)`锛岄獙璇佸浘渚?Place 鑺傜偣涓?Memory 渚ц仛鍚堢粨鏋滀竴鑷淬€? 
-  - **L2锛氫簨浠惰鏁?+ 鏃堕棿瀛楁瀹屾暣鎬?*  
-    - `_test_l2_events_per_tenant`锛氳皟鐢?`GraphService.list_events(tenant_id, place_id=tenant_*鈥憄lace鈥?room>)`锛岄獙璇侊細  
-      - 姣忎釜绉熸埛杩斿洖 25 鏉′簨浠讹紱  
-      - 鎵€鏈変簨浠剁殑 `t_abs_start` 闈炵┖锛堢‘淇濇椂搴忔帹鐞嗗熀纭€淇℃伅瀹屽锛夛紱  
-    - 姝ゅ涓嶅啀纭€ф柇瑷€鎺掑簭鏂瑰紡锛屽皢鎺掑簭缁嗚妭浜ょ敱鍚庣画鍩轰簬琛板噺鏉冮噸鐨勭瓥鐣ョ粺涓€绠＄悊銆? 
-  - **L3锛氱鎴烽殧绂?+ 璇箟闃堝€硷紙瀹㈠巺 vs 闈炲鍘咃級**  
-    - `_test_l3_basic_scope_isolation`锛? 
-      - 瀵?`tenant_home` 璋冪敤 `MemoryService.search("瀹㈠巺", filters=SearchFilters(tenant_id="tenant_home", user_id=["user_home"], memory_domain="home", modality=["text"], threshold=0.35), scope="domain", expand_graph=False)`锛屾湡鏈涘懡涓嫢骞插寘鍚€滃鍘呪€濊涔夌殑鏉＄洰锛? 
-      - 瀵?`tenant_work` 浣跨敤鍚屾牱鏌ヨ鏂囨湰 `"瀹㈠巺"`锛屼絾 `tenant_id="tenant_work"` / `user_id=["user_work"]` / `memory_domain="work"`锛屾湡鏈涜繑鍥?0 涓粨鏋滐紱  
-    - 瀹炴祴锛? 
-      - `tenant_home` 鏌ヨ `"瀹㈠巺"` 鐨勬渶楂樺緱鍒?鈮?0.3785锛? 
-      - `tenant_work` 鏌ヨ `"瀹㈠巺"` 鐨勬渶楂樺緱鍒嗭紙鍘嗗彶娴嬮噺锛?鈮?0.2117锛? 
-      - 閫夊彇闃堝€?`threshold=0.35`锛屽彲浠ヨ嚜鐒跺湴鍖哄垎鈥滄湰绉熸埛瀹㈠巺鐩稿叧璁板繂鈥濅笌鈥滃叾浠栫鎴?鍘嗗彶鍣０鈥濓紝楠岃瘉鍚戦噺鍙洖 + 璇箟闃堝€煎湪绉熸埛闅旂鍦烘櫙涓嬬殑鍙敤鎬с€? 
-- **鍏抽敭淇涓庢妧鏈喅绛栵紙Why锛?*锛? 
-  - **浠ｇ悊骞叉壈涓庢湰鍦扮洿杩?*锛? 
-    - 鐜扮綉鐜瀛樺湪绯荤粺绾?HTTP(S) 浠ｇ悊锛屽鑷?`requests` 閽堝 `localhost:6333` 鐨?Qdrant 璇锋眰琚敊璇浆鍙戯紱鍦?`modules/memory/infra/qdrant_store.py` 涓樉寮忚缃?`self.session.trust_env = False`锛屽己鍒跺拷鐣ョ幆澧冧唬鐞嗭紝淇濊瘉鏈湴鐩磋繛锛? 
-  - **Qdrant Filter 缁撴瀯淇**锛? 
-    - 鍘熷疄鐜颁娇鐢?`expires_at` 鑼冨洿杩囨护 + `minimum_should_match`锛屼袱鑰呭潎涓庡綋鍓?payload/schema 鎴?Qdrant Filter 璇硶涓嶅吋瀹癸細  
-      - `expires_at` 瀛楁鍦?Qdrant payload 涓粯璁や笉瀛樺湪锛屽己琛岃繃婊や細鎶婃墍鏈夋枃妗ｇ瓫鎺夛紱  
-      - `minimum_should_match` 涓嶆槸 Qdrant Filter 鏀寔鐨勫瓧娈碉紝浼氳Е鍙?400 Bad Request锛? 
-    - 鏂板疄鐜颁腑锛? 
-      - 瀹屽叏绉婚櫎瀵?`expires_at` 鐨勭‖杩囨护锛屽皢 TTL 浜ょ粰 Neo4j/娌荤悊渚у鐞嗭紱  
-      - 浠呬娇鐢?Qdrant 鏀寔鐨?`must` / `should` / `must_not` 缁撴瀯锛屼笉鍐嶄笅鎺?`minimum_should_match`锛? 
-      - 瀵?`user_id` 閲囩敤鏇翠繚瀹堢瓥鐣ワ細  
-        - `user_match="all"` 鏃跺鍒楄〃涓瘡涓?user_id 鐢熸垚涓€涓?MUST 鏉′欢锛? 
-        - `user_match="any"` 鏃跺彧涓嬫帹绗竴涓?user_id 鐨?MUST 鏉′欢锛岄伩鍏?SHOULD 璇箟瀵艰嚧鈥滄湭鏍囨敞 user_id 鐨勫巻鍙叉暟鎹€濊鎰忓鍙洖锛? 
-      - 鏂板 `tenant_id` 浣滀负 `SearchFilters` 瀛楁锛屽苟鍦?`_build_filter()` 涓己鍒舵槧灏勪负 `{"key": "metadata.tenant_id", "match": {"value": tenant_id}}` 鐨?MUST 鏉′欢锛屽疄鐜板悜閲忓眰闈㈢殑纭鎴疯竟鐣屻€? 
-  - **MemoryService.search 闃堝€间紶鎾慨澶?*锛? 
-    - 鍘熷疄鐜颁粎浠庡嚱鏁板弬鏁颁笌閰嶇疆鏂囦欢涓鍙?threshold锛屽拷鐣ヤ簡 `SearchFilters.threshold` 瀛楁锛屽鑷磋皟鐢ㄦ柟鍦?filters 涓缃槇鍊兼棤鏁堬紱  
-    - 鏂伴€昏緫锛氳嫢鏄惧紡鍙傛暟 `threshold` 涓?None锛屽垯浼樺厛浣跨敤 `filters.threshold`锛屽惁鍒欏啀鍥炶惤鍒伴厤缃粯璁ゅ€硷紱鏈€缁堢粺涓€浼犲叆 `vectors.search_vectors(..., score_threshold=threshold)`銆? 
-  - **鏁版嵁鐢熸垚涓庤涔夆€滄薄鏌撯€濅慨澶?*锛? 
-    - 鍘嗗彶鏁版嵁涓瓨鍦ㄥぇ閲?`tenant_id=None` 涓斿唴瀹瑰寘鍚€滃鍘呪€濈殑鏉＄洰锛屽鍏ㄥ眬妫€绱骇鐢熷櫔澹帮紱  
-    - 鍦ㄥ熀鍑嗘暟鎹敓鎴愯剼鏈腑鏄惧紡鍖哄垎 `tenant_home` 涓?`tenant_work` 鐨勬枃鏈満鏅紝閬垮厤鍦?`tenant_work` 涓嬬敓鎴愬寘鍚€滃鍘呪€濈殑鍐呭锛屽苟閫氳繃 QdrantClient 鑴氭湰纭杩囨护鍚庣粨鏋滄纭€? 
-- **楠岃瘉锛圱est锛?*锛? 
-  - Neo4j + Qdrant + 鏈湴 Embedding 鐜涓嬫墽琛岋細  
-    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`锛堝啓鍏ユ暟鎹級锛? 
-    - 鍚屾牱鐜鍙橀噺涓嬫墽琛?`uv run python scripts/benchmark_v1_queries.py`锛孡1/L2/L3 鍦烘櫙鍏ㄩ儴閫氳繃锛? 
-  - 闄勫姞 sanity 妫€鏌ワ細  
-    - `scripts/check_qdrant_data.py` 鐢ㄥ畼鏂?QdrantClient 楠岃瘉 `metadata.tenant_id` 杩囨护琛屼负锛? 
-    - `scripts/test_qdrant_filter.py` 楠岃瘉 SearchFilters 鈫?Qdrant Filter 鏄犲皠涓嶅啀浜х敓 400/TTL 璇潃闂銆? 
-- **闃舵璇勪及**锛? 
-  - 鍦ㄧ湡瀹炲悗绔紙Qdrant + Neo4j锛変笂锛屽凡缁忚瘉鏄庯細  
-    - MemoryService / GraphService 鐨勬帴鍙ｄ笌鍐呴儴閫昏緫鍦ㄥ皬瑙勬ā鍚堟垚鏁版嵁闆嗕笅鍙敤锛? 
-    - 鍚戦噺鍙洖闃舵鐨勭鎴烽殧绂讳笌 user/domain 浣滅敤鍩熻繃婊ゅ緱鍒板己鍖栵紝涓嶅啀渚濊禆鈥滀笂灞傝嚜寰嬧€濓紱  
-    - 閫氳繃鍚堢悊璁剧疆璇箟闃堝€硷紝鍙互鍦ㄤ笉寮曞叆澶嶆潅 rerank 鐨勫墠鎻愪笅鍖哄垎鏈鎴风浉鍏冲唴瀹逛笌鍏朵粬鍣０锛屼负鍚庣画 L4鈥揕5 鍦烘櫙涓?v1.0 MVP 鎻愪緵鍙俊鐨勫熀纭€妫€绱㈣兘鍔涖€? 
-- **琛ュ厖锛圠4/L5 鐪熷浘鍩哄噯鑴氭湰锛?*锛? 
-  - 鏂板 `scripts/benchmark_v1_l4_l5_queries.py` 鑱氬悎骞朵覆琛岃繍琛?4 涓珮闃跺満鏅紙鑱氫細瀵硅瘽銆佹棤鍑洪棬鏃ャ€佺劍铏戣涓恒€佷粎涓や汉鎺掍粬锛夛紝澶嶇敤 `test_neo4j_retrieval_l4_l5_basic.py` 涓?`test_neo4j_retrieval_l4_l5_patterns.py` 鐨勫皬鍥炬瀯閫犲拰鏂█锛? 
-  - 杩愯鏂瑰紡锛歚NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_l4_l5_queries.py`锛堜細娓呯┖鏁版嵁搴擄紝璇峰嬁鍦ㄧ敓浜у簱鎵ц锛夛紱  
-  - 浠呬緷璧?Neo4j锛屼笉瑙︾ Qdrant 鎴?Embedding锛岀敤浜?v1.0 鍙戝竷鍓嶇殑 L4/L5 绔埌绔獙鏀躲€?
+### v1.0 基准实验 L1–L3（Qdrant + Neo4j + 本地 Embedding，完成，2025-12-xx）
+- **目标**：在真实 Qdrant + Neo4j 环境下，用小规模但结构完备的合成数据，对 v1.0 关心的三件事做端到端验收：  
+  1）MemoryService/GraphService 在真实后端上能稳定跑通；  
+  2）租户隔离（tenant_id + user_id + domain）在向量召回阶段硬约束；  
+  3）通过语义阈值区分“本租户相关内容”与“其他租户噪声”，支撑 L1–L3 级检索对标。  
+- **数据集与写入（Step 1 — `scripts/benchmark_v1_dataset_ingest.py`）**：  
+  - 为两个租户构造合成数据：  
+    - `tenant_home`：`user_home`，`memory_domain="home"`，地点 `place:living_room`；  
+    - `tenant_work`：`user_work`，`memory_domain="work"`，地点 `place:meeting_room`；  
+  - 每个租户生成约 25 条 episodic 文本事件（5 天 × 5 事件/天），带齐：`timestamp`、`clip_id`、`tenant_id`、`user_id`、`memory_domain`、`room`、`entities=["place:<room>"]` 等元数据；  
+  - 写入后端：  
+    - **Qdrant**：通过 `QdrantStore.upsert_vectors` 写入 `memory_text` 集合，使用本地 Jina 文本向量模型；为满足 Qdrant 约束，将业务 ID 映射为 UUID5；  
+    - **Neo4j**：通过 `GraphService` / `Neo4jStore` 创建 `Entity(me)`、`Place(living_room/meeting_room)`、`Event` 与 `TimeSlice(kind='day')` 节点，并建立 `INVOLVES` / `OCCURS_AT` / `COVERS_EVENT` 边；  
+  - 运行方式：  
+    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`；  
+  - 结果：在用户本地环境中成功写入，Qdrant `memory_text` 集合与 Neo4j 图均可通过检查脚本确认（例如 `scripts/check_qdrant_data.py`）。  
+- **L1–L3 查询与租户隔离（Step 2 — `scripts/benchmark_v1_queries.py`）**：  
+  - **L1：基础事实检索（地方列表）**  
+    - `_test_l1_places_memory`：调用 `MemoryService.list_places_by_time_range(...)`，过滤 `user_id` / `memory_domain` / `modality=["text"]` / `memory_type=["episodic"]`，聚合 `place:*` 实体，验证：  
+      - `tenant_home` 返回的地点集合包含 `place:living_room`；  
+      - `tenant_work` 返回的地点集合包含 `place:meeting_room`；  
+    - `_test_l1_places_graph`：调用 `GraphService.list_places(tenant_id=...)`，验证图侧 Place 节点与 Memory 侧聚合结果一致。  
+  - **L2：事件计数 + 时间字段完整性**  
+    - `_test_l2_events_per_tenant`：调用 `GraphService.list_events(tenant_id, place_id=tenant_*‑place‑<room>)`，验证：  
+      - 每个租户返回 25 条事件；  
+      - 所有事件的 `t_abs_start` 非空（确保时序推理基础信息完备）；  
+    - 此处不再硬性断言排序方式，将排序细节交由后续基于衰减权重的策略统一管理。  
+  - **L3：租户隔离 + 语义阈值（客厅 vs 非客厅）**  
+    - `_test_l3_basic_scope_isolation`：  
+      - 对 `tenant_home` 调用 `MemoryService.search("客厅", filters=SearchFilters(tenant_id="tenant_home", user_id=["user_home"], memory_domain="home", modality=["text"], threshold=0.35), scope="domain", expand_graph=False)`，期望命中若干包含“客厅”语义的条目；  
+      - 对 `tenant_work` 使用同样查询文本 `"客厅"`，但 `tenant_id="tenant_work"` / `user_id=["user_work"]` / `memory_domain="work"`，期望返回 0 个结果；  
+    - 实测：  
+      - `tenant_home` 查询 `"客厅"` 的最高得分 ≈ 0.3785；  
+      - `tenant_work` 查询 `"客厅"` 的最高得分（历史测量） ≈ 0.2117；  
+      - 选取阈值 `threshold=0.35`，可以自然地区分“本租户客厅相关记忆”与“其他租户/历史噪声”，验证向量召回 + 语义阈值在租户隔离场景下的可用性。  
+- **关键修复与技术决策（Why）**：  
+  - **代理干扰与本地直连**：  
+    - 现网环境存在系统级 HTTP(S) 代理，导致 `requests` 针对 `localhost:6333` 的 Qdrant 请求被错误转发；在 `modules/memory/infra/qdrant_store.py` 中显式设置 `self.session.trust_env = False`，强制忽略环境代理，保证本地直连；  
+  - **Qdrant Filter 结构修复**：  
+    - 原实现使用 `expires_at` 范围过滤 + `minimum_should_match`，两者均与当前 payload/schema 或 Qdrant Filter 语法不兼容：  
+      - `expires_at` 字段在 Qdrant payload 中默认不存在，强行过滤会把所有文档筛掉；  
+      - `minimum_should_match` 不是 Qdrant Filter 支持的字段，会触发 400 Bad Request；  
+    - 新实现中：  
+      - 完全移除对 `expires_at` 的硬过滤，将 TTL 交给 Neo4j/治理侧处理；  
+      - 仅使用 Qdrant 支持的 `must` / `should` / `must_not` 结构，不再下推 `minimum_should_match`；  
+      - 对 `user_id` 采用更保守策略：  
+        - `user_match="all"` 时对列表中每个 user_id 生成一个 MUST 条件；  
+        - `user_match="any"` 时只下推第一个 user_id 的 MUST 条件，避免 SHOULD 语义导致“未标注 user_id 的历史数据”被意外召回；  
+      - 新增 `tenant_id` 作为 `SearchFilters` 字段，并在 `_build_filter()` 中强制映射为 `{"key": "metadata.tenant_id", "match": {"value": tenant_id}}` 的 MUST 条件，实现向量层面的硬租户边界。  
+  - **MemoryService.search 阈值传播修复**：  
+    - 原实现仅从函数参数与配置文件中读取 threshold，忽略了 `SearchFilters.threshold` 字段，导致调用方在 filters 中设置阈值无效；  
+    - 新逻辑：若显式参数 `threshold` 为 None，则优先使用 `filters.threshold`，否则再回落到配置默认值；最终统一传入 `vectors.search_vectors(..., score_threshold=threshold)`。  
+  - **数据生成与语义“污染”修复**：  
+    - 历史数据中存在大量 `tenant_id=None` 且内容包含“客厅”的条目，对全局检索产生噪声；  
+    - 在基准数据生成脚本中显式区分 `tenant_home` 与 `tenant_work` 的文本场景，避免在 `tenant_work` 下生成包含“客厅”的内容，并通过 QdrantClient 脚本确认过滤后结果正确。  
+- **验证（Test）**：  
+  - Neo4j + Qdrant + 本地 Embedding 环境下执行：  
+    - `NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_dataset_ingest.py`（写入数据）；  
+    - 同样环境变量下执行 `uv run python scripts/benchmark_v1_queries.py`，L1/L2/L3 场景全部通过；  
+  - 附加 sanity 检查：  
+    - `scripts/check_qdrant_data.py` 用官方 QdrantClient 验证 `metadata.tenant_id` 过滤行为；  
+    - `scripts/test_qdrant_filter.py` 验证 SearchFilters → Qdrant Filter 映射不再产生 400/TTL 误杀问题。  
+- **阶段评估**：  
+  - 在真实后端（Qdrant + Neo4j）上，已经证明：  
+    - MemoryService / GraphService 的接口与内部逻辑在小规模合成数据集下可用；  
+    - 向量召回阶段的租户隔离与 user/domain 作用域过滤得到强化，不再依赖“上层自律”；  
+    - 通过合理设置语义阈值，可以在不引入复杂 rerank 的前提下区分本租户相关内容与其他噪声，为后续 L4–L5 场景与 v1.0 MVP 提供可信的基础检索能力。  
+- **补充（L4/L5 真图基准脚本）**：  
+  - 新增 `scripts/benchmark_v1_l4_l5_queries.py` 聚合并串行运行 4 个高阶场景（聚会对话、无出门日、焦虑行为、仅两人排他），复用 `test_neo4j_retrieval_l4_l5_basic.py` 与 `test_neo4j_retrieval_l4_l5_patterns.py` 的小图构造和断言；  
+  - 运行方式：`NO_PROXY=localhost,127.0.0.1 HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= http_proxy= https_proxy= uv run python scripts/benchmark_v1_l4_l5_queries.py`（会清空数据库，请勿在生产库执行）；  
+  - 仅依赖 Neo4j，不触碰 Qdrant 或 Embedding，用于 v1.0 发布前的 L4/L5 端到端验收。
 
-### v1.0 Ultimate 鐩爣
-- 瑕嗙洊 `TKG-Graph-v1.0-Ultimate.md` 鍏ㄨ妭鐐?杈?绾︽潫锛涚敓浜х骇椋庢帶銆佸璁°€佽繍缁村畬澶囷紱  
-- 婊¤冻 `docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/2. 瑙勫垝灞傦紙How over time锛?璁板繂妫€绱笌鎺ㄧ悊瀵规爣娓呭崟.md` 涓畾涔夌殑 5 灞?22 涓绱?鎺ㄧ悊鍦烘櫙锛屽姣忎竴灞傛彁渚涚鍒扮 Retrieval 楠岃瘉锛圕ypher + Service/API锛夈€?
-
----
-
-## 5. 寰呭姙鎽樿锛?.7 鈫?1.0 鏀跺熬瑙勫垝锛?
-
-> 鐩爣锛氬湪涓嶅紩鍏ラ澶栧鏉傚害鐨勫墠鎻愪笅锛屾妸鐜版湁 Graph/Memory 鑳藉姏鎵撶（鎴愪竴涓€滃皬瑙勬ā瀹㈡埛鍙洿鎺ヨ惤鍦扳€濈殑 v1.0锛? 
-> 1锛夋绱?鎺ㄧ悊鑳藉姏瀵归綈 22 鏉″鏍囨竻鍗曪紱2锛夊伐绋嬩晶鍙娴嬫€с€侀厤缃笌鏂囨。鏀跺彛锛?锛夐伩鍏嶈繃搴﹀伐绋嬨€?
-
-1. **v0.8 妫€绱㈠鏍?L1鈥揕3锛圓PI 绾ч獙璇侊紝绗竴杞凡瀹屾垚锛屼粎淇濈暀涓鸿璁¤鏄庯級**  
-   - 鑼冨洿锛氬洿缁曞鏍囨竻鍗曚腑鐨?L1锛堝熀纭€浜嬪疄锛? L2锛堟椂搴?鐘舵€侊級+ L3锛堝璺?闂存帴鍏崇郴锛夊満鏅紝琛ラ綈 MemoryService/GraphService 渚х殑鏌ヨ缁勫悎涓庢祴璇曪細  
-     - 涓烘瘡涓満鏅畾涔夋渶灏忓悎鎴愬浘鏁版嵁闆嗭紙灏忓瀷 Neo4j fixture 鎴栬剼鏈級锛屾槑纭€滆緭鍏ラ棶鍙?鈫?鏈熸湜琚懡涓殑 Event/Entity/Place/TimeSlice 鑺傜偣鈥濓紱  
-     - 鍦?`modules/memory/tests/integration` 涓柊澧?`test_retrieval_l1_l3_scenarios.py`锛岄€氳繃 MemoryService API锛堟垨 HTTP锛夌粍鍚堝凡鏈?search/graph 鎺ュ彛锛岄獙璇侊細  
-       - L1锛氭椂闂磋寖鍥?+ 鍦扮偣/浜虹墿杩囨护鏄惁鑳界洿鎺ュ洖绛?鈥滀笂鍛ㄤ簲鍘讳簡鍝簺鍦版柟鈥濃€滄槰澶╀笅鍗堝紑浼氱殑浜烘槸璋佲€濓紱  
-       - L2锛氶€氳繃浜嬩欢閾句笌 TimeSlice/CO_OCCURS 鑳藉惁鍥炵瓟 鈥滃洖瀹跺悗鍋氱殑绗竴浠朵簨鈥濃€滃嚭闂ㄥ墠鏄惁閿侀棬鈥濓紱  
-       - L3锛氬埄鐢?CO_OCCURS銆丯EXT_EVENT 绛夊叧绯绘槸鍚﹁兘鍥炵瓟 鈥滄垜鍜?Alice 鎬庝箞璁よ瘑鐨勨€濃€滅粡甯稿拰 Bob 涓€璧峰嚭鐜扮殑閭ｄ釜浜衡€濓紱  
-   - 楠屾敹锛? 
-     - 鏂板闆嗘垚娴嬭瘯鍦ㄦ湰鍦?`.venv` 涓嬬ǔ瀹氶€氳繃锛? 
-     - 姣忎釜 L1鈥揕3 鍦烘櫙鍦?PROCESS 涓湁鏄庣‘鏄犲皠锛堟祴璇曠敤渚嬪悕 鈫?瀵规爣娓呭崟缂栧彿锛夛紝渚夸簬鍚庣画鍥炲綊涓庡鏌ャ€?
-
-2. **v0.9 妫€绱㈠鏍?L4鈥揕5 + 鎺ㄧ悊 Harness锛堝皬鍥?+ 鍚堟垚鏁版嵁锛?*  
-   - 鑼冨洿锛氬湪涓嶈拷姹傗€滈€氱敤 AI鈥濇帹鐞嗙殑鍓嶆彁涓嬶紝涓洪珮闃惰涔夊拰鍚﹀畾/缂哄け鍦烘櫙寤虹珛涓€缁勫彲閲嶅鐨勩€佸皬瑙勬ā **鍚堟垚娴嬭瘯鍥?*锛? 
-     - L4 璇箟娉涘寲涓庡妯℃€佸榻愶細  
-       - 璁捐鍥哄畾鐨勮瑙?璇煶/鏂囨湰璇佹嵁缁勫悎锛堝鈥滅劍铏戣〃鎯?+ 鎶界儫鈥濃€滄憯鍊?鎵撶鐗╁搧鐗囨鈥濓級锛岄獙璇佸浘璋辫兘閫氳繃宸叉湁 schema + 鏌ヨ缁勫悎鍙洖瀵瑰簲浜嬩欢闆嗗悎锛? 
-     - L5 鍚﹀畾閫昏緫涓庤竟缂樻儏鍐碉細  
-       - 鍩轰簬 TimeSlice + Event 閾?+ Place 鍏崇郴锛屾瀯閫犫€滄煇澶╁畬鍏ㄦ病鍑洪棬鈥濃€滆仛浼氫腑鏈笌鏌愪汉璇磋瘽鈥濈瓑鍚堟垚鍦烘櫙锛岄獙璇佹煡璇㈣兘缁欏嚭鈥滅‘瀹氭病鏈夆€濊€屼笉鏄€滄煡涓嶅埌鈥濓紱  
-   - 瀹炵幇锛? 
-     - 鍦?`scripts/` 涓嬪鍔?`test_neo4j_retrieval_l4_l5_*.py` 涓€缁勮剼鏈紝涓撻棬閽堝杩欎簺灏忓浘鍦烘櫙鍋?Cypher 绾ч獙璇侊紙涓嶄緷璧?LLM锛夛紝骞跺湪 PROCESS 涓櫥璁帮紱  
-     - 瀵逛簬闇€瑕?MemoryService 缂栨帓鐨勫満鏅紝鍦?`modules/memory/tests/integration` 澧炶ˉ鐩稿簲娴嬭瘯锛岀‘淇?API 缁勫悎鑳借鐩栬繖浜涘鏉傝矾寰勩€? 
-   - 楠屾敹锛? 
-     - 姣忎釜 L4鈥揕5 鍦烘櫙閮芥湁瀵瑰簲鐨勨€滃浘鏋勯€犺剼鏈?+ 鏌ヨ + 鏂█鈥濓紱  
-     - 鍏ㄥ L1鈥揕5 娴嬭瘯鍦ㄦ棤澶栭儴 LLM 渚濊禆鐨勫墠鎻愪笅鍙竴閿繍琛岋紝璇佹槑 schema/鏈嶅姟鏈韩鍏锋湁鍙帹鐞嗘€с€?
-
-3. **v1.0 宸ョ▼鏀跺熬涓庢枃妗ｅ喕缁?*  
-   - 鑼冨洿锛氬洿缁曗€滃皬瑙勬ā瀹㈡埛 MVP鈥?涓?鈥滈暱鏈熷彲缁存姢鈥?涓や釜缁村害锛屽宸ョ▼涓庢枃妗ｅ仛涓€娆＄郴缁熸敹鍙ｏ細  
-     - API & 閰嶇疆锛? 
-       - 鏄庣‘鍝簺 HTTP 绔偣灞炰簬 v1.0 瀵瑰绋冲畾闈紙search/timeline/graph/ttl/export 绛夛級锛屾暣鐞嗗埌 `README.md` + 涓€涓畝鐭殑 `API_QUICKSTART.md`锛? 
-       - 鍦?`config/memory.config.yaml` / `runtime_overrides` 涓爣娉ㄥ叧閿紑鍏筹紙graph 娣卞害銆乼opk銆乀TL銆丒xplain 缂撳瓨绛夛級鐨勬帹鑽愬尯闂达紝閬垮厤榛樿閰嶇疆鎶婂皬瀹㈡埛鎵撶垎锛? 
-     - 鍙娴嬫€э細  
-       - 鍩轰簬鐜版湁 metrics锛岀粰鍑轰竴浠?v1.0 鎺ㄨ崘鐩戞帶娓呭崟锛圦drant/Neo4j/TTL 娓呯悊/Explain 鍛戒腑鐜囷級锛屾寚瀵煎悗缁帴鍏?Prometheus/Grafana锛? 
-     - 浠ｇ爜涓庢祴璇曟暣鐞嗭細  
-       - 娓呯悊鏄庢樉杩囨椂鎴栭噸澶嶇殑娴嬭瘯/鑴氭湰锛堝湪 TEST_ANALYSIS 涓爣璁扮殑鈥滆繃鏃跺姛鑳解€濓級锛屼繚鐣欏鐓х悊璁轰笌瀵规爣娓呭崟鐨勪富璺緞娴嬭瘯锛? 
-   - 楠屾敹锛? 
-     - `modules/memory/PROCESS.md`銆乣Module_Arc.md` 涓?`docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚` 涓叧浜?v1.0 鐨勬弿杩颁竴鑷达紱  
-     - 鍦ㄦ柊鐜涓寜鐓?README 鐨勬楠ら儴缃?+ 璺戜竴閬?L1鈥揕5 妫€绱㈠鏍囨祴璇曪紝鍙互鏃犻殰纰嶅畬鎴愶紝浣滀负 v1.0 鈥滀竴閿獙鏀垛€濊剼鏈€?
-
-> 绠€鍖栨€荤粨锛? 
-> - v0.8/v0.9 璐熻矗鎶?22 鏉℃绱?鎺ㄧ悊鍦烘櫙浠庘€滅悊璁哄鏍団€濊惤鍦颁负鈥滃彲鎵ц鐨勬祴璇曞浠垛€濓紱  
-> - v1.0 鏀跺熬璐熻矗鍐荤粨鍏叡 API銆侀厤缃笌鏂囨。锛屾妸褰撳墠杩欏璁板繂绯荤粺鍖呰鎴愪竴涓灏忚妯″鎴疯冻澶熷疄鐢ㄣ€佸鎴戜滑鑷繁瓒冲鍙淮鎶ょ殑 MVP銆?
+### v1.0 Ultimate 目标
+- 覆盖 `TKG-Graph-v1.0-Ultimate.md` 全节点/边/约束；生产级风控、审计、运维完备；  
+- 满足 `docs/时空知识记忆系统构建理论/2. 规划层（How over time）/记忆检索与推理对标清单.md` 中定义的 5 层 22 个检索/推理场景，对每一层提供端到端 Retrieval 验证（Cypher + Service/API）。
 
 ---
 
-## 6. 鏂囨。閲嶆瀯锛圴2锛氬璇濈绾块珮灞?API 鍚堝悓琛ュ叏锛夛紙2025-12-13锛?
+## 5. 待办摘要（0.7 → 1.0 收尾规划）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板/鏇存柊锛歚modules/memory/docs/00_INDEX.md`銆乣modules/memory/docs/API_QUICKSTART_v2.md`銆乣modules/memory/docs/GRAPH_v1.md`銆乣modules/memory/README.md`
-- 鍐崇瓥锛圵hy锛?
-  - 鍋滄鍦ㄦ棫鏂囨。涓娾€滆ˉ涓佸紡淇慨琛ヨˉ鈥濓紝鏀逛负鏂板 V2 鏂囨。浣滀负褰撳墠鎺ㄨ崘鍏ュ彛锛岄伩鍏嶅巻鍙茶〃杩颁笌鐜扮姸瀹炵幇闀挎湡婕傜Щ锛?
-  - 鎶婂悗缁瀹炵幇鐨?`session_write/retrieval` 鍏堝浐鍖栦负鈥滃彲鏂藉伐鐨勫悎鍚屸€濓紙绛惧悕/杩斿洖/闄嶇骇瑙勫垯/闅旂瑙勮寖锛夛紝鍐嶅仛浠ｇ爜钀藉湴锛屽噺灏戣繑宸ャ€?
-- 鍏抽敭琛ュ叏鐐癸紙What锛?
-  - 鏄庣‘ Tenant 鐨勭幇瀹炵害鏉燂細`X-Tenant-ID`锛坔eader锛変笌 `filters.tenant_id`锛坆ody锛夊繀椤诲悓鏃跺叿澶囷紝鍚﹀垯浼氬嚭鐜拌法绉熸埛鍙洖椋庨櫓锛?
-  - 鏄庣‘ `dialog_v1` 鐨?3 璺绱㈢瓥鐣ワ紙Fact / Trace / Event锛変笌铻嶅悎/鍘婚噸/rerank 鐨勫悎鍚岀粨鏋勶紙瀵归綈 benchmark 鎬濊矾锛夛紱
-  - 琛ラ綈澶氱/璁惧闅旂锛氫笉寮曞叆鏂板瓧娈碉紝澶嶇敤 `metadata.user_id[]` token 鍖栨壙杞?`u:`/`p:`/`d:`/`pub`锛屽苟缁欏嚭鎺ㄨ崘缁勫悎涓?`user_match` 璇箟锛?
-  - 鍖哄垎涓ょ被 key 鐨勮亴璐ｈ竟鐣岋細
-    - 浜у搧 APIK锛氱敤浜庤法 MCP 瀹㈡埛绔?澶氳澶囩殑鐢ㄦ埛璁块棶锛堥壌鏉?闄愭祦/瀹¤锛夛紝寤鸿璧?`X-API-Token` 骞跺湪鐢熶骇寮€鍚?`auth/signing/limits`锛?
-    - BYOK锛氫粎鐢ㄤ簬鎶藉彇/rerank锛堝鎴风搴撲晶锛夛紝鍚庣 `/search`/`/write` 涓嶆帴鏀朵篃涓嶄繚瀛樼敤鎴锋ā鍨?key銆?
-  - 鏄庣‘鐜扮姸瀹炵幇鐨勯壌鏉?header锛氶粯璁よ鍙?`X-API-Token`锛堝彲閰嶇疆锛夛紝涓嶈В鏋?`Authorization: Bearer ...`锛岄伩鍏嶇嚎涓婃帴鍏ヨ鐢ㄣ€?
-  - 琛ラ綈鈥滃鎺?SaaS/IdP 鏈畾鈥濈殑鍏煎绛栫暐锛氬喕缁撴渶灏?claims 鍚堝悓锛坄tenant_id` + `sub`锛夛紝鎺ㄨ崘鍦ㄧ綉鍏冲眰褰掍竴鍖栵紙绛惧彂鍐呴儴 JWT锛夛紝閬垮厤鎶?Memory 缁戞鍦ㄦ煇涓€瀹?SaaS 鐨?token 褰㈡€佷笂銆?
-- 楠岃瘉锛圱est锛?
-  - 鏈懆鏈熶负鏂囨。鍚堝悓琛ュ叏锛屾湭寮曞叆浠ｇ爜琛屼负鍙樻洿锛涗唬鐮佽惤鍦颁笌娴嬭瘯灏嗕綔涓轰笅涓€鍛ㄦ湡浜や粯椤癸紙瑙?TODO锛夈€?
+> 目标：在不引入额外复杂度的前提下，把现有 Graph/Memory 能力打磨成一个“小规模客户可直接落地”的 v1.0：  
+> 1）检索/推理能力对齐 22 条对标清单；2）工程侧可观测性、配置与文档收口；3）避免过度工程。
+
+1. **v0.8 检索对标 L1–L3（API 级验证，第一轮已完成，仅保留为设计说明）**  
+   - 范围：围绕对标清单中的 L1（基础事实）+ L2（时序/状态）+ L3（多跳/间接关系）场景，补齐 MemoryService/GraphService 侧的查询组合与测试：  
+     - 为每个场景定义最小合成图数据集（小型 Neo4j fixture 或脚本），明确“输入问句 → 期望被命中的 Event/Entity/Place/TimeSlice 节点”；  
+     - 在 `modules/memory/tests/integration` 中新增 `test_retrieval_l1_l3_scenarios.py`，通过 MemoryService API（或 HTTP）组合已有 search/graph 接口，验证：  
+       - L1：时间范围 + 地点/人物过滤是否能直接回答 “上周五去了哪些地方”“昨天下午开会的人是谁”；  
+       - L2：通过事件链与 TimeSlice/CO_OCCURS 能否回答 “回家后做的第一件事”“出门前是否锁门”；  
+       - L3：利用 CO_OCCURS、NEXT_EVENT 等关系是否能回答 “我和 Alice 怎么认识的”“经常和 Bob 一起出现的那个人”；  
+   - 验收：  
+     - 新增集成测试在本地 `.venv` 下稳定通过；  
+     - 每个 L1–L3 场景在 PROCESS 中有明确映射（测试用例名 ↔ 对标清单编号），便于后续回归与审查。
+
+2. **v0.9 检索对标 L4–L5 + 推理 Harness（小图 + 合成数据）**  
+   - 范围：在不追求“通用 AI”推理的前提下，为高阶语义和否定/缺失场景建立一组可重复的、小规模 **合成测试图**：  
+     - L4 语义泛化与多模态对齐：  
+       - 设计固定的视觉/语音/文本证据组合（如“焦虑表情 + 抽烟”“摔倒/打碎物品片段”），验证图谱能通过已有 schema + 查询组合召回对应事件集合；  
+     - L5 否定逻辑与边缘情况：  
+       - 基于 TimeSlice + Event 链 + Place 关系，构造“某天完全没出门”“聚会中未与某人说话”等合成场景，验证查询能给出“确定没有”而不是“查不到”；  
+   - 实现：  
+     - 在 `scripts/` 下增加 `test_neo4j_retrieval_l4_l5_*.py` 一组脚本，专门针对这些小图场景做 Cypher 级验证（不依赖 LLM），并在 PROCESS 中登记；  
+     - 对于需要 MemoryService 编排的场景，在 `modules/memory/tests/integration` 增补相应测试，确保 API 组合能覆盖这些复杂路径。  
+   - 验收：  
+     - 每个 L4–L5 场景都有对应的“图构造脚本 + 查询 + 断言”；  
+     - 全套 L1–L5 测试在无外部 LLM 依赖的前提下可一键运行，证明 schema/服务本身具有可推理性。
+
+3. **v1.0 工程收尾与文档冻结**  
+   - 范围：围绕“小规模客户 MVP” 与 “长期可维护” 两个维度，对工程与文档做一次系统收口：  
+     - API & 配置：  
+       - 明确哪些 HTTP 端点属于 v1.0 对外稳定面（search/timeline/graph/ttl/export 等），整理到 `README.md` + 一个简短的 `API_QUICKSTART.md`；  
+       - 在 `config/memory.config.yaml` / `runtime_overrides` 中标注关键开关（graph 深度、topk、TTL、Explain 缓存等）的推荐区间，避免默认配置把小客户打爆；  
+     - 可观测性：  
+       - 基于现有 metrics，给出一份 v1.0 推荐监控清单（Qdrant/Neo4j/TTL 清理/Explain 命中率），指导后续接入 Prometheus/Grafana；  
+     - 代码与测试整理：  
+       - 清理明显过时或重复的测试/脚本（在 TEST_ANALYSIS 中标记的“过时功能”），保留对照理论与对标清单的主路径测试；  
+   - 验收：  
+     - `modules/memory/PROCESS.md`、`Module_Arc.md` 与 `docs/时空知识记忆系统构建理论` 中关于 v1.0 的描述一致；  
+     - 在新环境中按照 README 的步骤部署 + 跑一遍 L1–L5 检索对标测试，可以无障碍完成，作为 v1.0 “一键验收”脚本。
+
+> 简化总结：  
+> - v0.8/v0.9 负责把 22 条检索/推理场景从“理论对标”落地为“可执行的测试套件”；  
+> - v1.0 收尾负责冻结公共 API、配置与文档，把当前这套记忆系统包装成一个对小规模客户足够实用、对我们自己足够可维护的 MVP。 
 
 ---
 
-## 7. P0 鍚戦噺妫€绱⑩€滈浂鍛戒腑鈥濇帓鏌ュ伐鍏凤紙2025-12-16锛?
+## 6. 文档重构（V2：对话管线高层 API 合同补全）（2025-12-13）
 
-- 鐩爣
-  - 灏嗏€滃啓鍏ユ垚鍔熶絾 `/search` 杩斿洖 0 鍛戒腑鈥濈殑鎺掓煡浠庣寽娴嬪彉涓哄彲楠岃瘉浜嬪疄锛歈drant 閲屾槸鍚︾湡鐨勬湁 points锛焢ayload 鐨?`metadata.tenant_id/user_id/run_id` 闀夸粈涔堟牱锛?
-  - 涓嶆墿寮?HTTP API 闈細鎻愪緵鑴氭湰鑰岄潪鏂板鏈嶅姟绔?debug 绔偣銆?
-- 瀹炵幇
-  - 鏂板鑴氭湰 `modules/memory/scripts/debug_qdrant_state.py`锛氬垪鍑?config 涓殑 collection锛岃緭鍑?points 鎬绘暟/鎸?tenant+user 杩囨护鍚庣殑 count锛屽苟 scroll 灏戦噺鏍锋湰鎵撳嵃 `metadata.*`銆?
-  - 鏂板鍗曟祴 `modules/memory/tests/unit/test_debug_qdrant_state_filter.py`锛氶攣瀹氳剼鏈殑 filter 缁勮閫昏緫锛堜笉渚濊禆鐪熷疄 Qdrant锛夈€?
-- 娴嬭瘯楠岃瘉
+- 范围（Files）
+  - 新增/更新：`modules/memory/docs/00_INDEX.md`、`modules/memory/docs/API_QUICKSTART_v2.md`、`modules/memory/docs/GRAPH_v1.md`、`modules/memory/README.md`
+- 决策（Why）
+  - 停止在旧文档上“补丁式修修补补”，改为新增 V2 文档作为当前推荐入口，避免历史表述与现状实现长期漂移；
+  - 把后续要实现的 `session_write/retrieval` 先固化为“可施工的合同”（签名/返回/降级规则/隔离规范），再做代码落地，减少返工。
+- 关键补全点（What）
+  - 明确 Tenant 的现实约束：`X-Tenant-ID`（header）与 `filters.tenant_id`（body）必须同时具备，否则会出现跨租户召回风险；
+  - 明确 `dialog_v1` 的 3 路检索策略（Fact / Trace / Event）与融合/去重/rerank 的合同结构（对齐 benchmark 思路）；
+  - 补齐多端/设备隔离：不引入新字段，复用 `metadata.user_id[]` token 化承载 `u:`/`p:`/`d:`/`pub`，并给出推荐组合与 `user_match` 语义；
+  - 区分两类 key 的职责边界：
+    - 产品 APIK：用于跨 MCP 客户端/多设备的用户访问（鉴权/限流/审计），建议走 `X-API-Token` 并在生产开启 `auth/signing/limits`；
+    - BYOK：仅用于抽取/rerank（客户端库侧），后端 `/search`/`/write` 不接收也不保存用户模型 key。
+  - 明确现状实现的鉴权 header：默认读取 `X-API-Token`（可配置），不解析 `Authorization: Bearer ...`，避免线上接入误用。
+  - 补齐“外接 SaaS/IdP 未定”的兼容策略：冻结最小 claims 合同（`tenant_id` + `sub`），推荐在网关层归一化（签发内部 JWT），避免把 Memory 绑死在某一家 SaaS 的 token 形态上。
+- 验证（Test）
+  - 本周期为文档合同补全，未引入代码行为变更；代码落地与测试将作为下一周期交付项（见 TODO）。
+
+---
+
+## 7. P0 向量检索“零命中”排查工具（2025-12-16）
+
+- 目标
+  - 将“写入成功但 `/search` 返回 0 命中”的排查从猜测变为可验证事实：Qdrant 里是否真的有 points？payload 的 `metadata.tenant_id/user_id/run_id` 长什么样？
+  - 不扩张 HTTP API 面：提供脚本而非新增服务端 debug 端点。
+- 实现
+  - 新增脚本 `modules/memory/scripts/debug_qdrant_state.py`：列出 config 中的 collection，输出 points 总数/按 tenant+user 过滤后的 count，并 scroll 少量样本打印 `metadata.*`。
+  - 新增单测 `modules/memory/tests/unit/test_debug_qdrant_state_filter.py`：锁定脚本的 filter 组装逻辑（不依赖真实 Qdrant）。
+- 测试验证
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_debug_qdrant_state_filter.py -q`
-- 璇勪及
-  - 鑳藉揩閫熷畾浣嶆槸鈥滄牴鏈病鍐欏叆鐐光€濊繕鏄€滆繃婊ら敭涓嶄竴鑷?涓虹┖鈥濓紝涓哄悗缁慨澶嶆彁渚涚‘瀹氫緷鎹€?
+- 评估
+  - 能快速定位是“根本没写入点”还是“过滤键不一致/为空”，为后续修复提供确定依据。
 
 ---
 
-## 8. P0 ANN 闃堝€艰嚜鍔ㄩ檷绾э紙2025-12-16锛?
+## 8. P0 ANN 阈值自动降级（2025-12-16）
 
-- 鐩爣
-  - 瑙ｅ喅涓€绉嶅父瑙佲€滃亣绌虹粨鏋溾€濓細Qdrant 涓湁 points锛堣繃婊や篃鑳藉懡涓級锛屼絾鍥犱负閰嶇疆榛樿 `ann.threshold` 杩囬珮鎴?embedding 璐ㄩ噺涓嶇ǔ瀹氬鑷?`score_threshold` 鎶婄粨鏋滃叏杩囨护锛屾渶缁?`/search` 鐨?`vec_hits=0`銆?
-  - 淇濇寔鍚戝悗鍏煎锛氳皟鐢ㄦ柟鏄惧紡浼?`threshold` 鏃朵笉鏀硅涓猴紱浠呭鈥滄潵鑷厤缃殑榛樿闃堝€尖€濆惎鐢ㄩ檷绾ч噸璇曘€?
-- 瀹炵幇
-  - `application/service.py`锛氬綋 `threshold` 鏉ヨ嚜閰嶇疆榛樿鍊间笖鏈疆 `search_vectors(...)` 杩斿洖绌烘椂锛岃嚜鍔ㄩ噸璇曚竴娆?`threshold=None`锛堜笉浼?`score_threshold`锛夛紝骞跺湪 trace attempts 閲岃褰?`relaxed_threshold/vec_hits_relaxed`銆?
-  - 鏂板鍗曟祴 `tests/unit/test_search_threshold_relax_fallback.py`锛氱敤 fake vector store 鏂█浼氬彂鐢熺浜屾鏃犻槇鍊兼绱㈠苟杩斿洖 hits銆?
-- 娴嬭瘯楠岃瘉
+- 目标
+  - 解决一种常见“假空结果”：Qdrant 中有 points（过滤也能命中），但因为配置默认 `ann.threshold` 过高或 embedding 质量不稳定导致 `score_threshold` 把结果全过滤，最终 `/search` 的 `vec_hits=0`。
+  - 保持向后兼容：调用方显式传 `threshold` 时不改行为；仅对“来自配置的默认阈值”启用降级重试。
+- 实现
+  - `application/service.py`：当 `threshold` 来自配置默认值且本轮 `search_vectors(...)` 返回空时，自动重试一次 `threshold=None`（不传 `score_threshold`），并在 trace attempts 里记录 `relaxed_threshold/vec_hits_relaxed`。
+  - 新增单测 `tests/unit/test_search_threshold_relax_fallback.py`：用 fake vector store 断言会发生第二次无阈值检索并返回 hits。
+- 测试验证
   - `PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest modules/memory/tests/unit/test_search_threshold_relax_fallback.py -q`
-- 璇勪及
-  - 鈥滈粯璁ら槇鍊煎鑷寸殑鍏ㄧ┖鈥濅細鑷姩闄嶇骇涓衡€滆嚦灏戞湁鍙洖鈥濓紝鏇寸鍚堢敤鎴烽鏈燂紱鍚屾椂淇濈暀鏄惧紡闃堝€肩殑涓ユ牸鎬э紝涓嶄細鎮勬倓鏀瑰彉瀵圭簿搴︽晱鎰熺殑璋冪敤鏂硅涓恒€?
+- 评估
+  - “默认阈值导致的全空”会自动降级为“至少有召回”，更符合用户预期；同时保留显式阈值的严格性，不会悄悄改变对精度敏感的调用方行为。
 
 ---
 
-##锛堝璇濈绾匡級闃舵鎬ц褰?
+##（对话管线）阶段性记录
 
-## 7. Phase 0锛氬啓鍏ュ幓閲嶉殧绂绘敹绱э紙璺ㄤ富浣撳悎骞堕闄╀慨澶嶏級锛?025-12-16锛?
+## 7. Phase 0：写入去重隔离收紧（跨主体合并风险修复）（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏇存柊锛歚modules/memory/application/service.py`
-  - 鏇存柊锛歚modules/memory/infra/inmem_vector_store.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_write_dedup_isolation.py`
-- 鍔ㄦ満锛圵hy锛?
-  - `MemoryService.write(...)` 鐨勫幓閲?鍚堝苟鍊欓€夐偦灞呮绱箣鍓嶅彧鎸?`modality` 杩囨护锛屼細鎶婁笉鍚?tenant/user/domain 鐨勫唴瀹瑰綋鎴愬悓涓€鈥滃璞♀€濆悎骞?鍒犻櫎锛涜繖浼氱洿鎺ユ薄鏌撹蹇嗐€佺牬鍧忓浘缁撴瀯涓€鑷存€э紝灞炰簬蹇呴』鍏堜慨鐨勫熀纭€瀹夊叏闂銆?
-- 瀹炵幇锛圵hat锛?
-  - 鍦?dedup 閭诲眳鎼滅储涓ˉ榻愰殧绂昏繃婊わ紙鏈夊垯鐢紝鏃犲垯涓嶅姞锛岄伩鍏嶇牬鍧忔棫璋冪敤锛夛細
-    - `tenant_id`锛堣嫢瀛樺湪锛岀‖杈圭晫锛?
-    - `user_id`锛堜娇鐢?`user_match="all"`锛岄伩鍏嶈法 principal 鍚堝苟锛?
+- 范围（Files）
+  - 更新：`modules/memory/application/service.py`
+  - 更新：`modules/memory/infra/inmem_vector_store.py`
+  - 新增：`modules/memory/tests/unit/test_write_dedup_isolation.py`
+- 动机（Why）
+  - `MemoryService.write(...)` 的去重/合并候选邻居检索之前只按 `modality` 过滤，会把不同 tenant/user/domain 的内容当成同一“对象”合并/删除；这会直接污染记忆、破坏图结构一致性，属于必须先修的基础安全问题。
+- 实现（What）
+  - 在 dedup 邻居搜索中补齐隔离过滤（有则用，无则不加，避免破坏旧调用）：
+    - `tenant_id`（若存在，硬边界）
+    - `user_id`（使用 `user_match="all"`，避免跨 principal 合并）
     - `memory_domain`
     - `memory_scope`
-    - `memory_type=[entry.kind]`锛堥伩鍏嶈法 kind 鍚堝苟锛?
-    - `run_id`锛堜粎瀵?`kind="episodic"` 鐢熸晥锛氫紭鍏堜細璇濆唴鍘婚噸锛岄伩鍏嶈法 session 涓茶仈瀵艰嚧鏃堕棿绾胯鈥滀慨琛ュ紡鍚堝苟鈥濓級
-  - 涓烘祴璇曠敤 InMemVectorStore 琛ラ綈 `tenant_id` / `memory_scope` 鐨勮繃婊ゆ敮鎸侊紝纭繚鍗曟祴鑳界湡瀹炶鐩栭殧绂婚€昏緫銆?
-- 娴嬭瘯锛圱est锛?
+    - `memory_type=[entry.kind]`（避免跨 kind 合并）
+    - `run_id`（仅对 `kind="episodic"` 生效：优先会话内去重，避免跨 session 串联导致时间线被“修补式合并”）
+  - 为测试用 InMemVectorStore 补齐 `tenant_id` / `memory_scope` 的过滤支持，确保单测能真实覆盖隔离逻辑。
+- 测试（Test）
   - `pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py`
-  - 缁撴灉锛歚5 passed`
-- 缁撹锛圖one锛?
-  - 鍘婚噸/鍚堝苟鐨勫€欓€夐泦琚己鍒堕檺瀹氬湪鍚屼竴 tenant/user/domain锛堜互鍙?episodic 鐨?session/run锛夊唴锛涜法涓讳綋鐨?UPDATE/DELETE 涓嶅啀鍙兘鍙戠敓锛岃蹇嗗簳搴х殑鈥滈殧绂讳笉闈犵害瀹氣€濆緱鍒拌惤瀹炪€?
+  - 结果：`5 passed`
+- 结论（Done）
+  - 去重/合并的候选集被强制限定在同一 tenant/user/domain（以及 episodic 的 session/run）内；跨主体的 UPDATE/DELETE 不再可能发生，记忆底座的“隔离不靠约定”得到落实。
 
 ---
 
-## 8. Phase 1锛歀oCoMo 鏄犲皠瑙勮寖鍦?Memory 鍐呰惤鍦帮紙瀵归綈 benchmark Step3锛夛紙2025-12-16锛?
+## 8. Phase 1：LoCoMo 映射规范在 Memory 内落地（对齐 benchmark Step3）（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/domain/dialog_text_pipeline_v1.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
-  - 鏇存柊锛歚modules/memory/__init__.py`
-- 鍔ㄦ満锛圵hy锛?
-  - benchmark 宸茬粡璺戦€?鈥淓vent/TimeSlice/Fact 鈫?MemoryEntry + Edge锛圤CCURS_AT/REFERENCES/PART_OF锛夆€?鐨勮鑼冿紱绾夸笂/瀹㈡埛绔鏋滃啀鍙戞槑涓€濂楋紝寰堝揩灏变細 drift锛屾渶鍚庡彉鎴愨€滃榻愰潬浜鸿倝绁堢シ鈥濄€?
-  - 鍙﹀锛宍modules/memory/__init__.py` 涔嬪墠寮哄埗瀵煎叆 `fastapi/neo4j`锛堥€氳繃 `create_service/GraphService`锛夛紝瀵艰嚧浠呮兂浣跨敤 `domain` 绾€昏緫涔熶細 import 澶辫触锛屼笉鍒╀簬娴嬭瘯涓庡鐢ㄣ€?
-- 瀹炵幇锛圵hat锛?
-  - 鍦?`modules/memory/domain/dialog_text_pipeline_v1.py` 鍐呮彁渚涚函鍑芥暟锛?
-    - `generate_uuid(...)`锛氫弗鏍煎鍒?benchmark 鐨?uuid5 鏂规锛?
-    - `event_record_to_entry(...)` / `timeslice_record_to_entry(...)` / `fact_item_to_entry(...)`锛氬瓧娈靛悕/璇箟涓?`benchmark/scripts/step3_build_graph.py` 涓€鑷达紱
-    - `build_entries_and_links(...)`锛氱敓鎴?entries + links锛屽苟杈撳嚭 `OCCURS_AT/REFERENCES/PART_OF` 涓夌被杈广€?
-  - 鍦?`modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 涓洿鎺?import benchmark 鐨?Step3 杞崲鍑芥暟鍋氬鐓э紝閿佹涓€鑷存€с€?
-  - 鍦?`modules/memory/__init__.py` 寮曞叆 `__getattr__` 寤惰繜鍔犺浇锛坙azy import锛夛紝閬垮厤鏃?`fastapi/neo4j` 鐜涓嬫棤娉?import `modules.memory`銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/domain/dialog_text_pipeline_v1.py`
+  - 新增：`modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - benchmark 已经跑通 “Event/TimeSlice/Fact → MemoryEntry + Edge（OCCURS_AT/REFERENCES/PART_OF）” 的规范；线上/客户端如果再发明一套，很快就会 drift，最后变成“对齐靠人肉祈祷”。
+  - 另外，`modules/memory/__init__.py` 之前强制导入 `fastapi/neo4j`（通过 `create_service/GraphService`），导致仅想使用 `domain` 纯逻辑也会 import 失败，不利于测试与复用。
+- 实现（What）
+  - 在 `modules/memory/domain/dialog_text_pipeline_v1.py` 内提供纯函数：
+    - `generate_uuid(...)`：严格复刻 benchmark 的 uuid5 方案；
+    - `event_record_to_entry(...)` / `timeslice_record_to_entry(...)` / `fact_item_to_entry(...)`：字段名/语义与 `benchmark/scripts/step3_build_graph.py` 一致；
+    - `build_entries_and_links(...)`：生成 entries + links，并输出 `OCCURS_AT/REFERENCES/PART_OF` 三类边。
+  - 在 `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 中直接 import benchmark 的 Step3 转换函数做对照，锁死一致性。
+  - 在 `modules/memory/__init__.py` 引入 `__getattr__` 延迟加载（lazy import），避免无 `fastapi/neo4j` 环境下无法 import `modules.memory`。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
   - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
-  - 缁撴灉锛歚10 passed`
-- 缁撹锛圖one锛?
-  - LoCoMo 鏄犲皠瑙勮寖宸蹭綔涓?Memory 妯″潡鍐呴儴鈥滃彲澶嶇敤銆佸彲娴嬭瘯銆佸彲瀵归綈鈥濈殑绾嚱鏁拌惤鍦帮紱benchmark 涓庣嚎涓婁笉鍐嶉潬鍙ｅご绾﹀畾瀵归綈銆?
+  - 结果：`10 passed`
+- 结论（Done）
+  - LoCoMo 映射规范已作为 Memory 模块内部“可复用、可测试、可对齐”的纯函数落地；benchmark 与线上不再靠口头约定对齐。
 
 ---
 
-## 9. Phase 2锛歚session_write`锛堝璇濆啓鍏ュ鎴风 API锛夋渶灏忛棴鐜紙2025-12-16锛?
+## 9. Phase 2：`session_write`（对话写入客户端 API）最小闭环（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/session_write.py`
-  - 鏇存柊锛歚modules/memory/application/service.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_session_write_api.py`
-  - 鏇存柊锛歚modules/memory/__init__.py`
-- 鍔ㄦ満锛圵hy锛?
-  - 鎴戜滑瑕佺殑涓嶆槸鈥滃張涓€涓?/write 璋冪敤绀轰緥鈥濓紝鑰屾槸涓€鏉″彲浜у搧鍖栫殑鈥滃璇?鈫掞紙鍙€夋娊鍙栵級鈫?鍏ュ簱鈥濈殑绋冲畾绠＄嚎锛氬箓绛夈€佸彲閲嶈瘯銆佷笉鐮村潖瀵硅瘽 turn 鐨勭矑搴︼紝骞朵笖涓?benchmark 鐨?Entry/Edge 鏄犲皠淇濇寔涓€鑷淬€?
-  - 鍘熸湁 `MemoryService.write` 鐨勫幓閲嶄細鍦ㄢ€滈噸澶嶆彁浜?閲嶈瘯/鐩稿悓鏂囨湰 turn鈥濆満鏅笅鍋氬悎骞讹紝杩欏 raw dialogue turn 鏄伨闅撅紙璇佹嵁涓㈠け/鍥惧叧绯绘柇瑁傦級銆?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `modules/memory/session_write.py::session_write(...)`锛?
-    - `session_id` 浣滀负 `run_id` 鐨勫箓绛夐敭锛?
-    - 寮曞叆 `session_marker`锛坄node_type=session_marker`, `source=dialog_session_marker`锛夋爣璁?`in_progress/completed/failed`锛?
-    - `overwrite_existing=true` 鏃讹細浠呭湪鍐欏叆鎴愬姛鍚庡垹闄ゆ棫 marker 涓褰曠殑鈥滆繃鏈?fact ids鈥濓紙纭垹闄わ紝閬垮厤 Qdrant 杞垹鍙鎬ч棶棰橈級锛涘悓鏃舵洿鏂?marker 鐨?`fact_ids/event_ids/timeslice_ids`锛?
-    - 浜嬪疄鎶藉彇閲囩敤娉ㄥ叆寮?`fact_extractor`锛堣緭鍑洪渶鍏煎 benchmark FactItem 瀛楁锛夛紱`llm_policy=require/best_effort` 鐨勭己鐪佽涓哄凡鍥哄寲銆?
-    - 浜嬩欢/浜嬪疄/杈圭殑缁撴瀯澶嶇敤 Phase 1 鐨?`dialog_text_pipeline_v1.build_entries_and_links(...)`锛岀‘淇?`OCCURS_AT/REFERENCES/PART_OF` 鍏崇郴涓?benchmark 涓€鑷淬€?
-  - `MemoryService.write` 澧炲姞 per-entry 寮€鍏?`metadata.dedup_skip=true`锛?
-    - raw turn / pipeline-managed entries 鐩存帴鍐欏叆锛坲psert by id锛夛紝璺宠繃 neighbor-based merge锛?
-    - 鍐欏叆鍓嶄細绉婚櫎璇ュ唴閮ㄥ瓧娈碉紝閬垮厤姹℃煋鎸佷箙鍖?metadata銆?
-  - `modules/memory/__init__.py` 瀵煎嚭 `session_write` 浣滀负鍏叡 API銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/session_write.py`
+  - 更新：`modules/memory/application/service.py`
+  - 新增：`modules/memory/tests/unit/test_session_write_api.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - 我们要的不是“又一个 /write 调用示例”，而是一条可产品化的“对话 →（可选抽取）→ 入库”的稳定管线：幂等、可重试、不破坏对话 turn 的粒度，并且与 benchmark 的 Entry/Edge 映射保持一致。
+  - 原有 `MemoryService.write` 的去重会在“重复提交/重试/相同文本 turn”场景下做合并，这对 raw dialogue turn 是灾难（证据丢失/图关系断裂）。
+- 实现（What）
+  - 新增 `modules/memory/session_write.py::session_write(...)`：
+    - `session_id` 作为 `run_id` 的幂等键；
+    - 引入 `session_marker`（`node_type=session_marker`, `source=dialog_session_marker`）标记 `in_progress/completed/failed`；
+    - `overwrite_existing=true` 时：仅在写入成功后删除旧 marker 中记录的“过期 fact ids”（硬删除，避免 Qdrant 软删可见性问题）；同时更新 marker 的 `fact_ids/event_ids/timeslice_ids`；
+    - 事实抽取采用注入式 `fact_extractor`（输出需兼容 benchmark FactItem 字段）；`llm_policy=require/best_effort` 的缺省行为已固化。
+    - 事件/事实/边的结构复用 Phase 1 的 `dialog_text_pipeline_v1.build_entries_and_links(...)`，确保 `OCCURS_AT/REFERENCES/PART_OF` 关系与 benchmark 一致。
+  - `MemoryService.write` 增加 per-entry 开关 `metadata.dedup_skip=true`：
+    - raw turn / pipeline-managed entries 直接写入（upsert by id），跳过 neighbor-based merge；
+    - 写入前会移除该内部字段，避免污染持久化 metadata。
+  - `modules/memory/__init__.py` 导出 `session_write` 作为公共 API。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py`
   - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py`
-  - 缁撴灉锛氶€氳繃锛堟湰鏈鸿窇鍒?`17 passed`锛?
-- 缁撹锛圖one锛?
-  - `session_write` 宸插叿澶囷細骞傜瓑锛坢arker锛夈€佽鐩栵紙overwrite 璇箟锛夈€侀噸璇曞弸濂斤紙涓嶅洖婊氫簨浠堕粯璁わ級銆佷互鍙娾€滃璇?turn 涓嶈 dedup 鍚堝苟鈥濈殑纭害鏉燂紱涓哄悗缁?Phase 3 鐨?`retrieval(strategy=\"dialog_v1\")` 鎻愪緵浜嗗彲鐢ㄧ殑鏁版嵁鍏ュ彛銆?
+  - 结果：通过（本机跑到 `17 passed`）
+- 结论（Done）
+  - `session_write` 已具备：幂等（marker）、覆盖（overwrite 语义）、重试友好（不回滚事件默认）、以及“对话 turn 不被 dedup 合并”的硬约束；为后续 Phase 3 的 `retrieval(strategy=\"dialog_v1\")` 提供了可用的数据入口。
 
 ---
 
-## 10. Phase 3锛歚retrieval(strategy="dialog_v1")`锛堝榻?benchmark 3-way search + 铻嶅悎锛夛紙2025-12-16锛?
+## 10. Phase 3：`retrieval(strategy="dialog_v1")`（对齐 benchmark 3-way search + 融合）（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/retrieval.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-  - 鏇存柊锛歚modules/memory/__init__.py`
-- 鍔ㄦ満锛圵hy锛?
-  - 绾夸笂瑕佽兘鈥滃儚 benchmark 涓€鏍封€濇绱㈠璇濊瘉鎹紝鍚﹀垯浣犺窇鍑烘潵鐨勬寚鏍囧彧鏄绾胯嚜鍡紱鏇寸碂鐨勬槸锛氱嚎涓婁綋楠屾紓绉伙紝debug 鍙ｅ緞涓嶄竴鑷达紝鏈€鍚庢病浜虹煡閬撻棶棰樺湪鍝€?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `modules/memory/retrieval.py::retrieval(...)`锛屽疄鐜板浐瀹?`dialog_v1` 绛栫暐锛?
-    - `fact_search`锛氫竴娆?`store.search(expand_graph=False)`锛岃繃婊?`memory_type=["semantic"]` + `source=["locomo_text_pipeline"]`锛堝榻?benchmark锛夛紱
-    - `trace_references`锛氫笉棰濆璋冪敤 search锛岀洿鎺ヤ粠 fact 鐨?`source_turn_ids/source_sample_id` 鎺ㄥ `event_id`锛?
-    - `event_search`锛氫竴娆?`store.search(expand_graph=True)`锛岃繃婊?`memory_type=["episodic"]`锛?
-    - 铻嶅悎锛氭寜 benchmark 鏉冮噸 `fact=2.0 / ref=1.8 / event=1.0` 璁＄畻 `_final_score`锛屾帓搴忓苟鎸?`event_id/fact_id` 鍘婚噸銆?
-  - `modules/memory/__init__.py` 瀵煎嚭 `retrieval`锛屼笌 `session_write` 褰㈡垚鏈€灏忊€滃啓鍏?妫€绱⑩€濋棴鐜€?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/retrieval.py`
+  - 新增：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - 线上要能“像 benchmark 一样”检索对话证据，否则你跑出来的指标只是离线自嗨；更糟的是：线上体验漂移，debug 口径不一致，最后没人知道问题在哪。
+- 实现（What）
+  - 新增 `modules/memory/retrieval.py::retrieval(...)`，实现固定 `dialog_v1` 策略：
+    - `fact_search`：一次 `store.search(expand_graph=False)`，过滤 `memory_type=["semantic"]` + `source=["locomo_text_pipeline"]`（对齐 benchmark）；
+    - `trace_references`：不额外调用 search，直接从 fact 的 `source_turn_ids/source_sample_id` 推导 `event_id`；
+    - `event_search`：一次 `store.search(expand_graph=True)`，过滤 `memory_type=["episodic"]`；
+    - 融合：按 benchmark 权重 `fact=2.0 / ref=1.8 / event=1.0` 计算 `_final_score`，排序并按 `event_id/fact_id` 去重。
+  - `modules/memory/__init__.py` 导出 `retrieval`，与 `session_write` 形成最小“写入+检索”闭环。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-  - 缁撴灉锛氶€氳繃锛堝苟涓?Phase 0-2 鐨勫叧閿崟娴嬩竴璧疯窇鍒?`18 passed`锛?
-- 缁撹锛圖one锛?
-  - `dialog_v1` 鐨?3 璺绱?铻嶅悎宸插浐鍖栦负鍙皟鐢ㄧ殑瀹㈡埛绔?API锛宒ebug 缁撴瀯涓庢潈閲嶅彛寰勫榻?benchmark锛涘悗缁彧鍓?BYOK rerank锛堝彲閫夛級涓?Phase 4 鐨勫浘澧炲己涓庢暣浣撻獙鏀躲€?
+  - 结果：通过（并与 Phase 0-2 的关键单测一起跑到 `18 passed`）
+- 结论（Done）
+  - `dialog_v1` 的 3 路检索+融合已固化为可调用的客户端 API，debug 结构与权重口径对齐 benchmark；后续只剩 BYOK rerank（可选）与 Phase 4 的图增强与整体验收。
 
 ---
 
-## 11. Phase 4锛堝墠缃級锛欻TTP 瀹㈡埛绔€傞厤灞傦紙璁?pipeline 鐪熸鈥滃彲鍦ㄥ鎴风璋冪敤鏈嶅姟鈥濓級锛?025-12-16锛?
+## 11. Phase 4（前置）：HTTP 客户端适配层（让 pipeline 真正“可在客户端调用服务”）（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/adapters/http_memory_port.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_http_memory_port_adapter.py`
-  - 鏇存柊锛歚modules/memory/__init__.py`
-- 鍔ㄦ満锛圵hy锛?
-  - `session_write/retrieval` 濡傛灉鍙兘鎺?in-process 鐨?`MemoryService`锛岄偅灏变笉鏄€滃鎴风 API 灏佽鈥濓紝鍙槸鍐呴儴鍑芥暟銆傞渶瑕佷竴涓槑纭殑 IO 閫傞厤灞傦紝鎶婂畠浠帴鍒扮幇鏈?HTTP `/search`/`/write`/`/delete` 涓娿€?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `HttpMemoryPort`锛堝紓姝ユ帴鍙ｏ紝鍐呴儴鐢?`asyncio.to_thread + requests`锛夛細
-    - `search` 鈫?`POST /search`锛岃В鏋愪负 `SearchResult(Hit/MemoryEntry)`锛?
-    - `write` 鈫?`POST /write`锛岃В鏋愪负 `Version`锛堝彲閫?`id_map`锛夛紱
-    - `delete` 鈫?`POST /delete`锛岃В鏋愪负 `Version`銆?
-  - 璁よ瘉/绛惧悕绛栫暐淇濇寔鈥滆皟鐢ㄦ柟璐熻矗鈥濓細`HttpMemoryPort` 浠呴€忎紶 headers锛屼笉鍦ㄥ鎴风搴撻噷鍋峰伔鎷煎畨鍏ㄧ瓥鐣ワ紙閬垮厤 drift 涓庤鐢級銆?
-  - `modules/memory/__init__.py` 瀵煎嚭 `HttpMemoryPort`锛屼究浜庡閮ㄧ洿鎺ヤ娇鐢細`from modules.memory import HttpMemoryPort, session_write, retrieval`銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/adapters/http_memory_port.py`
+  - 新增：`modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 更新：`modules/memory/__init__.py`
+- 动机（Why）
+  - `session_write/retrieval` 如果只能接 in-process 的 `MemoryService`，那就不是“客户端 API 封装”，只是内部函数。需要一个明确的 IO 适配层，把它们接到现有 HTTP `/search`/`/write`/`/delete` 上。
+- 实现（What）
+  - 新增 `HttpMemoryPort`（异步接口，内部用 `asyncio.to_thread + requests`）：
+    - `search` → `POST /search`，解析为 `SearchResult(Hit/MemoryEntry)`；
+    - `write` → `POST /write`，解析为 `Version`（可选 `id_map`）；
+    - `delete` → `POST /delete`，解析为 `Version`。
+  - 认证/签名策略保持“调用方负责”：`HttpMemoryPort` 仅透传 headers，不在客户端库里偷偷拼安全策略（避免 drift 与误用）。
+  - `modules/memory/__init__.py` 导出 `HttpMemoryPort`，便于外部直接使用：`from modules.memory import HttpMemoryPort, session_write, retrieval`。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_http_memory_port_adapter.py`
-  - 缁撴灉锛氶€氳繃锛坮equests 璋冪敤鐢?monkeypatch stub 楠岃瘉 payload/瑙ｆ瀽锛?
-- 缁撹锛圖one锛?
-  - `session_write/retrieval` 鐜板湪鏃㈣兘鎺?`MemoryService`锛堟祴璇?鏈湴锛夛紝涔熻兘鎺?`HttpMemoryPort`锛堢湡瀹炲鎴风璋冪敤鏈嶅姟锛夛紝婊¤冻鈥滄ā鍧楄嚜韬彁渚涘鎴风鍔熻兘鍜?API 灏佽鈥濈殑鍩烘湰瑕佹眰銆?
+  - 结果：通过（requests 调用用 monkeypatch stub 验证 payload/解析）
+- 结论（Done）
+  - `session_write/retrieval` 现在既能接 `MemoryService`（测试/本地），也能接 `HttpMemoryPort`（真实客户端调用服务），满足“模块自身提供客户端功能和 API 封装”的基本要求。
 
 ---
 
-## 12. Phase 4锛堣ˉ榻愶級锛歀oCoMo Fact 鎶藉彇鍣紙Prompt/Schema 涓?benchmark Step2 閿佹涓€鑷达級锛?025-12-16锛?
+## 12. Phase 4（补齐）：LoCoMo Fact 抽取器（Prompt/Schema 与 benchmark Step2 锁死一致）（2025-12-16）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/application/fact_extractor_dialog_v1.py`
-  - 鏂板锛歚modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
-  - 鏇存柊锛歚modules/memory/session_write.py`
-- 鍔ㄦ満锛圵hy锛?
-  - 浣犺姹傜殑涓嶆槸鈥滃樊涓嶅灏辫鈥濈殑鎶藉彇鍣紝鑰屾槸 **prompt/schema 蹇呴』涓?benchmark 瀹屽叏涓€鑷?*锛屽惁鍒欎綘姘歌繙鏃犳硶瑙ｉ噴绾夸笂涓?benchmark 鐨勫樊寮傛潵鑷摢閲屻€?
-  - 鍚屾椂瑕侀伩鍏嶆妸鐢熶骇瀹炵幇缁戝畾鍒?`benchmark/` 鐩綍锛堥儴缃叉椂寰堝彲鑳戒笉甯?benchmark锛夛紝鎵€浠?prompt 闇€瑕佸湪 Memory 妯″潡鍐呰嚜鎸侊紝骞剁敤娴嬭瘯閿佹涓€鑷存€с€?
-- 瀹炵幇锛圵hat锛?
-  - `fact_extractor_dialog_v1`锛?
-    - Prompt 浠ョ函鏂囨湰鏂囦欢褰㈠紡瀛樻斁锛坄dialog_fact_extractor_system_prompt_v1.txt`锛夛紝骞跺湪 import 鏃跺姞杞戒负 `SYSTEM_PROMPT`锛?
-    - `parse_facts_json(...)` 璐熻矗鍓ョ code fence 骞惰В鏋?`{"facts":[...]}`锛?
-    - `build_dialog_fact_extractor_v1_from_env(...)` 浣跨敤鐜版湁 `llm_adapter.build_llm_from_env()` 鏋勫缓 LLMAdapter锛堟棤閰嶇疆鍒欒繑鍥?None锛夈€?
-  - `session_write`锛?
-    - 褰撴湭鏄惧紡浼犲叆 `fact_extractor` 涓?`extract/write_facts=true` 鏃讹紝浼氬皾璇曡皟鐢?`build_dialog_fact_extractor_v1_from_env(...)` 鑷姩鏋勫缓鎶藉彇鍣紱
-    - 鑻ヤ粛涓嶅彲鐢紝鍒欐寜 `llm_policy=require/best_effort` 鎵ц锛堟姤閿?闄嶇骇涓嶆娊鍙栵級銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/application/fact_extractor_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
+  - 新增：`modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 更新：`modules/memory/session_write.py`
+- 动机（Why）
+  - 你要求的不是“差不多就行”的抽取器，而是 **prompt/schema 必须与 benchmark 完全一致**，否则你永远无法解释线上与 benchmark 的差异来自哪里。
+  - 同时要避免把生产实现绑定到 `benchmark/` 目录（部署时很可能不带 benchmark），所以 prompt 需要在 Memory 模块内自持，并用测试锁死一致性。
+- 实现（What）
+  - `fact_extractor_dialog_v1`：
+    - Prompt 以纯文本文件形式存放（`dialog_fact_extractor_system_prompt_v1.txt`），并在 import 时加载为 `SYSTEM_PROMPT`；
+    - `parse_facts_json(...)` 负责剥离 code fence 并解析 `{"facts":[...]}`；
+    - `build_dialog_fact_extractor_v1_from_env(...)` 使用现有 `llm_adapter.build_llm_from_env()` 构建 LLMAdapter（无配置则返回 None）。
+  - `session_write`：
+    - 当未显式传入 `fact_extractor` 且 `extract/write_facts=true` 时，会尝试调用 `build_dialog_fact_extractor_v1_from_env(...)` 自动构建抽取器；
+    - 若仍不可用，则按 `llm_policy=require/best_effort` 执行（报错/降级不抽取）。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
-  - 瑕嗙洊锛歱rompt 涓?benchmark Step2 鐨?`SYSTEM_PROMPT`锛堟寜鏂囦欢瑙ｆ瀽鎻愬彇锛変竴鑷达紱JSON 瑙ｆ瀽鍙鐞?code fence銆?
-- 缁撹锛圖one锛?
-  - 鎶藉彇渚х殑 prompt/schema 涓嶅啀鏄€滅害瀹氣€濓紝鑰屾槸鐢卞崟娴嬪己鍒堕攣姝伙紱绾夸笂涓?benchmark 鐨勫榻愰摼璺畬鏁撮棴鐜€?
+  - 覆盖：prompt 与 benchmark Step2 的 `SYSTEM_PROMPT`（按文件解析提取）一致；JSON 解析可处理 code fence。
+- 结论（Done）
+  - 抽取侧的 prompt/schema 不再是“约定”，而是由单测强制锁死；线上与 benchmark 的对齐链路完整闭环。
 
 ---
 
-## 13. Patch锛氬懡鍚嶈鑼冨寲锛堝幓鎺夎瀵兼€х殑 locomo 鏂囦欢鍛藉悕锛夛紙2025-12-17锛?
+## 13. Patch：命名规范化（去掉误导性的 locomo 文件命名）（2025-12-17）
 
-- 鑼冨洿锛團iles锛?
-  - 閲嶅懡鍚嶏細`modules/memory/domain/locomo_text_pipeline.py` 鈫?`modules/memory/domain/dialog_text_pipeline_v1.py`
-  - 閲嶅懡鍚嶏細`modules/memory/application/fact_extractor_locomo.py` 鈫?`modules/memory/application/fact_extractor_dialog_v1.py`
-  - 閲嶅懡鍚嶏細`modules/memory/application/prompts/locomo_step2_system_prompt.txt` 鈫?`modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
-  - 閲嶅懡鍚嶏細`modules/memory/tests/unit/test_locomo_text_pipeline_alignment.py` 鈫?`modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
-  - 閲嶅懡鍚嶏細`modules/memory/tests/unit/test_locomo_fact_extractor_prompt_alignment.py` 鈫?`modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
-  - 鏇存柊寮曠敤锛歚modules/memory/session_write.py`銆乣modules/memory/PROCESS.md`銆乣docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽鎺ュ叆涓巄enchmark瀵归綈_鏂藉伐璺嚎鍥?md`
-- 鍔ㄦ満锛圵hy锛?
-  - 杩欎簺瀹炵幇鏄€滃璇濈绾?dialog_v1鈥濈殑瀹㈡埛绔兘鍔涗笌鍩虹嚎瀹炵幇锛涙妸 locomo 鍐欒繘鏂囦欢鍚嶄細璇璇昏€呬互涓烘槸鈥滀粎鐢ㄤ簬鏌愪釜鏁版嵁闆嗙殑鐗瑰寲浠ｇ爜鈥濄€?
-  - 鍚屾椂涓轰簡涓?benchmark 浜х墿涓ユ牸涓€鑷达紝**metadata.source 浠嶄繚鎸?`"locomo_text_pipeline"`**锛堣繖鏄吋瀹规€у悎鍚岋紝涓嶅簲涓轰簡鍛藉悕娲佺櫀鍘绘敼鏁版嵁鍙ｅ緞锛夈€?
-- 瀹炵幇锛圵hat锛?
-  - 浠呭仛鈥滄枃浠?绗﹀彿鍛藉悕鈥濈殑鍘?locomo 鍖栦笌寮曠敤鏇存柊锛涜涓轰繚鎸佷笉鍙樸€?
-  - 琛ラ綈 prompt 鏈熬缂哄け鐨勬彁閱掕锛岀‘淇濅笌 `benchmark/scripts/step2_extract_facts.py::SYSTEM_PROMPT` 瀹屽叏涓€鑷淬€?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 重命名：`modules/memory/domain/locomo_text_pipeline.py` → `modules/memory/domain/dialog_text_pipeline_v1.py`
+  - 重命名：`modules/memory/application/fact_extractor_locomo.py` → `modules/memory/application/fact_extractor_dialog_v1.py`
+  - 重命名：`modules/memory/application/prompts/locomo_step2_system_prompt.txt` → `modules/memory/application/prompts/dialog_fact_extractor_system_prompt_v1.txt`
+  - 重命名：`modules/memory/tests/unit/test_locomo_text_pipeline_alignment.py` → `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
+  - 重命名：`modules/memory/tests/unit/test_locomo_fact_extractor_prompt_alignment.py` → `modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
+  - 更新引用：`modules/memory/session_write.py`、`modules/memory/PROCESS.md`、`docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`
+- 动机（Why）
+  - 这些实现是“对话管线 dialog_v1”的客户端能力与基线实现；把 locomo 写进文件名会误导读者以为是“仅用于某个数据集的特化代码”。
+  - 同时为了与 benchmark 产物严格一致，**metadata.source 仍保持 `"locomo_text_pipeline"`**（这是兼容性合同，不应为了命名洁癖去改数据口径）。
+- 实现（What）
+  - 仅做“文件/符号命名”的去 locomo 化与引用更新；行为保持不变。
+  - 补齐 prompt 末尾缺失的提醒行，确保与 `benchmark/scripts/step2_extract_facts.py::SYSTEM_PROMPT` 完全一致。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py`
-  - 缁撴灉锛歚17 passed`
-- 缁撹锛圖one锛?
-  - 鍛藉悕鏇磋创杩戔€滃璇濈绾?v1鈥濈殑鐪熷疄瀹氫綅锛涘榻?benchmark 鐨勫叧閿悎鍚岋紙prompt/schema/source/UUID/edges锛変粛鐢卞崟娴嬮攣姝汇€?
+  - 结果：`17 passed`
+- 结论（Done）
+  - 命名更贴近“对话管线 v1”的真实定位；对齐 benchmark 的关键合同（prompt/schema/source/UUID/edges）仍由单测锁死。
 
 ---
 
-## 14. Phase 3锛堣ˉ榻愶級锛歈A 鐢熸垚锛堣瘉鎹?鈫?绛旀锛夛紙2025-12-17锛?
+## 14. Phase 3（补齐）：QA 生成（证据 → 答案）（2025-12-17）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/application/qa_dialog_v1.py`
-  - 鏂板锛歚modules/memory/application/prompts/dialog_qa_system_prompt_general_v1.txt`
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
-  - 鏇存柊锛歚modules/memory/retrieval.py`
-  - 鏇存柊锛歚modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-- 鍔ㄦ満锛圵hy锛?
-  - 浠呰繑鍥?evidence id/鐗囨杩樹笉澶燂細benchmark 鐨勮瘎浼板彛寰勯噷杩樻湁鈥滃熀浜庤瘉鎹敓鎴愭渶缁堢瓟妗堚€濈殑 QA 姝ラ锛涚嚎涓婂鏋滀笉琛ラ綈锛屽氨浼氬嚭鐜扳€滄绱㈠榻愪簡浣嗗洖绛斿彛寰勪笉瀵光€濈殑婕傜Щ銆?
-  - 鏇村叧閿殑鏄細QA prompt 涓?user prompt 鐨勬牸寮忎竴鏃?drift锛屼綘鏍规湰鏃犳硶瑙ｉ噴绾夸笂涓?benchmark 鐨勫樊寮傛潵鑷摢閲屻€?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `qa_dialog_v1`锛?
-    - `QA_SYSTEM_PROMPT_GENERAL` 浠ョ函鏂囨湰鏂囦欢褰㈠紡瀛樻斁锛屽苟鍦ㄦā鍧楀唴鍔犺浇锛?
-    - `build_qa_user_prompt(...)` 涓ユ牸澶嶅埢 benchmark 鐨勮瘉鎹嫾瑁呮牸寮忥紙Top-15銆乣Fact/Reference/Event` 鍒嗙被銆乣ts=None` 琛屼负锛夈€?
-  - 鎵╁睍 `retrieval(strategy="dialog_v1")`锛?
-    - 鏂板鍙€夊弬鏁帮細`with_answer: bool=False`銆乣task: str="GENERAL"`銆乣llm_policy: str="best_effort"`銆乣qa_generate: (system,user)->str | None`锛?
-    - `with_answer=true` 鏃讹細鐢?`QA_SYSTEM_PROMPT_GENERAL` + `build_qa_user_prompt(...)` 鐢熸垚 prompt锛岃皟鐢?`qa_generate`锛堟垨浠?env 鏋勯€?LLMAdapter锛夌敓鎴?`answer`锛?
-    - 鏈厤缃?LLM 鏃讹細`llm_policy=require` 鐩存帴鎶ラ敊锛涘惁鍒欒繑鍥炲彲棰勬祴鐨勯檷绾ф枃鏈紙鏃犺瘉鎹啋`insufficient information`锛屾湁璇佹嵁鈫抈Unable to answer in dummy mode.`锛夈€?
-    - debug 瀵归綈 benchmark锛氳ˉ榻?`plan.qa_latency_ms/total_latency_ms` 瀛楁銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/application/qa_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_qa_system_prompt_general_v1.txt`
+  - 新增：`modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
+  - 更新：`modules/memory/retrieval.py`
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+- 动机（Why）
+  - 仅返回 evidence id/片段还不够：benchmark 的评估口径里还有“基于证据生成最终答案”的 QA 步骤；线上如果不补齐，就会出现“检索对齐了但回答口径不对”的漂移。
+  - 更关键的是：QA prompt 与 user prompt 的格式一旦 drift，你根本无法解释线上与 benchmark 的差异来自哪里。
+- 实现（What）
+  - 新增 `qa_dialog_v1`：
+    - `QA_SYSTEM_PROMPT_GENERAL` 以纯文本文件形式存放，并在模块内加载；
+    - `build_qa_user_prompt(...)` 严格复刻 benchmark 的证据拼装格式（Top-15、`Fact/Reference/Event` 分类、`ts=None` 行为）。
+  - 扩展 `retrieval(strategy="dialog_v1")`：
+    - 新增可选参数：`with_answer: bool=False`、`task: str="GENERAL"`、`llm_policy: str="best_effort"`、`qa_generate: (system,user)->str | None`；
+    - `with_answer=true` 时：用 `QA_SYSTEM_PROMPT_GENERAL` + `build_qa_user_prompt(...)` 生成 prompt，调用 `qa_generate`（或从 env 构造 LLMAdapter）生成 `answer`；
+    - 未配置 LLM 时：`llm_policy=require` 直接报错；否则返回可预测的降级文本（无证据→`insufficient information`，有证据→`Unable to answer in dummy mode.`）。
+    - debug 对齐 benchmark：补齐 `plan.qa_latency_ms/total_latency_ms` 字段。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
   - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py`
   - `python -m pytest -q modules/memory/tests/unit/test_write_dedup_isolation.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_fact_extractor_prompt_alignment.py modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py`
-  - 缁撴灉锛氶€氳繃锛堟湰鏈鸿窇鍒?`21 passed`锛?
-- 缁撹锛圖one锛?
-  - `dialog_v1` 浠庘€滆瘉鎹绱⑩€濊ˉ榻愬埌鈥滆瘉鎹?鈫?绛旀鈥濈殑瀹屾暣閾捐矾锛涘苟涓?QA prompt 涓庢牸寮忕敱鍗曟祴閿佹锛岄伩鍏嶆湭鏉?drift銆?
+  - 结果：通过（本机跑到 `21 passed`）
+- 结论（Done）
+  - `dialog_v1` 从“证据检索”补齐到“证据 → 答案”的完整链路；并且 QA prompt 与格式由单测锁死，避免未来 drift。
 
 ---
 
-## 15. Phase 3锛堣ˉ榻愶級锛歊erank锛堝彲閫夛紝璇佹嵁閲嶆帓瀵归綈 benchmark锛夛紙2025-12-17锛?
+## 15. Phase 3（补齐）：Rerank（可选，证据重排对齐 benchmark）（2025-12-17）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/application/rerank_dialog_v1.py`
-  - 鏂板锛歚modules/memory/application/prompts/dialog_rerank_prompt_v1.txt`
-  - 鏇存柊锛歚modules/memory/retrieval.py`锛堝湪 fusion/dedup 鍚庛€丵A 鍓嶅彲閫?rerank锛?
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_rerank_prompt_alignment.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_rerank_service_alignment.py`
-  - 鏇存柊锛歚modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-- 鍔ㄦ満锛圵hy锛?
-  - 绾夸笂濡傛灉涓嶈ˉ榻?rerank锛屾绱⑩€滆瘉鎹泦鍚堝榻愨€濅篃鍙兘鍥犱负鎺掑簭鍙ｅ緞婕傜Щ瀵艰嚧璇勬祴涓庝綋楠屼笉涓€鑷达紱鏇寸碂鐨勬槸 drift 鍚庢棤娉曞畾浣嶅樊寮傛潵鑷瀺鍚堣繕鏄?rerank銆?
-  - 鍏抽敭绾︽潫锛歱rompt/鎵撳垎铻嶅悎蹇呴』涓?benchmark 瀹屽叏涓€鑷达紝鐢ㄦ祴璇曢攣姝讳竴鑷存€с€?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 dialog rerank 鏈嶅姟锛坣oop/llm 涓ょ妯″紡锛変笌 prompt 鏂囦欢锛?
-  - `retrieval(dialog_v1)` 澧炲姞 `rerank={enabled,model,...}` 涓?`rerank_generate` 娉ㄥ叆鐐癸紝榛樿鍏抽棴锛屽紑鍚悗璁板綍 `executed_calls` 涓?`rerank_latency_ms`銆?
-- 娴嬭瘯锛圱est锛?
-  - 璇ラ樁娈电殑瀵归綈娴嬭瘯鍦ㄥ洖褰掑浠朵腑鎵ц锛堣鏈 Phase 4 鍥炲綊鍛戒护锛夈€?
-- 缁撹锛圖one锛?
-  - rerank 浣滀负鍙€夊眰寮曞叆锛屼笉褰卞搷榛樿琛屼负锛涗竴鑷存€х敱 prompt/service 瀵归綈娴嬭瘯绾︽潫銆?
+- 范围（Files）
+  - 新增：`modules/memory/application/rerank_dialog_v1.py`
+  - 新增：`modules/memory/application/prompts/dialog_rerank_prompt_v1.txt`
+  - 更新：`modules/memory/retrieval.py`（在 fusion/dedup 后、QA 前可选 rerank）
+  - 新增：`modules/memory/tests/unit/test_dialog_rerank_prompt_alignment.py`
+  - 新增：`modules/memory/tests/unit/test_dialog_rerank_service_alignment.py`
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`
+- 动机（Why）
+  - 线上如果不补齐 rerank，检索“证据集合对齐”也可能因为排序口径漂移导致评测与体验不一致；更糟的是 drift 后无法定位差异来自融合还是 rerank。
+  - 关键约束：prompt/打分融合必须与 benchmark 完全一致，用测试锁死一致性。
+- 实现（What）
+  - 新增 dialog rerank 服务（noop/llm 两种模式）与 prompt 文件；
+  - `retrieval(dialog_v1)` 增加 `rerank={enabled,model,...}` 与 `rerank_generate` 注入点，默认关闭，开启后记录 `executed_calls` 与 `rerank_latency_ms`。
+- 测试（Test）
+  - 该阶段的对齐测试在回归套件中执行（见本次 Phase 4 回归命令）。
+- 结论（Done）
+  - rerank 作为可选层引入，不影响默认行为；一致性由 prompt/service 对齐测试约束。
 
 ---
 
-## 16. Phase 4锛氬璇濆啓鍏ュ悓姝?upsert 鍒?TKG 涓诲浘锛?025-12-17锛?
+## 16. Phase 4：对话写入同步 upsert 到 TKG 主图（2025-12-17）
 
-- 鑼冨洿锛團iles锛?
-  - 鏂板锛歚modules/memory/domain/dialog_tkg_graph_v1.py`锛堢函鍑芥暟锛歵urns 鈫?`GraphUpsertRequest`锛?
-  - 鏇存柊锛歚modules/memory/session_write.py`锛堟柊澧?`graph_upsert/graph_policy`锛屽彲閫夎皟鐢?`graph_upsert_v0`锛?
-  - 鏇存柊锛歚modules/memory/adapters/http_memory_port.py`锛堝疄鐜?`graph_upsert_v0` 鈫?`POST /graph/v0/upsert`锛?
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
-  - 鏂板锛歚modules/memory/tests/unit/test_session_write_graph_upsert.py`
-  - 鏇存柊锛歚modules/memory/tests/unit/test_http_memory_port_adapter.py`
-  - 鏇存柊锛歚docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽鎺ュ叆涓巄enchmark瀵归綈_鏂藉伐璺嚎鍥?md`锛堟緞娓?Memory 鍥?vs TKG 鍥炬敹鏁涜矾绾匡級
-  - 鏇存柊锛歚docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽绠＄嚎API_v1_鏂藉伐瑙勮寖.md`锛堣ˉ榻?graph_upsert 鍚堝悓锛?
-- 鍔ㄦ満锛圵hy锛?
-  - 褰撳墠瀵硅瘽 pipeline 鍙啓 `/write`锛圡emoryEntry+Edge锛夛紝鏃犳硶杩涘叆 TKG v1.0 鐨勪富鍥捐鍥撅紙Event/TimeSlice/UtteranceEvidence/Entity锛夛紝瀵艰嚧 explain/timeline/L4/L5 harness 鏃犳硶瑕嗙洊瀵硅瘽鍦烘櫙銆?
-  - 鏀舵暃璺嚎鏄庣‘锛氭湭鏉ユ绱㈠簲閫愭浠?TKG 鍥句负涓伙紝MemoryEntry 鍥鹃€€鍖栦负鍏煎灞傦紱瀵硅瘽蹇呴』鍏堣繘鍏?TKG 鎵嶈皥寰椾笂鈥滅粺涓€妫€绱⑩€濄€?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `build_dialog_graph_upsert_v1(...)`锛氫负姣忎釜 turn 鐗╁寲 `Event + UtteranceEvidence + Entity(Person)`锛屽苟寤虹珛锛?
-    - `COVERS_EVENT`锛圱imeSlice鈫扙vent锛夈€乣NEXT_EVENT`锛圗vent鈫扙vent锛?
-    - `SUPPORTED_BY`锛圗vent鈫扷tteranceEvidence锛夈€乣SPOKEN_BY`锛圲tterance鈫扙ntity锛夈€乣INVOLVES`锛圗vent鈫扙ntity锛?
-    - 浠ュ強 `MediaSegment(modality="text")` 鐨勯敋鐐逛笌 `COVERS_SEGMENT`銆乣SUMMARIZES`銆乣CONTAINS_EVIDENCE`锛堝甫 type override锛夌瓑杈癸紝渚夸簬 source_id 绾ф煡璇笌澶嶇敤鏃㈡湁鍥炬ā寮忋€?
-  - `session_write`锛?
-    - 鍒濆鐗堟湰榛樿 `graph_upsert=false`锛堜笉鏀瑰彉鏃ц涓猴紱鍚庣画瑙?Patch 17 璋冩暣涓洪粯璁ゅ紑鍚級锛?
-    - `graph_upsert=true` 鏃舵寜 `graph_policy=require|best_effort` 鎺у埗澶辫触璇箟锛坮equire 浼氳繑鍥?failed锛宐est_effort 浼氬湪 trace 鏍囪澶辫触浣嗕笉褰卞搷涓诲啓鍏ワ級銆?
-- 娴嬭瘯锛圱est锛?
+- 范围（Files）
+  - 新增：`modules/memory/domain/dialog_tkg_graph_v1.py`（纯函数：turns → `GraphUpsertRequest`）
+  - 更新：`modules/memory/session_write.py`（新增 `graph_upsert/graph_policy`，可选调用 `graph_upsert_v0`）
+  - 更新：`modules/memory/adapters/http_memory_port.py`（实现 `graph_upsert_v0` → `POST /graph/v0/upsert`）
+  - 新增：`modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
+  - 新增：`modules/memory/tests/unit/test_session_write_graph_upsert.py`
+  - 更新：`modules/memory/tests/unit/test_http_memory_port_adapter.py`
+  - 更新：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`（澄清 Memory 图 vs TKG 图收敛路线）
+  - 更新：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md`（补齐 graph_upsert 合同）
+- 动机（Why）
+  - 当前对话 pipeline 只写 `/write`（MemoryEntry+Edge），无法进入 TKG v1.0 的主图视图（Event/TimeSlice/UtteranceEvidence/Entity），导致 explain/timeline/L4/L5 harness 无法覆盖对话场景。
+  - 收敛路线明确：未来检索应逐步以 TKG 图为主，MemoryEntry 图退化为兼容层；对话必须先进入 TKG 才谈得上“统一检索”。
+- 实现（What）
+  - 新增 `build_dialog_graph_upsert_v1(...)`：为每个 turn 物化 `Event + UtteranceEvidence + Entity(Person)`，并建立：
+    - `COVERS_EVENT`（TimeSlice→Event）、`NEXT_EVENT`（Event→Event）
+    - `SUPPORTED_BY`（Event→UtteranceEvidence）、`SPOKEN_BY`（Utterance→Entity）、`INVOLVES`（Event→Entity）
+    - 以及 `MediaSegment(modality="text")` 的锚点与 `COVERS_SEGMENT`、`SUMMARIZES`、`CONTAINS_EVIDENCE`（带 type override）等边，便于 source_id 级查询与复用既有图模式。
+  - `session_write`：
+    - 初始版本默认 `graph_upsert=false`（不改变旧行为；后续见 Patch 17 调整为默认开启）；
+    - `graph_upsert=true` 时按 `graph_policy=require|best_effort` 控制失败语义（require 会返回 failed，best_effort 会在 trace 标记失败但不影响主写入）。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_http_memory_port_adapter.py`
-  - 缁撴灉锛氶€氳繃锛堟湰鏈?`5 passed`锛夈€?
-- 缁撹锛圖one锛?
-  - 瀵硅瘽鍐欏叆鍏峰鈥滃彲閫夊悓姝ヨ繘鍏?TKG 涓诲浘鈥濈殑鑳藉姏锛屼负鍚庣画 `/search` 閫愭閲嶅缓鍦?TKG 涔嬩笂鎻愪緵鏈€灏忔敮鐐癸紙涓嶇牬鍧忕幇鏈?userspace锛夈€?
+  - 结果：通过（本机 `5 passed`）。
+- 结论（Done）
+  - 对话写入具备“可选同步进入 TKG 主图”的能力，为后续 `/search` 逐步重建在 TKG 之上提供最小支点（不破坏现有 userspace）。
 
 ---
 
-## 17. Patch锛歅hase 4 榛樿鍚敤 TKG 鍐欏叆锛堜笉鐮村潖 userspace锛夛紙2025-12-17锛?
+## 17. Patch：Phase 4 默认启用 TKG 写入（不破坏 userspace）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 浜у搧鐩爣鏄庣‘锛氬璇濇帴鍏ュ簲鈥滈粯璁ゅ啓 TKG銆侀粯璁よ蛋鍚?TKG 妫€绱⑩€濓紝鍚﹀垯绾夸笂浼氶暱鏈熷浜庘€滀袱濂楀浘鍚勫啓鍚勭殑鈥濈殑婕傜Щ椋庨櫓銆?
-  - 浣嗛搧寰嬩篃鏄庣‘锛氫笉鑳藉洜涓洪澶栧啓鍥炬妸鍘熸湰鍙敤鐨勫璇濆啓鍏ユ悶鎸傦紙Never break userspace锛夈€?
-- 瀹炵幇锛圵hat锛?
-  - 榛樿琛屼负璋冩暣锛?
-    - `modules/memory/session_write.py::session_write(...)`锛氶粯璁?`graph_upsert=True`锛?
-    - 榛樿澶辫触璇箟涓嶅彉锛歚graph_policy="best_effort"`锛屽浘鍐欏叆澶辫触鍙湪 `trace.graph_upsert_status/error` 閲屽彲瑙傛祴锛屼笉褰卞搷涓诲啓鍏ユ垚鍔熴€?
-  - 鍏煎涓庨檷绾э細
-    - 淇濈暀鏄惧紡寮€鍏筹細璋冪敤鏂瑰彲 `graph_upsert=False` 瀹屽叏鍏抽棴 TKG 鍐欏叆锛?
-    - 褰?store 鏈疄鐜?涓嶆敮鎸?`graph_upsert_v0` 鏃讹紝`trace.graph_upsert_status="unsupported"`锛坆est-effort 涓嬩笉澶辫触锛況equire 涓嬪け璐ワ級銆?
-  - 琛ラ綈 in-process 鍏ュ彛锛?
-    - `modules/memory/application/service.py::MemoryService.graph_upsert_v0(...)`锛氳嫢搴曞眰 graph store 鏀寔 `upsert_graph_v0`锛屽垯閫氳繃 `GraphService.upsert(...)` 鍐欏叆锛涘惁鍒欐姏 `NotImplementedError` 瑙﹀彂鍙娴嬮檷绾с€?
-  - 鏂囨。鍚屾锛?
-    - `docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽鎺ュ叆涓巄enchmark瀵归綈_鏂藉伐璺嚎鍥?md`锛氭洿鏂?Phase 4 榛樿鍊间笌澶辫触璇箟锛?
-    - `docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽绠＄嚎API_v1_鏂藉伐瑙勮寖.md`锛氭洿鏂?`graph_upsert` 榛樿鍊硷紝骞朵慨姝?true/false 鐨勮涓烘弿杩般€?
-- 娴嬭瘯锛圱est锛?
+- 动机（Why）
+  - 产品目标明确：对话接入应“默认写 TKG、默认走向 TKG 检索”，否则线上会长期处于“两套图各写各的”的漂移风险。
+  - 但铁律也明确：不能因为额外写图把原本可用的对话写入搞挂（Never break userspace）。
+- 实现（What）
+  - 默认行为调整：
+    - `modules/memory/session_write.py::session_write(...)`：默认 `graph_upsert=True`；
+    - 默认失败语义不变：`graph_policy="best_effort"`，图写入失败只在 `trace.graph_upsert_status/error` 里可观测，不影响主写入成功。
+  - 兼容与降级：
+    - 保留显式开关：调用方可 `graph_upsert=False` 完全关闭 TKG 写入；
+    - 当 store 未实现/不支持 `graph_upsert_v0` 时，`trace.graph_upsert_status="unsupported"`（best-effort 下不失败；require 下失败）。
+  - 补齐 in-process 入口：
+    - `modules/memory/application/service.py::MemoryService.graph_upsert_v0(...)`：若底层 graph store 支持 `upsert_graph_v0`，则通过 `GraphService.upsert(...)` 写入；否则抛 `NotImplementedError` 触发可预测降级。
+  - 文档同步：
+    - `docs/时空知识记忆系统构建理论/5. 文本层设计/对话接入与benchmark对齐_施工路线图.md`：更新 Phase 4 默认值与失败语义；
+    - `docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md`：更新 `graph_upsert` 默认值，并修正 true/false 的行为描述。
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py`
   - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-  - 缁撹锛圖one锛?
-  - 瀵硅瘽鍐欏叆榛樿浼氬皾璇曞悓姝ヨ繘鍏?TKG锛涘悓鏃朵繚鐣欐樉寮忓叧闂笌 best-effort 闄嶇骇锛屼繚璇佺幇鏈夎皟鐢ㄧǔ瀹氭€с€?
+  - 结论（Done）
+  - 对话写入默认会尝试同步进入 TKG；同时保留显式关闭与 best-effort 降级，保证现有调用稳定性。
 
 ---
 
-## 18. Phase 5锛圫tep 1-B锛夛細鍐欏叆 TKG UtteranceEvidence 鐨勫悜閲忕储寮曟潯鐩紙榛樿涓嶆薄鏌?/search锛夛紙2025-12-17锛?
+## 18. Phase 5（Step 1-B）：写入 TKG UtteranceEvidence 的向量索引条目（默认不污染 /search）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 浣犻€夋嫨浜?Phase 5 鐨?**B 璺嚎**锛氫负 TKG 鐨?`UtteranceEvidence`锛堜互鍙婂悗缁彲鎵╁睍鐨?Event/TimeSlice锛夊啓鍏ヤ笓鐢ㄥ悜閲忕储寮曟潯鐩紝瑙ｅ喅鈥滃悜閲忓彫鍥?鈫?TKG 鑺傜偣鈥濇ˉ鎺ラ棶棰樸€?
-  - 鍏抽敭绾︽潫锛氳繖绫烩€滃唴閮ㄧ储寮曟潯鐩€?*涓嶈兘姹℃煋鐜版湁 `/search`**锛屽惁鍒欎細鎶婁袱濂楄瘉鎹贩鍦ㄤ竴璧凤紝绾夸笂琛屼负涓嶇ǔ瀹氫笖鏃犳硶瑙ｉ噴銆?
-- 瀹炵幇锛圵hat锛?
-  - 鏂板绾嚱鏁版瀯寤哄櫒锛?
+- 动机（Why）
+  - 你选择了 Phase 5 的 **B 路线**：为 TKG 的 `UtteranceEvidence`（以及后续可扩展的 Event/TimeSlice）写入专用向量索引条目，解决“向量召回 → TKG 节点”桥接问题。
+  - 关键约束：这类“内部索引条目”**不能污染现有 `/search`**，否则会把两套证据混在一起，线上行为不稳定且无法解释。
+- 实现（What）
+  - 新增纯函数构建器：
     - `modules/memory/domain/dialog_tkg_vector_index_v1.py::build_dialog_tkg_utterance_index_entries_v1(...)`
-    - 姣忔潯 turn 鐢熸垚涓€涓?`MemoryEntry(kind="semantic", modality="text")`锛?
-      - `metadata.source="tkg_dialog_utterance_index_v1"`锛堜笌 benchmark/鏃у璇濈绾?source 鏄庣‘鍖哄垎锛?
-      - `metadata.tkg_*_id` 鏄惧紡鎼哄甫 `tkg_utterance_id / tkg_event_id / tkg_timeslice_id / tkg_segment_id`
-      - `metadata.dedup_skip=true`锛岄伩鍏嶅啓鍏ヤ晶 dedup/merge 鐮村潖璇佹嵁鍘熷瓙鎬?
-  - 榛樿浠庡悜閲忔悳绱腑鎺掗櫎鍐呴儴绱㈠紩婧愶紙蹇呴』锛夛細
-    - `modules/memory/infra/qdrant_store.py`锛?
-      - `_build_filter(...)` 鏀寔 `must_not`锛屽苟鎺ュ彈鍐呴儴閿?`__exclude_sources`
-      - `search_vectors(...)` 涓?`fetch_text_corpus(...)` 榛樿娉ㄥ叆 `__exclude_sources=["tkg_dialog_utterance_index_v1"]`
-      - 鍙湁褰撹皟鐢ㄦ柟鏄惧紡浼犲叆 `filters.source` 鍖呭惈璇?source 鏃讹紝鎵嶅厑璁稿懡涓繖浜涙潯鐩?
-  - `session_write` 涓茶捣鏉ワ細
-    - `modules/memory/session_write.py` 鍦?graph_upsert 寮€鍚椂锛堥粯璁ゅ紑鍚級锛?
-      - 棰勬瀯寤?`GraphUpsertRequest`锛堢函鍑芥暟锛夋嬁鍒扮ǔ瀹氱殑 `tkg_*` ids
-      - 鍚屾鎶?utterance index entries 鍔犲叆 `/write` 鐨?entries 鍒楄〃
-      - 鍥惧啓鍏ヤ粛鎸?`graph_policy` 鎺у埗澶辫触璇箟锛堥粯璁?best_effort锛?
-- 娴嬭瘯锛圱est锛?
+    - 每条 turn 生成一个 `MemoryEntry(kind="semantic", modality="text")`：
+      - `metadata.source="tkg_dialog_utterance_index_v1"`（与 benchmark/旧对话管线 source 明确区分）
+      - `metadata.tkg_*_id` 显式携带 `tkg_utterance_id / tkg_event_id / tkg_timeslice_id / tkg_segment_id`
+      - `metadata.dedup_skip=true`，避免写入侧 dedup/merge 破坏证据原子性
+  - 默认从向量搜索中排除内部索引源（必须）：
+    - `modules/memory/infra/qdrant_store.py`：
+      - `_build_filter(...)` 支持 `must_not`，并接受内部键 `__exclude_sources`
+      - `search_vectors(...)` 与 `fetch_text_corpus(...)` 默认注入 `__exclude_sources=["tkg_dialog_utterance_index_v1"]`
+      - 只有当调用方显式传入 `filters.source` 包含该 source 时，才允许命中这些条目
+  - `session_write` 串起来：
+    - `modules/memory/session_write.py` 在 graph_upsert 开启时（默认开启）：
+      - 预构建 `GraphUpsertRequest`（纯函数）拿到稳定的 `tkg_*` ids
+      - 同步把 utterance index entries 加入 `/write` 的 entries 列表
+      - 图写入仍按 `graph_policy` 控制失败语义（默认 best_effort）
+- 测试（Test）
   - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py`
   - `python -m pytest -q modules/memory/tests/unit/test_qdrant_filter_exclude_sources.py`
-  - 鍥炲綊锛氱户缁窇瀵硅瘽鍐欏叆/妫€绱?瀵归綈鐩稿叧鐢ㄤ緥锛岀‘淇?dialog_v1 涓嶅彈姹℃煋
-- 缁撹锛圖one锛?
-  - B 璺嚎鐨勨€滃悜閲忕瀛?鈫?TKG 鑺傜偣鈥濇ˉ鎺ョ储寮曞凡鍙啓鍏ワ紝涓旈粯璁ゅ鏃?`/search` 閫忔槑銆?
+  - 回归：继续跑对话写入/检索/对齐相关用例，确保 dialog_v1 不受污染
+- 结论（Done）
+  - B 路线的“向量种子 ↔ TKG 节点”桥接索引已可写入，且默认对旧 `/search` 透明。
 
 ---
 
-## 19. Phase 5锛圫tep 0锛夛細瀵硅瘽鍐欏叆榛樿瑕佹眰 LLM facts锛堣鐭ュ眰鍒氶渶锛夛紙2025-12-17锛?
+## 19. Phase 5（Step 0）：对话写入默认要求 LLM facts（认知层刚需）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鍏辫瘑鏄庣‘锛氬鏋滃璇濆彧鍐?turns/events锛屼笉鍋?fact 鎶藉彇锛岄偅浣犲緱鍒扮殑鍙槸鈥滆褰曞眰鈥濓紝涓嶆槸鈥滆鐭ュ眰璁板繂鈥濄€傝繖浼氱洿鎺ュ鑷村悗缁帹鐞嗕笌妫€绱紙灏ゅ叾鏄亸濂?浠诲姟/瑙勫垯/鐘舵€侊級澶辩湡銆?
-  - 鍥犳榛樿璇箟蹇呴』鏀舵暃涓猴細`session_write` 闇€瑕佸彲鐢ㄧ殑 LLM 鎶藉彇鍣紙鎴栨樉寮忔敞鍏ョ殑 `fact_extractor`锛夛紝鍚﹀垯澶辫触骞跺彲閲嶈瘯銆?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/session_write.py::session_write(...)`锛?
-    - 灏嗛粯璁?`llm_policy` 浠?`best_effort` 鏀逛负 `require`锛?
-    - 褰?`extract=True && write_facts=True` 涓旀棤娉曟瀯寤烘娊鍙栧櫒鏃讹紝鎶涘嚭鏄庣‘閿欒骞惰蛋澶辫触 marker锛?
-    - 浠嶄繚鐣欐樉寮忛檷绾ц矾寰勶紙鐢ㄤ簬 dev/鐗规畩鍦烘櫙锛夛細
-      - `extract=False` 鎴?`write_facts=False`锛?
-      - 鎴栨樉寮忎紶 `llm_policy="best_effort"`锛堜笉鎺ㄨ崘鐢ㄤ簬鐢熶骇锛夈€?
-  - 鏂囨。鍚屾锛歚docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?瀵硅瘽绠＄嚎API_v1_鏂藉伐瑙勮寖.md` 鏇存柊榛樿 `llm_policy`銆?
-- 娴嬭瘯锛圱est锛?
-  - 鏂板锛歚modules/memory/tests/unit/test_session_write_llm_required.py`
-    - 涓嶆彁渚涙娊鍙栧櫒銆佹棤 env LLM 閰嶇疆鏃讹紝榛樿搴?`status="failed"` 涓?marker 涓?failed锛?
-  - 鍥炲綊锛氱户缁繍琛屽璇濆啓鍏?妫€绱㈠榻愬浠讹紝纭繚涓嶅奖鍝嶆樉寮忔敞鍏ユ娊鍙栧櫒鐨勭敤娉曘€?
-- 缁撹锛圖one锛?
-  - 瀵硅瘽鍐欏叆榛樿鎴愪负鈥滆鐭ュ眰鍏ュ彛鈥濓細娌℃湁鍙敤鎶藉彇鍣ㄥ氨澶辫触锛岄伩鍏嶉粯榛樿惤鍏モ€滃彧鏈夎褰曟病鏈夎鐭モ€濈殑鍋囨垚鍔熴€?
-
----
-
-## 20. Phase 5锛圫tep 1.5锛夛細facts 鍚屾杩涘叆 TKG 涓诲浘锛圞nowledge + 璇佹嵁閾鹃棴鍚堬級锛?025-12-17锛?
-
-- 鍔ㄦ満锛圵hy锛?
-  - 鍏辫瘑鏄庣‘锛歍KG 鏄富鐪熺浉婧愶紱facts 鍙啓 `MemoryEntry(fact)` 绛変簬鎶娾€滆鐭ュ眰鈥濈暀鍦ㄥ吋瀹瑰眰锛屽悗缁绱㈣縼绉诲埌 TKG 鏃跺繀鐒舵柇閾俱€?
-  - 鎵€浠ュ繀椤绘妸 facts 鏄犲皠涓?TKG 鐨?`Knowledge`锛堟垨鏈潵鐨?Fact 涓撶敤鑺傜偣锛夛紝骞舵樉寮忚繛鍥?`UtteranceEvidence/Event/Entity/TimeSlice`锛屽舰鎴愬彲瑙ｉ噴璇佹嵁閾俱€?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/domain/dialog_tkg_graph_v1.py`锛?
-    - 鏂板鍙€夊叆鍙?`facts_raw`锛?
-    - 灏嗘瘡鏉?fact 鏄犲皠涓轰竴涓?`Knowledge` 鑺傜偣锛坕d 澶嶇敤瀵硅瘽 pipeline 鐨?fact uuid锛歚generate_uuid("locomo.facts", "fact:{sample_id}:{idx}")`锛屼繚璇佸箓绛夛級锛?
-    - 鐢熸垚杈癸紙鍏ㄩ儴甯?src_type/dst_type锛岄伩鍏?Neo4j 渚ф涔夛級锛?
-      - `TimeSlice -[:CONTAINS]-> Knowledge`锛堜細璇濆寘鍚簨瀹烇級
-      - `Knowledge -[:DERIVED_FROM]-> Event`锛堜簨瀹炴潵婧愪簬鍝簺 turn/event锛?
-      - `Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`锛堜簨瀹炲洖婧埌鍘熻瘽锛?
-      - `Knowledge -[:STATED_BY]-> Entity(Person)`锛堥檲杩拌€咃級
-  - `modules/memory/session_write.py`锛?
-    - 鍦ㄦ瀯閫?`GraphUpsertRequest` 鏃舵妸 `facts_raw` 浼犲叆锛岀‘淇濆璇濆啓鍏ラ粯璁ゅ啓鍏モ€滀簨浠?璇佹嵁+璁ょ煡鈥濆埌 TKG銆?
-- 娴嬭瘯锛圱est锛?
-  - 鏂板锛歚modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_includes_knowledge_from_facts`
-  - 鍥炲綊锛氱‘淇濅笉浼?`facts_raw` 鏃朵粛淇濇寔鏈€灏忓浘缁撴瀯鐢ㄤ緥閫氳繃銆?
-- 缁撹锛圖one锛?
-  - 瀵硅瘽 facts 宸茶繘鍏?TKG 涓诲浘锛屽苟涓旇瘉鎹摼鍙粠 Knowledge 鍥炴函鍒?utterance/event/speaker锛屼负鍚庣画 `dialog_v1` 杩佺Щ TKG-first 濂犲畾蹇呰鍓嶆彁銆?
+- 动机（Why）
+  - 共识明确：如果对话只写 turns/events，不做 fact 抽取，那你得到的只是“记录层”，不是“认知层记忆”。这会直接导致后续推理与检索（尤其是偏好/任务/规则/状态）失真。
+  - 因此默认语义必须收敛为：`session_write` 需要可用的 LLM 抽取器（或显式注入的 `fact_extractor`），否则失败并可重试。
+- 实现（What）
+  - `modules/memory/session_write.py::session_write(...)`：
+    - 将默认 `llm_policy` 从 `best_effort` 改为 `require`；
+    - 当 `extract=True && write_facts=True` 且无法构建抽取器时，抛出明确错误并走失败 marker；
+    - 仍保留显式降级路径（用于 dev/特殊场景）：
+      - `extract=False` 或 `write_facts=False`；
+      - 或显式传 `llm_policy="best_effort"`（不推荐用于生产）。
+  - 文档同步：`docs/时空知识记忆系统构建理论/5. 文本层设计/对话管线API_v1_施工规范.md` 更新默认 `llm_policy`。
+- 测试（Test）
+  - 新增：`modules/memory/tests/unit/test_session_write_llm_required.py`
+    - 不提供抽取器、无 env LLM 配置时，默认应 `status="failed"` 且 marker 为 failed；
+  - 回归：继续运行对话写入/检索对齐套件，确保不影响显式注入抽取器的用法。
+- 结论（Done）
+  - 对话写入默认成为“认知层入口”：没有可用抽取器就失败，避免默默落入“只有记录没有认知”的假成功。
 
 ---
 
-## 21. Phase 5锛圫tep 2-Prelude锛夛細琛ラ綈 MemoryPort 鐨?TKG 鏌ヨ鑳藉姏锛圚TTP + in-process锛夛紙2025-12-17锛?
+## 20. Phase 5（Step 1.5）：facts 同步进入 TKG 主图（Knowledge + 证据链闭合）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鍏辫瘑瑕佹眰 鈥渀dialog_v1` 杩佺Щ涓?TKG-first鈥濓紝杩欐剰鍛崇潃妫€绱㈠眰蹇呴』鑳界ǔ瀹氳鍙?TKG 鐨?Event/Place/TimeSlice/Explain 绛夎鍥俱€?
-  - 鐜板疄绾︽潫锛氫笂灞?pipeline 鏃㈠彲鑳借蛋 in-process锛堢洿鎺ヨ皟鐢?`MemoryService`锛夛紝涔熷彲鑳借蛋 HTTP锛坄HttpMemoryPort`锛夈€備袱鏉¤矾寰勫繀椤绘彁渚涗竴鑷寸殑 TKG 璇昏兘鍔涳紝鍚﹀垯杩佺Щ浼氱瑁傘€?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/adapters/http_memory_port.py`锛?
-    - `_request_json(...)` 鏀寔 GET query params锛堝苟閬垮厤 GET 鍙戦€?body锛夛紱
-    - 鏂板 `graph_list_events / graph_list_places / graph_event_detail / graph_place_detail`锛屽榻愭湇鍔＄锛?
+- 动机（Why）
+  - 共识明确：TKG 是主真相源；facts 只写 `MemoryEntry(fact)` 等于把“认知层”留在兼容层，后续检索迁移到 TKG 时必然断链。
+  - 所以必须把 facts 映射为 TKG 的 `Knowledge`（或未来的 Fact 专用节点），并显式连回 `UtteranceEvidence/Event/Entity/TimeSlice`，形成可解释证据链。
+- 实现（What）
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`：
+    - 新增可选入参 `facts_raw`；
+    - 将每条 fact 映射为一个 `Knowledge` 节点（id 复用对话 pipeline 的 fact uuid：`generate_uuid("locomo.facts", "fact:{sample_id}:{idx}")`，保证幂等）；
+    - 生成边（全部带 src_type/dst_type，避免 Neo4j 侧歧义）：
+      - `TimeSlice -[:CONTAINS]-> Knowledge`（会话包含事实）
+      - `Knowledge -[:DERIVED_FROM]-> Event`（事实来源于哪些 turn/event）
+      - `Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`（事实回溯到原话）
+      - `Knowledge -[:STATED_BY]-> Entity(Person)`（陈述者）
+  - `modules/memory/session_write.py`：
+    - 在构造 `GraphUpsertRequest` 时把 `facts_raw` 传入，确保对话写入默认写入“事件+证据+认知”到 TKG。
+- 测试（Test）
+  - 新增：`modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_includes_knowledge_from_facts`
+  - 回归：确保不传 `facts_raw` 时仍保持最小图结构用例通过。
+- 结论（Done）
+  - 对话 facts 已进入 TKG 主图，并且证据链可从 Knowledge 回溯到 utterance/event/speaker，为后续 `dialog_v1` 迁移 TKG-first 奠定必要前提。
+
+---
+
+## 21. Phase 5（Step 2-Prelude）：补齐 MemoryPort 的 TKG 查询能力（HTTP + in-process）（2025-12-17）
+
+- 动机（Why）
+  - 共识要求 “`dialog_v1` 迁移为 TKG-first”，这意味着检索层必须能稳定读取 TKG 的 Event/Place/TimeSlice/Explain 等视图。
+  - 现实约束：上层 pipeline 既可能走 in-process（直接调用 `MemoryService`），也可能走 HTTP（`HttpMemoryPort`）。两条路径必须提供一致的 TKG 读能力，否则迁移会碎裂。
+- 实现（What）
+  - `modules/memory/adapters/http_memory_port.py`：
+    - `_request_json(...)` 支持 GET query params（并避免 GET 发送 body）；
+    - 新增 `graph_list_events / graph_list_places / graph_event_detail / graph_place_detail`，对齐服务端：
       - `GET /graph/v0/events`
       - `GET /graph/v0/places`
       - `GET /graph/v0/events/{event_id}`
       - `GET /graph/v0/places/{place_id}`
-  - `modules/memory/application/service.py`锛?
-    - 涓?`MemoryService` 琛ラ綈鍚屽悕鏂规硶锛屽唴閮ㄥ鎵?`GraphService`锛堣嫢搴曞眰 graph store 涓嶆敮鎸?query_*锛屽垯鎶?`NotImplementedError` 浠ヤ究璋冪敤鏂规樉寮忛檷绾э級銆?
-- 娴嬭瘯锛圱est锛?
-  - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 鏂板 graph query 鐩稿叧鐢ㄤ緥锛岄獙璇侊細
-    - GET method + params 浼犻€掞紱
-    - `items/item` 瑙ｆ瀽姝ｇ‘銆?
-- 缁撹锛圖one锛?
-  - TKG 璇昏矾寰勫湪瀹㈡埛绔晶锛圚TTP/in-process锛夊叿澶囦竴鑷村叆鍙ｏ紝涓轰笅涓€姝ユ妸 `dialog_v1` 妫€绱㈣縼绉诲埌 TKG-first 鍋氬ソ鎺ュ彛鍑嗗銆?
+  - `modules/memory/application/service.py`：
+    - 为 `MemoryService` 补齐同名方法，内部委托 `GraphService`（若底层 graph store 不支持 query_*，则抛 `NotImplementedError` 以便调用方显式降级）。
+- 测试（Test）
+  - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 新增 graph query 相关用例，验证：
+    - GET method + params 传递；
+    - `items/item` 解析正确。
+- 结论（Done）
+  - TKG 读路径在客户端侧（HTTP/in-process）具备一致入口，为下一步把 `dialog_v1` 检索迁移到 TKG-first 做好接口准备。
 
 ---
 
-## 22. Phase 5锛圫tep 2锛夛細`dialog_v1` 寮曞叆 TKG backend锛堣縼绉绘湡寮€鍏筹紝涓嶅舰鎴愰暱鏈熷垎鍙夛級锛?025-12-17锛?
+## 22. Phase 5（Step 2）：`dialog_v1` 引入 TKG backend（迁移期开关，不形成长期分叉）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鍏辫瘑瑕佹眰锛氭渶缁?`dialog_v1` 鏈韩杩佺Щ涓?TKG-first锛涗絾杩佺Щ鏈熼渶瑕佷竴涓彲鎺у紑鍏虫潵鍋?A/B 瀵圭収涓庡洖褰掗獙璇侊紝閬垮厤鈥滀竴鍒€鍒団€濆鑷存棤娉曞畾浣嶅樊寮傘€?
-  - 鍚屾椂涓嶈兘寮曞叆闀挎湡骞跺瓨鐨勭浜岀瓥鐣ワ紙涓嶆悶 `dialog_tkg_v1` 甯搁┗鍒嗘敮锛夛紝鍚﹀垯绯荤粺浼氭案涔呭垎鍙夈€?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/retrieval.py::retrieval(...)`锛?
-    - 鏂板鍙傛暟 `backend: "memory"|"tkg" = "memory"`锛?
-    - `backend="memory"` 鏃朵繚鎸佸師 `dialog_v1` 琛屼负锛坆enchmark 瀵归綈鍙ｅ緞涓嶅彉锛夛紱
-    - `backend="tkg"` 鏃讹細
-      - `event_search` 鏀逛负妫€绱?utterance index锛歚source=["tkg_dialog_utterance_index_v1"]` + `memory_type=["semantic"]`锛?
-      - `fact_search` 浠嶅鐢ㄧ幇鏈?MemoryEntry facts锛圠oCoMo 瀵归綈锛夛紝浣嗕細鎶?fact 鐨?`event_ids` 浠?`s1_D1_1` 褰㈠紡**閲嶆槧灏?*涓?TKG 鐨?event uuid锛堟寜 turn index锛夛紝淇濊瘉涓?TKG 涓诲浘瀵归綈锛?
-      - `debug.executed_calls` 涓皢绗簩璺爣璁颁负 `utterance_search_tkg`锛屼究浜庤瘖鏂€?
-- 娴嬭瘯锛圱est锛?
-  - 鏇存柊锛歚modules/memory/tests/unit/test_retrieval_dialog_v1.py`锛?
-    - 鏂板 `backend="tkg"` 鐢ㄤ緥锛岄獙璇侊細
-      - 浣跨敤 utterance index 鐨?source锛?
-      - fact event ids 琚?remap 鎴?TKG event ids锛?
-      - 涓ゆ search 璋冪敤鐨?filters/expand_graph 璇箟鍙娴嬨€?
-- 缁撹锛圖one锛?
-  - `dialog_v1` 宸插叿澶?TKG backend 鐨勮縼绉诲紑鍏筹紱鍚庣画鍙渶閫愭鎶婃洿澶氳瘉鎹墿灞?瑙ｉ噴閫昏緫杩佸叆 TKG锛屽苟鏈€缁堢炕杞粯璁ゅ埌 `backend="tkg"`銆?
-
----
-
-## 23. Phase 5锛圫tep 3锛夛細妫€绱㈢粨鏋滆ˉ榻?TKG Explain 璇佹嵁閾撅紙鍙В閲婃€у寮猴紝涓嶅奖鍝?benchmark prompt锛夛紙2025-12-17锛?
-
-- 鍔ㄦ満锛圵hy锛?
-  - 鈥淭KG-first鈥濅笉鍙槸鎶婂悜閲忕瀛愭槧灏勫埌 TKG 鐨?event_id锛涙洿鍏抽敭鐨勬槸鎶?**鍙В閲婅瘉鎹摼**锛坲tterances/entities/timeslices/knowledge锛夊甫鍥炴潵锛屾敮鎾戜笂灞傛帹鐞嗐€佸彲瑙傛祴涓庤皟璇曘€?
-  - 鍚屾椂瑕佷弗鏍奸伩鍏嶇牬鍧?benchmark 鐨?QA prompt 鏍煎紡锛堜緥濡?`ts=None`锛夛紝鍚﹀垯浣犳棤娉曞垽鍒槸妫€绱㈠彉浜嗚繕鏄?prompt drift銆?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/ports/memory_port.py`锛氭柊澧?`graph_explain_event_evidence(...)` 浣滀负 TKG explain 鐨勭粺涓€璇绘帴鍙ｃ€?
-  - `modules/memory/application/service.py`锛氬疄鐜?`MemoryService.graph_explain_event_evidence(...)`锛屽鎵?`GraphService.explain_event_evidence(...)`銆?
-  - `modules/memory/adapters/http_memory_port.py`锛氬疄鐜?HTTP 鐗堟湰锛岃皟鐢?`GET /graph/v0/explain/event/{event_id}`銆?
-  - `modules/memory/retrieval.py`锛?
-    - `dialog_v1` 澧炲姞 `tkg_explain/tkg_explain_topn`锛?
-    - 鍦?`backend="tkg"` 涓斿瓨鍦?event_id 鏃讹紝瀵?top-N 浜嬩欢璋冪敤 explain锛屽苟鎶婄粨鏋滄寕鍦?`evidence_details[*].tkg_explain`锛堝崟鐙瓧娈碉紝涓嶅奖鍝?QA prompt锛夈€?
-- 娴嬭瘯锛圱est锛?
-  - `modules/memory/tests/unit/test_http_memory_port_adapter.py`锛氭柊澧?explain endpoint 瑙ｆ瀽鏂█銆?
-  - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`锛氶獙璇?`tkg_explain` 瀛楁瀛樺湪涓斾笉褰卞搷涓昏瘉鎹垪琛ㄣ€?
-- 缁撹锛圖one锛?
-  - `dialog_v1(tkg)` 鐨勬绱㈢粨鏋滃紑濮嬪叿澶団€滃彲瑙ｉ噴璇佹嵁閾锯€濓紝涓斾笉瑙︾ benchmark prompt 鍚堝悓锛屼负涓嬩竴姝ュ交搴曟妸妫€绱?瑙ｉ噴缁熶竴鍒?TKG 鍋氬噯澶囥€?
+- 动机（Why）
+  - 共识要求：最终 `dialog_v1` 本身迁移为 TKG-first；但迁移期需要一个可控开关来做 A/B 对照与回归验证，避免“一刀切”导致无法定位差异。
+  - 同时不能引入长期并存的第二策略（不搞 `dialog_tkg_v1` 常驻分支），否则系统会永久分叉。
+- 实现（What）
+  - `modules/memory/retrieval.py::retrieval(...)`：
+    - 新增参数 `backend: "memory"|"tkg" = "memory"`；
+    - `backend="memory"` 时保持原 `dialog_v1` 行为（benchmark 对齐口径不变）；
+    - `backend="tkg"` 时：
+      - `event_search` 改为检索 utterance index：`source=["tkg_dialog_utterance_index_v1"]` + `memory_type=["semantic"]`；
+      - `fact_search` 仍复用现有 MemoryEntry facts（LoCoMo 对齐），但会把 fact 的 `event_ids` 从 `s1_D1_1` 形式**重映射**为 TKG 的 event uuid（按 turn index），保证与 TKG 主图对齐；
+      - `debug.executed_calls` 中将第二路标记为 `utterance_search_tkg`，便于诊断。
+- 测试（Test）
+  - 更新：`modules/memory/tests/unit/test_retrieval_dialog_v1.py`：
+    - 新增 `backend="tkg"` 用例，验证：
+      - 使用 utterance index 的 source；
+      - fact event ids 被 remap 成 TKG event ids；
+      - 两次 search 调用的 filters/expand_graph 语义可预测。
+- 结论（Done）
+  - `dialog_v1` 已具备 TKG backend 的迁移开关；后续只需逐步把更多证据扩展/解释逻辑迁入 TKG，并最终翻转默认到 `backend="tkg"`。
 
 ---
 
-## 24. Phase 5锛圫tep 3.5锛夛細Neo4j 璇佹嵁閾炬煡璇㈢撼鍏?Knowledge锛坒acts鈫扵KG 鐨勫彲鍥炴函闂幆锛夛紙2025-12-17锛?
+## 23. Phase 5（Step 3）：检索结果补齐 TKG Explain 证据链（可解释性增强，不影响 benchmark prompt）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鎴戜滑宸叉妸 facts 鍐欏叆 TKG 鐨?`Knowledge`锛屼絾濡傛灉 explain 鍙湅 `Event -> SUPPORTED_BY -> UtteranceEvidence`锛岄偅 鈥滆鐭ュ眰鈥濆湪 explain 閲屼緷鐒舵柇閾俱€?
-  - 蹇呴』璁?explain/event_evidence 鏌ヨ鎶?`Knowledge -[:DERIVED_FROM]-> Event` 鐨勪簨瀹炰篃甯﹀嚭鏉ワ紝鎵嶈兘瀹炵幇瀹屾暣闂幆銆?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/infra/neo4j_store.py::query_event_evidence(...)`锛?
-    - 澧炲姞 `Knowledge -[:DERIVED_FROM]-> Event` 鐨勫尮閰嶏紱
-    - 鍚屾椂姹囨€?`Knowledge -[:STATED_BY]-> Entity` 涓?`Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`锛屽苟涓庡師鏈夊垪琛ㄥ幓閲嶅悎骞讹紱
-    - 杩斿洖缁撴瀯鏂板 `knowledge` 瀛楁銆?
-  - `modules/memory/application/graph_service.py::explain_event_evidence(...)`锛氶€忎紶骞朵繚璇佹棤缁撴灉鏃?`knowledge=[]`銆?
-- 娴嬭瘯锛圱est锛?
-  - 鏇存柊锛歚modules/memory/tests/unit/test_graph_explain_service.py`锛坰tub 澧炲姞 knowledge锛屾柇瑷€杈撳嚭褰㈡€侊級銆?
-  - 鏇存柊锛歚modules/memory/tests/unit/test_graph_api_endpoints.py`锛堟棤 fastapi 鏃惰烦杩囷紱鏈夋椂鏂█ knowledge 瀛楁閫忎紶锛夈€?
-- 缁撹锛圖one锛?
-  - explain 璇佹嵁閾剧幇鍦ㄨ兘瑕嗙洊 鈥淓vent 鈫?Utterance 鈫?Knowledge(facts)鈥?鐨勮鐭ュ眰闂幆锛屼负 `dialog_v1` 瀹屽叏杩佺Щ鍒?TKG 鎻愪緵鍏抽敭鍙В閲婃敮鎾戙€?
-
----
-
-## 25. Patch锛欸raph API v0 鍛藉悕婢勬竻锛堥伩鍏嶆妸 API 鐗堟湰褰撴垚 TKG schema 鐗堟湰锛夛紙2025-12-17锛?
-
-- 鍔ㄦ満锛圵hy锛?
-  - 浣犳寚鍑虹殑鍥版儜鏄鐨勶細`upsert_graph_v0` / `/graph/v0/upsert` 鐨?`v0` **鍙槸 API 鐗堟湰**锛屼笉浠ｈ〃鎴戜滑杩樺仠鐣欏湪 鈥淭KG v0.x鈥?鐨?schema銆?
-  - 濡傛灉鏂囨。/娉ㄩ噴缁х画鎶?`v0` 褰?schema 鐗堟湰鍐欙紝浼氳鍚庣画杩佺Щ锛堝挨鍏舵槸鈥滃叏閮ㄦ绱㈡敹鏁涘埌 TKG鈥濓級鐪嬭捣鏉ュ儚鍦ㄨ蛋鍥炲ご璺€?
-- 瀹炵幇锛圵hat锛?
-  - 浠呭仛鈥滄敞閲?鏂囨。鈥濅慨姝ｏ紝涓嶆敼琛屼负锛?
-    - `modules/memory/application/graph_service.py`銆乣modules/memory/ports/memory_port.py`銆乣modules/memory/infra/neo4j_store.py`锛歞ocstring 鏄庣‘ 鈥淕raph API v0 (schema aligned to TKG v1.0)鈥濄€?
-    - `modules/memory/docs/graph_v0_usage.md`锛氳ˉ鍏呰鏄?`v0.x` 鏄?HTTP API 鐗堟湰锛宻chema 浠?`TKG-Graph-v1.0-Ultimate.md` 涓哄噯銆?
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` 鈫?**passed**锛堝洖褰掗獙璇佹棤琛屼负鍙樺寲锛夈€?
-- 缁撹锛圖one锛?
-  - 鐗堟湰鍛藉悕璇箟鏄庣‘锛?*API 鐗堟湰绋冲畾鍚戝悗鍏煎**锛?*schema 鎸?TKG v1.0 婕旇繘**锛涢伩鍏嶆枃妗ｅ眰闈⑩€滆嚜鎴戞墦鑴糕€濄€?
+- 动机（Why）
+  - “TKG-first”不只是把向量种子映射到 TKG 的 event_id；更关键的是把 **可解释证据链**（utterances/entities/timeslices/knowledge）带回来，支撑上层推理、可观测与调试。
+  - 同时要严格避免破坏 benchmark 的 QA prompt 格式（例如 `ts=None`），否则你无法判别是检索变了还是 prompt drift。
+- 实现（What）
+  - `modules/memory/ports/memory_port.py`：新增 `graph_explain_event_evidence(...)` 作为 TKG explain 的统一读接口。
+  - `modules/memory/application/service.py`：实现 `MemoryService.graph_explain_event_evidence(...)`，委托 `GraphService.explain_event_evidence(...)`。
+  - `modules/memory/adapters/http_memory_port.py`：实现 HTTP 版本，调用 `GET /graph/v0/explain/event/{event_id}`。
+  - `modules/memory/retrieval.py`：
+    - `dialog_v1` 增加 `tkg_explain/tkg_explain_topn`；
+    - 在 `backend="tkg"` 且存在 event_id 时，对 top-N 事件调用 explain，并把结果挂在 `evidence_details[*].tkg_explain`（单独字段，不影响 QA prompt）。
+- 测试（Test）
+  - `modules/memory/tests/unit/test_http_memory_port_adapter.py`：新增 explain endpoint 解析断言。
+  - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`：验证 `tkg_explain` 字段存在且不影响主证据列表。
+- 结论（Done）
+  - `dialog_v1(tkg)` 的检索结果开始具备“可解释证据链”，且不触碰 benchmark prompt 合同，为下一步彻底把检索/解释统一到 TKG 做准备。
 
 ---
 
-## 26. Phase 5锛圫tep 3 绗竴鐗堬級锛氭湇鍔＄ `/search` 澧炲姞 `graph_backend="tkg"` 寮€鍏筹紙2025-12-17锛?
+## 24. Phase 5（Step 3.5）：Neo4j 证据链查询纳入 Knowledge（facts→TKG 的可回溯闭环）（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鎴戜滑鐨勯暱鏈熺洰鏍囨槸鈥滈粯璁ゅ啓 TKG銆侀粯璁ゆ悳 TKG鈥濓紝浣?**涓嶈兘涓€鍒€鍒?* 鎶婄幇鏈?`/search` 鐨勫浘鎵╁睍閫昏緫鏇挎崲鎺夛紝鍚﹀垯灏辨槸涓诲姩鐮村潖 userspace銆?
-  - 杩佺Щ鏈熼渶瑕佷竴涓渶灏忋€佸彲瑙傛祴鐨勫紑鍏筹細鍚屼竴濂楀悜閲忓彫鍥炵粨鏋滀笅锛屽厑璁告妸鈥滃浘鎵╁睍/瑙ｉ噴鈥濆垏鍒?TKG锛屼互渚垮仛瀵归綈瀹為獙銆佸畾浣嶅樊寮備笌绋冲畾鎬ч棶棰樸€?
-- 瀹炵幇锛圵hat锛?
+- 动机（Why）
+  - 我们已把 facts 写入 TKG 的 `Knowledge`，但如果 explain 只看 `Event -> SUPPORTED_BY -> UtteranceEvidence`，那 “认知层”在 explain 里依然断链。
+  - 必须让 explain/event_evidence 查询把 `Knowledge -[:DERIVED_FROM]-> Event` 的事实也带出来，才能实现完整闭环。
+- 实现（What）
+  - `modules/memory/infra/neo4j_store.py::query_event_evidence(...)`：
+    - 增加 `Knowledge -[:DERIVED_FROM]-> Event` 的匹配；
+    - 同时汇总 `Knowledge -[:STATED_BY]-> Entity` 与 `Knowledge -[:SUPPORTED_BY]-> UtteranceEvidence`，并与原有列表去重合并；
+    - 返回结构新增 `knowledge` 字段。
+  - `modules/memory/application/graph_service.py::explain_event_evidence(...)`：透传并保证无结果时 `knowledge=[]`。
+- 测试（Test）
+  - 更新：`modules/memory/tests/unit/test_graph_explain_service.py`（stub 增加 knowledge，断言输出形态）。
+  - 更新：`modules/memory/tests/unit/test_graph_api_endpoints.py`（无 fastapi 时跳过；有时断言 knowledge 字段透传）。
+- 结论（Done）
+  - explain 证据链现在能覆盖 “Event ↔ Utterance ↔ Knowledge(facts)” 的认知层闭环，为 `dialog_v1` 完全迁移到 TKG 提供关键可解释支撑。
+
+---
+
+## 25. Patch：Graph API v0 命名澄清（避免把 API 版本当成 TKG schema 版本）（2025-12-17）
+
+- 动机（Why）
+  - 你指出的困惑是对的：`upsert_graph_v0` / `/graph/v0/upsert` 的 `v0` **只是 API 版本**，不代表我们还停留在 “TKG v0.x” 的 schema。
+  - 如果文档/注释继续把 `v0` 当 schema 版本写，会让后续迁移（尤其是“全部检索收敛到 TKG”）看起来像在走回头路。
+- 实现（What）
+  - 仅做“注释/文档”修正，不改行为：
+    - `modules/memory/application/graph_service.py`、`modules/memory/ports/memory_port.py`、`modules/memory/infra/neo4j_store.py`：docstring 明确 “Graph API v0 (schema aligned to TKG v1.0)”。
+    - `modules/memory/docs/graph_v0_usage.md`：补充说明 `v0.x` 是 HTTP API 版本，schema 以 `TKG-Graph-v1.0-Ultimate.md` 为准。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` → **passed**（回归验证无行为变化）。
+- 结论（Done）
+  - 版本命名语义明确：**API 版本稳定向后兼容**，**schema 按 TKG v1.0 演进**；避免文档层面“自我打脸”。
+
+---
+
+## 26. Phase 5（Step 3 第一版）：服务端 `/search` 增加 `graph_backend="tkg"` 开关（2025-12-17）
+
+- 动机（Why）
+  - 我们的长期目标是“默认写 TKG、默认搜 TKG”，但 **不能一刀切** 把现有 `/search` 的图扩展逻辑替换掉，否则就是主动破坏 userspace。
+  - 迁移期需要一个最小、可观测的开关：同一套向量召回结果下，允许把“图扩展/解释”切到 TKG，以便做对齐实验、定位差异与稳定性问题。
+- 实现（What）
   - `modules/memory/api/server.py`
-    - `POST /search` 鏂板 body 瀛楁 `graph_backend: "memory"|"tkg" = "memory"`锛?
-    - 鑻?`filters.tenant_id` 缂哄け锛屽垯灏濊瘯浠?`X-Tenant-ID` 澶村洖濉紙浠呯敤浜?TKG 鍚庣鐨?explain/鎵╁睍锛夈€?
+    - `POST /search` 新增 body 字段 `graph_backend: "memory"|"tkg" = "memory"`；
+    - 若 `filters.tenant_id` 缺失，则尝试从 `X-Tenant-ID` 头回填（仅用于 TKG 后端的 explain/扩展）。
   - `modules/memory/application/service.py`
-    - `MemoryService.search(...)` 鏂板鍙傛暟 `graph_backend`锛堥粯璁?`"memory"`锛夛紱
-    - 缂撳瓨 key 绾冲叆 `graph_backend`锛岄伩鍏?cache 姹℃煋锛坱kg 璇锋眰璇敤 memory cache锛夛紱
-    - 褰?`graph_backend="tkg"` 涓?`expand_graph=true`锛?
-      - 瀵?top-N seeds锛堥粯璁?5锛屽彲鐢?`graph_params.tkg_explain_topn` 瑕嗙洊锛夎皟鐢?`graph_explain_event_evidence`锛?
-      - 鐢?explain 杈撳嚭鏋勯€?`neighbors`锛堢粨鏋勫榻?`expand_neighbors` 鐨?`{"neighbors": {seed: [...]}}` 褰㈡€侊級锛?
-      - 缂哄け `tenant_id` / store 涓嶆敮鎸?explain 鏃惰嚜鍔ㄩ檷绾у洖 `memory`锛堝苟鍦?trace 鏍囨槑鍘熷洜锛夈€?
-    - trace 澧炲姞瀛楁锛歚graph_backend_requested/graph_backend_used` + `tkg_expand` 缁熻锛屼究浜庢帓闅滀笌瀵归綈銆?
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/unit/test_search_graph_backend_tkg.py modules/memory/tests/unit/test_memory_service_search.py` 鈫?**passed**
-- 缁撹锛圖one锛?
-  - `/search` 宸插叿澶団€滃浘鎵╁睍鍙垏鎹㈠埌 TKG鈥濈殑鏈€灏忓紑鍏充笌鍙娴嬫€э紱榛樿浠嶈蛋 memory锛屼笉浼氱牬鍧忕幇鏈夌嚎涓婅皟鐢ㄣ€?
-  - 鍚庣画 Step 4 鎵嶆槸鈥滄妸榛樿浠?memory 杩佸埌 tkg + 鏇撮€氱敤鐨?TKG 閭诲煙鎵╁睍/璺緞鎺ㄧ悊鈥濓紝闇€瑕佹洿涓ョ殑绾夸笂瀵规爣涓庢€ц兘璇勪及銆?
+    - `MemoryService.search(...)` 新增参数 `graph_backend`（默认 `"memory"`）；
+    - 缓存 key 纳入 `graph_backend`，避免 cache 污染（tkg 请求误用 memory cache）；
+    - 当 `graph_backend="tkg"` 且 `expand_graph=true`：
+      - 对 top-N seeds（默认 5，可用 `graph_params.tkg_explain_topn` 覆盖）调用 `graph_explain_event_evidence`；
+      - 用 explain 输出构造 `neighbors`（结构对齐 `expand_neighbors` 的 `{"neighbors": {seed: [...]}}` 形态）；
+      - 缺失 `tenant_id` / store 不支持 explain 时自动降级回 `memory`（并在 trace 标明原因）。
+    - trace 增加字段：`graph_backend_requested/graph_backend_used` + `tkg_expand` 统计，便于排障与对齐。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_search_graph_backend_tkg.py modules/memory/tests/unit/test_memory_service_search.py` → **passed**
+- 结论（Done）
+  - `/search` 已具备“图扩展可切换到 TKG”的最小开关与可观测性；默认仍走 memory，不会破坏现有线上调用。
+  - 后续 Step 4 才是“把默认从 memory 迁到 tkg + 更通用的 TKG 邻域扩展/路径推理”，需要更严的线上对标与性能评估。
 
 ---
 
-## 27. Patch锛氬叕鍏?API 鍦ㄦ棤 FastAPI 鐜涓嬪彲瀵煎叆锛?025-12-17锛?
+## 27. Patch：公共 API 在无 FastAPI 环境下可导入（2025-12-17）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 褰撳墠寮€鍙?娴嬭瘯鐜骞朵笉淇濊瘉瀹夎 FastAPI锛屼絾 `modules.memory` 鐨勫叕鍏卞叆鍙ｉ渶瑕佸湪鈥滄渶灏忎緷璧栫幆澧冣€濅笅浠嶅彲琚鍏ヤ笌浣跨敤锛堜緥濡傚彧璺?`session_write/retrieval` 鐨勫崟娴嬶級銆?
-  - 杩欎笉鏄€滀负浜嗕紭闆呪€濓紝鑰屾槸涓轰簡閬垮厤娴嬭瘯涓庡伐鍏烽摼鍦ㄦ棤鍏充緷璧栦笂纭穿婧冿細鍙敤鎬т紭鍏堛€?
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/__init__.py`锛?
-    - `create_service` 鐨?lazy import 澧炲姞 `ModuleNotFoundError("fastapi")` 鍏滃簳锛氳繑鍥炰竴涓崰浣嶅嚱鏁帮紝璋冪敤鏃剁粰鍑烘竻鏅伴敊璇紱
-    - 鍚屾瀵?`GraphService` 鍋氬悓绫讳繚鎶わ紙鏋佺畝 env 涓嬬己 neo4j 椹卞姩鏃朵篃涓嶅簲璇ュ奖鍝?`modules.memory` 鐨勫叾浣欒兘鍔涳級銆?
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/unit/test_public_api_imports.py` 鈫?**passed**
-- 缁撹锛圖one锛?
-  - `modules.memory` 鐨勫叕鍏?API 鍙互鍦ㄢ€滄棤 FastAPI/鏃?Neo4j 椹卞姩鈥濈殑鐜閲屾甯?import锛涢渶瑕佺浉鍏宠兘鍔涙椂鍐嶆樉寮忔姤閿欙紝涓嶅啀鍦?import 闃舵鐐告帀鐢ㄦ埛绌洪棿銆?
+- 动机（Why）
+  - 当前开发/测试环境并不保证安装 FastAPI，但 `modules.memory` 的公共入口需要在“最小依赖环境”下仍可被导入与使用（例如只跑 `session_write/retrieval` 的单测）。
+  - 这不是“为了优雅”，而是为了避免测试与工具链在无关依赖上硬崩溃：可用性优先。
+- 实现（What）
+  - `modules/memory/__init__.py`：
+    - `create_service` 的 lazy import 增加 `ModuleNotFoundError("fastapi")` 兜底：返回一个占位函数，调用时给出清晰错误；
+    - 同步对 `GraphService` 做同类保护（极简 env 下缺 neo4j 驱动时也不应该影响 `modules.memory` 的其余能力）。
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_public_api_imports.py` → **passed**
+- 结论（Done）
+  - `modules.memory` 的公共 API 可以在“无 FastAPI/无 Neo4j 驱动”的环境里正常 import；需要相关能力时再显式报错，不再在 import 阶段炸掉用户空间。
 
 ---
 
-## 28. Phase 6锛歚session_write` 鍐欏叆渚у垏鎹负 TKG-first锛?025-12-18锛?
+## 28. Phase 6：`session_write` 写入侧切换为 TKG-first（2025-12-18）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鍏辫瘑宸叉槑纭細TKG 鏄富鐪熺浉婧愶紱妫€绱晶 `retrieval(strategy="dialog_v1", backend="tkg")` 宸插榻愮洰鏍囧苟鍙敤銆?
-  - 浣嗗啓鍏ヤ晶 `session_write(...)` 浠嶄互 鈥淟oCoMo Step3 鐨?MemoryEntry+links鈥?涓轰富璺緞锛?
-    - 浼氳Е鍙戞棫鑼冨紡鐨勫浘鍐欏叆锛坄merge_nodes_edges`锛夛紝涓?TKG v1.0 schema 骞跺瓨鏃跺瓨鍦ㄤ笉鍏煎椋庨櫓锛?
-    - 璁ょ煡灞備簨瀹炶瀛樻斁鍦ㄥ吋瀹瑰眰锛岃€屼笉鏄互 TKG Knowledge 涓轰腑蹇冦€?
-  - 鍥犳闇€瑕佹妸 `session_write` 鐨勯粯璁ゅ啓鍏ヨ涔夋敹鏁涗负锛?*LLM 鎶藉彇锛圞nowledge锛夆啋 TKG 涓诲浘 鈫?鍚戦噺绱㈠紩**锛屾棫 Memory 鍥炬瀯閫犱笉鍐嶄綔涓轰富璺緞銆?
+- 动机（Why）
+  - 共识已明确：TKG 是主真相源；检索侧 `retrieval(strategy="dialog_v1", backend="tkg")` 已对齐目标并可用。
+  - 但写入侧 `session_write(...)` 仍以 “LoCoMo Step3 的 MemoryEntry+links” 为主路径：
+    - 会触发旧范式的图写入（`merge_nodes_edges`），与 TKG v1.0 schema 并存时存在不兼容风险；
+    - 认知层事实被存放在兼容层，而不是以 TKG Knowledge 为中心。
+  - 因此需要把 `session_write` 的默认写入语义收敛为：**LLM 抽取（Knowledge）→ TKG 主图 → 向量索引**，旧 Memory 图构造不再作为主路径。
 
-- 瀹炵幇锛圵hat锛?
-  - 鏂板锛歚modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
-    - prompt锛歚modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
-    - 閫氳繃 `build_llm_from_env()` 璋冪敤鐪熷疄 LLM锛岃緭鍑?`{"knowledge":[...]}`锛堢‖瑕佹眰姣忔潯閮芥湁 `source_turn_ids`锛夈€?
-    - 娴嬭瘯閿佸畾锛氫笌 `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt` 淇濇寔涓€鑷达紝闃叉 drift銆?
-  - 鏇存柊锛歚modules/memory/session_write.py`
-    - 榛樿鎶藉彇鍣ㄤ粠 `fact_extractor_dialog_v1` 鍒囨崲涓?TKG knowledge extractor锛?
-      - `llm_policy=require` 涓旀棤 LLM 閰嶇疆鏃跺け璐ュ苟鍐?failed marker锛堜繚鎸佲€滆鐭ュ眰鍏ュ彛鈥濈殑閾佸緥锛夈€?
-    - 绉婚櫎鏃т富璺緞锛?
-      - 涓嶅啀鏋勯€?Step1 records锛?
-      - 涓嶅啀璋冪敤 `dialog_text_pipeline_v1.build_entries_and_links(...)` 鐢熸垚 legacy events/timeslice/fact 鐨?entries+links锛?
-      - 涓嶅啀鍚?`store.write(...)` 浼?links锛堥伩鍏嶈Е鍙戞棫鑼冨紡 graph merge锛夈€?
-    - 鏂颁富璺緞锛圱KG-first锛夛細
-      - `build_dialog_graph_upsert_v1(...)` 鐢熸垚 `GraphUpsertRequest`锛圗vent/UtteranceEvidence/Knowledge/...锛夛紱
-      - `build_dialog_tkg_utterance_index_entries_v1(...)` 鐢熸垚 utterance 鍚戦噺绱㈠紩锛坄source="tkg_dialog_utterance_index_v1"`锛夛紱
-      - 閫氳繃 `store.graph_upsert_v0(...)` 鍐欏叆 TKG 涓诲浘锛堥粯璁ゅ紑鍚紱`graph_policy=best_effort/require` 鍙帶锛夛紱
-      - 閫氳繃 `store.write(...)` 浠呭啓鍏ュ悜閲忕浉鍏虫潯鐩紙facts index + utterance index + marker锛夛紝涓嶅啓 legacy graph links銆?
-    - 鍚戝悗鍏煎锛?
-      - 浠嶅啓鍏?鈥渇act/knowledge index entries鈥?涓?`MemoryEntry(kind="semantic")`锛宍source="locomo_text_pipeline"`锛?
-        浠ヤ繚鎸?`dialog_v1` 鐨?`fact_search` 鍙ｅ緞涓庢寚鏍囪绠椾笉婕傜Щ锛?
-      - marker 浠嶄繚鐣?`fact_ids` 鐢ㄤ簬 `overwrite_existing` 鐨?stale 鍒犻櫎銆?
-    - 鍏抽敭鍙潬鎬т慨澶嶏紙鍧戝繀椤诲～锛?
-      - **Marker 骞傜瓑鎬у繀椤讳弗鏍?*锛氫紭鍏堜娇鐢?`store.get(marker_id)`锛堟柊澧?`MemoryService.get(...)`锛夊仛鈥滄寜 ID 绮剧‘璇诲彇鈥濓紝閬垮厤 ANN search 鐨?scope fallback 鎶婂埆鐨?session marker 璇懡涓紝瀵艰嚧 `skipped_existing` 鍋囬槼鎬с€?
-      - **Fact/Knowledge UUID 蹇呴』绋冲畾**锛氬啓鍏?fact 鍚戦噺鏉＄洰鏃讹紝寮哄埗灏嗘娊鍙栫粨鏋滅殑 `sample_id/source_sample_id` 褰掍竴涓?`session_id`锛岄伩鍏?LLM 杈撳嚭缂哄瓧娈靛鑷?fact UUID 婕傜Щ/鍐茬獊锛岃繘鑰屾薄鏌?overwrite 鍒犻櫎涓庤法 session 鍘婚噸銆?
-      - **graph_policy=require 鐨勫崐鎴愬姛鐘舵€佹敹鍙?*锛氳皟鏁撮『搴忎负鈥滃厛 `graph_upsert_v0`锛屽悗鍐欏悜閲忊€濓紝纭繚 require 妯″紡涓嬪浘鍐欏叆澶辫触鏃朵笉浼氱暀涓?vector-only 鐨勮剰鐘舵€併€?
-      - **overwrite_existing 鐨勫垹闄ゅ欢鍚?*锛氫粎鍦ㄦ柊鍐欏叆璺緞瀹屾垚鍚庡啀鍒犻櫎 stale fact ids锛岄伩鍏嶅け璐ヨ矾寰勫厛鍒犲悗鍐欓€犳垚鏁版嵁涓㈠け銆?
+- 实现（What）
+  - 新增：`modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
+    - prompt：`modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
+    - 通过 `build_llm_from_env()` 调用真实 LLM，输出 `{"knowledge":[...]}`（硬要求每条都有 `source_turn_ids`）。
+    - 测试锁定：与 `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt` 保持一致，防止 drift。
+  - 更新：`modules/memory/session_write.py`
+    - 默认抽取器从 `fact_extractor_dialog_v1` 切换为 TKG knowledge extractor：
+      - `llm_policy=require` 且无 LLM 配置时失败并写 failed marker（保持“认知层入口”的铁律）。
+    - 移除旧主路径：
+      - 不再构造 Step1 records；
+      - 不再调用 `dialog_text_pipeline_v1.build_entries_and_links(...)` 生成 legacy events/timeslice/fact 的 entries+links；
+      - 不再向 `store.write(...)` 传 links（避免触发旧范式 graph merge）。
+    - 新主路径（TKG-first）：
+      - `build_dialog_graph_upsert_v1(...)` 生成 `GraphUpsertRequest`（Event/UtteranceEvidence/Knowledge/...）；
+      - `build_dialog_tkg_utterance_index_entries_v1(...)` 生成 utterance 向量索引（`source="tkg_dialog_utterance_index_v1"`）；
+      - 通过 `store.graph_upsert_v0(...)` 写入 TKG 主图（默认开启；`graph_policy=best_effort/require` 可控）；
+      - 通过 `store.write(...)` 仅写入向量相关条目（facts index + utterance index + marker），不写 legacy graph links。
+    - 向后兼容：
+      - 仍写入 “fact/knowledge index entries” 为 `MemoryEntry(kind="semantic")`，`source="locomo_text_pipeline"`，
+        以保持 `dialog_v1` 的 `fact_search` 口径与指标计算不漂移；
+      - marker 仍保留 `fact_ids` 用于 `overwrite_existing` 的 stale 删除。
+    - 关键可靠性修复（坑必须填）
+      - **Marker 幂等性必须严格**：优先使用 `store.get(marker_id)`（新增 `MemoryService.get(...)`）做“按 ID 精确读取”，避免 ANN search 的 scope fallback 把别的 session marker 误命中，导致 `skipped_existing` 假阳性。
+      - **Fact/Knowledge UUID 必须稳定**：写入 fact 向量条目时，强制将抽取结果的 `sample_id/source_sample_id` 归一为 `session_id`，避免 LLM 输出缺字段导致 fact UUID 漂移/冲突，进而污染 overwrite 删除与跨 session 去重。
+      - **graph_policy=require 的半成功状态收口**：调整顺序为“先 `graph_upsert_v0`，后写向量”，确保 require 模式下图写入失败时不会留下 vector-only 的脏状态。
+      - **overwrite_existing 的删除延后**：仅在新写入路径完成后再删除 stale fact ids，避免失败路径先删后写造成数据丢失。
 
-- 娴嬭瘯锛圱est锛?
-  - prompt 瀵归綈锛?
+- 测试（Test）
+  - prompt 对齐：
     - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`
-  - session_write 鍥炲綊锛?
+  - session_write 回归：
     - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py`
     - `python -m pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py`
     - `python -m pytest -q modules/memory/tests/unit/test_session_write_llm_required.py`
-    - 鏂板瑕嗙洊锛?
+    - 新增覆盖：
       - `modules/memory/tests/unit/test_session_write_api.py::test_session_write_fact_ids_are_scoped_by_session_id_even_without_sample_id`
 
-- 缁撹锛圖one锛?
-  - `session_write` 鍐欏叆渚у凡鍒囨崲涓?TKG-first锛氶粯璁?LLM 鎶藉彇璁ょ煡灞?鈫?鍐?TKG 涓诲浘 + 鍚戦噺绱㈠紩锛?
-  - 鏃?Memory 鍥炬瀯閫犱笉鍐嶄綔涓轰富璺緞锛屽噺灏戜笌 TKG schema 骞跺瓨鏃剁殑涓嶇‘瀹氭€э紱
-  - 浠嶄繚鐣欏繀瑕佺殑鍚戝悗鍏煎锛坄fact_search` source 鍙ｅ緞 + overwrite marker 璇箟锛夛紝涓嶇牬鍧忔棦鏈夋绱笌璇勬祴銆?
+- 结论（Done）
+  - `session_write` 写入侧已切换为 TKG-first：默认 LLM 抽取认知层 → 写 TKG 主图 + 向量索引；
+  - 旧 Memory 图构造不再作为主路径，减少与 TKG schema 并存时的不确定性；
+  - 仍保留必要的向后兼容（`fact_search` source 口径 + overwrite marker 语义），不破坏既有检索与评测。
 
 ---
 
-## 29. Patch锛歝onv-26 瀹炴祴妫€楠岃剼鏈?+ 澶?session 涓婁笅鏂囧榻愶紙2025-12-18锛?
+## 29. Patch：conv-26 实测检验脚本 + 多 session 上下文对齐（2025-12-18）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 涓嬩竴姝ラ獙鏀舵槸鈥滅敤 `memory.session_write(...)` + `memory.retrieval(...)` 鎶?LoCoMo `conv-26` 鍏ㄩ噺璺戜竴閬嶁€濓紝杩欐槸瀵归綈鏈€鍏抽敭鐨勫疄娴嬮棴鐜€?
-  - 浣?`conv-26` 鏄 session锛堟暟鍗佷釜 session锛夋暟鎹細LLM 鎶藉彇 prompt 鐨勪笂涓嬫枃鏍煎紡銆佹瘡涓?session 鐨?reference time銆佷互鍙婂娆¤皟鐢ㄧ殑鍒嗗潡绛栫暐閮藉繀椤讳笌 benchmark 鍙ｅ緞涓€鑷达紝鍚﹀垯缁撴灉涓嶅彲瀵规瘮銆佷篃寰堥毦瀹氫綅鍋忓樊鏉ユ簮銆?
+- 动机（Why）
+  - 下一步验收是“用 `memory.session_write(...)` + `memory.retrieval(...)` 把 LoCoMo `conv-26` 全量跑一遍”，这是对齐最关键的实测闭环。
+  - 但 `conv-26` 是多 session（数十个 session）数据：LLM 抽取 prompt 的上下文格式、每个 session 的 reference time、以及多次调用的分块策略都必须与 benchmark 口径一致，否则结果不可对比、也很难定位偏差来源。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/session_write.py`
-    - `turns` 褰掍竴鍖栧寮猴細鏀寔 `session_idx/session_date_time/blip_caption` 閫忎紶锛?
-    - 鑻ュ瓨鍦?`blip_caption` 涓旀鏂囨湭鍖呭惈 `[Image:`锛屽垯鎸?benchmark 绾﹀畾鎷兼帴锛歚... [Image: <caption>]`銆?
+    - `turns` 归一化增强：支持 `session_idx/session_date_time/blip_caption` 透传；
+    - 若存在 `blip_caption` 且正文未包含 `[Image:`，则按 benchmark 约定拼接：`... [Image: <caption>]`。
   - `modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
-    - `build_dialogue_context(...)` 鍗囩骇涓?**澶?session** 鏍煎紡锛屽苟鎸?benchmark 瑙勫垯灏?`session_date_time` 褰掍竴涓?`YYYY-MM-DD HH:MM`锛?
-    - 榛樿鍚敤 **鎸?session 鍒嗗潡鎶藉彇**锛堥伩鍏嶈秴闀夸笂涓嬫枃锛夛細閫氳繃鐜鍙橀噺 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 鎺у埗锛堥粯璁?4锛夛紝澶氭 LLM 璋冪敤鍚庡仛绋冲畾鍘婚噸鍚堝苟锛坘ey=statement+source_turn_ids锛夈€?
+    - `build_dialogue_context(...)` 升级为 **多 session** 格式，并按 benchmark 规则将 `session_date_time` 归一为 `YYYY-MM-DD HH:MM`；
+    - 默认启用 **按 session 分块抽取**（避免超长上下文）：通过环境变量 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 控制（默认 4），多次 LLM 调用后做稳定去重合并（key=statement+source_turn_ids）。
   - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
-    - 绔埌绔剼鏈細鍐欏叆渚ц皟鐢?`session_write`锛堢湡瀹?LLM 鎶藉彇 + TKG upsert + 鍚戦噺绱㈠紩锛夛紝妫€绱晶璋冪敤 `retrieval(strategy="dialog_v1", backend="tkg")`锛?
-    - 杈撳嚭瀵归綈 benchmark 鐨?`results_*.jsonl`锛屽苟棰濆鐢熸垚锛?
-      - `aggregate_*.json`锛氭寜浠诲姟锛圠1/L2/L3/鈥︼級鑱氬悎 accuracy锛圝udge 浜屽厓鍙ｅ緞锛夛紱
-      - `report_*.md`锛氫究浜庝汉宸ュ揩閫熷畾浣嶉棶棰橈紱
-      - latency 缁熻锛歸rite/retrieval/qa/total + per-api锛坒act_search/trace/utterance_search/tkg_explain/rerank锛夈€?
-    - 榛樿琛屼负涓?benchmark 鑴氭湰涓€鑷达細鍚姩鏃舵竻鐞?`HTTP(S)_PROXY/ALL_PROXY` 绛変唬鐞嗙幆澧冨彉閲忥紝閬垮厤 Judge锛坥penai+httpx锛夊湪 SOCKS 浠ｇ悊涓嬪洜缂哄皯 `socksio` 鐩存帴宕╂簝锛涘纭渶浠ｇ悊鍙紶 `--keep-proxies`銆?
+    - 端到端脚本：写入侧调用 `session_write`（真实 LLM 抽取 + TKG upsert + 向量索引），检索侧调用 `retrieval(strategy="dialog_v1", backend="tkg")`；
+    - 输出对齐 benchmark 的 `results_*.jsonl`，并额外生成：
+      - `aggregate_*.json`：按任务（L1/L2/L3/…）聚合 accuracy（Judge 二元口径）；
+      - `report_*.md`：便于人工快速定位问题；
+      - latency 统计：write/retrieval/qa/total + per-api（fact_search/trace/utterance_search/tkg_explain/rerank）。
+    - 默认行为与 benchmark 脚本一致：启动时清理 `HTTP(S)_PROXY/ALL_PROXY` 等代理环境变量，避免 Judge（openai+httpx）在 SOCKS 代理下因缺少 `socksio` 直接崩溃；如确需代理可传 `--keep-proxies`。
   - `modules/memory/application/graph_service.py`
-    - 褰?`ttl_default_days<=0`锛堟湭鍚敤 TTL 榛樿鍊硷級鏃讹紝浠嶄负鎵€鏈夊啓鍏ヨ妭鐐硅ˉ榻愪竴涓ǔ瀹氱殑 `expires_at=9999-01-01`锛堜粎鍦ㄧ己澶辨椂锛夛紝閬垮厤 Neo4j 鍦ㄦ煡璇㈤樁娈靛 `expires_at` 杞繃婊ゆ椂鍒峰睆 `UnknownPropertyKeyWarning`銆?
+    - 当 `ttl_default_days<=0`（未启用 TTL 默认值）时，仍为所有写入节点补齐一个稳定的 `expires_at=9999-01-01`（仅在缺失时），避免 Neo4j 在查询阶段对 `expires_at` 软过滤时刷屏 `UnknownPropertyKeyWarning`。
 
-- 娴嬭瘯锛圱est锛?
-  - 涓婁笅鏂囨牸寮忛攣瀹氾細
-    - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_context_alignment.py` 鈫?**passed**
-      - 浠?`conv-26` 鐨勫墠涓ゆ session 涓烘牱鏈紝鏂█ `build_dialogue_context` 涓?benchmark v2 鐨?`_build_context` 瀛楃绾т竴鑷达紙鐢ㄦ湰鍦伴暅鍍忓疄鐜伴伩鍏?benchmark script 鐨勭浉瀵瑰鍏ラ棶棰橈級銆?
-  - 鍥炲綊锛?
-    - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` 鈫?**passed**
-    - TTL/soft-filter 鍣０鎺у埗锛?
-      - `python -m pytest -q modules/memory/tests/unit/test_graph_ttl_defaults.py modules/memory/tests/unit/test_graph_soft_ttl_filters.py` 鈫?**passed**
+- 测试（Test）
+  - 上下文格式锁定：
+    - `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_context_alignment.py` → **passed**
+      - 以 `conv-26` 的前两段 session 为样本，断言 `build_dialogue_context` 与 benchmark v2 的 `_build_context` 字符级一致（用本地镜像实现避免 benchmark script 的相对导入问题）。
+  - 回归：
+    - `python -m pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_retrieval_dialog_v1.py` → **passed**
+    - TTL/soft-filter 噪声控制：
+      - `python -m pytest -q modules/memory/tests/unit/test_graph_ttl_defaults.py modules/memory/tests/unit/test_graph_soft_ttl_filters.py` → **passed**
 
-- 缁撹锛圖one锛?
-  - `conv-26` 鐨勨€滃啓鍏モ啋妫€绱⑩啋Judge鈫掔粺璁♀€濆疄娴嬪叆鍙ｅ凡鍏峰锛氫笉鏀?API锛屽彧閫氳繃澶栭儴鑴氭湰瀹屾垚 benchmark 椋庢牸杈撳嚭涓庡垎甯冪粺璁★紱
-  - 澶?session 涓婁笅鏂囨牸寮忎笌 reference time 瑙勫垯宸查攣姝伙紝閬垮厤 drift锛涘悗缁彧闇€瑕佸湪鐪熷疄鐜杩愯鑴氭湰鍗冲彲鑾峰緱鍙姣旂殑缁撴灉涓庡畾浣嶇嚎绱€?
+- 结论（Done）
+  - `conv-26` 的“写入→检索→Judge→统计”实测入口已具备：不改 API，只通过外部脚本完成 benchmark 风格输出与分布统计；
+  - 多 session 上下文格式与 reference time 规则已锁死，避免 drift；后续只需要在真实环境运行脚本即可获得可对比的结果与定位线索。
 
 ---
 
-## 30. Patch锛氬幓闄ゅ鍏ユ椂鍓綔鐢?+ HTTP 绔彛寮傛鍖栵紙2025-12-19锛?
+## 30. Patch：去除导入时副作用 + HTTP 端口异步化（2025-12-19）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鏈嶅姟妯″潡瀵煎叆鍗冲垵濮嬪寲 DB/缃戠粶杩炴帴锛岀牬鍧忓彲娴嬫€т笌閮ㄧ讲鍙帶鎬э紱
-  - `asyncio.to_thread(asyncio.run(...))` 鏄祵濂椾簨浠跺惊鐜殑鍧忓懗閬擄紝浼氬紩鍙戦€€鍑?绾跨▼娓呯悊闂锛?
-  - `HttpMemoryPort` 鐢ㄥ悓姝?`requests` 鍖呰９寮傛鎺ュ彛锛屽甫鏉ョ嚎绋嬮樆濉炰笌娴嬭瘯涓嶇ǔ瀹氾紱
-  - 瀵硅瘽鏂囨湰娴佹按绾挎湭鍐欏叆 `tenant_id`锛岀绾?鑴氭湰璺緞瀹规槗涓㈢鎴疯竟鐣屻€?
+- 动机（Why）
+  - 服务模块导入即初始化 DB/网络连接，破坏可测性与部署可控性；
+  - `asyncio.to_thread(asyncio.run(...))` 是嵌套事件循环的坏味道，会引发退出/线程清理问题；
+  - `HttpMemoryPort` 用同步 `requests` 包裹异步接口，带来线程阻塞与测试不稳定；
+  - 对话文本流水线未写入 `tenant_id`，离线/脚本路径容易丢租户边界。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - 寮曞叆 LazyProxy 涓庡欢杩熷垵濮嬪寲锛氶娆¤姹傛墠鍒涘缓 `MemoryService/GraphService/EquivStore`锛?
-    - `runtime_config` 鏀逛负鎸夐渶鍔犺浇锛岄伩鍏?import 鏃舵薄鏌擄紱
-    - 鍚姩闃舵鏀逛负鍚庡彴 best-effort `ensure_schema_v0`锛岀Щ闄?import-time 杩炴帴鍓綔鐢ㄣ€?
+    - 引入 LazyProxy 与延迟初始化：首次请求才创建 `MemoryService/GraphService/EquivStore`；
+    - `runtime_config` 改为按需加载，避免 import 时污染；
+    - 启动阶段改为后台 best-effort `ensure_schema_v0`，移除 import-time 连接副作用。
   - `modules/memory/infra/neo4j_store.py`
-    - 鍘婚櫎鏋勯€犲嚱鏁板唴鐨?schema 鍒濆鍖栵紱鍏紑 `ensure_schema_v0()` 鏄惧紡璋冪敤鍏ュ彛銆?
+    - 去除构造函数内的 schema 初始化；公开 `ensure_schema_v0()` 显式调用入口。
   - `modules/memory/infra/qdrant_store.py`
-    - `ensure_collections` 鎷嗕负 sync 瀹炵幇 + `asyncio.to_thread` 鍖呰锛岄伩鍏嶅祵濂?loop銆?
+    - `ensure_collections` 拆为 sync 实现 + `asyncio.to_thread` 包装，避免嵌套 loop。
   - `modules/memory/adapters/http_memory_port.py`
-    - 鍒囨崲鍒?`httpx.AsyncClient`锛岀Щ闄ょ嚎绋嬪寘瑁咃紱鏂板 `close()` 渚夸簬涓诲姩閲婃斁杩炴帴銆?
+    - 切换到 `httpx.AsyncClient`，移除线程包装；新增 `close()` 便于主动释放连接。
   - `modules/memory/domain/dialog_text_pipeline_v1.py`
-    - 瀵?event/timeslice/fact 鐨?metadata 琛ラ綈 `tenant_id`锛岄伩鍏嶇绾垮啓鍏ヤ涪绉熸埛杈圭晫銆?
-  - 娴嬭瘯鏇存柊
-    - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 浣跨敤 `httpx.MockTransport`锛?
-    - `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 琛ラ綈 `metadata.tenant_id` 瀵归綈鏂█銆?
-    - 寮傛娴嬭瘯缁熶竴鏀逛负 `pytest.mark.anyio`锛岀Щ闄?`pytest.ini` 鐨?`asyncio_mode` 閰嶇疆锛?
-    - `modules/memory/tests/conftest.py` 鍥哄畾 `anyio_backend="asyncio"`锛岄伩鍏?trio 渚濊禆銆?
+    - 对 event/timeslice/fact 的 metadata 补齐 `tenant_id`，避免离线写入丢租户边界。
+  - 测试更新
+    - `modules/memory/tests/unit/test_http_memory_port_adapter.py` 使用 `httpx.MockTransport`；
+    - `modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 补齐 `metadata.tenant_id` 对齐断言。
+    - 异步测试统一改为 `pytest.mark.anyio`，移除 `pytest.ini` 的 `asyncio_mode` 配置；
+    - `modules/memory/tests/conftest.py` 固定 `anyio_backend="asyncio"`，避免 trio 依赖。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `pytest -q modules/memory/tests/unit/test_http_memory_port_adapter.py`
   - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py`
   - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_edge_expansion_config.py modules/memory/tests/unit/test_edit_safety.py modules/memory/tests/unit/test_event_publish_on_write.py modules/memory/tests/unit/test_graph_scope_filter.py modules/memory/tests/unit/test_link_whitelist.py modules/memory/tests/unit/test_metrics_histogram.py modules/memory/tests/unit/test_object_search.py modules/memory/tests/unit/test_runtime_config_hot_update.py modules/memory/tests/unit/test_speech_and_anchor.py modules/memory/tests/unit/test_timeline_summary.py modules/memory/tests/unit/test_http_memory_port_adapter.py modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py -q`
 
-- 缁撹锛圖one锛?
-  - 鏈嶅姟瀵煎叆涓嶅啀瑙﹀彂 DB/HTTP 杩炴帴涓庣储寮曞垱寤猴紱鍚姩涓庤繍缁磋涓哄彲鎺э紱
-  - HTTP 绔彛 API 鐪熸寮傛鍖栵紝娴嬭瘯绋冲畾鎬ф彁鍗囷紱
-  - anyio 鍚庣鍥哄畾涓?asyncio锛岄伩鍏?trio 缂哄け瀵艰嚧鐨勫崟娴嬪け璐ワ紱
-  - 瀵硅瘽鏂囨湰娴佹按绾胯ˉ榻愮鎴峰厓鏁版嵁锛屽噺灏戣法绉熸埛姹℃煋椋庨櫓銆?
+- 结论（Done）
+  - 服务导入不再触发 DB/HTTP 连接与索引创建；启动与运维行为可控；
+  - HTTP 端口 API 真正异步化，测试稳定性提升；
+  - anyio 后端固定为 asyncio，避免 trio 缺失导致的单测失败；
+  - 对话文本流水线补齐租户元数据，减少跨租户污染风险。
 
 ---
 
-## 31. Patch锛欵2E Judge 閰嶇疆浠?`memory.config.yaml` 璇诲彇锛?025-12-19锛?
+## 31. Patch：E2E Judge 配置从 `memory.config.yaml` 读取（2025-12-19）
 
-- 鍔ㄦ満锛圵hy锛?
-  - E2E 鑴氭湰杩囧幓鍙兘浠庣幆澧冨彉閲忔瀯閫?Judge锛屽鑷粹€滃悓涓€濂楀璇濅笌妫€绱㈤摼璺€濆湪涓嶅悓鏈哄櫒涓婂嚭鐜颁笉鍙帶宸紓锛堝挨鍏舵槸 Judge 妯″瀷/鍚庣涓嶄竴鑷存椂锛夈€?
-  - 鎴戜滑闇€瑕佹妸 Judge 涓?Memory 鐨?LLM 閫夋嫨缁熶竴鍒板悓涓€涓厤缃叆鍙ｏ紝鎵嶈兘鎶娾€滈摼璺樊寮傗€濆拰鈥滄ā鍨嬪樊寮傗€濇媶寮€鐪嬨€?
+- 动机（Why）
+  - E2E 脚本过去只能从环境变量构造 Judge，导致“同一套对话与检索链路”在不同机器上出现不可控差异（尤其是 Judge 模型/后端不一致时）。
+  - 我们需要把 Judge 与 Memory 的 LLM 选择统一到同一个配置入口，才能把“链路差异”和“模型差异”拆开看。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
-    - 鏂板 `build_judge_from_memory_config()`锛氫紭鍏堣鍙?`modules/memory/config/memory.config.yaml` 鐨?`memory.llm.judge`锛?
-    - 鑻ラ厤缃己澶?鏋勯€犲け璐ワ紝鎵嶅洖閫€鍒?`create_judge_from_env()`锛堜繚鎸佸悜鍚庡吋瀹癸紝閬垮厤鐮村潖鐜版湁杩愯鏂瑰紡锛夈€?
+    - 新增 `build_judge_from_memory_config()`：优先读取 `modules/memory/config/memory.config.yaml` 的 `memory.llm.judge`；
+    - 若配置缺失/构造失败，才回退到 `create_judge_from_env()`（保持向后兼容，避免破坏现有运行方式）。
   - `modules/memory/config/memory.config.yaml`
-    - 淇濇寔涓?benchmark v2 榛樿鍙ｅ緞涓€鑷达細`extract=google/gemini-2.5-flash`銆乣qa=qwen-plus`銆乣judge=google/gemini-2.5-flash-lite`銆?
+    - 保持与 benchmark v2 默认口径一致：`extract=google/gemini-2.5-flash`、`qa=qwen-plus`、`judge=google/gemini-2.5-flash-lite`。
 
-- 鑷锛圱est锛?
-  - 璇硶妫€鏌ワ細
-    - `python -m py_compile modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py` 鈫?**passed**
+- 自检（Test）
+  - 语法检查：
+    - `python -m py_compile modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py` → **passed**
 
 ---
 
-## 32. Patch锛氬疄浣撴椂闂寸嚎钀藉湴锛?graph/v0/entities/{id}/timeline锛夛紙2025-12-23锛?
+## 32. Patch：实体时间线落地（/graph/v0/entities/{id}/timeline）（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - `/graph/v0/entities/{id}/timeline` 鐩存帴 500锛坰tore 鏂规硶绌哄疄鐜帮級锛屽墠绔?璋冭瘯鎺ュ彛涓嶅彲鐢ㄣ€?
+- 动机（Why）
+  - `/graph/v0/entities/{id}/timeline` 直接 500（store 方法空实现），前端/调试接口不可用。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/neo4j_store.py`
-    - `query_entity_timeline` 琛ュ叏锛氭寜 `Evidence -> Entity` + `UtteranceEvidence -> Entity` 鎷夊彇鏃堕棿绾挎潯鐩紱
-    - 杩斿洖瀛楁缁熶竴涓?`{segment_id, source_id, t_media_start, t_media_end, evidence_id, ...}`锛屽苟鏍囨敞 `kind`銆?
-  - 鍗曟祴鏂板锛?
-    - `modules/memory/tests/unit/test_neo4j_entity_timeline.py`锛團ake driver 鍚堝苟 evidence + utterance锛?
+    - `query_entity_timeline` 补全：按 `Evidence -> Entity` + `UtteranceEvidence -> Entity` 拉取时间线条目；
+    - 返回字段统一为 `{segment_id, source_id, t_media_start, t_media_end, evidence_id, ...}`，并标注 `kind`。
+  - 单测新增：
+    - `modules/memory/tests/unit/test_neo4j_entity_timeline.py`（Fake driver 合并 evidence + utterance）
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_neo4j_entity_timeline.py -q`
-    - 缁撴灉锛? passed锛坄joblib` 鏉冮檺璀﹀憡锛屼笉褰卞搷缁撴灉锛?
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）
 
 ---
 
-## 33. Patch锛氭竻鐞?build_event_relations 姝讳唬鐮侊紙2025-12-23锛?
+## 33. Patch：清理 build_event_relations 死代码（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - `build_event_relations` 灏鹃儴娈嬬暀涓€娈典笉鍙揪鐨勬煡璇唬鐮侊紝涓斿紩鐢ㄦ湭瀹氫箟 `entity_id`锛屾綔鍦ㄧ淮鎶ら闄┿€?
+- 动机（Why）
+  - `build_event_relations` 尾部残留一段不可达的查询代码，且引用未定义 `entity_id`，潜在维护风险。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/neo4j_store.py`
-    - 鍒犻櫎 `build_event_relations` 鏈熬鐨勬浠ｇ爜鍧楋紙Evidence/Entity 鏌ヨ锛夈€?
+    - 删除 `build_event_relations` 末尾的死代码块（Evidence/Entity 查询）。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `UV_CACHE_DIR=.uv-cache uv run pytest modules/memory/tests/unit/test_graph_event_relations.py -q`
-    - 缁撴灉锛? passed锛坄joblib` 鏉冮檺璀﹀憡锛屼笉褰卞搷缁撴灉锛?
+    - 结果：1 passed（`joblib` 权限警告，不影响结果）
 
 ---
 
-## 34. Patch锛氫簨浠惰瘉鎹ˉ榻愯闊宠瘉鎹?+ 鎸?source_id 娓呯悊锛?025-12-25锛?
+## 34. Patch：事件证据补齐语音证据 + 按 source_id 清理（2025-12-25）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 浜嬩欢璇︽儏鏃犳硶瀹氫綅鍒板叿浣撹闊崇墖娈碉紝鍓嶇鍙兘鐢?speaker 閲囨牱锛屽鑷撮煶棰戦敊閰嶃€?
-  - Demo 閲嶅 /ingest 浼氱疮绉浘鏁版嵁锛岄渶瑕佹寜 `source_id` 娓呯悊銆?
+- 动机（Why）
+  - 事件详情无法定位到具体语音片段，前端只能用 speaker 采样，导致音频错配。
+  - Demo 重复 /ingest 会累积图数据，需要按 `source_id` 清理。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/neo4j_store.py`
-    - `query_event_evidence` 澧炲姞 `UtteranceEvidence -> Evidence` 璇煶璇佹嵁鏀堕泦骞跺幓閲嶅悎骞躲€?
-    - 鏂板 `purge_source`锛氬垹闄ゆ寚瀹?`source_id` 鐨?segments/events/utterances/evidences/timeslices/knowledge锛屽彲閫夋竻鐞嗗鍎垮疄浣?鍦扮偣銆?
+    - `query_event_evidence` 增加 `UtteranceEvidence -> Evidence` 语音证据收集并去重合并。
+    - 新增 `purge_source`：删除指定 `source_id` 的 segments/events/utterances/evidences/timeslices/knowledge，可选清理孤儿实体/地点。
   - `modules/memory/application/graph_service.py`
-    - 鏂板 `purge_source` 闂ㄩ潰鏂规硶锛屾竻绌?explain 缂撳瓨銆?
+    - 新增 `purge_source` 门面方法，清空 explain 缓存。
   - `modules/memory/api/server.py`
-    - 鏂板 `/graph/v0/admin/purge_source`锛堢鍚嶄繚鎶わ級骞跺姞鍏?mutation 閫熺巼闄愬埗璺緞銆?
+    - 新增 `/graph/v0/admin/purge_source`（签名保护）并加入 mutation 速率限制路径。
   - `modules/memory/tests/unit/test_graph_api_endpoints.py`
-    - 鏂板 purge endpoint 鍗曟祴鍏ュ彛锛堣繍琛岄渶渚濊禆 FastAPI TestClient锛夈€?
+    - 新增 purge endpoint 单测入口（运行需依赖 FastAPI TestClient）。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA=false MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S=0 MEMORY_STARTUP_ENSURE_GRAPH_SCHEMA_TIMEOUT_S=0 UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_api_endpoints.py -k purge --maxfail=1 -vv`
-    - 缁撴灉锛氭湰鍦拌繍琛屽崱鍦?TestClient锛團astAPI lifespan锛夛紝宸蹭腑姝紱闇€鍚庣画鎺掓煡鎴栧湪 CI 鐜楠岃瘉銆?
+    - 结果：本地运行卡在 TestClient（FastAPI lifespan），已中止；需后续排查或在 CI 环境验证。
 
 ---
 
-## 35. Patch锛氫簨浠跺垪琛ㄨˉ榻?action/type/relations锛?025-12-26锛?
+## 35. Patch：事件列表补齐 action/type/relations（2025-12-26）
 
-- 鍔ㄦ満锛圵hy锛?
-  - L1/L2 鏌ヨ涓庡墠绔揩閫熼棶棰樹緷璧?`Event.action/event_type` 涓?`NEXT_EVENT` 閾捐矾锛屼絾 `/graph/v0/events` 鏈繑鍥炶繖浜涘瓧娈点€?
-  - 缂哄皯 relations 浼氬鑷?UI 鏃犳硶鏋勫缓 `NEXT_EVENT` 杈癸紝L2 闂鏃犳硶鎺ㄦ柇銆?
+- 动机（Why）
+  - L1/L2 查询与前端快速问题依赖 `Event.action/event_type` 与 `NEXT_EVENT` 链路，但 `/graph/v0/events` 未返回这些字段。
+  - 缺少 relations 会导致 UI 无法构建 `NEXT_EVENT` 边，L2 问题无法推断。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/neo4j_store.py`
-    - `query_events` 杩斿洖 `event_type/action/actor_id` 骞舵惡甯?`relations`锛圢EXT_EVENT/CAUSES 鐩爣浜嬩欢锛夈€?
+    - `query_events` 返回 `event_type/action/actor_id` 并携带 `relations`（NEXT_EVENT/CAUSES 目标事件）。
   - `modules/memory/tests/unit/test_graph_query_events_fields.py`
-    - 鏂板鍗曟祴楠岃瘉 action/type/relations 鐨勫簭鍒楀寲銆?
+    - 新增单测验证 action/type/relations 的序列化。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
-    - 缁撴灉锛? passed銆?
+    - 结果：1 passed。
 
 ---
 
-## 36. Patch锛氫慨澶?events 鍒楄〃涓㈣鍥炲綊锛?025-12-26锛?
+## 36. Patch：修复 events 列表丢行回归（2025-12-26）
 
-- 鍔ㄦ満锛圵hy锛?
-  - `query_events` 杩藉姞 `relations` 鍚庯紝`items.append` 閿欒缂╄繘瀵艰嚧鍙繑鍥炴渶鍚庝竴鏉′簨浠躲€?
+- 动机（Why）
+  - `query_events` 追加 `relations` 后，`items.append` 错误缩进导致只返回最后一条事件。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/neo4j_store.py`
-    - 灏?`items.append(data)` 绉诲洖寰幆鍐咃紝鎭㈠澶氳杩斿洖銆?
+    - 将 `items.append(data)` 移回循环内，恢复多行返回。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `UV_CACHE_DIR=.uv-cache PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q modules/memory/tests/unit/test_graph_query_events_fields.py`
-    - 缁撴灉锛? passed銆?
-## 37. Patch锛歞ialog_v2 鍥捐氨璺敱 quickstart + 闆嗘垚鍥炲綊锛?025-12-20锛?
+    - 结果：1 passed。
+## 37. Patch：dialog_v2 图谱路由 quickstart + 集成回归（2025-12-20）
 
-- 鍔ㄦ満锛圵hy锛?
-  - dialog_v2 渚濊禆浜嬩欢鍚戦噺涓庡浘璋辫矾鐢憋紙E_event_vec/EN/T锛夛紝浣?quickstart 缂哄皯瀵瑰簲绔偣璇存槑锛?
-  - 闇€瑕佷竴涓泦鎴愬眰娴嬭瘯楠岃瘉鈥滃浘璋卞厛鍙洖 + 鍚戦噺琛ヤ綅鈥濈殑骞惰璺緞鍦?MemoryService 涓婂彲璺戦€氥€?
+- 动机（Why）
+  - dialog_v2 依赖事件向量与图谱路由（E_event_vec/EN/T），但 quickstart 缺少对应端点说明；
+  - 需要一个集成层测试验证“图谱先召回 + 向量补位”的并行路径在 MemoryService 上可跑通。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/docs/API_QUICKSTART_v2.md`
-    - 澧炲姞 `/graph/v1/search`銆乣/graph/v0/entities/resolve`銆乣/graph/v0/timeslices/range` 鐨勬渶灏忚皟鐢ㄧず渚嬩笌杩斿洖璇存槑銆?
+    - 增加 `/graph/v1/search`、`/graph/v0/entities/resolve`、`/graph/v0/timeslices/range` 的最小调用示例与返回说明。
   - `modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py`
-    - 鏂板 dialog_v2 闆嗘垚娴嬭瘯锛歋tub graph store + InMemVectorStore锛岄獙璇?E_event_vec 淇濈暀涓?E_vec 琛ヤ綅銆?
+    - 新增 dialog_v2 集成测试：Stub graph store + InMemVectorStore，验证 E_event_vec 保留与 E_vec 补位。
 
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` 鈫?**passed**
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
 
-- 缁撹锛圖one锛?
-  - dialog_v2 鐨勫浘璋辩鐐瑰湪 quickstart 涓湁浜嗘渶灏忕敤娉曪紱
-  - 閫氳繃闆嗘垚娴嬭瘯閿佸畾鈥滃浘璋卞€欓€変繚鐣?+ 鍚戦噺琛ヤ綅鈥濈殑鍏抽敭琛屼负銆?
+- 结论（Done）
+  - dialog_v2 的图谱端点在 quickstart 中有了最小用法；
+  - 通过集成测试锁定“图谱候选保留 + 向量补位”的关键行为。
 
 ---
 
-## 38. Patch锛歞ialog_v2 铻嶅悎绛栫暐淇锛圙raph Cap + RRF + Fact 璺敱锛夛紙2025-12-20锛?
+## 38. Patch：dialog_v2 融合策略修正（Graph Cap + RRF + Fact 路由）（2025-12-20）
 
-- 鍔ㄦ満锛圵hy锛?
-  - Graph-first 鍊掓帓鍙洖瀹规槗鍚炴帀鍊欓€夋睜锛屽鑷村悜閲?鐭ヨ瘑璺敱琚尋鍑猴紱
-  - L2/L4 浠诲姟缂烘樉寮忔椂闂撮敋鏃讹紝蹇呴』渚濊禆 Knowledge/Fact 浣滀负鏃堕棿涓庡叧绯昏〃杩板叆鍙ｏ紱
-  - 鍘熷鍒嗘暟鍔犳潈灏哄害涓嶄竴鑷达紝RRF 鏇寸ǔ瀹氥€?
+- 动机（Why）
+  - Graph-first 倒排召回容易吞掉候选池，导致向量/知识路由被挤出；
+  - L2/L4 任务缺显式时间锚时，必须依赖 Knowledge/Fact 作为时间与关系表述入口；
+  - 原始分数加权尺度不一致，RRF 更稳定。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/retrieval.py`
-    - dialog_v2 澧炲姞 `fact_search`锛圞nowledge/Fact 璺敱锛夊苟鏄犲皠鍒?event_id锛?
-    - 寮曞叆 `graph_cap` 涓?RRF 铻嶅悎锛坄rrf_k`锛夛紝闄嶄綆鍊掓帓鍣０鍗犳瘮锛?
-    - L2/L4 QA evidence 璁惧畾榛樿涓婇檺锛堥檷浣庡櫔澹板共鎵帮級銆?
+    - dialog_v2 增加 `fact_search`（Knowledge/Fact 路由）并映射到 event_id；
+    - 引入 `graph_cap` 与 RRF 融合（`rrf_k`），降低倒排噪声占比；
+    - L2/L4 QA evidence 设定默认上限（降低噪声干扰）。
   - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
-    - 鏂板 fact 璺敱鍗曟祴锛岀‘淇?event_id 鏄犲皠鍙敤銆?
+    - 新增 fact 路由单测，确保 event_id 映射可用。
 
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` 鈫?**passed**
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py modules/memory/tests/integration/test_dialog_v2_retrieval_integration.py` → **passed**
 
-- 缁撹锛圖one锛?
-  - dialog_v2 鍊欓€夋睜涓嶄細琚?E_event_vec 鍏ㄩ噺鍚炴帀锛?
-  - fact 璺敱杩涘叆鍊欓€夋睜锛屼负 L2/L4/L5 鎻愪緵璇箟鏃堕棿閿氱偣銆?
+- 结论（Done）
+  - dialog_v2 候选池不会被 E_event_vec 全量吞掉；
+  - fact 路由进入候选池，为 L2/L4/L5 提供语义时间锚点。
 
 ---
 
-## 39. Patch锛歍KG 鐭ヨ瘑鎶藉彇鎻愮ず璇嶅寮猴紙Temporal Grounding 寮虹害鏉?+ One-shot锛夛紙2025-12-21锛?
+## 39. Patch：TKG 知识抽取提示词增强（Temporal Grounding 强约束 + One-shot）（2025-12-21）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鐜版湁鎶藉彇缁忓父婕忓～ `temporal_grounding`锛屽鑷?L2/L4 鏃堕棿鎺ㄧ悊璇佹嵁缂哄彛锛?
-  - 闇€瑕侀€氳繃寮虹害鏉?+ one-shot 鏄庣‘鈥滄椂闂磋〃杈惧繀椤昏惤鍦扳€濈殑琛屼负銆?
+- 动机（Why）
+  - 现有抽取经常漏填 `temporal_grounding`，导致 L2/L4 时间推理证据缺口；
+  - 需要通过强约束 + one-shot 明确“时间表达必须落地”的行为。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
-    - 澧炲姞 temporal grounding 寮虹害鏉熻鍒欎笌 one-shot 绀轰緥銆?
+    - 增加 temporal grounding 强约束规则与 one-shot 示例。
   - `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt`
-    - 涓庣敓浜?prompt 鍚屾锛屼繚璇?benchmark 瀵归綈銆?
+    - 与生产 prompt 同步，保证 benchmark 对齐。
 
-- 娴嬭瘯锛圱est锛?
-  - 鏈繍琛岋紙浠呮枃妗堟洿鏂帮紝鍚庣画鍙繍琛?`python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`锛夈€?
+- 测试（Test）
+  - 未运行（仅文案更新，后续可运行 `python -m pytest -q modules/memory/tests/unit/test_dialog_tkg_knowledge_extractor_prompt_alignment.py`）。
 
-- 缁撹锛圖one锛?
-  - temporal grounding 杈撳嚭闂ㄦ鎻愰珮锛岄檷浣庘€滄湁鏃堕棿琛ㄨ揪鍗寸┖鏁扮粍鈥濈殑澶辫触鐜囥€?
+- 结论（Done）
+  - temporal grounding 输出门槛提高，降低“有时间表达却空数组”的失败率。
 
 ---
 
-## 40. Patch锛歍KG Knowledge 鍐欏叆淇濈暀 temporal_grounding/mentions锛?025-12-21锛?
+## 40. Patch：TKG Knowledge 写入保留 temporal_grounding/mentions（2025-12-21）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鎶藉彇灞傚凡鐢熸垚 temporal_grounding/mentions锛屼絾鍥炬瀯寤洪樁娈典涪寮冿紝瀵艰嚧 L2/L4 鏃堕棿鎺ㄧ悊璇佹嵁缂哄彛銆?
+- 动机（Why）
+  - 抽取层已生成 temporal_grounding/mentions，但图构建阶段丢弃，导致 L2/L4 时间推理证据缺口。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/domain/dialog_tkg_graph_v1.py`
-    - Knowledge.data 鍐欏叆 `temporal_grounding` 涓?`mentions`锛屼繚鎸佹娊鍙栬緭鍑哄畬鏁存€с€?
+    - Knowledge.data 写入 `temporal_grounding` 与 `mentions`，保持抽取输出完整性。
 
-- 娴嬭瘯锛圱est锛?
-  - 鏈繍琛岋紙閫昏緫瀛楁閫忎紶锛屽悗缁厤鍚堟娊鍙栬緭鍑烘墜鍔ㄦ牳鏌ワ級銆?
+- 测试（Test）
+  - 未运行（逻辑字段透传，后续配合抽取输出手动核查）。
 
-- 缁撹锛圖one锛?
-  - Knowledge 鑺傜偣淇濈暀鏃堕棿閿氫俊鎭紝涓烘绱笌 QA 鏃堕棿绾︽潫鎻愪緵鍩虹銆?
+- 结论（Done）
+  - Knowledge 节点保留时间锚信息，为检索与 QA 时间约束提供基础。
 
 ---
 
-## 41. Patch锛欵2E 鏃堕棿鎴充慨澶?+ QA Top30 + QA 妯″瀷鍒囨崲锛?025-12-20锛?
+## 41. Patch：E2E 时间戳修复 + QA Top30 + QA 模型切换（2025-12-20）
 
-- 鍔ㄦ満锛圵hy锛?
-  - `dialog_v2` 鐨?L2/L1 鍒嗘暟琚€滃啓鍏ユ椂闂存埑閿欒 + QA 璇佹嵁鎴柇鈥濈郴缁熸€ф嫋鍨紝瀵艰嚧瀹為獙缁撹涓嶅彲鐢紱
-  - 闇€瑕佹彁渚涗竴涓€滆烦杩囧啓鍏モ€濈殑 rerun 妯″紡锛岀敤鍚屼竴浠?DB 鏁版嵁蹇€熷姣?QA/Prompt 鏀瑰姩鐨勫奖鍝嶃€?
+- 动机（Why）
+  - `dialog_v2` 的 L2/L1 分数被“写入时间戳错误 + QA 证据截断”系统性拖垮，导致实验结论不可用；
+  - 需要提供一个“跳过写入”的 rerun 模式，用同一份 DB 数据快速对比 QA/Prompt 改动的影响。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
-    - 澶嶇敤 `modules/memory/domain/dialog_text_pipeline_v1.parse_datetime()`锛岄伩鍏嶈剼鏈唴閿欒姝ｅ垯瀵艰嚧鐨勬椂闂存埑鍥為€€锛?
-    - 澧炲姞 `--skip-session-write`锛屽厑璁歌烦杩囨娊鍙栦笌鍐欏叆锛岀洿鎺ュ鐢ㄧ幇鏈?DB 鍋?retrieval+QA+judge 瀵规瘮銆?
+    - 复用 `modules/memory/domain/dialog_text_pipeline_v1.parse_datetime()`，避免脚本内错误正则导致的时间戳回退；
+    - 增加 `--skip-session-write`，允许跳过抽取与写入，直接复用现有 DB 做 retrieval+QA+judge 对比。
   - `modules/memory/scripts/e2e_dialog_conv30_session_write_and_retrieval.py`
-    - 鍚屾淇鏃堕棿瑙ｆ瀽骞跺鍔?`--skip-session-write`锛堜繚鎸佽剼鏈竴鑷存€э級銆?
+    - 同步修复时间解析并增加 `--skip-session-write`（保持脚本一致性）。
   - `modules/memory/application/qa_dialog_v1.py`
-    - QA prompt 璇佹嵁鏉℃暟涓婇檺浠?15 鎻愬崌鍒?30锛堢敤浜庢仮澶?baseline锛岄檷浣庘€済old 鍦?top30 浣嗕笉鍦?top15鈥濈殑绯荤粺鎬уけ璐ワ級銆?
+    - QA prompt 证据条数上限从 15 提升到 30（用于恢复 baseline，降低“gold 在 top30 但不在 top15”的系统性失败）。
   - `modules/memory/config/memory.config.yaml`
-    - QA 妯″瀷鍒囨崲涓?`dashscope/qwen-flash`锛堥渶瑕?`DASHSCOPE_API_KEY` 鎴?`QWEN_API_KEY`锛夈€?
+    - QA 模型切换为 `dashscope/qwen-flash`（需要 `DASHSCOPE_API_KEY` 或 `QWEN_API_KEY`）。
 
-- 娴嬭瘯锛圱est锛?
-  - `python -m py_compile`锛堣鏈鏀瑰姩鏂囦欢锛夆啋 棰勬湡閫氳繃
-  - `pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py` 鈫?瑕嗙洊 QA Top30 鎴柇
-  - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` 鈫?瑕嗙洊 LoCoMo datetime 瑙ｆ瀽
+- 测试（Test）
+  - `python -m py_compile`（见本次改动文件）→ 预期通过
+  - `pytest -q modules/memory/tests/unit/test_dialog_qa_prompt_alignment.py` → 覆盖 QA Top30 截断
+  - `pytest -q modules/memory/tests/unit/test_dialog_text_pipeline_alignment.py` → 覆盖 LoCoMo datetime 解析
 
-- 缁撹锛圖one锛?
-  - E2E 鍐欏叆鏃堕棿鎴充笉鍐嶈閿欒鍥為€€鍒伴粯璁ゆ椂闂达紱
-  - QA 绔兘鐪嬪埌 top30 璇佹嵁锛宐aseline 鏇村彲淇★紱
-  - rerun 鍙互閫夋嫨璺宠繃鍐欏叆锛屼究浜庡仛鈥滃彧鍙?QA/Prompt鈥濈殑鍙瘮瀹為獙銆?
+- 结论（Done）
+  - E2E 写入时间戳不再被错误回退到默认时间；
+  - QA 端能看到 top30 证据，baseline 更可信；
+  - rerun 可以选择跳过写入，便于做“只变 QA/Prompt”的可比实验。
 
 ---
 
-## 42. Patch锛歈A 鍒囨崲 OpenRouter grok + dialog_v2 鍊欓€変簨浠?ID 鍚堝苟涓庡璺懡涓姞鍒嗭紙2025-12-21锛?
+## 42. Patch：QA 切换 OpenRouter grok + dialog_v2 候选事件 ID 合并与多路命中加分（2025-12-21）
 
-- 鍔ㄦ満锛圵hy锛?
-  - L1 閿欓閲屽瓨鍦ㄢ€済old 宸插湪 top30 浣?QA 绛旈敊鈥濆拰鈥滃璺绱㈠懡涓悓涓€浜嬩欢鍗存棤娉曞湪鍊欓€夋睜鍐呭悎骞垛€濈殑闂锛?
-  - 鍏堝仛鏈€灏忓彉鍔細涓嶆敼 prompt銆佷笉鏀?topK/鍊欓€夋睜澶у皬锛屽彧楠岃瘉鏇村己 QA 妯″瀷涓庝簨浠?ID 鍚堝苟鑳藉惁甯︽潵绋冲畾澧炵泭銆?
+- 动机（Why）
+  - L1 错题里存在“gold 已在 top30 但 QA 答错”和“多路检索命中同一事件却无法在候选池内合并”的问题；
+  - 先做最小变动：不改 prompt、不改 topK/候选池大小，只验证更强 QA 模型与事件 ID 合并能否带来稳定增益。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/config/memory.config.yaml`
-    - QA 妯″瀷鍒囨崲涓?`openrouter/x-ai/grok-4.1-fast`锛堥渶瑕?`OPENROUTER_API_KEY`锛夈€?
+    - QA 模型切换为 `openrouter/x-ai/grok-4.1-fast`（需要 `OPENROUTER_API_KEY`）。
   - `modules/memory/retrieval.py`
-    - `dialog_v2`锛氬閫昏緫浜嬩欢 ID锛坄conv-xx_Dy_z`锛変笌 TKG event id锛圲UID锛夊仛 canonicalization 鍚堝苟锛岄伩鍏嶅璺懡涓椂鍊欓€夊垎瑁傦紱
-    - `dialog_v2`锛氭柊澧炩€滃璺懡涓姞鍒嗏€?`_multi_bonus`锛堥粯璁ゆ潈閲?`multi=0.03`锛夛紝璁╁璺懡涓殑浜嬩欢鎺掑簭鏇撮潬鍓嶏紱
-    - explain 闃舵濮嬬粓浣跨敤 `tkg_event_id` 璋冪敤鍥炬帴鍙ｏ紝閬垮厤閫昏緫 ID 璇叆 explain銆?
+    - `dialog_v2`：对逻辑事件 ID（`conv-xx_Dy_z`）与 TKG event id（UUID）做 canonicalization 合并，避免多路命中时候选分裂；
+    - `dialog_v2`：新增“多路命中加分” `_multi_bonus`（默认权重 `multi=0.03`），让多路命中的事件排序更靠前；
+    - explain 阶段始终使用 `tkg_event_id` 调用图接口，避免逻辑 ID 误入 explain。
   - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
-    - 鏂板鍗曟祴锛氶獙璇侀€昏緫 ID 涓?TKG ID 鑳藉湪 dialog_v2 鍐呭悎骞讹紝涓?explain 浣跨敤 TKG id銆?
+    - 新增单测：验证逻辑 ID 与 TKG ID 能在 dialog_v2 内合并，且 explain 使用 TKG id。
 
-- 娴嬭瘯锛圱est锛?
-  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py` 鈫?**passed**
+- 测试（Test）
+  - `python -m pytest -q modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
 
-- 缁撹锛圖one锛?
-  - QA 妯″瀷宸插垏鎹负 OpenRouter grok fast锛?
-  - dialog_v2 鍊欓€夋睜鍐呯殑鈥滃悓浜嬩欢澶氳矾鍛戒腑鈥濊兘鍚堝苟骞惰幏寰楀皬骞呮帓搴忔彁鍗囷紝涓哄悗缁?L1 鍙洖/鎺掑簭璇婃柇鎻愪緵鏇村共鍑€鐨勫姣斿熀绾裤€?
+- 结论（Done）
+  - QA 模型已切换为 OpenRouter grok fast；
+  - dialog_v2 候选池内的“同事件多路命中”能合并并获得小幅排序提升，为后续 L1 召回/排序诊断提供更干净的对比基线。
 
 ---
 
-## 43. Patch锛欵2E 骞跺彂璺戞壒锛?025-12-21锛?
+## 43. Patch：E2E 并发跑批（2025-12-21）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 绔埌绔瘎娴嬩富瑕佽€楁椂鍦?QA / Judge 鐨勮繙绔?LLM 璋冪敤锛屼覆琛屾墽琛屼細鎶?wall time 鎷夊緱闈炲父闀匡紱
-  - 闇€瑕佷竴涓畝鍗曘€佸彲鎺х殑骞跺彂寮€鍏虫潵鎺㈡祴闄愭祦涓庢彁鍗囧悶鍚愶紙鍏堢敤 concurrency=20 璇曟帰锛夈€?
+- 动机（Why）
+  - 端到端评测主要耗时在 QA / Judge 的远端 LLM 调用，串行执行会把 wall time 拉得非常长；
+  - 需要一个简单、可控的并发开关来探测限流与提升吞吐（先用 concurrency=20 试探）。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_dialog_conv26_session_write_and_retrieval.py`
-    - 鏂板鍙傛暟 `--concurrency`锛氱敤 asyncio semaphore 骞跺彂鎵ц姣忔潯 query 鐨?retrieval+QA锛屽苟灏?judge 鏀惧叆 `asyncio.to_thread` 閬垮厤闃诲 event loop锛?
-    - 淇濇寔缁熻涓庤惤鐩樺湪鍗曢攣鍐咃紝閬垮厤骞跺彂鍐欐枃浠朵笌璁℃暟閿欎贡銆?
+    - 新增参数 `--concurrency`：用 asyncio semaphore 并发执行每条 query 的 retrieval+QA，并将 judge 放入 `asyncio.to_thread` 避免阻塞 event loop；
+    - 保持统计与落盘在单锁内，避免并发写文件与计数错乱。
   - `modules/memory/tests/unit/test_e2e_locomo_helpers.py`
-    - 鏂板杞婚噺鍗曟祴锛氳鐩?`_resolve_queries_path` / `_discover_sample_ids`锛岀‘淇?`--sample-id 0` 鐨勨€滃叏閲忔牱鏈彂鐜扳€濋€昏緫绋冲畾銆?
+    - 新增轻量单测：覆盖 `_resolve_queries_path` / `_discover_sample_ids`，确保 `--sample-id 0` 的“全量样本发现”逻辑稳定。
 
-- 娴嬭瘯锛圱est锛?
-  - `pytest -q modules/memory/tests/unit/test_e2e_locomo_helpers.py` 鈫?**passed**
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_e2e_locomo_helpers.py` → **passed**
 
-- 浣跨敤锛圧un锛?
-  - 璺宠繃鍐欏叆銆佸苟鍙?20锛堟帰娴嬮檺娴侊級锛?
+- 使用（Run）
+  - 跳过写入、并发 20（探测限流）：
     - `python -m modules.memory.scripts.e2e_dialog_conv26_session_write_and_retrieval --sample-id conv-26 --skip-session-write --concurrency 20 ...`
 
 ---
 
-## 44. Patch锛歚retrieval()` 榛樿绛栫暐鍒囨崲涓?`dialog_v2`锛?025-12-21锛?
+## 44. Patch：`retrieval()` 默认策略切换为 `dialog_v2`（2025-12-21）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 褰撳墠宸ョ▼涓荤嚎宸蹭互 `dialog_v2` 浣滀负榛樿妫€绱㈢瓥鐣ワ紙澶氳矾骞惰鍙洖 + 鍊欓€夋睜铻嶅悎 + explain锛夛紝缁х画榛樿 `dialog_v1` 浼氳璋冪敤鏂瑰湪鈥滀笉浼?strategy鈥濇椂鎷垮埌杩囨椂鍩虹嚎銆?
+- 动机（Why）
+  - 当前工程主线已以 `dialog_v2` 作为默认检索策略（多路并行召回 + 候选池融合 + explain），继续默认 `dialog_v1` 会让调用方在“不传 strategy”时拿到过时基线。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/retrieval.py`
-    - `retrieval(..., strategy: str = "dialog_v2")`锛堥粯璁ょ瓥鐣ユ敼涓?v2锛?
+    - `retrieval(..., strategy: str = "dialog_v2")`（默认策略改为 v2）
   - `modules/memory/tests/unit/test_retrieval_dialog_v1.py`
-    - 瀵规墍鏈?v1 娴嬭瘯鏄惧紡浼?`strategy="dialog_v1"`锛岄伩鍏嶆祴璇曚緷璧栭粯璁ゅ€笺€?
+    - 对所有 v1 测试显式传 `strategy="dialog_v1"`，避免测试依赖默认值。
   - `modules/memory/docs/API_QUICKSTART_v2.md`
-    - 鏇存柊绛惧悕绀轰緥榛樿 strategy 涓?`dialog_v2`銆?
+    - 更新签名示例默认 strategy 为 `dialog_v2`。
   - `modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`
-    - 鏇存柊鏂囨。锛氶粯璁ょ瓥鐣ヤ负 `dialog_v2`锛宍dialog_v1` 浣滀负 benchmark/鍥炲綊鍩虹嚎銆?
+    - 更新文档：默认策略为 `dialog_v2`，`dialog_v1` 作为 benchmark/回归基线。
 
-- 娴嬭瘯锛圱est锛?
-  - `pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_retrieval_dialog_v2.py` 鈫?**passed**
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_retrieval_dialog_v1.py modules/memory/tests/unit/test_retrieval_dialog_v2.py` → **passed**
 
 ---
 
-## 45. Patch锛氬澶?Python SDK `omem`锛堜細璇?commit + 瀵硅瘽 retrieval锛孒TTP 瀹㈡埛绔級锛?025-12-22锛?
+## 45. Patch：对外 Python SDK `omem`（会话 commit + 对话 retrieval，HTTP 客户端）（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 寮€鍙戣€呴渶瑕佷竴涓ǔ瀹氥€佷綆蹇冩櫤璐熸媴鐨?Python SDK锛屾妸鈥滀細璇濇彁浜わ紙commit锛夆€濅笌鈥滃璇濆彫鍥烇紙retrieval锛夆€濅袱鏉￠珮闃堕摼璺洿鎺ュ鎺ュ埌鍚庣鏈嶅姟锛?
-  - SDK 蹇呴』浠?HTTP 鏂瑰紡宸ヤ綔锛堥潰鍚戣繙绋?Memory 鏈嶅姟锛夛紝閬垮厤 in-proc 渚濊禆涓庨儴缃茶€﹀悎锛?
-  - 瀵瑰 import name 鍥哄畾涓?`omem`锛堝叏灏忓啓锛夛紝浣滀负闀挎湡绋冲畾鐨勭敤鎴风┖闂村叆鍙ｃ€?
+- 动机（Why）
+  - 开发者需要一个稳定、低心智负担的 Python SDK，把“会话提交（commit）”与“对话召回（retrieval）”两条高阶链路直接对接到后端服务；
+  - SDK 必须以 HTTP 方式工作（面向远程 Memory 服务），避免 in-proc 依赖与部署耦合；
+  - 对外 import name 固定为 `omem`（全小写），作为长期稳定的用户空间入口。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `omem/__init__.py`
-    - 鍥哄畾瀵瑰瀵煎嚭锛歚MemoryClient` / `SessionBuffer` / `CommitHandle` 涓庣被鍨嬫ā鍨嬨€?
+    - 固定对外导出：`MemoryClient` / `SessionBuffer` / `CommitHandle` 与类型模型。
   - `omem/types.py`
-    - 瀹氫箟 SDK 渚хǔ瀹氳緭鍏?鐘舵€佹ā鍨嬶細`CanonicalTurnV1`銆乣JobStatusV1`銆乣SessionStatusV1`銆?
+    - 定义 SDK 侧稳定输入/状态模型：`CanonicalTurnV1`、`JobStatusV1`、`SessionStatusV1`。
   - `omem/client.py`
-    - `MemoryClient`锛氬皝瑁?HTTP 璋冪敤涓庨粯璁?headers锛坄X-Tenant-ID`銆佸彲閫?`X-API-Token`锛夛細
-      - `POST /ingest/dialog/v1`锛坈ommit锛?
-      - `GET /ingest/jobs/{job_id}`锛坰tatus锛?
-      - `GET /ingest/sessions/{session_id}`锛坈ursor/status锛?
-      - `POST /retrieval/dialog/v2`锛坉ialog_v2 retrieval锛?
-    - `SessionBuffer`锛氭湰鍦?`append_turn` 绱Н turns锛宍commit()` 浠呭彂閫佸閲?turns锛堝熀浜?cursor锛夛紝鏀寔 `sync_cursor_from_server()`銆?
+    - `MemoryClient`：封装 HTTP 调用与默认 headers（`X-Tenant-ID`、可选 `X-API-Token`）：
+      - `POST /ingest/dialog/v1`（commit）
+      - `GET /ingest/jobs/{job_id}`（status）
+      - `GET /ingest/sessions/{session_id}`（cursor/status）
+      - `POST /retrieval/dialog/v2`（dialog_v2 retrieval）
+    - `SessionBuffer`：本地 `append_turn` 累积 turns，`commit()` 仅发送增量 turns（基于 cursor），支持 `sync_cursor_from_server()`。
   - `pyproject.toml`
-    - `tool.setuptools.packages.find.include` 澧炲姞 `omem*`锛岀‘淇濆澶栧寘鍙鎵撳寘鍙戝竷銆?
+    - `tool.setuptools.packages.find.include` 增加 `omem*`，确保对外包可被打包发布。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `modules/memory/tests/unit/test_omem_sdk_http.py`
-    - 鐢?`httpx.MockTransport` 瑕嗙洊锛?
-      - commit 璋冪敤 `/ingest/dialog/v1` + headers 娉ㄥ叆锛?
-      - commit 澧為噺鍙戦€侊紙cursor 鐢熸晥锛夛紱
-      - retrieval 璋冪敤 `/retrieval/dialog/v2`锛?
-      - session cursor sync 鍚?turn_id 閫掑姝ｇ‘銆?
-  - `pytest -q modules/memory/tests/unit/test_omem_sdk_http.py` 鈫?**passed**
+    - 用 `httpx.MockTransport` 覆盖：
+      - commit 调用 `/ingest/dialog/v1` + headers 注入；
+      - commit 增量发送（cursor 生效）；
+      - retrieval 调用 `/retrieval/dialog/v2`；
+      - session cursor sync 后 turn_id 递增正确。
+  - `pytest -q modules/memory/tests/unit/test_omem_sdk_http.py` → **passed**
 
 ---
 
-## 46. Patch锛氭柊澧?ingest/retrieval 楂橀樁 HTTP 绔偣锛圫DK 瀵规帴闈級锛?025-12-22锛?
+## 46. Patch：新增 ingest/retrieval 高阶 HTTP 端点（SDK 对接面）（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - SDK 宸茬‘瀹氫互 `omem` 瀵瑰鎻愪緵锛屽苟榛樿瀵规帴 `POST /ingest/dialog/v1` 涓?`POST /retrieval/dialog/v2`锛?
-  - 褰撳墠 `server.py` 鍙湁搴曞眰 `/search` `/write` 绛夌鍙ｏ紝缂哄皯楂橀樁閾捐矾鐨?HTTP 鍏ュ彛锛?
-  - 闇€瑕佹妸 in-proc 鐨?`session_write(...)` 涓?`retrieval(...)` 鏄惧紡鏆撮湶涓虹増鏈寲绔偣銆?
+- 动机（Why）
+  - SDK 已确定以 `omem` 对外提供，并默认对接 `POST /ingest/dialog/v1` 与 `POST /retrieval/dialog/v2`；
+  - 当前 `server.py` 只有底层 `/search` `/write` 等端口，缺少高阶链路的 HTTP 入口；
+  - 需要把 in-proc 的 `session_write(...)` 与 `retrieval(...)` 显式暴露为版本化端点。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/ingest_jobs.py`
-    - 鏂板鍐呭瓨鍨?`IngestJobStore`锛氳褰?job 鐘舵€併€乻ession cursor銆乧ommit 骞傜瓑绱㈠紩銆?
+    - 新增内存型 `IngestJobStore`：记录 job 状态、session cursor、commit 幂等索引。
   - `modules/memory/api/server.py`
-    - 鏂板绔偣锛?
+    - 新增端点：
       - `POST /ingest/dialog/v1`
       - `GET /ingest/jobs/{job_id}`
       - `GET /ingest/sessions/{session_id}`
       - `POST /retrieval/dialog/v2`
-    - `POST /ingest/dialog/v1`锛?
-      - 鎺ュ彈 `turns`锛屽啓鍏?job store 鍚庡紓姝ヨЕ鍙?`session_write(...)`锛?
-      - 榛樿 `llm_policy=require`锛屽け璐ヨ繘鍏?`STAGE3_FAILED` 骞舵寜閫€閬块噸璇曘€?
-    - `POST /retrieval/dialog/v2`锛?
-      - 鐩存帴璋冪敤 `retrieval(..., strategy="dialog_v2")`锛屽苟鍙楅珮鎴愭湰鐔旀柇/瓒呮椂淇濇姢銆?
-    - 鏂板鐔旀柇鍣?key锛歚retrieval`
-    - 灏?`/ingest/dialog/v1` 绾冲叆 mutation 璺緞锛堥檺娴?鍐欑鍚嶇瓥鐣ヤ竴鑷达級
+    - `POST /ingest/dialog/v1`：
+      - 接受 `turns`，写入 job store 后异步触发 `session_write(...)`；
+      - 默认 `llm_policy=require`，失败进入 `STAGE3_FAILED` 并按退避重试。
+    - `POST /retrieval/dialog/v2`：
+      - 直接调用 `retrieval(..., strategy="dialog_v2")`，并受高成本熔断/超时保护。
+    - 新增熔断器 key：`retrieval`
+    - 将 `/ingest/dialog/v1` 纳入 mutation 路径（限流/写签名策略一致）
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
-    - 閫氳繃 monkeypatch 鍏抽棴 auth銆佺鐢ㄥ悗鍙颁换鍔★紝楠岃瘉绔偣鍙敤涓?job/session 鐘舵€佹纭紱
-    - 楠岃瘉 `/retrieval/dialog/v2` 閫忎紶鍙傛暟骞惰皟鐢ㄩ珮闃舵绱㈠嚱鏁般€?
-  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` 鈫?**passed**
+    - 通过 monkeypatch 关闭 auth、禁用后台任务，验证端点可用与 job/session 状态正确；
+    - 验证 `/retrieval/dialog/v2` 透传参数并调用高阶检索函数。
+  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` → **passed**
 
 ---
 
-## 47. Patch锛歩ngest job 鎸佷箙鍖栵紙SQLite锛変笌鍚姩閲嶈瘯鎭㈠锛?025-12-22锛?
+## 47. Patch：ingest job 持久化（SQLite）与启动重试恢复（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 涔嬪墠鐨?ingest job 浠呬负杩涚▼鍐呭瓨缁撴瀯锛屾湇鍔￠噸鍚細涓㈠け鐘舵€侊紝鏃犳硶婊¤冻鈥滈噸璇曠洿鍒版垚鍔熲€濈殑璇箟锛?
-  - 闇€瑕佹妸 job/commit/session 鐘舵€佹寔涔呭寲锛屽苟鍦ㄦ湇鍔″惎鍔ㄦ椂鑷姩鎭㈠寰呴噸璇曚换鍔°€?
+- 动机（Why）
+  - 之前的 ingest job 仅为进程内存结构，服务重启会丢失状态，无法满足“重试直到成功”的语义；
+  - 需要把 job/commit/session 状态持久化，并在服务启动时自动恢复待重试任务。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/ingest_job_store.py`
-    - 鏂板 SQLite 鎸佷箙鍖栧瓨鍌細
-      - `ingest_jobs`锛坖ob 璇︽儏 + turns + 鐘舵€侊級
-      - `ingest_session_state`锛坰ession 鏈€鏂扮姸鎬佷笌 cursor锛?
-      - `ingest_commit_index`锛坰ession+commit_id 骞傜瓑绱㈠紩锛?
-    - `sqlite_path` 榛樿锛歚modules/memory/outputs/ingest_jobs.db`锛堝彲鐢?`MEMORY_INGEST_JOB_DB_PATH` 瑕嗙洊锛夈€?
+    - 新增 SQLite 持久化存储：
+      - `ingest_jobs`（job 详情 + turns + 状态）
+      - `ingest_session_state`（session 最新状态与 cursor）
+      - `ingest_commit_index`（session+commit_id 幂等索引）
+    - `sqlite_path` 默认：`modules/memory/outputs/ingest_jobs.db`（可由 `MEMORY_INGEST_JOB_DB_PATH` 覆盖）。
   - `modules/memory/application/ingest_jobs.py`
-    - 搴旂敤灞?re-export锛岄殧绂昏皟鐢ㄨ矾寰勶紝閬垮厤涓婂眰鐩磋繛 infra銆?
+    - 应用层 re-export，隔离调用路径，避免上层直连 infra。
   - `modules/memory/api/server.py`
-    - ingest_store 鏀逛负 SQLite 鐗堟湰锛堟敮鎸佽惤鐩橈級锛?
-    - 鍚姩鏃舵壂鎻?`RECEIVED/STAGE2_FAILED/STAGE3_FAILED/STAGE2_RUNNING/STAGE3_RUNNING`锛岃嚜鍔ㄩ噸鍚换鍔★紱
-    - `create_job` 璁板綍 tenant/user_tokens/memory_domain/llm_policy锛岀‘淇濋噸鍚彲璋冨害銆?
+    - ingest_store 改为 SQLite 版本（支持落盘）；
+    - 启动时扫描 `RECEIVED/STAGE2_FAILED/STAGE3_FAILED/STAGE2_RUNNING/STAGE3_RUNNING`，自动重启任务；
+    - `create_job` 记录 tenant/user_tokens/memory_domain/llm_policy，确保重启可调度。
 
-- 娴嬭瘯锛圱est锛?
-  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` 鈫?**passed**
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_ingest_retrieval_endpoints.py` → **passed**
 
 ---
 
-## 48. Patch锛歋tage2 浠峰€兼爣娉紙TurnMark + PinIntent锛夋帴鍏?ingest 绠＄嚎锛?025-12-22锛?
+## 48. Patch：Stage2 价值标注（TurnMark + PinIntent）接入 ingest 管线（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - Stage2 鏄噸鍨嬪啓鍏ョ殑鍏抽敭娌荤悊鐜妭锛氬湪杩涘叆鎶藉彇/寤哄浘鍓嶅 turns 鍋氫环鍊兼爣娉ㄤ笌杩囨护锛?
-  - 蹇呴』钀藉湴 TurnMark/PinIntent 鐨勬暟鎹绾︿笌鏍￠獙閫昏緫锛岄伩鍏?LLM 鎶勫啓/姹℃煋銆?
+- 动机（Why）
+  - Stage2 是重型写入的关键治理环节：在进入抽取/建图前对 turns 做价值标注与过滤；
+  - 必须落地 TurnMark/PinIntent 的数据契约与校验逻辑，避免 LLM 抄写/污染。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
-    - 鏂板 Stage2 鎶藉彇鍣紙LLM锛夛細TurnMark 杈撳嚭瑙ｆ瀽 + 涓ユ牸鏍￠獙锛?
-    - 绋嬪簭鍖栫敓鎴?PinIntent锛堢敤鎴蜂富鍔ㄤ繚瀛橈級涓?kept turns锛?
-    - 榛樿 TTL/forget_policy 浣跨敤纭紪鐮佺瓥鐣ワ紙涓嶄俊浠?LLM 杈撳嚭锛夈€?
+    - 新增 Stage2 抽取器（LLM）：TurnMark 输出解析 + 严格校验；
+    - 程序化生成 PinIntent（用户主动保存）与 kept turns；
+    - 默认 TTL/forget_policy 使用硬编码策略（不信任 LLM 输出）。
   - `modules/memory/application/prompts/dialog_turn_mark_system_prompt_v1.txt`
-    - Stage2 TurnMark 绯荤粺鎻愮ず锛堜弗鏍?JSON 杈撳嚭銆佹棤 text_exact锛夈€?
+    - Stage2 TurnMark 系统提示（严格 JSON 输出、无 text_exact）。
   - `modules/memory/infra/ingest_job_store.py`
-    - job 鎸佷箙鍖栨柊澧?`stage2_marks`銆乣stage2_pin_intents` 瀛楁锛?
-    - 澧炲姞 `update_stage2(...)` 浠ユ寔涔呭寲 Stage2 浜х墿銆?
+    - job 持久化新增 `stage2_marks`、`stage2_pin_intents` 字段；
+    - 增加 `update_stage2(...)` 以持久化 Stage2 产物。
   - `modules/memory/api/server.py`
-    - ingest 浠诲姟涓彃鍏?Stage2锛?
-      - `llm_policy=require` 鈫?Stage2 澶辫触鍒欒繘鍏ラ噸璇曪紱
-      - `llm_policy=best_effort` 鈫?鏃?LLM 鏃朵娇鐢ㄢ€渒eep all鈥濆洖閫€锛?
-    - PinIntent 鐢熸垚鍚庤拷鍔犱负 note 浜嬪疄鍐欏叆锛坄extra_facts`锛夈€?
+    - ingest 任务中插入 Stage2：
+      - `llm_policy=require` → Stage2 失败则进入重试；
+      - `llm_policy=best_effort` → 无 LLM 时使用“keep all”回退；
+    - PinIntent 生成后追加为 note 事实写入（`extra_facts`）。
   - `modules/memory/session_write.py`
-    - 鏂板 `extra_facts` 鍙傛暟锛氱敤浜庢敞鍏?PinIntent note銆?
+    - 新增 `extra_facts` 参数：用于注入 PinIntent note。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py`
-    - 瑕嗙洊 TurnMark 鏍￠獙銆乻pan 瑁佸壀銆丳inIntent 涓?note 鐢熸垚銆?
-- `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` 鈫?**passed**
+    - 覆盖 TurnMark 校验、span 裁剪、PinIntent 与 note 生成。
+- `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
 
 ---
 
-## 49. Patch锛歋tage3 鍙戝竷闂ㄦ帶锛坧ublished锛変笌妫€绱㈣繃婊わ紙2025-12-22锛?
+## 49. Patch：Stage3 发布门控（published）与检索过滤（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - Stage3 鑻ュ啓鍏ヤ腑鏂紙鍥?鍚戦噺閮ㄥ垎鎴愬姛锛夛紝蹇呴』淇濊瘉鈥滃澶栦笉鍙鈥濓紝閬垮厤涓嶅畬鏁存暟鎹薄鏌撴绱紱
-  - 闇€瑕佷竴涓渶灏忕殑鍙戝竷闂ㄦ帶锛坧ublished锛夋潵瀹炵幇骞傜瓑閲嶈瘯涓庡彲瑙佹€ч殧绂汇€?
+- 动机（Why）
+  - Stage3 若写入中断（图/向量部分成功），必须保证“对外不可见”，避免不完整数据污染检索；
+  - 需要一个最小的发布门控（published）来实现幂等重试与可见性隔离。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/contracts/memory_models.py`
-    - `MemoryEntry.published` + `SearchFilters.published`锛?
+    - `MemoryEntry.published` + `SearchFilters.published`；
   - `modules/memory/contracts/graph_models.py`
-    - `Provenanced.published`锛岃 TKG 鑺傜偣/杈瑰彲鎸佷箙鍖栧彂甯冪姸鎬侊紱
+    - `Provenanced.published`，让 TKG 节点/边可持久化发布状态；
   - `modules/memory/application/service.py`
-    - 鎼滅储榛樿鍔?`published=True`锛堟帓闄ゆ樉寮?unpublished锛夛紱
-    - 鏂板 `publish_entries(...)`锛屽彂甯冨悜閲?鍥捐妭鐐癸紱
+    - 搜索默认加 `published=True`（排除显式 unpublished）；
+    - 新增 `publish_entries(...)`，发布向量/图节点；
   - `modules/memory/infra/qdrant_store.py`
-    - `published` 杩囨护 + `set_published(...)` 鎵归噺鏍囪锛?
+    - `published` 过滤 + `set_published(...)` 批量标记；
   - `modules/memory/infra/inmem_vector_store.py`
-    - `published` 杩囨护 + `set_published(...)`锛?
+    - `published` 过滤 + `set_published(...)`；
   - `modules/memory/infra/neo4j_store.py`
-    - 鏌ヨ涓?expand_neighbors 澧炲姞 published 杩囨护锛?
-    - 鏂板 `set_nodes_published(...)`锛?
+    - 查询与 expand_neighbors 增加 published 过滤；
+    - 新增 `set_nodes_published(...)`；
   - `modules/memory/infra/inmem_graph_store.py`
-    - expand_neighbors 璺宠繃 unpublished 鑺傜偣锛?
+    - expand_neighbors 跳过 unpublished 节点；
   - `modules/memory/session_write.py`
-    - 浠呭綋 store 鏀寔鍙戝竷鏃讹紝鍏堝啓鍏?`published=False`锛?
-    - Stage3 鎴愬姛鍚庤皟鐢?`publish_entries(...)` 缁熶竴鍙戝竷銆?
+    - 仅当 store 支持发布时，先写入 `published=False`；
+    - Stage3 成功后调用 `publish_entries(...)` 统一发布。
 
-- 娴嬭瘯锛圱est锛?
+- 测试（Test）
   - `modules/memory/tests/unit/test_filters_published.py`
-  - `pytest -q modules/memory/tests/unit/test_filters_published.py modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` 鈫?**passed**
+  - `pytest -q modules/memory/tests/unit/test_filters_published.py modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` → **passed**
 
 ---
 
-## 50. Patch锛歋tage2 TTL/importance 鍥炲啓鍒颁簨瀹炰笌鍥捐妭鐐癸紙2025-12-22锛?
+## 50. Patch：Stage2 TTL/importance 回写到事实与图节点（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - Stage2 杈撳嚭浜?TTL/importance锛屼絾鏈惤鍏ュ疄浣撹妭鐐癸紝瀵艰嚧娌荤悊淇℃伅鈥滃彧鍋滅暀鍦?job 璁板綍閲屸€濓紱
-  - 闇€瑕佹妸鐢熷懡鍛ㄦ湡淇℃伅鍐欏叆 Event/Utterance/Knowledge/Facts锛屾敮鎾戝悗缁“鍑忎笌娓呯悊銆?
+- 动机（Why）
+  - Stage2 输出了 TTL/importance，但未落入实体节点，导致治理信息“只停留在 job 记录里”；
+  - 需要把生命周期信息写入 Event/Utterance/Knowledge/Facts，支撑后续衰减与清理。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/session_write.py`
-    - 鏀寔 `turn_marks` 鍏ュ弬锛?
-    - turn_id 鈫?index 鏄犲皠锛屾寜鏍囨敞鍥炲啓锛?
-      - TKG utterance 鍚戦噺鏉＄洰锛坢etadata.importance/ttl/forgetting_policy锛夛紱
-      - fact 鍚戦噺鏉＄洰锛坢etadata.importance/ttl/forgetting_policy锛夛紱
-    - fact 鑱氬悎绛栫暐锛?
+    - 支持 `turn_marks` 入参；
+    - turn_id → index 映射，按标注回写：
+      - TKG utterance 向量条目（metadata.importance/ttl/forgetting_policy）；
+      - fact 向量条目（metadata.importance/ttl/forgetting_policy）；
+    - fact 聚合策略：
       - importance = max(fact_importance, max(mark_importance))
-      - ttl = min(鎵€鏈夋鏁?TTL)锛岃嫢鏃犳鏁板垯 0锛堟案涔咃級
-      - forget_policy锛氫紭鍏?until_changed 鈫?permanent 鈫?temporary
+      - ttl = min(所有正数 TTL)，若无正数则 0（永久）
+      - forget_policy：优先 until_changed → permanent → temporary
   - `modules/memory/domain/dialog_tkg_graph_v1.py`
-    - 鏀寔 `turn_marks_by_index`锛?
-    - Event/Utterance 鑺傜偣鍥炲啓 importance/ttl/forgetting_policy锛?
-    - Knowledge 鑺傜偣鍥炲啓 importance/ttl/forgetting_policy锛堟潵鑷?fact 鑱氬悎缁撴灉锛夈€?
+    - 支持 `turn_marks_by_index`；
+    - Event/Utterance 节点回写 importance/ttl/forgetting_policy；
+    - Knowledge 节点回写 importance/ttl/forgetting_policy（来自 fact 聚合结果）。
   - `modules/memory/api/server.py`
-    - Stage2 杈撳嚭 `marks` 閫忎紶鍒?`session_write(turn_marks=...)`銆?
+    - Stage2 输出 `marks` 透传到 `session_write(turn_marks=...)`。
 
-- 娴嬭瘯锛圱est锛?
-  - `pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` 鈫?**passed**
+- 测试（Test）
+  - `pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py modules/memory/tests/unit/test_session_write_api.py` → **passed**
 
 ---
 
-## 51. Patch锛歋tage2 鏍囨敞瀹归敊 + TTL=0 淇 + 鏈€灏?e2e 楠岃瘉锛?025-12-22锛?
+## 51. Patch：Stage2 标注容错 + TTL=0 修复 + 最小 e2e 验证（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - Stage2 LLM 杈撳嚭鍋跺彂闈炴硶绫诲埆瀵艰嚧鏁存潯绠＄嚎澶辫触锛坄category_invalid`锛夛紱
-  - TTL=0锛堟案涔咃級鍦?Knowledge 鑺傜偣琚敊璇悶鎺夛紱
-  - 闇€瑕佷竴鏉℃渶灏忕湡瀹?LLM 鐨勭鍒扮楠岃瘉锛岀‘璁?Stage2鈫扴tage3鈫掑彂甯冮棴鐜€?
+- 动机（Why）
+  - Stage2 LLM 输出偶发非法类别导致整条管线失败（`category_invalid`）；
+  - TTL=0（永久）在 Knowledge 节点被错误吞掉；
+  - 需要一条最小真实 LLM 的端到端验证，确认 Stage2→Stage3→发布闭环。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
-    - `validate_and_normalize_marks(..., strict: bool = True)`锛?
-    - `strict=False` 鏃跺閿欙細闈炴硶 category/subtype/evidence 绾犲亸涓洪粯璁ゅ€硷紝闈炴硶 span/importance 绾犲亸鎴栧拷鐣ワ紝閬垮厤鏁存壒澶辫触锛?
+    - `validate_and_normalize_marks(..., strict: bool = True)`；
+    - `strict=False` 时容错：非法 category/subtype/evidence 纠偏为默认值，非法 span/importance 纠偏或忽略，避免整批失败；
   - `modules/memory/api/server.py`
-    - Stage2 浣跨敤 `strict=False`锛岄槻姝?LLM 缁嗚妭鍣０瀵艰嚧 job 澶辫触锛?
+    - Stage2 使用 `strict=False`，防止 LLM 细节噪声导致 job 失败；
   - `modules/memory/domain/dialog_tkg_graph_v1.py`
-    - 淇 TTL=0 琚?`or` 鍚炴帀鐨勯棶棰橈紙鏄惧紡鍒ょ┖鍚庡啀鍙?`ttl` 鍏滃簳锛夈€?
+    - 修复 TTL=0 被 `or` 吞掉的问题（显式判空后再取 `ttl` 兜底）。
 
-- 娴嬭瘯涓庨獙璇侊紙Test锛?
-  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` 鈫?**passed**
-  - 鏈€灏?e2e锛堢湡瀹?LLM锛夛細
+- 测试与验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
+  - 最小 e2e（真实 LLM）：
     - Stage2 marks: `user_triggered_save=true`, `importance=0.9`, `ttl=0`, `permanent`
     - Stage3: `graph_upsert_status=ok`, `publish_updates={vectors:10, graph:6}`
-    - Qdrant锛歠act entries `importance=0.9`, `ttl=0`, `published=true`
-    - Neo4j锛欵vent/Knowledge/Utterance `importance=0.9`, `ttl=0`, `published=true`
+    - Qdrant：fact entries `importance=0.9`, `ttl=0`, `published=true`
+    - Neo4j：Event/Knowledge/Utterance `importance=0.9`, `ttl=0`, `published=true`
 
 ---
 
-## 52. Patch锛歋tage2 榛樿 best鈥慹ffort + 涓ゆ潯绠＄嚎瀹炴祴琛ラ綈锛?025-12-23锛?
+## 52. Patch：Stage2 默认 best‑effort + 两条管线实测补齐（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 绾夸笂鐜涓嶅厑璁稿洜 LLM 灏忓箙鏍煎紡鍣０瀵艰嚧鏁存潯 ingest 澶辫触锛?
-  - 琛ラ綈涓ゆ潯鍏抽敭楠屾敹锛?*閮ㄥ垎鍐欏叆涓嶅彲瑙?* 涓?**澧為噺缁啓鍙彁浜ゆ柊澧?turns**銆?
+- 动机（Why）
+  - 线上环境不允许因 LLM 小幅格式噪声导致整条 ingest 失败；
+  - 补齐两条关键验收：**部分写入不可见** 与 **增量续写只提交新增 turns**。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/turn_mark_extractor_dialog_v1.py`
-    - Stage2 鏍￠獙鏀寔 `strict` 鍙傛暟锛岄粯璁ょ敱璋冪敤鏂规帶鍒讹紱
+    - Stage2 校验支持 `strict` 参数，默认由调用方控制；
   - `modules/memory/api/server.py`
-    - Stage2 浣跨敤 `stage2_strict=false` 浣滀负榛樿锛坆est鈥慹ffort锛夛紱
+    - Stage2 使用 `stage2_strict=false` 作为默认（best‑effort）；
   - `modules/memory/scripts/e2e_ingest_contracts.py`
-    - 鏂板涓ゆ潯 e2e contract 鎺㈤拡锛?
-      - failure_path锛堝浘鎴愬姛/鍚戦噺澶辫触 鈫?瀵瑰涓嶅彲瑙侊級
-      - incremental_commit锛堜袱娆?commit 浠呮彁浜ゆ柊澧?turns锛?
-    - `base-url=local` 鏀寔鍦ㄦ棤 HTTP/浠ｇ悊鐜涓嬮獙璇?ingest cursor 閫昏緫銆?
+    - 新增两条 e2e contract 探针：
+      - failure_path（图成功/向量失败 → 对外不可见）
+      - incremental_commit（两次 commit 仅提交新增 turns）
+    - `base-url=local` 支持在无 HTTP/代理环境下验证 ingest cursor 逻辑。
 
-- 娴嬭瘯涓庨獙璇侊紙Test锛?
-  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` 鈫?**passed**
-  - `modules/memory/scripts/e2e_ingest_contracts.py --base-url local`锛?
-    - failure_path锛歚neo4j_event_published=false`锛宍graph_explain_filtered_out=true`
-    - failure_path锛歚vector_count=0`锛坮un_id 缁村害鏃犲悜閲忓彲瑙侊級
-    - incremental_commit锛歚cursor_after_commit_1=t0003`锛宍cursor_after_commit_2=t0005`
-
----
-
-## 53. Patch锛歀ongMemEval锛坥racle 瀛愰泦锛塃2E 鑴氭湰锛?025-12-22锛?
-
-- 鍔ㄦ満锛圵hy锛?
-  - LongMemEval `m_cleaned` 浣撻噺宸ㄥぇ锛堝璇濆共鎵板簱鏆存定锛夛紝涓嶉€傚悎涓€涓婃潵鍏ㄩ噺鍋?LLM 鎶藉彇涓庡啓鍏ワ紱
-  - 闇€瑕佷竴鏉″彲澶嶇幇銆佸彲闅旂銆佸彲鏂偣鐨?E2E 璺緞锛氬厛瀵瑰瓙闆嗗仛鎶藉彇寤哄浘锛屼汉宸ョ‘璁ゅ悗鍐嶈窇妫€绱笌姹囨€汇€?
-
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`锛?
-    - 璇诲彇瀛愰泦鏂囦欢锛坄meta+items`锛夛紝鎸?`question_id` 浣滀负 `session_id/run_id` 鍐欏叆锛?
-    - 寮洪殧绂伙細`--tenant` + `--memory-domain` + `--user-prefix`锛堟瘡棰樹竴涓?user token锛夛紱
-    - 鏀寔涓ら樁娈佃繍琛岋細`--mode ingest|benchmark|all`锛?
-    - Benchmark 鏀寔骞跺彂妫€绱細`--benchmark-concurrency N`锛堟敞鎰忥細寮€鍚?`with_answer` 鏃朵細骞跺彂璋冪敤 QA LLM锛屽鏄撹Е鍙戦檺娴侊紝寤鸿灏忔璋冨弬锛夛紱
-    - 鎶藉彇鍒嗗潡锛氶€氳繃 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 鎺у埗锛堥伩鍏嶄笂涓嬫枃婧㈠嚭锛夛紱
-    - benchmark 榛樿浣跨敤浣庢垚鏈瓧绗︿覆鍖归厤鎵撳垎锛涘彲閫夊惎鐢?LLM judge锛堣嫢閰嶇疆瀛樺湪锛夈€?
-    - 鎶藉彇/寤哄浘浜х墿鎸佷箙鍖栵細
-      - `<out-dir>/artifacts/<question_id>.json`锛氫繚瀛?LLM 鎶藉彇 trace锛堝惈 raw 鍝嶅簲锛夈€佹渶缁?facts銆佷互鍙婄函鍑芥暟鏋勫缓鐨?graph_upsert_request 蹇収锛?
-      - `<out-dir>/audit.db`锛氱储寮?artifacts 璺緞涓?sha256锛堝ぇ瀵硅薄涓嶅啓鍏?sqlite锛夈€?
-      - 鍙€夛細`LONGMEMEVAL_TRACE_INCLUDE_CONTEXT=1` 灏嗘瘡涓?chunk 鐨?context 涓€骞惰惤鐩橈紙榛樿鍏抽棴锛岄伩鍏嶉噸澶嶅瓨鍌ㄥ璇濆師鏂囷級銆?
-
-- 楠岃瘉锛圱est锛?
-  - 璇ヨ剼鏈负澶栭儴渚濊禆鍨嬶紙Qdrant/Neo4j/LLM锛夛紝涓嶅湪鍗曞厓娴嬭瘯涓己鍒舵墽琛岋紱瀛愰泦鎶芥牱鐨勭‘瀹氭€т笌鍒嗗竷鐢?`benchmark/tests/test_longmemeval_subset.py` 瑕嗙洊銆?
+- 测试与验证（Test）
+  - `pytest -q modules/memory/tests/unit/test_turn_mark_extractor_dialog_v1.py` → **passed**
+  - `modules/memory/scripts/e2e_ingest_contracts.py --base-url local`：
+    - failure_path：`neo4j_event_published=false`，`graph_explain_filtered_out=true`
+    - failure_path：`vector_count=0`（run_id 维度无向量可见）
+    - incremental_commit：`cursor_after_commit_1=t0003`，`cursor_after_commit_2=t0005`
 
 ---
 
-## 54. Patch锛歀ongMemEval 涓撶敤 QA Prompt锛?025-12-23锛?
+## 53. Patch：LongMemEval（oracle 子集）E2E 脚本（2025-12-22）
 
-- 鍔ㄦ満锛圵hy锛?
-  - LongMemEval 鐨?`temporal-reasoning` 渚濊禆棰樼洰鑷甫鐨?`question_date` 浣滀负 鈥淐urrent Date鈥?閿氱偣锛?
-  - 閫氱敤 QA prompt 缂哄皯璇ラ敋鐐癸紝瀵艰嚧妯″瀷鎶?evidence 涓殑 鈥渢oday鈥?璇В閲婁负鍚屼竴澶╋紝浜х敓绯荤粺鎬у亸宸€?
+- 动机（Why）
+  - LongMemEval `m_cleaned` 体量巨大（对话干扰库暴涨），不适合一上来全量做 LLM 抽取与写入；
+  - 需要一条可复现、可隔离、可断点的 E2E 路径：先对子集做抽取建图，人工确认后再跑检索与汇总。
 
-- 瀹炵幇锛圵hat锛?
-  - 鏂板 `modules/memory/application/qa_longmemeval.py`锛?
-    - LongMemEval 涓撶敤 system prompt锛?
-      - `LME_SYSTEM_PROMPT`锛氬己鍒垛€滃彧杈撳嚭绛旀/涓嶈冻鍒欏浐瀹氭枃鏈€濓紝骞堕伩鍏嶈緭鍑?Evidence/鎺ㄧ悊锛?
-      - `LME_PREFERENCE_SYSTEM_PROMPT`锛氶拡瀵?`single-session-preference` 寮哄埗杈撳嚭 鈥淭he user would prefer ... They might not prefer ...鈥?鐢诲儚鏍煎紡锛?
-      - `LME_TEMPORAL_SYSTEM_PROMPT`锛氶拡瀵?`temporal-reasoning` 寮哄寲 鈥淐urrent Date 鏄敮涓€鏃堕棿閿氱偣鈥濓紝鍑忓皯 today 姝т箟锛?
-      - `LME_ASSISTANT_SYSTEM_PROMPT`锛氶拡瀵?`single-session-assistant` 寮哄埗鐭瓟妗堣緭鍑猴紝鍑忓皯鍐椾綑涓庢埅鏂闄╋紱
-    - `should_use_longmemeval_prompt(...)`锛氭寜 `memory_domain`/`task` 鑷姩鍚敤锛?
-    - `extract_question_date_from_time_hints(...)`锛氫粠 `time_hints` 鑾峰彇棰樼洰鏃ユ湡銆?
+- 实现（What）
+  - 新增 `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`：
+    - 读取子集文件（`meta+items`），按 `question_id` 作为 `session_id/run_id` 写入；
+    - 强隔离：`--tenant` + `--memory-domain` + `--user-prefix`（每题一个 user token）；
+    - 支持两阶段运行：`--mode ingest|benchmark|all`；
+    - Benchmark 支持并发检索：`--benchmark-concurrency N`（注意：开启 `with_answer` 时会并发调用 QA LLM，容易触发限流，建议小步调参）；
+    - 抽取分块：通过 `MEMORY_DIALOG_TKG_EXTRACT_SESSIONS_PER_CALL` 控制（避免上下文溢出）；
+    - benchmark 默认使用低成本字符串匹配打分；可选启用 LLM judge（若配置存在）。
+    - 抽取/建图产物持久化：
+      - `<out-dir>/artifacts/<question_id>.json`：保存 LLM 抽取 trace（含 raw 响应）、最终 facts、以及纯函数构建的 graph_upsert_request 快照；
+      - `<out-dir>/audit.db`：索引 artifacts 路径与 sha256（大对象不写入 sqlite）。
+      - 可选：`LONGMEMEVAL_TRACE_INCLUDE_CONTEXT=1` 将每个 chunk 的 context 一并落盘（默认关闭，避免重复存储对话原文）。
+
+- 验证（Test）
+  - 该脚本为外部依赖型（Qdrant/Neo4j/LLM），不在单元测试中强制执行；子集抽样的确定性与分布由 `benchmark/tests/test_longmemeval_subset.py` 覆盖。
+
+---
+
+## 54. Patch：LongMemEval 专用 QA Prompt（2025-12-23）
+
+- 动机（Why）
+  - LongMemEval 的 `temporal-reasoning` 依赖题目自带的 `question_date` 作为 “Current Date” 锚点；
+  - 通用 QA prompt 缺少该锚点，导致模型把 evidence 中的 “today” 误解释为同一天，产生系统性偏差。
+
+- 实现（What）
+  - 新增 `modules/memory/application/qa_longmemeval.py`：
+    - LongMemEval 专用 system prompt：
+      - `LME_SYSTEM_PROMPT`：强制“只输出答案/不足则固定文本”，并避免输出 Evidence/推理；
+      - `LME_PREFERENCE_SYSTEM_PROMPT`：针对 `single-session-preference` 强制输出 “The user would prefer ... They might not prefer ...” 画像格式；
+      - `LME_TEMPORAL_SYSTEM_PROMPT`：针对 `temporal-reasoning` 强化 “Current Date 是唯一时间锚点”，减少 today 歧义；
+      - `LME_ASSISTANT_SYSTEM_PROMPT`：针对 `single-session-assistant` 强制短答案输出，减少冗余与截断风险；
+    - `should_use_longmemeval_prompt(...)`：按 `memory_domain`/`task` 自动启用；
+    - `extract_question_date_from_time_hints(...)`：从 `time_hints` 获取题目日期。
   - `modules/memory/retrieval.py`
-    - 鍦?`with_answer=True` 鏃讹紝濡傛灉鍛戒腑 LongMemEval 涓?`time_hints` 鎻愪緵浜?`question_date`锛屼娇鐢?LongMemEval 涓撶敤 system prompt + user prompt锛堝寘鍚?`Current Date`锛夈€?
+    - 在 `with_answer=True` 时，如果命中 LongMemEval 且 `time_hints` 提供了 `question_date`，使用 LongMemEval 专用 system prompt + user prompt（包含 `Current Date`）。
   - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
-    - benchmark 璋冪敤 retrieval 鏃朵紶鍏?`time_hints={"question_date": <raw question_date>}`銆?
+    - benchmark 调用 retrieval 时传入 `time_hints={"question_date": <raw question_date>}`。
 
-- 娴嬭瘯锛圱est锛?
-  - 鏂板 `modules/memory/tests/unit/test_qa_longmemeval_prompt.py`锛氳鐩?prompt 閫夋嫨涓?user prompt 鐢熸垚銆?
+- 测试（Test）
+  - 新增 `modules/memory/tests/unit/test_qa_longmemeval_prompt.py`：覆盖 prompt 选择与 user prompt 生成。
 
 ---
 
-## 55. Patch锛歀ongMemEval 榛樿浣跨敤 LLM Judge 璇箟鎵撳垎锛?025-12-23锛?
+## 55. Patch：LongMemEval 默认使用 LLM Judge 语义打分（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - LongMemEval 鐨?gold answer 閲屾湁澶ч噺鑷敱鏂囨湰锛堝挨鍏?`single-session-preference`锛夛紝鐢ㄥ瓧绗︿覆鍖呭惈/绛夊€肩殑鈥滀究瀹滄墦鍒嗏€濅細鍒堕€犲ぇ閲忓亣闃存€э紝璇璋冨弬鏂瑰悜銆?
-  - 鈥滀笉閰嶇疆 judge 鏃惰嚜鍔ㄩ檷绾у埌瑙勫垯鎵撳垎鈥濇槸鍗遍櫓琛屼负锛氬畠浼氬湪鏃ュ織閲岀湅璧锋潵鍍忊€滃噯纭巼寰堜綆鈥濓紝浣嗘湰璐ㄦ槸鍦ㄦ祴鏍煎紡鍣０鑰屼笉鏄涔夈€?
+- 动机（Why）
+  - LongMemEval 的 gold answer 里有大量自由文本（尤其 `single-session-preference`），用字符串包含/等值的“便宜打分”会制造大量假阴性，误导调参方向。
+  - “不配置 judge 时自动降级到规则打分”是危险行为：它会在日志里看起来像“准确率很低”，但本质是在测格式噪声而不是语义。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
-    - 榛樿鍚敤 judge锛堜笌 `e2e_dialog_conv26_session_write_and_retrieval.py` 涓€鑷达級锛屽苟鎻愪緵 `--no-judge` 鏄惧紡鍏抽棴銆?
-    - judge 涓嶅彲鐢ㄦ椂涓嶅啀闈欓粯闄嶇骇鍒拌鍒欐墦鍒嗭細榛樿璺宠繃 accuracy锛坄verdict=None`锛夛紝闄ら潪鏄惧紡 `--no-judge`銆?
-    - verdict 瑙ｆ瀽鍏煎澶氱 judge 杈撳嚭褰㈡€侊紙`score/binary_correct/label/binary_label`锛夈€?
+    - 默认启用 judge（与 `e2e_dialog_conv26_session_write_and_retrieval.py` 一致），并提供 `--no-judge` 显式关闭。
+    - judge 不可用时不再静默降级到规则打分：默认跳过 accuracy（`verdict=None`），除非显式 `--no-judge`。
+    - verdict 解析兼容多种 judge 输出形态（`score/binary_correct/label/binary_label`）。
 
-- 楠岃瘉锛圱est锛?
-  - 閫氳繃 `python -m compileall` 楠岃瘉鑴氭湰璇硶姝ｇ‘锛涘疄闄呰瘎娴嬮渶渚濊禆澶栭儴 LLM/瀛樺偍鏈嶅姟鐜銆?
+- 验证（Test）
+  - 通过 `python -m compileall` 验证脚本语法正确；实际评测需依赖外部 LLM/存储服务环境。
 
 ---
 
-## 56. Patch锛歀ongMemEval benchmark 瀹炴椂鎵撳嵃杩愯涓噯纭巼锛?025-12-23锛?
+## 56. Patch：LongMemEval benchmark 实时打印运行中准确率（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 骞跺彂璺?200 棰樻椂锛岀己灏戔€滆繍琛屼腑鍑嗙‘鐜?鍒嗙被鍨嬪噯纭巼鈥濅細璁╄皟鍙傚彉鎴愮洸椋烇紙灏ゅ叾鏄檺娴?閿欒瀵艰嚧 verdict 缂哄け鏃讹級銆?
+- 动机（Why）
+  - 并发跑 200 题时，缺少“运行中准确率/分类型准确率”会让调参变成盲飞（尤其是限流/错误导致 verdict 缺失时）。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_longmemeval_oracle_subset_write_and_retrieval.py`
-    - benchmark 闃舵姣?`--log-every N` 棰樻墦鍗颁竴娆★細鎬昏€楁椂銆佺疮璁″噯纭巼銆佹寜 `question_type` 鐨勮繍琛屼腑鍑嗙‘鐜囷紙浠跨収 conv26 鑴氭湰椋庢牸锛夈€?
-    - 浠呯粺璁?`verdict != None` 鐨勯锛堝嵆鐪熸瀹屾垚 judge/鎵撳垎鐨勯锛夛紱缂哄け verdict 鐨勭洿鎺ヨ烦杩囩粺璁★紝閬垮厤璇銆?
+    - benchmark 阶段每 `--log-every N` 题打印一次：总耗时、累计准确率、按 `question_type` 的运行中准确率（仿照 conv26 脚本风格）。
+    - 仅统计 `verdict != None` 的题（即真正完成 judge/打分的题）；缺失 verdict 的直接跳过统计，避免误导。
 
-- 楠岃瘉锛圱est锛?
-  - 閫氳繃 `python -m compileall` 楠岃瘉鑴氭湰璇硶姝ｇ‘锛涜繍琛屼腑杈撳嚭鍙洿鎺ュ湪缁堢瑙傚療銆?
-
----
-
-## 57. Patch锛氱粺涓€ LongMemEval QA 妯″瀷涓?GPT-4o-mini锛?025-12-23锛?
-
-- 鍔ㄦ満锛圵hy锛?
-  - 澶?profile 鏂囦欢浼氬鍔犵淮鎶ゆ垚鏈笌璇敤椋庨櫓锛決A 妯″瀷缁熶竴鍚庢洿鍒╀簬瀵规瘮瀹為獙涓庡鐜板疄楠岀粨鏋溿€?
-
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/config/memory.config.yaml`锛氬皢 `memory.llm.qa.model` 缁熶竴璁剧疆涓?`openai/gpt-4o-mini`锛圤penRouter锛夈€?
+- 验证（Test）
+  - 通过 `python -m compileall` 验证脚本语法正确；运行中输出可直接在终端观察。
 
 ---
 
-## 52. Patch锛歋DK BYOK 鐢ㄩ噺涓婃姤鍏ュ彛琛ラ綈锛?025-12-27锛?
+## 57. Patch：统一 LongMemEval QA 模型为 GPT-4o-mini（2025-12-23）
 
-- 鍔ㄦ満锛圵hy锛?
-  - SDK 闇€瑕佺ǔ瀹氱殑 LLMAdapter 鍏ュ彛涓庣敤閲?hook锛岄伩鍏?BYOK 璋冪敤鍚勮嚜鏁ｈ惤锛?
-  - 缁熶竴 `LLMUsageContext`/hook 鐨勫鍑猴紝渚夸簬 SDK 渚т笂鎶?`llm` usage 浜嬩欢銆?
+- 动机（Why）
+  - 多 profile 文件会增加维护成本与误用风险；QA 模型统一后更利于对比实验与复现实验结果。
 
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/__init__.py`锛氬鍑?`LLMAdapter`銆乣LLMUsageContext`銆乣build_llm_from_env/config` 浠ュ強 usage hook API銆?
-  - `modules/memory/tests/unit/test_omem_sdk_byok_usage.py`锛氭柊澧?SDK BYOK 鐢ㄩ噺涓婃姤鐨勫崟娴嬶紙浜嬩欢鏋勯€?+ 璇锋眰鍙戦€侊級銆?
+- 实现（What）
+  - `modules/memory/config/memory.config.yaml`：将 `memory.llm.qa.model` 统一设置为 `openai/gpt-4o-mini`（OpenRouter）。
 
-- 楠岃瘉锛圱est锛?
+---
+
+## 52. Patch：SDK BYOK 用量上报入口补齐（2025-12-27）
+
+- 动机（Why）
+  - SDK 需要稳定的 LLMAdapter 入口与用量 hook，避免 BYOK 调用各自散落；
+  - 统一 `LLMUsageContext`/hook 的导出，便于 SDK 侧上报 `llm` usage 事件。
+
+- 实现（What）
+  - `modules/memory/__init__.py`：导出 `LLMAdapter`、`LLMUsageContext`、`build_llm_from_env/config` 以及 usage hook API。
+  - `modules/memory/tests/unit/test_omem_sdk_byok_usage.py`：新增 SDK BYOK 用量上报的单测（事件构造 + 请求发送）。
+
+- 验证（Test）
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_omem_sdk_byok_usage.py -q`
 
 ---
 
-## 53. Patch锛歸ith_answer 鍏綉寮€鍏充笌 scope 绾︽潫锛?025-12-27锛?
+## 53. Patch：with_answer 公网开关与 scope 约束（2025-12-27）
 
-- 鍔ㄦ満锛圵hy锛?
-  - SaaS 鍏綉榛樿 BYOK锛屾湇鍔＄ QA 蹇呴』鍙寮哄埗绂佺敤鎴栧彈鎺у紑鏀撅紱
-  - 閬垮厤 `with_answer=true` 琚鐢ㄥ鑷存垚鏈笌鍚堣椋庨櫓銆?
+- 动机（Why）
+  - SaaS 公网默认 BYOK，服务端 QA 必须可被强制禁用或受控开放；
+  - 避免 `with_answer=true` 被误用导致成本与合规风险。
 
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/api/server.py`锛?
-    - 鏂板 `MEMORY_API_WITH_ANSWER_ENABLED` / `MEMORY_API_WITH_ANSWER_SCOPE` 寮€鍏筹紱
-    - `retrieval/dialog/v2` 鍦?`with_answer=true` 鏃惰Е鍙?`_enforce_with_answer`銆?
-  - `modules/memory/config/memory.config.yaml` / `config/hydra/memory.yaml`锛?
-    - 澧炶ˉ `memory.api.retrieval.with_answer_enabled/with_answer_scope` 閰嶇疆銆?
-  - 鍗曟祴锛歚modules/memory/tests/unit/test_with_answer_gate.py` 瑕嗙洊绂佺敤涓?scope 鎷掔粷銆?
+- 实现（What）
+  - `modules/memory/api/server.py`：
+    - 新增 `MEMORY_API_WITH_ANSWER_ENABLED` / `MEMORY_API_WITH_ANSWER_SCOPE` 开关；
+    - `retrieval/dialog/v2` 在 `with_answer=true` 时触发 `_enforce_with_answer`。
+  - `modules/memory/config/memory.config.yaml` / `config/hydra/memory.yaml`：
+    - 增补 `memory.api.retrieval.with_answer_enabled/with_answer_scope` 配置。
+  - 单测：`modules/memory/tests/unit/test_with_answer_gate.py` 覆盖禁用与 scope 拒绝。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_with_answer_gate.py -q`
 
 ---
 
-## 54. Patch锛歍urn 鏍囪瑙勫垯琛ュ己锛堝櫔澹拌繃婊?鎯呯华淇濈暀锛夛紙2025-12-27锛?
+## 54. Patch：Turn 标记规则补强（噪声过滤/情绪保留）（2025-12-27）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 闄嶅櫔浼樺厛浜庢娊鍙栵紝鍏堢‘淇濇棤鎰忎箟鍐呭涓嶈繘鍏?Stage3锛?
-  - 鏄庣‘鎯呯华涓庨暱鏈熷亸濂戒笉琚粯璁や涪寮冦€?
+- 动机（Why）
+  - 降噪优先于抽取，先确保无意义内容不进入 Stage3；
+  - 明确情绪与长期偏好不被默认丢弃。
 
-- 瀹炵幇锛圵hat锛?
-  - `modules/memory/application/prompts/dialog_turn_mark_system_prompt_v1.txt`锛?
-    - 鏄庣‘浠呭仛 keep/drop锛屼笉杈撳嚭 span锛?
-    - 琛ュ厖鍣０绫诲瀷锛坆ase64/闀垮搱甯?URL 鍒楄〃/浠ｇ爜鍧楋級涓庝涪寮冭鍒欙紱
-    - 寮哄寲韬唤/鍋忓ソ/鎯呯华淇濈暀涓庡姪鎵嬪洖澶嶉粯璁や涪寮冭鍒欍€?
+- 实现（What）
+  - `modules/memory/application/prompts/dialog_turn_mark_system_prompt_v1.txt`：
+    - 明确仅做 keep/drop，不输出 span；
+    - 补充噪声类型（base64/长哈希/URL 列表/代码块）与丢弃规则；
+    - 强化身份/偏好/情绪保留与助手回复默认丢弃规则。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `.venv/bin/python -m pytest modules/memory -q`
   - `.venv/bin/python -m pytest modules/saas_gateway -q`
 
 ---
 
-## 58. Patch锛欼ngest commit 绾ф椂闂撮敋瀹氫笌璐ㄩ噺姹囨€伙紙2025-12-28锛?
+## 58. Patch：Ingest commit 级时间锚定与质量汇总（2025-12-28）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 澧為噺鎻愪氦闇€瑕佺嫭绔嬬殑鏃堕棿鍙俊搴﹀垽瀹氾紱涓嶈兘鐢?session 鍒涘缓鏃剁殑鍗曟 skew 浠ｈ〃鍚庣画 commits銆?
-  - 涓烘绱笌璇婃柇鎻愪緵鍙拷婧殑鏃堕棿閿氾紙server_received_at_utc + clock_skew_s + time_quality锛夈€?
+- 动机（Why）
+  - 增量提交需要独立的时间可信度判定；不能用 session 创建时的单次 skew 代表后续 commits。
+  - 为检索与诊断提供可追溯的时间锚（server_received_at_utc + clock_skew_s + time_quality）。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/ingest_job_store.py`
-    - `ingest_jobs` 澧炲姞 `server_received_at_utc/clock_skew_s/time_quality`锛?
-    - `ingest_session_state` 澧炲姞 `time_quality_summary`锛屾寜鏈€宸€兼眹鎬伙紙`trusted < suspect < logical_only`锛岀函 imported 渚嬪锛夈€?
+    - `ingest_jobs` 增加 `server_received_at_utc/clock_skew_s/time_quality`；
+    - `ingest_session_state` 增加 `time_quality_summary`，按最差值汇总（`trusted < suspect < logical_only`，纯 imported 例外）。
   - `modules/memory/api/server.py`
-    - `/ingest/dialog/v1` 璁＄畻 commit 绾?`clock_skew_s/time_quality` 骞跺啓鍏?job锛?
-    - `/ingest/jobs/{job_id}` 涓?`/ingest/sessions/{session_id}` 鍥炰紶鏃堕棿瀛楁銆?
+    - `/ingest/dialog/v1` 计算 commit 级 `clock_skew_s/time_quality` 并写入 job；
+    - `/ingest/jobs/{job_id}` 与 `/ingest/sessions/{session_id}` 回传时间字段。
   - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
-    - 鏂█鏃?`timestamp_iso` 鏃?`time_quality=logical_only` 涓?session 姹囨€讳竴鑷淬€?
+    - 断言无 `timestamp_iso` 时 `time_quality=logical_only` 且 session 汇总一致。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py -q`
 
 ---
 
-## 59. Patch锛欱YOK 鏁版嵁闈㈣В鏋愪笌 LLM 璺敱锛?025-12-29锛?
+## 59. Patch：BYOK 数据面解析与 LLM 路由（2025-12-29）
 
-- 鍔ㄦ満锛圵hy锛?
-  - BYOK 宸插湪鎺у埗闈㈠叿澶?Registry/瀵嗛挜鎵樼锛屾暟鎹潰闇€瑕佽В鏋愮粦瀹氬苟缁熶竴鎺ュ叆 Stage2/Stage3/QA銆?
+- 动机（Why）
+  - BYOK 已在控制面具备 Registry/密钥托管，数据面需要解析绑定并统一接入 Stage2/Stage3/QA。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/byok_resolver.py`
-    - 鏂板 `ByokResolver`锛坆inding/profile/credential 瑙ｆ瀽 + TTL 缂撳瓨锛夛紱
-    - 瑙ｆ瀽缁撴灉涓嶇紦瀛樻槑鏂?key锛屼粎缂撳瓨 `secret_cipher`锛堟弧瓒斥€滄槑鏂囧彧瀛樺崟娆¤皟鐢ㄢ€濓級銆?
+    - 新增 `ByokResolver`（binding/profile/credential 解析 + TTL 缓存）；
+    - 解析结果不缓存明文 key，仅缓存 `secret_cipher`（满足“明文只存单次调用”）。
   - `modules/memory/application/llm_adapter.py`
-    - 鏂板 `build_llm_from_byok`锛屾寜 provider 鐢熸垚 LLMAdapter锛圤penRouter/Qwen/GLM/Gemini 绛夛級銆?
-    - `LLMUsageContext` 澧炶ˉ BYOK 鍏冧俊鎭瓧娈碉紝usage 浜嬩欢鍖呭惈 `byok_route/credential_fingerprint/resolver_status`銆?
+    - 新增 `build_llm_from_byok`，按 provider 生成 LLMAdapter（OpenRouter/Qwen/GLM/Gemini 等）。
+    - `LLMUsageContext` 增补 BYOK 元信息字段，usage 事件包含 `byok_route/credential_fingerprint/resolver_status`。
   - `modules/memory/api/server.py`
-    - Stage2/Stage3/QA 浣跨敤 BYOK adapter 浼樺厛锛涜В鏋愬け璐ユ椂鍥炶惤骞冲彴璺緞锛?
-    - LLM usage 浜嬩欢鎼哄甫 BYOK 瑙ｆ瀽鐘舵€併€?
+    - Stage2/Stage3/QA 使用 BYOK adapter 优先；解析失败时回落平台路径；
+    - LLM usage 事件携带 BYOK 解析状态。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_byok_resolver.py -q`
   - `.venv/bin/python -m pytest modules/memory/tests/unit/test_llm_usage_hook.py -q`
   - `.venv/bin/python -m pytest modules/memory/byok_control/tests/unit/test_registry.py -q`
 
 ---
 
-## 60. Patch锛氶厤缃€昏涓庢壒閲忕儹鏇存柊鎺ュ彛锛?026-01-08锛?
+## 60. Patch：配置总览与批量热更新接口（2026-01-08）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 闇€瑕侀€氳繃 API 璇诲彇鏍稿績閰嶇疆骞舵槑纭摢浜涘瓧娈垫敮鎸佺儹鏇存柊锛岄伩鍏嶈鏀广€?
-  - 鏀寔鎵归噺鐑洿鏂帮紝鍑忓皯澶氭璋冪敤涓庨厤缃紓绉婚闄┿€?
+- 动机（Why）
+  - 需要通过 API 读取核心配置并明确哪些字段支持热更新，避免误改。
+  - 支持批量热更新，减少多次调用与配置漂移风险。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - 鏂板 `GET /config`锛氳繑鍥炴牳蹇冮厤缃揩鐓с€佺儹鏇存柊璺緞涓庡綋鍓嶇敓鏁堝€硷紙鍚劚鏁忓鐞嗭級銆?
-    - 鏂板 `PATCH /config`锛氭壒閲忔洿鏂?rerank/graph/scoping/ann/modality_weights 骞惰繑鍥炵敓鏁堝揩鐓с€?
+    - 新增 `GET /config`：返回核心配置快照、热更新路径与当前生效值（含脱敏处理）。
+    - 新增 `PATCH /config`：批量更新 rerank/graph/scoping/ann/modality_weights 并返回生效快照。
   - `modules/memory/tests/unit/test_config_endpoints.py`
-    - 瑕嗙洊 GET/PATCH /config 鐨勫熀纭€琛屼负涓庣敓鏁堢粨鏋溿€?
-  - `SDK浣跨敤璇存槑.md`銆乣寮€鍙戣€匒PI 璇存槑鏂囨。.md`
-    - 琛ュ厖閰嶇疆鎬昏涓庢壒閲忕儹鏇存柊鐨勬帴鍙ｈ鏄庝笌绀轰緥銆?
+    - 覆盖 GET/PATCH /config 的基础行为与生效结果。
+  - `SDK使用说明.md`、`开发者API 说明文档.md`
+    - 补充配置总览与批量热更新的接口说明与示例。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_config_endpoints.py -q`
 
 ---
 
-## 61. Patch锛氭繁搴﹀仴搴锋鏌?(Deep Health Check)锛?026-01-07锛?
+## 61. Patch：深度健康检查 (Deep Health Check)（2026-01-07）
 
-- 鍔ㄦ満锛圵hy锛?
-  - 鍘熸湁 `/health` 浠呮鏌?vectors/graph 瀛樻椿鐘舵€侊紝鏃犳硶鍙戠幇 OpenRouter 浣欓鑰楀敖鎴栫鐩樼┖闂翠笉瓒崇瓑闅愭偅銆?
-  - SaaS Worker 渚濊禆 503 鐘舵€佺爜鍒ゆ柇鏄惁鏆傚仠娲惧崟锛岄渶瑕佹湇鍔′富鍔ㄩ檷绾с€?
+- 动机（Why）
+  - 原有 `/health` 仅检查 vectors/graph 存活状态，无法发现 OpenRouter 余额耗尽或磁盘空间不足等隐患。
+  - SaaS Worker 依赖 503 状态码判断是否暂停派单，需要服务主动降级。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/service.py`
-    - 鏂板 `_check_llm_provider_health()`锛氭鏌?OpenRouter 璁よ瘉 (`/auth/key`) 涓庝綑棰?(`/credits`)锛屽尯鍒?`API_KEY_MISSING`/`AUTH_FAILED`/`CONNECTION_FAILED`/`BALANCE_BELOW_THRESHOLD` 鍥涚閿欒鐮侊紝杩斿洖瀹為檯浣欓鏁板€?(`remaining_usd`)锛屽甫 60 绉掔紦瀛樸€?
-    - 鏂板 `_check_disk_health()`锛氭鏌ユ寚瀹氳矾寰勭殑鍓╀綑绌洪棿锛屽尯鍒?`PATH_NOT_ACCESSIBLE`/`SPACE_BELOW_THRESHOLD`锛岃繑鍥炲疄闄呯┖闂?(`free_mb`)銆?
-    - 閲嶆瀯 `health_check()`锛氳仛鍚?vectors/graph/llm_provider/disk 鍥涢」妫€鏌ワ紝浠讳竴澶辫触鍒欐暣浣?`status=fail`銆?
+    - 新增 `_check_llm_provider_health()`：检查 OpenRouter 认证 (`/auth/key`) 与余额 (`/credits`)，区分 `API_KEY_MISSING`/`AUTH_FAILED`/`CONNECTION_FAILED`/`BALANCE_BELOW_THRESHOLD` 四种错误码，返回实际余额数值 (`remaining_usd`)，带 60 秒缓存。
+    - 新增 `_check_disk_health()`：检查指定路径的剩余空间，区分 `PATH_NOT_ACCESSIBLE`/`SPACE_BELOW_THRESHOLD`，返回实际空间 (`free_mb`)。
+    - 重构 `health_check()`：聚合 vectors/graph/llm_provider/disk 四项检查，任一失败则整体 `status=fail`。
   - `modules/memory/api/server.py`
-    - `/health` 绔偣鏍规嵁 `status` 杩斿洖 200 OK 鎴?503 Service Unavailable銆?
-    - 鏂板 `JSONResponse` import銆?
+    - `/health` 端点根据 `status` 返回 200 OK 或 503 Service Unavailable。
+    - 新增 `JSONResponse` import。
   - `modules/memory/tests/unit/test_health_readiness.py`
-    - 鏇存柊鏂█浠ュ尮閰嶆柊鐨勫祵濂楀搷搴旂粨鏋?(`dependencies.llm_provider`/`dependencies.disk`)銆?
+    - 更新断言以匹配新的嵌套响应结构 (`dependencies.llm_provider`/`dependencies.disk`)。
 
-- 鐜鍙橀噺閰嶇疆
-  | 鍙橀噺鍚?| 榛樿鍊?| 璇存槑 |
+- 环境变量配置
+  | 变量名 | 默认值 | 说明 |
   |--------|--------|------|
-  | `OPENROUTER_API_KEY` | (蹇呭～) | OpenRouter API Key |
-  | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API 鍦板潃 |
-  | `MEMORY_HEALTH_OPENROUTER_MIN_USD` | `1.0` | 鏈€灏忎綑棰濋槇鍊?(缇庡厓) |
-  | `MEMORY_HEALTH_LLM_CACHE_TTL_S` | `60` | LLM 妫€鏌ョ紦瀛?TTL (绉? |
-  | `MEMORY_HEALTH_DISK_PATH` | (鑷姩妫€娴? | 纾佺洏妫€鏌ヨ矾寰?|
-  | `MEMORY_HEALTH_DISK_MIN_FREE_MB` | `512` | 鏈€灏忓墿浣欑┖闂撮槇鍊?(MB) |
+  | `OPENROUTER_API_KEY` | (必填) | OpenRouter API Key |
+  | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API 地址 |
+  | `MEMORY_HEALTH_OPENROUTER_MIN_USD` | `1.0` | 最小余额阈值 (美元) |
+  | `MEMORY_HEALTH_LLM_CACHE_TTL_S` | `60` | LLM 检查缓存 TTL (秒) |
+  | `MEMORY_HEALTH_DISK_PATH` | (自动检测) | 磁盘检查路径 |
+  | `MEMORY_HEALTH_DISK_MIN_FREE_MB` | `512` | 最小剩余空间阈值 (MB) |
 
-- 閿欒鐮佸畾涔?
-  | 缁勪欢 | 閿欒鐮?| 鍚箟 |
+- 错误码定义
+  | 组件 | 错误码 | 含义 |
   |------|--------|------|
-  | LLM Auth | `API_KEY_MISSING` | 鐜鍙橀噺鏈厤缃?|
-  | LLM Auth | `AUTH_FAILED` | Key 鏃犳晥 (401/403) |
-  | LLM Auth | `CONNECTION_FAILED` | 缃戠粶涓嶅彲杈?|
-  | LLM Balance | `BALANCE_BELOW_THRESHOLD` | 浣欓浣庝簬闃堝€?|
-  | Disk | `PATH_NOT_ACCESSIBLE` | 璺緞涓嶅瓨鍦ㄦ垨鏃犳潈闄?|
-  | Disk | `SPACE_BELOW_THRESHOLD` | 鍓╀綑绌洪棿浣庝簬闃堝€?|
+  | LLM Auth | `API_KEY_MISSING` | 环境变量未配置 |
+  | LLM Auth | `AUTH_FAILED` | Key 无效 (401/403) |
+  | LLM Auth | `CONNECTION_FAILED` | 网络不可达 |
+  | LLM Balance | `BALANCE_BELOW_THRESHOLD` | 余额低于阈值 |
+  | Disk | `PATH_NOT_ACCESSIBLE` | 路径不存在或无权限 |
+  | Disk | `SPACE_BELOW_THRESHOLD` | 剩余空间低于阈值 |
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_health_readiness.py -v`
-  - 缁撴灉锛?*3 passed in 0.26s**
-    - `test_health_check_includes_openrouter_and_disk_ok` 鉁?
-    - `test_health_check_fails_when_openrouter_key_missing` 鉁?
-    - `test_health_http_returns_503_when_unhealthy` 鉁?
+  - 结果：**3 passed in 0.26s**
+    - `test_health_check_includes_openrouter_and_disk_ok` ✅
+    - `test_health_check_fails_when_openrouter_key_missing` ✅
+    - `test_health_http_returns_503_when_unhealthy` ✅
 
-#### 2026-01-07 娣卞眰鍋ュ悍妫€鏌ュ璁′慨澶?
-- 鑳屾櫙锛氬鏌ュ彂鐜版枃妗ｄ笌瀹炵幇婕傜Щ銆佹椂闂存埑鏍煎紡涓嶄弗璋ㄣ€佹祴璇曠敤渚嬩笉瓒炽€?
-- 鍙樻洿锛?
-  - 浠ｇ爜淇锛?
-    - `MemoryService.health_check`锛氭椂闂存埑鏍煎紡淇涓?`%Y-%m-%dT%H:%M:%SZ`锛堜弗鏍?ISO 8601 UTC锛夈€?
-  - 鏂囨。淇锛?
-    - 姝ゆ搷浣滃苟鏈慨鏀瑰叕寮€鎺ュ彛琛屼负锛岃€屾槸纭鍐呯綉/SaaS妯″瀷涓?`/health` 璇︾粏淇℃伅鐨勫悎鐞嗘€с€?
-    - 寮€鍙戣€呮枃妗ｈˉ鍏呴敊璇爜 `CREDITS_API_FAILED`銆?
-  - 娴嬭瘯琛ュ叏锛?
-    - 鏂板 `test_health_check_fails_when_balance_low`
-    - 鏂板 `test_health_check_handles_credits_api_failure`
-    - 鏂板 `test_health_check_fails_when_disk_inaccessible`
-    - 鏂板 `test_health_check_timestamp_format`
-- 楠岃瘉锛歚pytest modules/memory/tests/unit/test_health_readiness.py` 鍏ㄩ儴閫氳繃銆?
+#### 2026-01-07 深层健康检查审计修复
+- 背景：审查发现文档与实现漂移、时间戳格式不严谨、测试用例不足。
+- 变更：
+  - 代码修正：
+    - `MemoryService.health_check`：时间戳格式修正为 `%Y-%m-%dT%H:%M:%SZ`（严格 ISO 8601 UTC）。
+  - 文档修正：
+    - 此操作并未修改公开接口行为，而是确认内网/SaaS模型下 `/health` 详细信息的合理性。
+    - 开发者文档补充错误码 `CREDITS_API_FAILED`。
+  - 测试补全：
+    - 新增 `test_health_check_fails_when_balance_low`
+    - 新增 `test_health_check_handles_credits_api_failure`
+    - 新增 `test_health_check_fails_when_disk_inaccessible`
+    - 新增 `test_health_check_timestamp_format`
+- 验证：`pytest modules/memory/tests/unit/test_health_readiness.py` 全部通过。
 
 ---
 
-## 62. Fix锛欱YOK 璇锋眰浣撳榻愶紙platform 鍏滃簳 + 缁熶竴鏍￠獙 400锛夛紙2026-01-07锛?
+## 62. Fix：BYOK 请求体对齐（platform 兜底 + 统一校验 400）（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 瀵归綈 SaaS 鈫?Memory Service 鐨?BYOK 璇锋眰浣擄細鏂板 `byok.provider/model_name/llm_api_key`锛屽苟鍏佽 platform 缂虹渷鍥為€€銆?
-  - 缁熶竴 ingest/retrieval 鐨勬牎楠屽け璐ュ搷搴斾负 `{code,message,missing}` 缁撴瀯銆?
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 请求体：新增 `byok.provider/model_name/llm_api_key`，并允许 platform 缺省回退。
+  - 统一 ingest/retrieval 的校验失败响应为 `{code,message,missing}` 结构。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - 鏂板 `ByokBody`锛宍IngestDialogBody` / `RetrievalDialogBody` 澧炲姞 `byok` 瀛楁锛?
-    - `byok` 缂虹渷鎴?`provider=platform` 鎴?`llm_api_key` 涓虹┖ 鈫?platform 璺敱锛?
-    - 浠呭湪 `provider+model_name+llm_api_key` 榻愬叏鏃惰蛋 BYOK锛?
-    - `session_id` 涓虹┖鏃跺洖濉?`X-Request-Id`锛?
-    - ingest/retrieval 鏍￠獙澶辫触缁熶竴杩斿洖 `missing_core_requirements`銆?
+    - 新增 `ByokBody`，`IngestDialogBody` / `RetrievalDialogBody` 增加 `byok` 字段；
+    - `byok` 缺省或 `provider=platform` 或 `llm_api_key` 为空 → platform 路由；
+    - 仅在 `provider+model_name+llm_api_key` 齐全时走 BYOK；
+    - `session_id` 为空时回填 `X-Request-Id`；
+    - ingest/retrieval 校验失败统一返回 `missing_core_requirements`。
   - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
-    - 鎸夋柊 schema 琛ラ綈 `byok` + `client_meta`銆?
+    - 按新 schema 补齐 `byok` + `client_meta`。
   - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
-    - 鏇存柊涓?`byok` resolver 娴嬭瘯銆?
+    - 更新为 `byok` resolver 测试。
   - `modules/memory/tests/unit/test_with_answer_gate.py`
-    - 琛ラ綈 `byok` + `client_meta` 浠ラ€氳繃鏂版牎楠屻€?
+    - 补齐 `byok` + `client_meta` 以通过新校验。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status -q`
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_calls_retrieval -q`
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_retrieval_dialog_v2_with_answer_uses_client_meta_adapter -q`
@@ -2263,251 +2255,251 @@
 
 ---
 
-## 63. Fix锛欱YOK 鍥炲綊 client_meta 缁撴瀯锛?026-01-07锛?
+## 63. Fix：BYOK 回归 client_meta 结构（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 瀵归綈 SaaS 鈫?Memory Service 鐨?BYOK 缁撴瀯锛氫粎浣跨敤 `client_meta.llm_*`锛岀Щ闄ら《灞?`byok`銆?
-  - 淇濇寔骞冲彴鍏滃簳涓庣己瀛楁鏍￠獙鐨勪竴鑷存€с€?
+- 目标（Goal）
+  - 对齐 SaaS → Memory Service 的 BYOK 结构：仅使用 `client_meta.llm_*`，移除顶层 `byok`。
+  - 保持平台兜底与缺字段校验的一致性。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - 绉婚櫎 `ByokBody` 涓?`IngestDialogBody` / `RetrievalDialogBody` 鐨?`byok` 瀛楁锛?
-    - 鏂板 `_llm_meta_missing`锛屼粎褰?`llm_mode=byok` 鎴栨惡甯︿笉瀹屾暣 `llm_*` 鏃惰繑鍥炵己瀛楁锛?
-    - LLM 璺敱缁熶竴浠?`client_meta.llm_*` 瑙ｆ瀽銆?
+    - 移除 `ByokBody` 与 `IngestDialogBody` / `RetrievalDialogBody` 的 `byok` 字段；
+    - 新增 `_llm_meta_missing`，仅当 `llm_mode=byok` 或携带不完整 `llm_*` 时返回缺字段；
+    - LLM 路由统一从 `client_meta.llm_*` 解析。
   - `modules/memory/tests/unit/test_ingest_retrieval_endpoints.py`
-    - 璇锋眰浣撴敼涓?`client_meta.llm_*`銆?
+    - 请求体改为 `client_meta.llm_*`。
   - `modules/memory/tests/unit/test_client_meta_byok_routing.py`
-    - 璺敱娴嬭瘯鏀逛负 `client_meta` 杈撳叆銆?
+    - 路由测试改为 `client_meta` 输入。
   - `modules/memory/tests/unit/test_with_answer_gate.py`
-    - 榛樿璇锋眰浣撴敼涓?`client_meta.llm_mode=platform`銆?
+    - 默认请求体改为 `client_meta.llm_mode=platform`。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_ingest_retrieval_endpoints.py modules/memory/tests/unit/test_with_answer_gate.py modules/memory/tests/unit/test_client_meta_byok_routing.py -q`
 
 ---
 
-## 64. Refactor锛欼ngest 鍗曚竴闃熷垪娑堣垂锛?026-01-07锛?
+## 64. Refactor：Ingest 单一队列消费（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 鍙栨秷 Memory Service 鍐呴儴 SQLite 闃熷垪璋冨害锛屽閮?worker 璐熻矗娑堣垂骞惰Е鍙戞墽琛屻€?
-  - 淇濈暀 job/status 璇箟涓?`_run_ingest_job` 鎵ц鍣ㄣ€?
+- 目标（Goal）
+  - 取消 Memory Service 内部 SQLite 队列调度，外部 worker 负责消费并触发执行。
+  - 保留 job/status 语义与 `_run_ingest_job` 执行器。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - 绉婚櫎 `_schedule_ingest_job` 涓庡惎鍔ㄦ椂 pending job 缁窇閫昏緫锛?
-    - `_run_ingest_job` 涓嶅啀鍋氬唴閮ㄩ噸璇曡皟搴︼紝浠呮爣璁板け璐ョ姸鎬侊紱
-    - 鏂板 `POST /ingest/jobs/execute` 浣滀负 worker 鎵ц鍏ュ彛銆?
+    - 移除 `_schedule_ingest_job` 与启动时 pending job 续跑逻辑；
+    - `_run_ingest_job` 不再做内部重试调度，仅标记失败状态；
+    - 新增 `POST /ingest/jobs/execute` 作为 worker 执行入口。
   - `Sealos_Saas/Qbrain_Saas/apps/worker/src/index.js`
-    - `/ingest/dialog/v1` 鍚庤拷鍔犺皟鐢?`/ingest/jobs/execute`锛屽苟鏍￠獙鏈€缁堢姸鎬佷负 `COMPLETED`銆?
-  - `寮€鍙戣€匒PI 璇存槑鏂囨。.md` / `SDK浣跨敤璇存槑.md`
-    - 璇存槑澶栭儴闃熷垪娑堣垂妯″紡闇€瑕佹樉寮忚皟鐢?`POST /ingest/jobs/execute`銆?
+    - `/ingest/dialog/v1` 后追加调用 `/ingest/jobs/execute`，并校验最终状态为 `COMPLETED`。
+  - `开发者API 说明文档.md` / `SDK使用说明.md`
+    - 说明外部队列消费模式需要显式调用 `POST /ingest/jobs/execute`。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
 
 ---
 
-## 65. Fix锛欼ngest Job Store 閫忎紶涓庡垪閿欎綅淇锛?026-01-07锛?
+## 65. Fix：Ingest Job Store 透传与列错位修复（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - Job store 浠呭仛鈥滆处鏈€濓紝璇锋眰浣撳師鏍烽€忎紶锛岄伩鍏嶅崗璁紨杩涘鑷撮樆濉炪€?
-  - 淇鏃у簱鍒楅『搴忛敊浣嶅鑷寸殑 status/attempts/metrics/user_tokens 璇婚敊闂銆?
+- 目标（Goal）
+  - Job store 仅做“账本”，请求体原样透传，避免协议演进导致阻塞。
+  - 修复旧库列顺序错位导致的 status/attempts/metrics/user_tokens 读错问题。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/async_ingest_job_store.py`
-    - 鏂板 `payload_raw` 瀛楁锛涘啓鍏ュ師濮嬭姹?JSON锛?
-    - 璇诲彇浣跨敤鍒楀悕鏄犲皠锛岄伩鍏?`SELECT *` 椤哄簭閿欎綅銆?
+    - 新增 `payload_raw` 字段；写入原始请求 JSON；
+    - 读取使用列名映射，避免 `SELECT *` 顺序错位。
   - `modules/memory/infra/ingest_job_store.py`
-    - 鍚屾琛ラ綈 `payload_raw` 涓庡垪鍚嶆槧灏勮鍙栥€?
+    - 同步补齐 `payload_raw` 与列名映射读取。
   - `modules/memory/api/server.py`
-    - `/ingest/dialog/v1` 淇濆瓨鍘熷 payload锛?
-    - `/ingest/jobs/execute` 浣跨敤 payload_raw 浼樺厛椹卞姩鎵ц銆?
+    - `/ingest/dialog/v1` 保存原始 payload；
+    - `/ingest/jobs/execute` 使用 payload_raw 优先驱动执行。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_ingest_job_execute.py -q`
 
 ---
 
-## 64. Feat锛歎sage & Metering Phase 1 - 鏍稿績濂戠害锛?026-01-07锛?
+## 64. Feat：Usage & Metering Phase 1 - 核心契约（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 寤虹珛鈥滀簨瀹炵骇鈥濊璐逛俊浠绘牴锛圵AL锛変笌鈥滃洖鎵х骇鈥濆搷搴旓紙UsageSummary锛夈€?
-  - 瀹氫箟缁熶竴鐨勬暟鎹ā鍨嬨€?
+- 目标（Goal）
+  - 建立“事实级”计费信任根（WAL）与“回执级”响应（UsageSummary）。
+  - 定义统一的数据模型。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/contracts/usage_models.py`
-    - 瀹氫箟 `UsageEvent`锛歐AL 钀藉簱鐢ㄧ殑鍘熷瓙浜嬪疄銆?
-    - 瀹氫箟 `UsageSummary` / `TokenUsageDetail`锛欰PI Response 鐢ㄧ殑鑱氬悎鍥炴墽銆?
-    - 瀹氫箟 `EmbeddingUsage` / `LLMUsage`锛氫腑闂村眰浼犻€掔粨鏋勩€?
+    - 定义 `UsageEvent`：WAL 落库用的原子事实。
+    - 定义 `UsageSummary` / `TokenUsageDetail`：API Response 用的聚合回执。
+    - 定义 `EmbeddingUsage` / `LLMUsage`：中间层传递结构。
 
-- 楠岃瘉锛圱est锛?
-  - `pytest modules/memory/tests/unit/test_usage_models.py -v` 閫氳繃銆?
+- 验证（Test）
+  - `pytest modules/memory/tests/unit/test_usage_models.py -v` 通过。
 
 ---
 
-## 65. Feat锛歎sage & Metering Phase 1 - Adapter 鏀归€狅紙2026-01-07锛?
+## 65. Feat：Usage & Metering Phase 1 - Adapter 改造（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 璁╁簳灞?Adapter 鍏峰鎻愬彇 Usage 浣嗕笉鐮村潖鏃х鍚嶇殑鑳藉姏銆?
+- 目标（Goal）
+  - 让底层 Adapter 具备提取 Usage 但不破坏旧签名的能力。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/embedding_adapter.py`
-    - 閲嶆瀯 `_build_openai_sdk_embedder`锛屽湪鏃?`_embed` 涓婃寕杞?`embed_with_usage` 鏂规硶銆?
-    - 鏀寔瑙ｆ瀽 OpenAI SDK / REST 鍝嶅簲涓殑 usage 瀛楁銆?
+    - 重构 `_build_openai_sdk_embedder`，在旧 `_embed` 上挂载 `embed_with_usage` 方法。
+    - 支持解析 OpenAI SDK / REST 响应中的 usage 字段。
   - `modules/memory/application/llm_adapter.py`
-    - 鏂板 `generate_with_usage`锛屽埄鐢?`contextvars` hook 鎹曡幏鍐呴儴 `_emit_llm_usage` 鍙戝嚭鐨勪簨浠讹紝瀹炵幇鏃犱镜鍏ュ紡鏀归€犮€?
+    - 新增 `generate_with_usage`，利用 `contextvars` hook 捕获内部 `_emit_llm_usage` 发出的事件，实现无侵入式改造。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `modules/memory/tests/unit/test_adapters_usage.py`
-    - 楠岃瘉 `embedder.embed_with_usage` 杩斿洖 `(vec, usage)`銆?
-    - 楠岃瘉 `llm_adapter.generate_with_usage` 鎹曡幏 upstream usage銆?
+    - 验证 `embedder.embed_with_usage` 返回 `(vec, usage)`。
+    - 验证 `llm_adapter.generate_with_usage` 捕获 upstream usage。
 
 ---
 
-## 66. Feat锛歎sage & Metering Phase 1 - Retrieval/WAL 鍏ㄩ摼璺墦閫氾紙2026-01-07锛?
+## 66. Feat：Usage & Metering Phase 1 - Retrieval/WAL 全链路打通（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - 鍦ㄦ绱富娴佺▼鏀堕泦 embedding/LLM usage锛岃仛鍚堝洖鎵у苟鍐欏叆 WAL銆?
-  - 缁熶竴 WAL 浜嬩欢缁撴瀯锛屽吋瀹?write 浜嬩欢銆?
+- 目标（Goal）
+  - 在检索主流程收集 embedding/LLM usage，聚合回执并写入 WAL。
+  - 统一 WAL 事件结构，兼容 write 事件。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/retrieval.py`
-    - 澧炲姞 usage hook 鏀堕泦涓?`UsageSummary` 鑱氬悎鍥炴墽锛堝惈 `usage` 瀛楁锛夈€?
-    - 鍦ㄦ绱㈢粨鏉熷悗鍐欏叆 WAL锛坋mbedding/LLM 浜嬩欢锛夈€?
+    - 增加 usage hook 收集与 `UsageSummary` 聚合回执（含 `usage` 字段）。
+    - 在检索结束后写入 WAL（embedding/LLM 事件）。
   - `modules/memory/api/server.py`
-    - LLM usage WAL 浜嬩欢缁熶竴涓?`UsageEvent` 缁撴瀯銆?
-    - write 浜嬩欢浣跨敤 `UsageEvent` 缁撴瀯钀?WAL銆?
+    - LLM usage WAL 事件统一为 `UsageEvent` 结构。
+    - write 事件使用 `UsageEvent` 结构落 WAL。
   - `modules/memory/contracts/usage_models.py`
-    - 琛ュ厖 `UsageEvent` 瀛楁锛坱race/鎺ュ彛涓婁笅鏂囦笌鍙€?usage锛夈€?
+    - 补充 `UsageEvent` 字段（trace/接口上下文与可选 usage）。
   - `omem/usage.py`
-    - SDK 渚ф敼涓烘柊 `UsageEvent` 缁撴瀯锛屼繚鎸佷竴鑷淬€?
+    - SDK 侧改为新 `UsageEvent` 结构，保持一致。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
 
 ---
 
-## 67. Feat锛歎sage & Metering Phase 1 - OpenRouter 鐪熷疄璁¤垂涓庡け璐ヤ簨浠讹紙2026-01-07锛?
+## 67. Feat：Usage & Metering Phase 1 - OpenRouter 真实计费与失败事件（2026-01-07）
 
-- 鐩爣锛圙oal锛?
-  - OpenRouter 鎴愭湰蹇呴』閫氳繃 `/api/v1/generation` 鑾峰彇鐪熷疄 cost銆?
-  - 澶辫触璋冪敤涔熻鍐欏叆 WAL锛岄伩鍏嶈璐逛笌鍙娴嬫€х己鍙ｃ€?
+- 目标（Goal）
+  - OpenRouter 成本必须通过 `/api/v1/generation` 获取真实 cost。
+  - 失败调用也要写入 WAL，避免计费与可观测性缺口。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/application/llm_adapter.py`
-    - OpenRouter HTTP 璺緞鎷夊彇 generation stats 骞跺洖濉?cost/token銆?
-    - LLM hook 鏀寔澶辫触浜嬩欢涓?error_code/error_detail銆?
-    - LiteLLM 璺緞鍦ㄥ紓甯告椂鍙戝嚭澶辫触浜嬩欢銆?
+    - OpenRouter HTTP 路径拉取 generation stats 并回填 cost/token。
+    - LLM hook 支持失败事件与 error_code/error_detail。
+    - LiteLLM 路径在异常时发出失败事件。
   - `modules/memory/api/server.py` / `modules/memory/retrieval.py`
-    - WAL 浜嬩欢鎺ュ叆 `status/error_code/cost_usd/generation_id`銆?
-  - 鏂囨。鏇存柊锛?
-    - `寮€鍙戣€匒PI 璇存槑鏂囨。.md`銆乣SDK浣跨敤璇存槑.md` 澧炶ˉ OpenRouter 璁¤垂璇存槑銆?
+    - WAL 事件接入 `status/error_code/cost_usd/generation_id`。
+  - 文档更新：
+    - `开发者API 说明文档.md`、`SDK使用说明.md` 增补 OpenRouter 计费说明。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest modules/memory/tests/unit/test_llm_usage_hook.py modules/memory/tests/unit/test_omem_sdk_byok_usage.py modules/memory/tests/unit/test_adapters_usage.py modules/memory/tests/unit/test_usage_models.py -q`
 
 ---
 
-## 68. Feat锛欼ngest 鍗虫墽琛岋紙Auto-Execute + 鍙€?Wait锛?2026-01-08)
+## 68. Feat：Ingest 即执行（Auto-Execute + 可选 Wait）(2026-01-08)
 
-- 鐩爣锛圙oal锛?
-  - 瀵瑰 API锛歚POST /ingest(/dialog/v1)` 涓€娆¤皟鐢ㄥ畬鎴?鈥滃叆搴?+ 鑷姩瑙﹀彂鎵ц鈥濓紝涓嶅啀瑕佹眰澶栭儴鏄惧紡璋冪敤 execute銆?
-  - 鎻愪緵 `wait=true` 浠ヤ究灏忚姹?璋冭瘯鍦烘櫙鍚屾绛夊緟缁堟€侊紱澶ц姹傛垨瓒呮椂鑷姩闄嶇骇涓哄紓姝ワ紙杩斿洖 `202 + job_id`锛夈€?
-  - 淇濈暀 `GET /ingest/jobs/{job_id}` 浣滀负杞/瑙傛祴鍏ュ彛锛沗POST /ingest/jobs/execute` 鏀舵暃涓哄唴閮ㄥ吋瀹规帴鍙ｏ紙admin/signed锛夈€?
+- 目标（Goal）
+  - 对外 API：`POST /ingest(/dialog/v1)` 一次调用完成 “入库 + 自动触发执行”，不再要求外部显式调用 execute。
+  - 提供 `wait=true` 以便小请求/调试场景同步等待终态；大请求或超时自动降级为异步（返回 `202 + job_id`）。
+  - 保留 `GET /ingest/jobs/{job_id}` 作为轮询/观测入口；`POST /ingest/jobs/execute` 收敛为内部兼容接口（admin/signed）。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - `POST /ingest(/dialog/v1)` 澧炲姞 `wait`/`wait_timeout_ms`锛岄粯璁よ繑鍥?`202` 骞跺湪鍚庡彴 `create_task` 鑷姩鎵ц銆?
-    - `_run_ingest_job` 澧炲姞 `claim` 鍙傛暟锛岃嚜鍔ㄦ墽琛岃矾寰勪娇鐢?DB 鍘熷瓙杞Щ閬垮厤閲嶅 runner銆?
-    - `POST /ingest/jobs/execute` 鎻愬崌涓?`memory.admin` 涓旀嫆缁濇棤-scope token锛坕nternal-only锛夈€?
+    - `POST /ingest(/dialog/v1)` 增加 `wait`/`wait_timeout_ms`，默认返回 `202` 并在后台 `create_task` 自动执行。
+    - `_run_ingest_job` 增加 `claim` 参数，自动执行路径使用 DB 原子转移避免重复 runner。
+    - `POST /ingest/jobs/execute` 提升为 `memory.admin` 且拒绝无-scope token（internal-only）。
   - `modules/memory/infra/async_ingest_job_store.py`
-    - 鏂板 `try_transition_status()`锛岀敤浜庡師瀛愮姸鎬佽浆绉伙紙闃叉骞跺彂閲嶅鎵ц锛夈€?
+    - 新增 `try_transition_status()`，用于原子状态转移（防止并发重复执行）。
   - `modules/memory/application/config.py` / `modules/memory/config/memory.config.yaml`
-    - 鏂板 `memory.ingest.auto_execute.*` 閰嶇疆锛坋nabled/wait_timeout_ms/wait_turns_threshold/poll_interval_ms锛夈€?
-  - 鏂囨。鏇存柊锛?
-    - `SDK浣跨敤璇存槑.md`銆乣寮€鍙戣€匒PI 璇存槑鏂囨。.md` 鍚屾鏇存柊锛欼ngest 鑷姩鎵ц涓?Wait 璇箟銆乪xecute 绔偣瀵瑰搴熷純璇存槑銆?
+    - 新增 `memory.ingest.auto_execute.*` 配置（enabled/wait_timeout_ms/wait_turns_threshold/poll_interval_ms）。
+  - 文档更新：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 同步更新：Ingest 自动执行与 Wait 语义、execute 端点对外废弃说明。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py modules/memory/tests/unit/test_ingest_retrieval_endpoints.py::test_ingest_dialog_v1_creates_job_and_status`
 
 ---
 
-## 69. Fix锛氶槻姝?execute 瑙﹀彂閲嶅鎵ц (2026-01-08)
+## 69. Fix：防止 execute 触发重复执行 (2026-01-08)
 
-- 鑳屾櫙锛圵hy锛?
-  - 鑷姩鎵ц寮€鍚悗锛岄仐鐣欒剼鏈?鏃?worker 浠嶅彲鑳借皟鐢?`POST /ingest/jobs/execute`銆?
-  - 鑻?job 宸插湪 `STAGE2_RUNNING/STAGE3_RUNNING`锛岄噸澶嶈Е鍙戜細瀵艰嚧閲嶅鍐欏叆/鎸囨爣缈诲€嶆垨鐘舵€佸洖閫€椋庨櫓銆?
+- 背景（Why）
+  - 自动执行开启后，遗留脚本/旧 worker 仍可能调用 `POST /ingest/jobs/execute`。
+  - 若 job 已在 `STAGE2_RUNNING/STAGE3_RUNNING`，重复触发会导致重复写入/指标翻倍或状态回退风险。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - `_run_ingest_job` 鎵ц鍓嶇粺涓€浠?DB 鍘熷瓙鐘舵€佽浆绉伙紙浠呭厑璁?`RECEIVED -> STAGE2_RUNNING`锛変綔涓衡€滈鍙栤€濇満鍒躲€?
-    - 褰?job 涓嶅湪 `RECEIVED`锛堝惈 running/terminal/failed锛夋椂鐩存帴 no-op锛岄伩鍏嶉噸澶?runner銆?
+    - `_run_ingest_job` 执行前统一以 DB 原子状态转移（仅允许 `RECEIVED -> STAGE2_RUNNING`）作为“领取”机制。
+    - 当 job 不在 `RECEIVED`（含 running/terminal/failed）时直接 no-op，避免重复 runner。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_job_dedup.py`
 
 ---
 
-## 70. Improve锛歐ait 璇箟涓庡彲瑙傛祴鎬цˉ寮?(2026-01-08)
+## 70. Improve：Wait 语义与可观测性补强 (2026-01-08)
 
-- 鑳屾櫙锛圵hy锛?
-  - `wait=true` 瓒呮椂鍚庝粛杩斿洖 `202`锛岄渶瑕佹樉寮忔爣璁伴伩鍏嶅鎴风璇В銆?
-  - `auto_execute` 鍏抽棴鏃跺厑璁?`wait=true` 浼氬鑷粹€滄案杩滅瓑涓嶅埌鎵ц鈥濈殑鍥版儜銆?
-  - 鍚庡彴 `create_task` 澶辫触鎴?task 鍐呴儴寮傚父涓嶅簲闈欓粯鍚炴帀锛岄渶鍙娴嬨€?
+- 背景（Why）
+  - `wait=true` 超时后仍返回 `202`，需要显式标记避免客户端误解。
+  - `auto_execute` 关闭时允许 `wait=true` 会导致“永远等不到执行”的困惑。
+  - 后台 `create_task` 失败或 task 内部异常不应静默吞掉，需可观测。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/api/server.py`
-    - `wait=true` 浣嗘湭鍦ㄨ秴鏃跺唴缁堟€侊細杩斿洖 `202` 骞跺湪鍝嶅簲涓爣璁?`wait_timed_out=true`锛屽悓鏃惰ˉ鍏?`wait_*` 涓?`auto_execute_enabled` 瀛楁銆?
-    - `auto_execute` 鍏抽棴鏃讹細`wait=true` 杩斿洖 `400 auto_execute_disabled`銆?
-    - 鍚庡彴 task 澶辫触涓庡紓甯革細璁板綍鏃ュ織锛堝寘鍚?job_id锛夈€?
-    - 绮剧畝 `POST /ingest/jobs/execute` scope 鍒ゆ柇閫昏緫銆?
-  - 鏂囨。鍚屾锛?
-    - `SDK浣跨敤璇存槑.md`銆乣寮€鍙戣€匒PI 璇存槑鏂囨。.md` 琛ュ厖 `wait_timed_out`/`auto_execute_disabled` 琛屼负璇存槑銆?
+    - `wait=true` 但未在超时内终态：返回 `202` 并在响应中标记 `wait_timed_out=true`，同时补充 `wait_*` 与 `auto_execute_enabled` 字段。
+    - `auto_execute` 关闭时：`wait=true` 返回 `400 auto_execute_disabled`。
+    - 后台 task 失败与异常：记录日志（包含 job_id）。
+    - 精简 `POST /ingest/jobs/execute` scope 判断逻辑。
+  - 文档同步：
+    - `SDK使用说明.md`、`开发者API 说明文档.md` 补充 `wait_timed_out`/`auto_execute_disabled` 行为说明。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_timeout_marks_timed_out modules/memory/tests/unit/test_ingest_auto_execute.py::test_ingest_wait_requires_auto_execute`
 
 ---
 
-## 71. Fix锛歈drant 鍐欏叆涓€鑷存€т笌浠ｇ悊骞叉壈闃叉姢 (2026-01-08)
+## 71. Fix：Qdrant 写入一致性与代理干扰防护 (2026-01-08)
 
-- 鑳屾櫙锛圵hy锛?
-  - 瑙傚療鍒?`vector_points_written>0` 浣?Qdrant `points_count=0` 鐨勭幇璞★紝鍏稿瀷鎴愬洜鍖呮嫭锛?
-    - Qdrant upsert 榛樿 `wait=false` 瀵艰嚧鍐欏叆寮傛钀界洏锛屾湇鍔＄杩囨棭杩斿洖鈥滃凡瀹屾垚鈥濓紱
-    - 鐜 HTTP 浠ｇ悊閿欒杞彂 localhost 璇锋眰锛屽鑷粹€滃啓鍏ユ垚鍔熲€濆亣璞★紱
-    - 闈為鏈?200 鍝嶅簲浣擄紙HTML/缃戝叧椤碉級琚綋浣滄垚鍔熷鐞嗐€?
+- 背景（Why）
+  - 观察到 `vector_points_written>0` 但 Qdrant `points_count=0` 的现象，典型成因包括：
+    - Qdrant upsert 默认 `wait=false` 导致写入异步落盘，服务端过早返回“已完成”；
+    - 环境 HTTP 代理错误转发 localhost 请求，导致“写入成功”假象；
+    - 非预期 200 响应体（HTML/网关页）被当作成功处理。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/infra/qdrant_store.py`
-    - 榛樿蹇界暐鐜浠ｇ悊锛歚requests.Session.trust_env=False`銆?
-    - upsert 榛樿 `wait=true`锛堝彲鐢?`MEMORY_QDRANT_UPSERT_WAIT` 鍏抽棴锛夌‘淇濆啓鍏ュ畬鎴愬悗鍐嶈繑鍥炪€?
-    - 鏍￠獙 upsert 鍝嶅簲 JSON `status=="ok"`锛岄伩鍏?200 浣嗛潪 Qdrant 姝ｅ父鍝嶅簲瀵艰嚧鐨勨€滈潤榛樻垚鍔熲€濄€?
+    - 默认忽略环境代理：`requests.Session.trust_env=False`。
+    - upsert 默认 `wait=true`（可用 `MEMORY_QDRANT_UPSERT_WAIT` 关闭）确保写入完成后再返回。
+    - 校验 upsert 响应 JSON `status=="ok"`，避免 200 但非 Qdrant 正常响应导致的“静默成功”。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py`
 
 ---
 
-## 72. Refactor锛欼ngest 寮傛鎵ц涓庨槦鍒楀寲 (2026-01-09)
+## 72. Refactor：Ingest 异步执行与队列化 (2026-01-09)
 
-- 鑳屾櫙锛圵hy锛?
-  - SaaS 缃戝叧瀛樺湪鍥哄畾瓒呮椂锛堢害 30s锛夛紝澶?payload 浼氳Е鍙?504锛汭ngest 蹇呴』蹇€?ACK銆?
-  - 鏃х殑 `create_task` fire-and-forget 瀛樺湪闃诲涓庝笉鍙帶闂锛屼笖 `wait=true` 璇箟闇€瑕侀€€鍑恒€?
-  - Stage3 鍐欏叆閾捐矾鍖呭惈鍚屾 I/O锛圦drant/Neo4j/LLM/Embedding锛夛紝闇€瑕侀伩鍏嶉樆濉炰富浜嬩欢寰幆銆?
+- 背景（Why）
+  - SaaS 网关存在固定超时（约 30s），大 payload 会触发 504；Ingest 必须快速 ACK。
+  - 旧的 `create_task` fire-and-forget 存在阻塞与不可控问题，且 `wait=true` 语义需要退出。
+  - Stage3 写入链路包含同步 I/O（Qdrant/Neo4j/LLM/Embedding），需要避免阻塞主事件循环。
 
-- 瀹炵幇锛圵hat锛?
-  - **IngestExecutor**锛坄modules/memory/application/ingest_executor.py`锛夛細杩涚▼鍐呴槦鍒?+ worker pool锛屾敮鎸佸叏灞€/绉熸埛骞跺彂闄愬埗銆佽秴鏃躲€侀噸璇曘€佸惎鍔ㄦ仮澶嶄笌浼橀泤鍋滄満銆?
-  - **/ingest 琛屼负鏀舵暃**锛坄modules/memory/api/server.py`锛夛細钀藉簱 鈫?enqueue 鈫?绔嬪嵆 `202 Accepted`锛沗wait=true` 鍙栨秷锛堣繑鍥?`400 wait_not_supported`锛夛紱enqueue 澶辫触杩斿洖 `503` 骞舵爣璁?`ENQUEUE_FAILED`銆?
-  - **execute 绔偣鍐呭寲**锛歚POST /ingest/jobs/execute` 鏀逛负鍏ラ槦锛屼笉鍐嶅悓姝ユ墽琛屻€?
-  - **闃诲娑堥櫎**锛?
-    - `QdrantStore` 鐨?HTTP 璋冪敤鏀逛负 `asyncio.to_thread`锛宔mbedding 璋冪敤涔熸敼涓?to_thread銆?
-    - `Neo4jStore.upsert_graph_v0` 杩佺Щ涓虹嚎绋嬫墽琛岋紝閬垮厤闃诲涓讳簨浠跺惊鐜€?
-    - `session_write` 鐨?fact_extractor 涓?ingest Stage2 extractor 璧?`asyncio.to_thread`銆?
-  - **閰嶇疆鏇存柊**锛歚memory.ingest.executor.*` 鍙栦唬 `auto_execute`锛坄memory.config.yaml` / `config/hydra/memory.yaml`锛夈€?
-  - **鑴氭湰瀵归綈**锛欻TTP e2e 鑴氭湰涓?benchmark 鏀逛负 ingest 鈫?poll锛屼笉鍐嶈皟鐢?execute銆?
-  - **鏂囨。鍚屾**锛歚SDK浣跨敤璇存槑.md`銆乣寮€鍙戣€匒PI 璇存槑鏂囨。.md` 鏇存柊涓衡€滄案杩?202 + 杞鈥濄€?
+- 实现（What）
+  - **IngestExecutor**（`modules/memory/application/ingest_executor.py`）：进程内队列 + worker pool，支持全局/租户并发限制、超时、重试、启动恢复与优雅停机。
+  - **/ingest 行为收敛**（`modules/memory/api/server.py`）：落库 → enqueue → 立即 `202 Accepted`；`wait=true` 取消（返回 `400 wait_not_supported`）；enqueue 失败返回 `503` 并标记 `ENQUEUE_FAILED`。
+  - **execute 端点内化**：`POST /ingest/jobs/execute` 改为入队，不再同步执行。
+  - **阻塞消除**：
+    - `QdrantStore` 的 HTTP 调用改为 `asyncio.to_thread`，embedding 调用也改为 to_thread。
+    - `Neo4jStore.upsert_graph_v0` 迁移为线程执行，避免阻塞主事件循环。
+    - `session_write` 的 fact_extractor 与 ingest Stage2 extractor 走 `asyncio.to_thread`。
+  - **配置更新**：`memory.ingest.executor.*` 取代 `auto_execute`（`memory.config.yaml` / `config/hydra/memory.yaml`）。
+  - **脚本对齐**：HTTP e2e 脚本与 benchmark 改为 ingest → poll，不再调用 execute。
+  - **文档同步**：`SDK使用说明.md`、`开发者API 说明文档.md` 更新为“永远 202 + 轮询”。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_ingest_executor.py \
 modules/memory/tests/unit/test_ingest_auto_execute.py \
 modules/memory/tests/unit/test_ingest_retrieval_endpoints.py \
@@ -2515,366 +2507,366 @@ modules/memory/tests/unit/test_ingest_job_execute.py \
 modules/memory/tests/unit/test_qdrant_upsert_wait_and_response.py \
 modules/memory/tests/unit/test_qdrant_search_dedup_and_dims.py \
 modules/memory/tests/unit/test_qdrant_multimodal_search.py`
-  - 缁撴灉锛?*17 passed**
+  - 结果：**17 passed**
 
 ---
 
-## 73. Patch锛歋moke 鑴氭湰 Stage3 鎶藉彇寮€鍏宠涔変慨姝?(2026-01-09)
+## 73. Patch：Smoke 脚本 Stage3 抽取开关语义修正 (2026-01-09)
 
-- 鑳屾櫙锛圵hy锛?
-  - `e2e_remote_ingest_retrieval_smoke.py` 涔嬪墠鏃犳潯浠跺彂閫?`client_meta.stage3_extract=false`锛堝洜涓?CLI 浠?`--stage3-extract` 涓旈粯璁?false锛夛紝浼氬鑷?Stage3 鎶藉彇琚鍏筹紝杩涜€屸€滅湅璧锋潵 Stage3 寰堝揩/涓嶅仛鎶藉彇鈥濄€?
+- 背景（Why）
+  - `e2e_remote_ingest_retrieval_smoke.py` 之前无条件发送 `client_meta.stage3_extract=false`（因为 CLI 仅 `--stage3-extract` 且默认 false），会导致 Stage3 抽取被误关，进而“看起来 Stage3 很快/不做抽取”。
 
-- 瀹炵幇锛圵hat锛?
+- 实现（What）
   - `modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`
-    - `stage3_extract` 鏀逛负 tri-state锛氭湭璁剧疆鍒欎笉涓嬪彂璇ュ瓧娈碉紝浜ょ敱鏈嶅姟绔粯璁よ涓哄喅瀹氾紱
-    - 澧炲姞 `--stage3-no-extract` 鏄庣‘鍏抽棴鎶藉彇锛?
-    - `client_meta` 鏋勯€犳敼涓轰粎鍦ㄦ樉寮忚缃椂娉ㄥ叆 `stage3_extract`銆?
+    - `stage3_extract` 改为 tri-state：未设置则不下发该字段，交由服务端默认行为决定；
+    - 增加 `--stage3-no-extract` 明确关闭抽取；
+    - `client_meta` 构造改为仅在显式设置时注入 `stage3_extract`。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `python -m py_compile modules/memory/scripts/e2e_remote_ingest_retrieval_smoke.py`
 
 ---
 
-## 74. Feature锛歅ostgreSQL Backend for AsyncIngestJobStore (2026-01-13)
+## 74. Feature：PostgreSQL Backend for AsyncIngestJobStore (2026-01-13)
 
-- 鑳屾櫙锛圵hy锛?
-  - mem 鏈嶅姟浣跨敤 StatefulSet + PVC 瀛樺偍 SQLite 鏁版嵁搴擄紝瀵艰嚧鏃犳硶姘村钩鎵╁睍銆?
-  - 涓哄疄鐜版棤鐘舵€侀儴缃诧紙Deployment锛夛紝闇€瑕佸皢 SQLite 杩佺Щ鍒板閮?PostgreSQL銆?
-  - Sealos 鐜宸叉彁渚?PostgreSQL 鏈嶅姟 (`test-db-postgresql`)銆?
+- 背景（Why）
+  - mem 服务使用 StatefulSet + PVC 存储 SQLite 数据库，导致无法水平扩展。
+  - 为实现无状态部署（Deployment），需要将 SQLite 迁移到外部 PostgreSQL。
+  - Sealos 环境已提供 PostgreSQL 服务 (`test-db-postgresql`)。
 
-- 瀹炵幇锛圵hat锛?
-  - **鏂板渚濊禆**锛歚asyncpg>=0.29.0` (pyproject.toml)
+- 实现（What）
+  - **新增依赖**：`asyncpg>=0.29.0` (pyproject.toml)
   - **PgIngestJobStore** (`modules/memory/infra/pg_ingest_job_store.py`)
-    - 瀹屾暣瀹炵幇 AsyncIngestJobStore 鎺ュ彛鐨?9 涓紓姝ユ柟娉?
-    - 浣跨敤 asyncpg 杩炴帴姹狅紝鏀寔閰嶇疆 `pool_min/pool_max`
-    - 鑷姩鍒濆鍖?schema锛? 寮犺〃锛歚ingest_jobs`, `ingest_session_state`, `ingest_commit_index_v2`锛?
-    - `PgIngestJobStoreSettings` 鏀寔浠庣幆澧冨彉閲忓姞杞介厤缃?
+    - 完整实现 AsyncIngestJobStore 接口的 9 个异步方法
+    - 使用 asyncpg 连接池，支持配置 `pool_min/pool_max`
+    - 自动初始化 schema（3 张表：`ingest_jobs`, `ingest_session_state`, `ingest_commit_index_v2`）
+    - `PgIngestJobStoreSettings` 支持从环境变量加载配置
   - **Store Factory** (`modules/memory/api/server.py:1162-1182`)
-    - `_create_ingest_store()` 鏍规嵁 `MEMORY_STORE_BACKEND` 鐜鍙橀噺閫夋嫨鍚庣
-    - `postgresql` 鈫?`PgIngestJobStore`
-    - `sqlite`锛堥粯璁わ級鈫?`AsyncIngestJobStore`
-  - **閰嶇疆椤?*锛?
+    - `_create_ingest_store()` 根据 `MEMORY_STORE_BACKEND` 环境变量选择后端
+    - `postgresql` → `PgIngestJobStore`
+    - `sqlite`（默认）→ `AsyncIngestJobStore`
+  - **配置项**：
     - `MEMORY_STORE_BACKEND=postgresql|sqlite`
     - `MEMORY_PG_HOST`, `MEMORY_PG_PORT`, `MEMORY_PG_USER`, `MEMORY_PG_PASSWORD`, `MEMORY_PG_DATABASE`
     - `MEMORY_PG_POOL_MIN`, `MEMORY_PG_POOL_MAX`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTHONPATH="" pytest -v modules/memory/tests/unit/test_pg_ingest_job_store.py`
-  - 缁撴灉锛?*6 passed, 3 skipped**锛堥泦鎴愭祴璇曢渶瑕?PostgreSQL 杩炴帴锛?
+  - 结果：**6 passed, 3 skipped**（集成测试需要 PostgreSQL 连接）
 
 
 ---
 
-## 75. Feature锛欴ialog TKG 浜嬩欢鎶藉彇涓庤瘉鎹榻愶紙2026-01-18锛?
+## 75. Feature：Dialog TKG 事件抽取与证据对齐（2026-01-18）
 
-- 鑳屾櫙锛圵hy锛?
-  - 鐜版湁鍐欏叆灏?turn 鐩存帴鐗╁寲涓?Event锛岃涔夊眰鍣０澶с€佷簨浠舵暟閲忕垎鐐革紝涓斺€滆瘉鎹?浜嬩欢/浜嬪疄鈥濆眰娆′笉娓呫€?
-  - 闇€瑕佽惤瀹炩€渢urn=璇佹嵁銆乪vent=鎶借薄璇箟鈥濈殑鍐欏叆/妫€绱㈣鑼冿紝骞朵繚璇佸洖閾句笌鍙В閲婃€с€?
+- 背景（Why）
+  - 现有写入将 turn 直接物化为 Event，语义层噪声大、事件数量爆炸，且“证据/事件/事实”层次不清。
+  - 需要落实“turn=证据、event=抽象语义”的写入/检索规范，并保证回链与可解释性。
 
-- 瀹炵幇锛圵hat锛?
-  - 浜嬩欢鎶藉彇妯″潡锛歚modules/memory/application/event_extractor_dialog_tkg_v1.py`
-    - 鏂板 Event 鎶藉彇涓庡榻愪慨澶嶉€昏緫锛堜細璇濈骇鎶藉彇 + 璇佹嵁瀵归綈鍏滃簳锛夈€?
-    - 鍒嗘閫昏緫淇涓衡€滃厛鎸?session 杈圭晫锛屽啀鎸?max_turns 鍒囧垎鈥濓紱骞跺彂鎶藉彇鍙厤缃€?
-  - 鏂板 Prompt锛歚modules/memory/application/prompts/dialog_tkg_event_extractor_system_prompt_v1.txt`銆?
-  - 鍐欏叆閾捐矾锛歚modules/memory/session_write.py`
-    - 鎺ュ叆浜嬩欢鎶藉彇鍣紙鍙敞鍏?鍙€€鍖栵級锛屽苟鎸?`evidence_status`/`event_confidence` 搴旂敤闂ㄦ帶涓?TTL銆?
-  - 鍥炬瀯寤猴細`modules/memory/domain/dialog_tkg_graph_v1.py`
-    - Event 涓嶅啀鎸?turn 鐢熸垚锛涗粠浜嬩欢鎶藉彇缁撴灉鐗╁寲 Event銆?
-    - 浜嬩欢涓庤瘉鎹€氳繃 `SUPPORTED_BY` 瀵归綈锛涙柊澧?`TEMPORALLY_CONTAINS` 杈归敋瀹?Utterance銆?
-  - 鍚戦噺绱㈠紩锛歚modules/memory/domain/dialog_tkg_vector_index_v1.py`
-    - Utterance 绱㈠紩鍏佽鏃犱簨浠舵槧灏勶紱浠呭湪鍗曚簨浠跺榻愭椂鍐欏叆 `tkg_event_id`銆?
-  - 妫€绱㈠洖閾撅細`modules/memory/retrieval.py`
-    - Utterance 鍛戒腑鏃犱簨浠舵椂杩斿洖 evidence锛屽苟鏍囨敞 `unmapped_to_event=true`銆?
-  - 閰嶇疆鏂板锛歚modules/memory/config/memory.config.yaml` + `modules/memory/config/hydra/memory.yaml`
-    - 澧炲姞 `memory.dialog.*` 浜嬩欢鎶藉彇/瀵归綈/TTL/瑁佸壀鍙傛暟銆?
-    - 鍥剧櫧鍚嶅崟鎵╁睍鏀寔 `SUPPORTED_BY/TEMPORALLY_CONTAINS/INVOLVES`銆?
-  - SDK/API 鏂囨。鍚屾锛?
-    - `MOYAN_AGENT_INFRA/SDK浣跨敤璇存槑.md`
-    - `MOYAN_AGENT_INFRA/寮€鍙戣€匒PI 璇存槑鏂囨。.md`
+- 实现（What）
+  - 事件抽取模块：`modules/memory/application/event_extractor_dialog_tkg_v1.py`
+    - 新增 Event 抽取与对齐修复逻辑（会话级抽取 + 证据对齐兜底）。
+    - 分段逻辑修正为“先按 session 边界，再按 max_turns 切分”；并发抽取可配置。
+  - 新增 Prompt：`modules/memory/application/prompts/dialog_tkg_event_extractor_system_prompt_v1.txt`。
+  - 写入链路：`modules/memory/session_write.py`
+    - 接入事件抽取器（可注入/可退化），并按 `evidence_status`/`event_confidence` 应用门控与 TTL。
+  - 图构建：`modules/memory/domain/dialog_tkg_graph_v1.py`
+    - Event 不再按 turn 生成；从事件抽取结果物化 Event。
+    - 事件与证据通过 `SUPPORTED_BY` 对齐；新增 `TEMPORALLY_CONTAINS` 边锚定 Utterance。
+  - 向量索引：`modules/memory/domain/dialog_tkg_vector_index_v1.py`
+    - Utterance 索引允许无事件映射；仅在单事件对齐时写入 `tkg_event_id`。
+  - 检索回链：`modules/memory/retrieval.py`
+    - Utterance 命中无事件时返回 evidence，并标注 `unmapped_to_event=true`。
+  - 配置新增：`modules/memory/config/memory.config.yaml` + `modules/memory/config/hydra/memory.yaml`
+    - 增加 `memory.dialog.*` 事件抽取/对齐/TTL/裁剪参数。
+    - 图白名单扩展支持 `SUPPORTED_BY/TEMPORALLY_CONTAINS/INVOLVES`。
+  - SDK/API 文档同步：
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
     modules/memory/tests/unit/test_dialog_tkg_graph_v1.py \
     modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py \
     modules/memory/tests/unit/test_retrieval_dialog_v2.py \
     modules/memory/tests/unit/test_dialog_tkg_event_extractor_basics.py \
     modules/memory/tests/integration/test_session_write_event_pipeline.py`
-  - 缁撴灉锛?*12 passed**
+  - 结果：**12 passed**
 
 
 ---
 
-## 76. Feature锛欴ialog TKG 缁熶竴鎶藉彇锛圗vents + Knowledge 鍚屾杈撳嚭锛夛紙2026-01-19锛?
+## 76. Feature：Dialog TKG 统一抽取（Events + Knowledge 同次输出）（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 浜嬩欢/鐭ヨ瘑鍒嗕袱娆?LLM 璋冪敤瀵艰嚧寤惰繜鍙犲姞涓庤秴鏃堕闄╋紱session 杩囬暱鏃堕樆濉炴洿鏄庢樉銆?
-  - 闇€瑕佹妸 event + knowledge 缁熶竴涓哄崟娆℃娊鍙栵紝閰嶅悎 session 杈圭晫鍒嗘涓庡苟鍙戦檷浣庡欢杩熴€?
+- 背景（Why）
+  - 事件/知识分两次 LLM 调用导致延迟叠加与超时风险；session 过长时阻塞更明显。
+  - 需要把 event + knowledge 统一为单次抽取，配合 session 边界分段与并发降低延迟。
 
-- 瀹炵幇锛圵hat锛?
-  - 鏂板缁熶竴鎶藉彇鍣細`modules/memory/application/dialog_tkg_unified_extractor_v1.py`
-    - 鍗曟杈撳嚭 `events + knowledge`锛屾敮鎸?session 杈圭晫鍒嗘 + max_turns 鍒囧潡 + 骞跺彂鎶藉彇銆?
-    - 鍐呯疆浜嬩欢璇佹嵁瀵归綈淇锛坵eak/unmapped 鍏滃簳锛夈€?
-  - 鏂板 Prompt锛歚modules/memory/application/prompts/dialog_tkg_unified_extractor_system_prompt_v1.txt`銆?
-  - 鍐欏叆閾捐矾锛歚modules/memory/session_write.py`
-    - 鍒囨崲涓虹粺涓€鎶藉彇鍏ュ彛锛屼粎涓€娆?LLM 璋冪敤閾句骇鍑?events+knowledge銆?
-  - 寮傛鏈嶅姟锛歚modules/memory/api/server.py`
-    - Stage3 鏀圭敤缁熶竴鎶藉彇鍣紙BYOK 閫傞厤锛夈€?
-  - 娴嬭瘯涓庤剼鏈洿鏂帮細
-    - `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`锛堟柊澧烇級
-    - session_write 鐩稿叧鍗曟祴涓庨泦鎴愭祴鏇存柊涓?tkg_extractor銆?
-  - 鏂囨。鍚屾锛?
-    - `MOYAN_AGENT_INFRA/docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?鏂囨湰瀵硅瘽TKG绠＄嚎璇存槑.md`
-    - `MOYAN_AGENT_INFRA/SDK浣跨敤璇存槑.md`
-    - `MOYAN_AGENT_INFRA/寮€鍙戣€匒PI 璇存槑鏂囨。.md`
+- 实现（What）
+  - 新增统一抽取器：`modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 单次输出 `events + knowledge`，支持 session 边界分段 + max_turns 切块 + 并发抽取。
+    - 内置事件证据对齐修复（weak/unmapped 兜底）。
+  - 新增 Prompt：`modules/memory/application/prompts/dialog_tkg_unified_extractor_system_prompt_v1.txt`。
+  - 写入链路：`modules/memory/session_write.py`
+    - 切换为统一抽取入口，仅一次 LLM 调用链产出 events+knowledge。
+  - 异步服务：`modules/memory/api/server.py`
+    - Stage3 改用统一抽取器（BYOK 适配）。
+  - 测试与脚本更新：
+    - `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`（新增）
+    - session_write 相关单测与集成测更新为 tkg_extractor。
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
     modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
     modules/memory/tests/integration/test_session_write_event_pipeline.py \
     modules/memory/tests/unit/test_session_write_api.py \
     modules/memory/tests/unit/test_session_write_llm_required.py \
     modules/memory/tests/unit/test_session_write_llm_missing_marker.py`
-  - 缁撴灉锛?*12 passed**
+  - 结果：**12 passed**
 
 
 ---
 
-## 77. Config锛氭彁鍗囩粺涓€鎶藉彇骞跺彂涓?Stage3 瓒呮椂锛?026-01-19锛?
+## 77. Config：提升统一抽取并发与 Stage3 超时（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 闀夸細璇?Stage3 鏄撹秴鏃讹紱缁熶竴鎶藉彇骞跺彂涓婇檺鍋忎綆瀵艰嚧娉㈡杩囧銆?
+- 背景（Why）
+  - 长会话 Stage3 易超时；统一抽取并发上限偏低导致波次过多。
 
-- 瀹炵幇锛圵hat锛?
-  - 骞跺彂涓婇檺鎻愬崌锛?
+- 实现（What）
+  - 并发上限提升：
     - `memory.dialog.event_extract_concurrency: 8`
-    - 閰嶇疆鏂囦欢锛歚modules/memory/config/memory.config.yaml`銆乣modules/memory/config/hydra/memory.yaml`
-    - 榛樿鍊煎悓姝ワ細`modules/memory/application/config.py`
-  - Stage3 瓒呮椂鎻愬崌锛?
+    - 配置文件：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+    - 默认值同步：`modules/memory/application/config.py`
+  - Stage3 超时提升：
     - `memory.ingest.executor.job_timeout_s: 900`
-    - 閰嶇疆鏂囦欢锛歚modules/memory/config/memory.config.yaml`銆乣modules/memory/config/hydra/memory.yaml`
-    - 榛樿鍊煎悓姝ワ細`modules/memory/application/config.py`
-    - 鎵ц鍣ㄩ粯璁ゅ€硷細`modules/memory/application/ingest_executor.py`
+    - 配置文件：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+    - 默认值同步：`modules/memory/application/config.py`
+    - 执行器默认值：`modules/memory/application/ingest_executor.py`
 
-- 楠岃瘉锛圱est锛?
-  - 鏈柊澧炵敤渚嬶紙閰嶇疆璋冩暣锛夛紱娌跨敤鏃㈡湁 ingest executor 鍗曟祴銆?
+- 验证（Test）
+  - 未新增用例（配置调整）；沿用既有 ingest executor 单测。
 
 
 ---
 
-## 78. Perf锛氳瘉鎹榻?Embedding 鎵归噺鍖栦笌骞跺彂涓婇檺锛?026-01-19锛?
+## 78. Perf：证据对齐 Embedding 批量化与并发上限（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 璇佹嵁瀵归綈闃舵瀵规瘡涓?turn 閫愭潯 embedding锛屽鑷村ぇ閲忎覆琛岃姹備笌 Stage3 鍫靛銆?
-  - 闇€瑕佸紩鍏ユ壒閲?embedding 涓庡苟鍙戜笂闄愶紝鍑忓皯璇锋眰娆℃暟骞剁ǔ瀹氬悶鍚愩€?
+- 背景（Why）
+  - 证据对齐阶段对每个 turn 逐条 embedding，导致大量串行请求与 Stage3 堵塞。
+  - 需要引入批量 embedding 与并发上限，减少请求次数并稳定吞吐。
 
-- 瀹炵幇锛圵hat锛?
-  - 鎵归噺瀵归綈锛歚modules/memory/application/dialog_tkg_unified_extractor_v1.py`
-    - 璇佹嵁瀵归綈鏀逛负鎵归噺 embedding锛坱urns + event queries锛夛紝绌轰簨浠剁洿鎺ヨ烦杩囧榻愩€?
-    - 澧炲姞 `alignment_embed_batch_size` / `alignment_embed_concurrency` 鍙傛暟璇诲彇涓庡苟鍙戜俊鍙烽噺銆?
-  - Embedding 閫傞厤锛歚modules/memory/application/embedding_adapter.py`
-    - OpenAI 鍏煎 embedding 鏀寔鎵归噺 HTTP 璇锋眰锛坙ist input锛夈€?
-    - Session 鏀逛负 thread-local锛岀Щ闄ゅ叏灞€閿佷互閲婃斁骞跺彂銆?
-    - 缂撳瓨鍖呰淇濈暀 `encode_batch` 鑳藉姏锛岀‘淇濅笂灞傝兘璋冪敤鎵归噺鎺ュ彛銆?
-  - 閰嶇疆琛ラ綈锛?
+- 实现（What）
+  - 批量对齐：`modules/memory/application/dialog_tkg_unified_extractor_v1.py`
+    - 证据对齐改为批量 embedding（turns + event queries），空事件直接跳过对齐。
+    - 增加 `alignment_embed_batch_size` / `alignment_embed_concurrency` 参数读取与并发信号量。
+  - Embedding 适配：`modules/memory/application/embedding_adapter.py`
+    - OpenAI 兼容 embedding 支持批量 HTTP 请求（list input）。
+    - Session 改为 thread-local，移除全局锁以释放并发。
+    - 缓存包装保留 `encode_batch` 能力，确保上层能调用批量接口。
+  - 配置补齐：
     - `memory.dialog.event_alignment.embed_batch_size: 128`
     - `memory.dialog.event_alignment.embed_concurrency: 8`
-    - 瑕嗙洊锛歚modules/memory/config/memory.config.yaml`銆乣modules/memory/config/hydra/memory.yaml`銆侀粯璁ゅ€?`modules/memory/application/config.py`
-  - 鏂囨。鍚屾锛?
-    - `MOYAN_AGENT_INFRA/docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?鏂囨湰瀵硅瘽TKG绠＄嚎璇存槑.md`
+    - 覆盖：`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`、默认值 `modules/memory/application/config.py`
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
     modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`
-  - 缁撴灉锛?*4 passed**
+  - 结果：**4 passed**
 
 
 ---
 
-## 79. Fix锛欼ngest overwrite_existing 閫忎紶锛?026-01-19锛?
+## 79. Fix：Ingest overwrite_existing 透传（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - e2e 閲嶈窇鏃?`--overwrite-existing` 鏈敓鏁堬紝Stage3 鍛戒腑鏃?marker 鐩存帴璺宠繃锛屽鑷?graph/vector 涓嶆洿鏂般€?
+- 背景（Why）
+  - e2e 重跑时 `--overwrite-existing` 未生效，Stage3 命中旧 marker 直接跳过，导致 graph/vector 不更新。
 
-- 瀹炵幇锛圵hat锛?
-  - 璇锋眰閫忎紶锛歚MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`
-    - `--overwrite-existing` 涓嬪彂鍒?`client_meta.overwrite_existing=true`銆?
-  - Stage3 閫忎紶锛歚modules/memory/api/server.py`
-    - 浠?`client_meta.overwrite_existing` 璇诲彇骞朵紶鍏?`session_write(..., overwrite_existing=...)`銆?
-  - 鏂囨。鍚屾锛?
-    - `MOYAN_AGENT_INFRA/SDK浣跨敤璇存槑.md`
-    - `MOYAN_AGENT_INFRA/寮€鍙戣€匒PI 璇存槑鏂囨。.md`
-  - 鍗曟祴鏂板锛?
+- 实现（What）
+  - 请求透传：`MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`
+    - `--overwrite-existing` 下发到 `client_meta.overwrite_existing=true`。
+  - Stage3 透传：`modules/memory/api/server.py`
+    - 从 `client_meta.overwrite_existing` 读取并传入 `session_write(..., overwrite_existing=...)`。
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/SDK使用说明.md`
+    - `MOYAN_AGENT_INFRA/开发者API 说明文档.md`
+  - 单测新增：
     - `modules/memory/tests/unit/test_ingest_job_overwrite_existing.py`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
     modules/memory/tests/unit/test_ingest_job_overwrite_existing.py`
-  - 缁撴灉锛?*1 skipped**锛坒astapi 鏈畨瑁咃級
+  - 结果：**1 skipped**（fastapi 未安装）
 
 
 ---
 
-## 80. Config锛氬彇娑堜簨浠朵笂闄愭埅鏂紙2026-01-19锛?
+## 80. Config：取消事件上限截断（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 鍏ㄥ眬 `max_events_per_session` 鎴柇浼氫涪澶卞悗缁?session 鐨勭湡瀹炰簨浠讹紝瑕嗙洊闈笉瓒炽€?
+- 背景（Why）
+  - 全局 `max_events_per_session` 截断会丢失后续 session 的真实事件，覆盖面不足。
 
-- 瀹炵幇锛圵hat锛?
-  - 榛樿涓庨厤缃粺涓€涓衡€滀笉鎴柇鈥濓細
-    - `memory.dialog.event_gate.max_events_per_session: 0`锛? 琛ㄧず鏃犻檺鍒讹級
-    - 瑕嗙洊锛歚modules/memory/application/config.py`銆乣modules/memory/config/memory.config.yaml`銆乣modules/memory/config/hydra/memory.yaml`
-  - 鏂囨。鍚屾锛?
-    - `MOYAN_AGENT_INFRA/docs/鏃剁┖鐭ヨ瘑璁板繂绯荤粺鏋勫缓鐞嗚/5. 鏂囨湰灞傝璁?鏂囨湰瀵硅瘽TKG绠＄嚎璇存槑.md`
-  - 鍗曟祴鏂板锛?
+- 实现（What）
+  - 默认与配置统一为“不截断”：
+    - `memory.dialog.event_gate.max_events_per_session: 0`（0 表示无限制）
+    - 覆盖：`modules/memory/application/config.py`、`modules/memory/config/memory.config.yaml`、`modules/memory/config/hydra/memory.yaml`
+  - 文档同步：
+    - `MOYAN_AGENT_INFRA/docs/时空知识记忆系统构建理论/5. 文本层设计/文本对话TKG管线说明.md`
+  - 单测新增：
     - `modules/memory/tests/unit/test_dialog_event_settings_defaults.py`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
     modules/memory/tests/unit/test_dialog_event_settings_defaults.py`
-  - 缁撴灉锛?*1 passed**
+  - 结果：**1 passed**
 
 
 ---
 
-## 81. TKG 鍥為摼淇 + overwrite 鍥炬竻鐞?+ reference time 绋冲畾锛?026-01-19锛?
+## 81. TKG 回链修复 + overwrite 图清理 + reference time 稳定（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 澶?session 杈撳叆鏃讹紝`D2:1` 杩欑被 turn_id 琚В鏋愭垚 `1`锛屽鑷翠簨浠?鐭ヨ瘑璇佹嵁鍥為摼閿欎綅銆?
-  - `overwrite_existing` 浠呮竻鐞嗘棫 fact 鍚戦噺锛屽浘渚т簨浠?杈规畫鐣欙紝鍙洖鍙兘姹℃煋銆?
-  - 缁熶竴鎶藉彇鍦ㄦ棤 session 鏃堕棿鏃舵瘡娈典娇鐢?`datetime.now()`锛屽苟鍙戝垎娈典細閫犳垚 reference time 涓嶄竴鑷淬€?
+- 背景（Why）
+  - 多 session 输入时，`D2:1` 这类 turn_id 被解析成 `1`，导致事件/知识证据回链错位。
+  - `overwrite_existing` 仅清理旧 fact 向量，图侧事件/边残留，召回可能污染。
+  - 统一抽取在无 session 时间时每段使用 `datetime.now()`，并发分段会造成 reference time 不一致。
 
-- 瀹炵幇锛圵hat锛?
-  - 鍥為摼淇锛?
+- 实现（What）
+  - 回链修复：
     - `modules/memory/domain/dialog_tkg_graph_v1.py`
-    - 寤虹珛 `{turn_id/dia_id -> index}` 鏄犲皠锛屼紭鍏堟寜瀛楀吀瀹氫綅锛涙暟瀛楀熬閮ㄤ粎浣滀负鍏滃簳銆?
-  - overwrite 鍥炬竻鐞嗭細
+    - 建立 `{turn_id/dia_id -> index}` 映射，优先按字典定位；数字尾部仅作为兜底。
+  - overwrite 图清理：
     - `modules/memory/session_write.py`
-    - `overwrite_existing && write_events` 鏃惰皟鐢?`purge_source(source_id="dialog::{session_id}")`锛岀‘淇濆浘涓庡悜閲忎竴鑷淬€?
-  - reference time 绋冲畾锛?
+    - `overwrite_existing && write_events` 时调用 `purge_source(source_id="dialog::{session_id}")`，确保图与向量一致。
+  - reference time 稳定：
     - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
-    - extractor 鏋勫缓鏃朵竴娆℃€х‘瀹?fallback reference time锛屽苟鐢ㄤ簬鎵€鏈夊垎娈典笂涓嬫枃銆?
-  - 鍗曟祴鏂板锛?
+    - extractor 构建时一次性确定 fallback reference time，并用于所有分段上下文。
+  - 单测新增：
     - `modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
     - `modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py`
     - `modules/memory/tests/unit/test_session_write_api.py`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q \
     MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_dialog_tkg_graph_v1.py \
     MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
     MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_session_write_api.py`
-  - 缁撴灉锛?*13 passed**
+  - 结果：**13 passed**
 
 
 ---
 
-## 82. E2E 楠岃瘉锛歝onv-30 绔埌绔啓鍏?+ 妫€绱紙2026-01-19锛?
+## 82. E2E 验证：conv-30 端到端写入 + 检索（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 鍦ㄥ洖閾?overwrite/reference_time 淇鍚庯紝杩涜涓€娆＄鍒扮楠岃瘉銆?
+- 背景（Why）
+  - 在回链/overwrite/reference_time 修复后，进行一次端到端验证。
 
-- 楠岃瘉锛圱est锛?
-  - `MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`锛坈onv-30锛屽惈 ingest+retrieval+judge锛?
-  - 鍏抽敭鎸囨爣锛?
-  - Stage3 瀹屾垚绾?61s
+- 验证（Test）
+  - `MOYAN_AGENT_INFRA/benchmark/scripts/e2e_http_benchmark.py`（conv-30，含 ingest+retrieval+judge）
+  - 关键指标：
+  - Stage3 完成约 61s
 
-## 92. Observability锛欼ngest 鍒嗛樁娈佃€楁椂涓庡苟鍙戣娴嬶紙2026-01-25锛?
+## 92. Observability：Ingest 分阶段耗时与并发观测（2026-01-25）
 
-**鐩爣**
-- 鍙娴?Stage2/Stage3 鐨勮€楁椂涓庣摱棰堝垎甯冿紙LLM 鎶藉彇 / 鍥惧啓鍏?/ 鍚戦噺鍐欏叆 / 鍙戝竷锛?
-- 鏆撮湶 LLM/Embedding 瀹為檯骞跺彂锛坕nflight & max锛夌敤浜庢帓鏌ュ牭鐐?
+**目标**
+- 可观测 Stage2/Stage3 的耗时与瓶颈分布（LLM 抽取 / 图写入 / 向量写入 / 发布）
+- 暴露 LLM/Embedding 实际并发（inflight & max）用于排查堵点
 
-**鍙樻洿**
+**变更**
 - `modules/memory/application/metrics.py`
-  - 鏂板 `llm_inflight` / `embedding_inflight` gauge锛堝惈 max锛?
-  - 鏂板 ingest 鍚勯樁娈佃€楁椂璁℃暟锛坰um/count锛?
-  - Prometheus 鏂囨湰瀵煎嚭鏂板瀵瑰簲鎸囨爣
+  - 新增 `llm_inflight` / `embedding_inflight` gauge（含 max）
+  - 新增 ingest 各阶段耗时计数（sum/count）
+  - Prometheus 文本导出新增对应指标
 - `modules/memory/application/llm_adapter.py`
-  - 杩涘叆/閫€鍑?LLM 璋冪敤鏃剁淮鎶?inflight gauge
+  - 进入/退出 LLM 调用时维护 inflight gauge
 - `modules/memory/application/embedding_adapter.py`
-  - 鍗曟 embedding 涓?batch chunk 缁存姢 inflight gauge
+  - 单次 embedding 与 batch chunk 维护 inflight gauge
 - `modules/memory/session_write.py`
-  - 璁板綍 `timing_ms`锛歟xtract/build/graph_upsert/vector_write/publish/overwrite_delete/total
+  - 记录 `timing_ms`：extract/build/graph_upsert/vector_write/publish/overwrite_delete/total
 - `modules/memory/api/server.py`
-  - Stage2/Stage3 璁℃椂鍐欏叆 job metrics锛坄stage2_ms` / `stage3_ms` 绛夛級
-  - 灏?session_write 鐨?timing 閫忎紶骞跺啓鍏?metrics
+  - Stage2/Stage3 计时写入 job metrics（`stage2_ms` / `stage3_ms` 等）
+  - 将 session_write 的 timing 透传并写入 metrics
 
-**楠岃瘉**
-- `/metrics_prom` 鍙湅鍒?`memory_llm_inflight` / `memory_embedding_inflight` 涓?`memory_ingest_*_ms_{sum,count}`銆?
-- `/ingest/jobs/{job_id}` metrics 鍖呭惈 `stage2_ms` / `stage3_ms` 涓庡瓙椤癸紙extract/build/graph/vector/publish锛夈€?
-- 娴嬭瘯锛歚pytest modules/memory/tests/unit/test_ingest_observability_metrics.py -q`
+**验证**
+- `/metrics_prom` 可看到 `memory_llm_inflight` / `memory_embedding_inflight` 与 `memory_ingest_*_ms_{sum,count}`。
+- `/ingest/jobs/{job_id}` metrics 包含 `stage2_ms` / `stage3_ms` 与子项（extract/build/graph/vector/publish）。
+- 测试：`pytest modules/memory/tests/unit/test_ingest_observability_metrics.py -q`
     - `graph_nodes_written=71`
     - `vector_points_written=522`
-    - Judge accuracy锛?*0.864**锛坮esults 105锛?
-  - 杈撳嚭鐩綍锛?
+    - Judge accuracy：**0.864**（results 105）
+  - 输出目录：
     - `MOYAN_AGENT_INFRA/benchmark/outputs/run_034_20260119_012115_conv-30/`
 
 ---
 
-## 83. 缁熶竴鎶藉彇绋冲仴鎬т笌瑕嗙洊鎻愬崌锛堜簨浠剁疆淇″害/澶氫簨浠跺洖閾?骞跺彂瀹夊叏锛夛紙2026-01-19锛?
+## 83. 统一抽取稳健性与覆盖提升（事件置信度/多事件回链/并发安全）（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - Review 鎸囧嚭锛氫簨浠剁疆淇″害缂哄け浼氳闈欓粯涓㈠純銆乷verwrite 娓呯悊瀛樺湪涓€鑷存€ч闄┿€乣max_events_per_session` 鍏ㄥ眬鎴柇銆乵ulti鈥慹vent 鍥為摼缂哄け銆佸苟鍙?LLM 璋冪敤绾跨▼瀹夊叏闅愭偅銆?
+- 背景（Why）
+  - Review 指出：事件置信度缺失会被静默丢弃、overwrite 清理存在一致性风险、`max_events_per_session` 全局截断、multi‑event 回链缺失、并发 LLM 调用线程安全隐患。
 
-- 瀹炵幇锛圵hat锛?
-  - 浜嬩欢缃俊搴︾己澶变笉鍐嶅綊闆讹細
+- 实现（What）
+  - 事件置信度缺失不再归零：
     - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
     - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
-    - 缂哄け/绌哄€间繚鎸佷负 `None`锛屼笉瑙﹀彂 `min_event_confidence` 涓㈠純銆?
-  - 鎸?session 鎴柇浜嬩欢鏁帮細
+    - 缺失/空值保持为 `None`，不触发 `min_event_confidence` 丢弃。
+  - 按 session 截断事件数：
     - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
     - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
-    - `max_events_per_session` 浠庘€滃叏灞€鎴柇鈥濇敼涓衡€滄寜 session 璁℃暟鈥濄€?
-  - 骞跺彂瀹夊叏锛?
+    - `max_events_per_session` 从“全局截断”改为“按 session 计数”。
+  - 并发安全：
     - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
     - `modules/memory/application/event_extractor_dialog_tkg_v1.py`
-    - extractor 鍐呴儴鏀逛负绾跨▼鏈湴 LLM adapter锛岄伩鍏嶅绾跨▼鍏变韩娼滃湪闈炵嚎绋嬪畨鍏ㄥ璞°€?
-  - multi鈥慹vent 鍥為摼澧炲己锛?
+    - extractor 内部改为线程本地 LLM adapter，避免多线程共享潜在非线程安全对象。
+  - multi‑event 回链增强：
     - `modules/memory/domain/dialog_tkg_vector_index_v1.py`
     - `modules/memory/retrieval.py`
-    - utterance metadata 鍐欏叆 `tkg_event_ids`锛堝浜嬩欢锛夛紱妫€绱㈢鏀寔澶氫簨浠舵槧灏勫洖閾俱€?
-  - overwrite 涓€鑷存€х瓥鐣ヨ皟鏁达細
+    - utterance metadata 写入 `tkg_event_ids`（多事件）；检索端支持多事件映射回链。
+  - overwrite 一致性策略调整：
     - `modules/memory/session_write.py`
-    - 浠呭綋 graph store 鏀寔 `upsert_graph_v0` 鏃讹紝overwrite 鑷姩鎻愬崌涓?`graph_policy=require`锛岄伩鍏嶅浘澶辫触瀵艰嚧 vector鈥憃nly 鐘舵€併€?
+    - 仅当 graph store 支持 `upsert_graph_v0` 时，overwrite 自动提升为 `graph_policy=require`，避免图失败导致 vector‑only 状态。
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q \
     modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py \
     modules/memory/tests/unit/test_dialog_tkg_vector_index_v1.py \
     modules/memory/tests/unit/test_retrieval_dialog_v2.py \
     modules/memory/tests/unit/test_session_write_api.py`
-  - 缁撴灉锛?*21 passed**
+  - 结果：**21 passed**
 
 ---
 
-## 84. 缁熶竴鎶藉彇姝ｅ垯淇涓庤鐩栧啓鍏ュけ璐ュ厹搴曪紙2026-01-19锛?
+## 84. 统一抽取正则修复与覆盖写入失败兜底（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - PR Review 鎸囧嚭缁熶竴鎶藉彇涓殑鍙傝€冩椂闂磋В鏋愭鍒欏け鏁堬紱瑕嗙洊鍐欏叆鏃?purge 鎴愬姛浣?graph upsert 澶辫触浼氬鑷村浘绌烘礊銆?
+- 背景（Why）
+  - PR Review 指出统一抽取中的参考时间解析正则失效；覆盖写入时 purge 成功但 graph upsert 失败会导致图空洞。
 
-- 瀹炵幇锛圵hat锛?
-  - 淇鍙傝€冩椂闂磋В鏋愭鍒欙細
+- 实现（What）
+  - 修复参考时间解析正则：
     - `modules/memory/application/dialog_tkg_unified_extractor_v1.py`
-    - 浣跨敤姝ｇ‘鐨?`\d` 鎹曡幏锛岀‘淇?`hh:mm am/pm on Month day, year` 鑳借В鏋愩€?
-  - 瑕嗙洊鍐欏叆澶辫触鍏滃簳锛?
+    - 使用正确的 `\d` 捕获，确保 `hh:mm am/pm on Month day, year` 能解析。
+  - 覆盖写入失败兜底：
     - `modules/memory/session_write.py`
-    - 鑻?purge 宸叉垚鍔熻€?graph upsert 澶辫触锛屽己鍒跺け璐ュ苟瑙﹀彂閲嶈瘯锛岄伩鍏嶉潤榛樼┖娲炪€?
+    - 若 purge 已成功而 graph upsert 失败，强制失败并触发重试，避免静默空洞。
 
-- 楠岃瘉锛圱est锛?
-  - 鏈柊澧炴祴璇曪紙淇鐐瑰眬閮ㄤ笖宸叉湁鐩稿叧鍗曟祴瑕嗙洊锛夈€?
+- 验证（Test）
+  - 未新增测试（修复点局部且已有相关单测覆盖）。
 
 ---
 
-## 85. 閫昏緫浜嬩欢 ID 鍐茬獊瑙勯伩锛?026-01-19锛?
+## 85. 逻辑事件 ID 冲突规避（2026-01-19）
 
-- 鑳屾櫙锛圵hy锛?
-  - 鍚屼竴 turn 鎶藉彇澶氫簨浠舵椂锛屼娇鐢ㄩ涓?turn 鐢熸垚 `logical_event_id` 浼氬啿绐佸苟瀵艰嚧妫€绱㈠悎骞躲€?
+- 背景（Why）
+  - 同一 turn 抽取多事件时，使用首个 turn 生成 `logical_event_id` 会冲突并导致检索合并。
 
-- 瀹炵幇锛圵hat锛?
-  - 浠呭湪鈥滃崟 turn 涓旇 turn 鍙搴斾竴涓簨浠垛€濇椂璁剧疆 `logical_event_id`锛岄伩鍏嶅浜嬩欢鍚堝苟锛?
+- 实现（What）
+  - 仅在“单 turn 且该 turn 只对应一个事件”时设置 `logical_event_id`，避免多事件合并：
     - `modules/memory/domain/dialog_tkg_graph_v1.py`
 
-- 楠岃瘉锛圱est锛?
+- 验证（Test）
   - `pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
 
 ---
@@ -2968,532 +2960,10 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - Ingest speed was bottlenecked by conservative defaults and serial embedding batches.
 
 - What:
-  - Raised default LLM concurrency fallback from 2 鈫?8 (still bounded by `MEMORY_LLM_MAX_CONCURRENT`).
+  - Raised default LLM concurrency fallback from 2 → 8 (still bounded by `MEMORY_LLM_MAX_CONCURRENT`).
   - Parallelized event alignment embedding batches inside unified extractor.
   - Added embedding batch concurrency for vectorization (config: `memory.vector_store.embedding.embed_concurrency`).
   - Updated config defaults for embed concurrency in YAML configs.
 
 - Test:
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
-
----
-
-## 92. Backfill Qdrant metadata for topic fields (2026-01-29)
-
-- Why:
-  - Topic backfill ran for Neo4j but Qdrant coverage stayed at 0 because updates targeted `metadata.node_id` and wrote top-level payload instead of `metadata.*`.
-
-- What:
-  - Reworked `backfill_event_topics.py` to build an event→point index from Qdrant scroll using `event_id/tkg_event_id/tkg_event_ids/node_id`.
-  - Merged topic fields into existing `payload.metadata` and wrote back per point id (no metadata wipe).
-  - Re-ran Qdrant backfill and re-exported coverage report for verification.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_qdrant_filter_topic_fields.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py::test_dialog_graph_upsert_v1_derives_time_bucket -q`
-  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-qdrant --limit 5000`
-  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl`
-
----
-
-## 93. Event-only coverage reporting (2026-01-29)
-
-- Why:
-  - Overall coverage was diluted by non-event points. We need event-only coverage for Phase 0.5 gating.
-
-- What:
-  - Added `--event-only` + `--event-sources` to `topic_coverage_report.py`.
-  - Default event sources: `tkg_dialog_event_index_v1`, `dialog_unified`.
-  - New unit test verifies non-event entries are excluded from totals.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
-
----
-
-## 94. Vocab expansion + normalization backfill loop (2026-01-29)
-
-- Why:
-  - Event coverage plateaued because `_uncategorized/*` was treated as final. We need vocab expansion and allow re-normalization to lift coverage.
-
-- What:
-  - Expanded vocab: added paths/tags/synonyms/rules for business, dance, volunteering/community, mentorship, leisure, attendance, art, outdoor.
-  - TopicNormalizer now treats `_uncategorized/*` as remappable (re-normalizes during backfill).
-  - normalization_queue_backfill updated to merge Qdrant `payload.metadata` via point index (event_id/tkg_event_id/tkg_event_ids/node_id).
-  - Re-ran backfill to update Neo4j + Qdrant with new vocab.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_normalization_rules_no_conflict.py modules/memory/tests/unit/test_topic_normalizer.py modules/memory/tests/unit/test_normalization_queue_backfill.py -q`
-  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
-  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
-
----
-
-## 95. Coverage filters by tenant/domain/source (2026-01-29)
-
-- Why:
-  - Benchmark-heavy data can bias vocab expansion. Coverage must be computed per-tenant/domain/source.
-
-- What:
-  - Added `--tenant`, `--memory-domain`, `--source` filters to `topic_coverage_report.py`.
-  - New unit test ensures tenant filter works with event-only mode.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --tenant locomo_bench`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --tenant local`
-
----
-
-## 96. Keyword derivation + backfill (2026-01-29)
-
-- Why:
-  - Historical events had no keywords; coverage stayed 0 even after topic/tags backfill.
-
-- What:
-  - TopicNormalizer now derives lightweight keywords from summary/desc/topic_id when missing.
-  - Added unit test for keyword derivation.
-  - Re-ran backfill to write keywords to Neo4j + Qdrant metadata.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_topic_normalizer.py -q`
-  - `PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
-  - `python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only`
-
----
-
-## 97. Event index baseline coverage (2026-01-29)
-
-- Why:
-  - Coverage gating should align with actual event vector retrieval, not diluted by non-event points.
-
-- What:
-  - Computed baseline coverage with `--source tkg_dialog_event_index_v1` (event index only).
-  - This is the primary metric for Phase 0.5 Go/No-Go and future vocab iterations.
-
-- Test:
-  - `python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1`
-
----
-
-## 98. State property distribution probe (2026-01-29)
-
-- Why:
-  - Phase 3 needs Top-3 state properties. We need a data-driven prior instead of guesswork.
-
-- What:
-  - Added `state_property_distribution.py` to estimate candidate State properties from event index text using heuristic triggers.
-  - Added unit test for distribution script.
-  - Generated baseline report from `tkg_dialog_event_index_v1` to guide Phase 3 property selection.
-
-- Test:
-  - `python -m pytest modules/memory/tests/unit/test_state_property_distribution.py -q`
-  - `python modules/memory/scripts/state_property_distribution.py --input modules/memory/outputs/qdrant_text.jsonl --source tkg_dialog_event_index_v1 --output modules/memory/outputs/state_property_distribution_event_index.json`
-
----
-
-## 99. State chain infrastructure (Phase 3 kick-off) (2026-01-29)
-
-- Why:
-  - Phase 3 requires deterministic state updates, CURRENT pointer, and TRANSITIONS_TO chain.
-
-- What:
-  - Extended `State` model with raw_value/confidence/last_seen/source_event_id/extractor_version/status.
-  - Added Neo4j constraints for `StateKey` and relationship mapping for `TRANSITIONS_TO`.
-  - Implemented `apply_state_update`, `get_current_state`, `get_state_at_time` in `Neo4jStore`.
-  - Added GraphService wrappers for state operations.
-  - Added integration test for state chain updates (create → touch → update).
-
-- Test:
-  - `pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
-
----
-
-## 100. State candidates extraction + session write updates (2026-01-29)
-
-- Why:
-  - Phase 3 needs state updates to flow from extraction → graph write deterministically.
-
-- What:
-  - Unified extractor now parses `states` and normalizes against `state_properties.yaml` + allowlist.
-  - Prompt updated with State rules (subject_ref/property/value/negation/time).
-  - Session write resolves `subject_ref` → entity_id using `speaker_entity_map` and applies state updates with confidence gating.
-  - Added support for raw_value + confidence metadata on State nodes.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_session_write_graph_upsert.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_session_write_api.py -q`
-  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
-
----
-
-## 101. Local backfill + coverage check (benchmark tenants) (2026-01-29)
-
-- Why:
-  - Validate vocab expansion + backfill loop on local benchmark data before moving to larger tenants.
-
-- What:
-  - Backed up Qdrant points to JSONL for reproducible coverage reporting.
-  - Ran `backfill_event_topics.py` to update Neo4j + Qdrant payloads.
-  - Recomputed coverage on event-only scope and event index scope.
-
-- Result:
-  - Event-only coverage stayed at ~0.3096 after backfill.
-  - Event-index coverage remained ~0.9895 (already high).
-  - Indicates low coverage is dominated by non-event sources or points without event metadata; further gains require
-    expanding normalization inputs or source-specific extraction.
-
-- Test/Run:
-  - `PYTHONPATH=. python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
-  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --output modules/memory/outputs/topic_coverage_report_before.json`
-  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1 --output modules/memory/outputs/topic_coverage_report_event_index_before.json`
-  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 QDRANT_HOST=127.0.0.1 QDRANT_PORT=6333 PYTHONPATH=. python modules/memory/scripts/backfill_event_topics.py --apply-neo4j --apply-qdrant --limit 50000`
-  - `PYTHONPATH=. python modules/memory/scripts/backup_qdrant.py --host 127.0.0.1 --port 6333 --collection memory_text --out modules/memory/outputs/qdrant_text.jsonl`
-  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --output modules/memory/outputs/topic_coverage_report_after.json`
-  - `PYTHONPATH=. python modules/memory/scripts/topic_coverage_report.py --input modules/memory/outputs/qdrant_text.jsonl --event-only --source tkg_dialog_event_index_v1 --output modules/memory/outputs/topic_coverage_report_event_index_after.json`
-
----
-
-## 102. Event index coverage shortcut (2026-01-29)
-
-- Why:
-  - We gate vocab coverage by Event Index only; avoid dilution from utterance points.
-
-- What:
-  - Added `--event-index-only` to `topic_coverage_report.py` to lock both event detection and source filter to
-    `tkg_dialog_event_index_v1`.
-  - Added unit test to ensure the shortcut only counts event-index points.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_topic_coverage_report.py -q`
-
----
-
-## 103. State MVP allowlist from vocab (2026-01-29)
-
-- Why:
-  - Phase 3 MVP should only extract Top-3 state properties by default to avoid noise.
-
-- What:
-  - Added `mvp: true` markers to `state_properties.yaml` for job_status/relationship_status/mood.
-  - Unified extractor defaults to MVP allowlist when `MEMORY_STATE_PROPERTIES` is unset.
-  - Added unit test to ensure non-MVP properties are filtered by default.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
-
----
-
-## 104. State change query (Phase 3 query surface) (2026-01-29)
-
-- Why:
-  - Phase 3 requires a minimal "what-changed" query surface (range query over state changes).
-
-- What:
-  - Added `get_state_changes()` to `Neo4jStore` and `GraphService` (filter by valid_from range).
-  - Extended integration test to validate change list ordering and contents.
-
-- Test:
-  - `NEO4J_URI=bolt://127.0.0.1:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=moyan_secure_2024 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
-
----
-
-## 105. State read API endpoints (Phase 3 closure) (2026-01-29)
-
-- Why:
-  - Phase 3 requires external read surface (current / at_time / changes) to validate state chain end-to-end.
-
-- What:
-  - Added `/memory/state/current`, `/memory/state/at_time`, `/memory/state/changes` endpoints.
-  - Added ISO datetime parsing helper and scope mapping for `/memory/state/*`.
-  - Added unit tests with graph stub to validate request → graph args mapping.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_api_scope_coverage.py -q`
-
----
-
-## 106. Pending + out-of-order state handling (2026-01-29)
-
-- Why:
-  - Phase 3 requires safe handling for low-confidence and out-of-order updates without corrupting CURRENT chain.
-
-- What:
-  - Added `PendingState` schema + indexes.
-  - `apply_state_update` now records low-confidence updates as `PendingState` (status=pending, reason=low_confidence).
-  - Out-of-order updates (`valid_from < current.valid_from`) are diverted to `PendingState` (reason=out_of_order).
-  - Session write now routes low-confidence state candidates into pending instead of dropping.
-  - Integration test updated to assert out-of-order creates pending and preserves CURRENT.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/integration/test_state_chain_update_integration.py -q`
-
----
-
-## 107. Pending review endpoints (Phase 3 closure) (2026-01-29)
-
-- Why:
-  - Phase 3 needs human-in-the-loop control over PendingState (list / approve / reject).
-
-- What:
-  - Added `/memory/state/pending/list|approve|reject` endpoints (admin scope).
-  - Added PendingState list/approve/reject methods in GraphService + Neo4jStore.
-  - Updated API/SDK docs with PendingState usage.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_api_scope_coverage.py -q`
-
----
-
-## 108. State business wrappers (what-changed / time-since) (2026-01-29)
-
-- Why:
-  - Phase 3 needs business-friendly wrappers on top of state changes (what-changed / time-since).
-
-- What:
-  - Added `/memory/state/what-changed` (alias to changes).
-  - Added `/memory/state/time-since` (compute time since last change).
-  - Extended unit tests and updated API/SDK docs.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_state_endpoints.py -q`
-
----
-
-## 109. Vocab path migration (2026-01-29)
-
-- Why:
-  - Vocab files are module assets; move from docs to `modules/memory/vocab` and update all references.
-
-- What:
-  - Moved vocab YAMLs to `modules/memory/vocab`.
-  - Updated TopicNormalizer and state vocab loader paths.
-  - Updated docs + tests to new location.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_topic_normalizer.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_dialog_tkg_unified_extractor_basics.py -q`
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_normalization_rules_no_conflict.py -q`
-  - `source .venv/bin/activate && pytest modules/memory -q`
-
----
-
-## 110. Topic timeline endpoint (Phase 4 / P0) (2026-01-29)
-
-- Why:
-  - Expose TKG topic timeline as a semantic API with hard filters and timeline ordering.
-
-- What:
-  - Added `/memory/v1/topic-timeline` endpoint (hard filter by `topic_path/topic_id`, retrieval fallback).
-  - Added Neo4j queries: `query_events_by_topic` + `query_events_by_ids`.
-  - Added GraphService wrapper `topic_timeline` for batch timeline reads.
-  - Updated API/SDK docs for the new endpoint (beta semantics).
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_topic_timeline.py -q`
-
----
-
-## 111. Entity profile endpoint (Phase 4 / P0) (2026-01-29)
-
-- Why:
-  - Provide entity-centric semantic output (facts / relations / recent events) for UI sidebars.
-
-- What:
-  - Added `/memory/v1/entity-profile` endpoint with entity resolve + profile aggregation.
-  - Added Neo4j queries: `query_entity_detail`, `query_entity_knowledge`, `query_entity_relations`.
-  - Added GraphService wrappers for entity detail/facts/relations.
-  - Updated API/SDK docs with entity-profile usage (beta).
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_entity_profile.py -q`
-
----
-
-## 112. Quotes endpoint (Phase 4 / P0) (2026-01-29)
-
-- Why:
-  - Provide utterance-level quotes for entities/topics with evidence anchors.
-
-- What:
-  - Added `/memory/v1/quotes` endpoint with entity/topic filters.
-  - Added unit test for quotes (entity path).
-  - Updated API/SDK docs with quotes usage.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_quotes.py -q`
-
----
-
-## 113. Relations endpoint (Phase 4 / P0) (2026-01-29)
-
-- Why:
-  - Expose entity relationship strength based on co-involved events within a time range.
-
-- What:
-  - Added `/memory/v1/relations` endpoint with entity resolve + event-based aggregation.
-  - Added Neo4j query `query_entity_relations_by_events`.
-  - Added GraphService wrapper `entity_relations_by_events`.
-  - Updated API/SDK docs with relations usage.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_relations.py -q`
-
----
-
-## 114. Time-since endpoint (Phase 4 / P0) (2026-01-29)
-
-- Why:
-  - Provide a lightweight “last mentioned + days ago” view for topics/entities.
-
-- What:
-  - Added `/memory/v1/time-since` endpoint with topic/entity resolution.
-  - Uses topic timeline / entity events as base, computes last_mentioned + days_ago.
-  - Updated API/SDK docs with time-since usage.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_memory_time_since.py -q`
-
----
-
-## 115. Phase 5 evaluation plan + scripts (2026-01-29)
-
-- Why:
-  - Establish measurable quality gates for Phase 4 semantic APIs.
-
-- What:
-  - Added Phase 5 evaluation plan doc with metrics/thresholds.
-  - Added ground-truth template samples under `modules/memory/data/phase5/ground_truth`.
-  - Added Phase 5 evaluation scripts + shared metrics/utils.
-  - Added unit tests for metrics helpers.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_phase5_metrics.py -q`
-
----
-
-## 116. Phase 5 LoCoMo ground-truth + eval wiring (2026-01-30)
-
-- Why:
-  - Run Phase 5 evaluation on real LoCoMo ingest (conv-26) after LLM extraction,
-    and align eval payloads with API limit semantics.
-
-- What:
-  - Added `build_locomo_ground_truth.py` to generate Phase 5 ground truth from Neo4j
-    (topic-timeline/time-since/entity-profile/relations/quotes).
-  - Updated `eval_entity_profile.py` to pass facts/relations/events limits inferred from samples.
-  - Updated `eval_quotes.py` to pass limit inferred from samples.
-
-- Test:
-  - `python modules/memory/scripts/phase5/build_locomo_ground_truth.py --tenant-id locomo_bench_phase5 --user-token locomo_user_conv-26`
-  - `python modules/memory/scripts/phase5/eval_entity_profile.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/entity_profile.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5`
-  - `python modules/memory/scripts/phase5/eval_quotes.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/quotes.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5`
-
----
-
-## 117. Phase 5 LoCoMo evaluation summary + coverage alignment (2026-01-30)
-
-- Why:
-  - Provide a clear Phase 5 outcome summary aligned to coverage and API quality thresholds.
-
-- What:
-  - Added a consolidated Phase 5 report for LoCoMo conv-26 with pass/fail against thresholds:
-    `modules/memory/outputs/phase5/locomo_conv26_phase5/phase5_report.md`.
-  - Included coverage metrics (topic_path/tags/keywords/_uncategorized) and API results,
-    plus the root cause for entity-profile relations (missing CO_OCCURS_WITH edges).
-
-- Test:
-  - N/A (report-only).
-
----
-
-## 118. Build CO_OCCURS_WITH from Event co-occurrence (2026-01-30)
-
-- Why:
-  - Entity-profile relations rely on `CO_OCCURS_WITH`, but LoCoMo ingest lacks TimeSlice-based cooccurs.
-  - Add Event-based cooccurrence builder to close Phase 5 relations gap.
-
-- What:
-  - Added Neo4j builder `build_cooccurs_from_events` (Event → INVOLVES → Entity pairs).
-  - Extended graph service and admin endpoint `POST /graph/v0/admin/build_cooccurs` with `mode=timeslice|event`.
-  - Updated docs: graph_v0 usage, API quickstart, retrieval workflow, developer API doc, SDK usage.
-  - Added unit test for event mode routing in graph admin endpoint.
-
-- Test:
-  - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest modules/memory/tests/unit/test_graph_api_endpoints.py -q`
-
----
-
-## 119. Phase 5 cooccurs rebuild + entity_profile eval fix (2026-01-30)
-
-- Why:
-  - Build `CO_OCCURS_WITH` from Event co-involvement to unblock entity-profile relations.
-  - Align eval precision with expected entity_id matching.
-
-- What:
-  - Restarted server to load event-mode cooccurs builder, executed:
-    - `POST /graph/v0/admin/build_cooccurs` with `mode=event` (tenant: locomo_bench_phase5).
-  - Updated entity-profile evaluation to prefer `entity_id` over `name`.
-  - Rebuilt LoCoMo ground truth and re-ran Phase 5 evaluation.
-  - Updated Phase 5 report.
-
-- Test:
-  - `PYTHONPATH=. python modules/memory/scripts/phase5/build_locomo_ground_truth.py --tenant-id locomo_bench_phase5 --user-token locomo_user_conv-26 --output-dir modules/memory/data/phase5/ground_truth/locomo_conv26_phase5`
-  - `PYTHONPATH=. python modules/memory/scripts/phase5/eval_entity_profile.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/entity_profile.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5 --output modules/memory/outputs/phase5/locomo_conv26_phase5/entity_profile_report.json`
-
----
-
-## 92. Extract speaker from "Name: text" turns (2026-01-31)
-
-- Why:
-  - Queries embed speaker in text while role=simple user, which collapses entities to "user".
-
-- What:
-  - Parse leading "Name:" when speaker is missing and use it as speaker.
-  - Strip the prefix from text and keep original in `text_raw` (only when extracted).
-
-- Test:
-  - Not run (manual verification only).
-
----
-
-## 93. Semantic API precision improvements (relations/quotes/topic_timeline/time_since) (2026-02-01)
-
-- Why:
-  - Improve semantic match rate without altering default/simple behavior.
-
-- What:
-  - Added optional query hints (`topic_text`/`topic`) for `/memory/quotes` (complex path).
-  - Added `relations_evidence` + `relationship_summary` for `/memory/relations` when `other_entity` is provided (complex path).
-  - Added keyword filtering for `/memory/topic-timeline` (complex path).
-  - Return non-404 not_found payloads for `/memory/time-since` on complex path.
-
-- Test:
-  - Not run (local semantic API tests expected).
-
----
-
-## 2026-01-29
-
-- Add semantic HTTP endpoints (/memory/*) behind feature flag `MEMORY_API_SEMANTIC_ENABLED`.
-- Add semantic service layer + request models; extend graph queries with topic/user/domain filters.
-- Tests: `modules/memory/tests/unit/test_semantic_api_endpoints.py` (stub-based).
-
-### 语义接口文本解析（complex_search）(2026-01-29)
-
-- **范围**：`modules/memory/contracts/semantic_api_models.py` 新增 `event_text/entity_text/complex_search`；
-  `modules/memory/api/server.py` 增加文本解析与分流；
-  `modules/memory/application/semantic_service.py` 修复 entity_id 解析；
-  `service_新api/local_semantic_api_test.ps1` 支持文本参数；
-  `modules/memory/tests/unit/test_semantic_api_endpoints.py` 增加解析测试；
-  文档同步更新。
-- **实现**：默认复用 `/graph/v0/entities/resolve` + `/graph/v1/search`；
-  `complex_search=true` 时走 `/retrieval/dialog/v2` 再定位 event/entity。
-- **验证**：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest modules/memory/tests/unit/test_semantic_api_endpoints.py -q`
-

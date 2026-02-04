@@ -922,11 +922,21 @@ class Neo4jStore:
                     subject=subject_id,
                     prop=property,
                 ).single()
-                if not row:
-                    return None
-                node = row.get("state")
+                node = row.get("state") if row else None
                 if not node:
-                    return None
+                    # Fallback: for graph upsert paths that only created State nodes (no StateKey/CURRENT).
+                    row = sess.run(
+                        "MATCH (s:State {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "RETURN s AS state ORDER BY s.valid_from DESC LIMIT 1",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                    ).single()
+                    if not row:
+                        return None
+                    node = row.get("state")
+                    if not node:
+                        return None
                 props = dict(node)
                 props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
                 props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
@@ -1243,9 +1253,6 @@ class Neo4jStore:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
-        topic_id: Optional[str] = None,
-        user_ids: Optional[List[str]] = None,
-        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t

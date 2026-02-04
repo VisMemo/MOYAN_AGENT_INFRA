@@ -557,9 +557,6 @@ class GraphService:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
-        topic_id: Optional[str] = None,
-        user_ids: Optional[List[str]] = None,
-        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict]:
         res = await self.store.query_events(
@@ -575,9 +572,6 @@ class GraphService:
             relation=relation,
             layer=layer,
             status=status,
-            topic_id=topic_id,
-            user_ids=user_ids,
-            memory_domain=memory_domain,
             limit=limit,
         )
         return self._apply_decay(res, key="id", time_fields=("t_abs_start", "t_abs_end"))

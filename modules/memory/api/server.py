@@ -1248,7 +1248,19 @@ def _inject_tenant(body: Any, tenant_id: str) -> GraphUpsertRequest:
     except Exception:
         raise HTTPException(status_code=422, detail="invalid_graph_payload")
 
-    for seq_name in ("segments", "evidences", "entities", "events", "places", "time_slices", "edges"):
+    for seq_name in (
+        "segments",
+        "evidences",
+        "utterances",
+        "entities",
+        "events",
+        "places",
+        "time_slices",
+        "regions",
+        "states",
+        "knowledge",
+        "edges",
+    ):
         items = data.get(seq_name) or []
         new_items = []
         for item in items:
