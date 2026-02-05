@@ -1,6 +1,7 @@
 ﻿memory:
   vector_store:
-    kind: qdrant  # qdrant|milvus
+    # NOTE: Milvus temporarily disabled; leave MILVUS_HOST/MILVUS_PORT unset.
+    kind: qdrant  # qdrant (milvus temporarily disabled)
     host: ${oc.env:QDRANT_HOST,""}
     port: ${oc.env:QDRANT_PORT,6333}
     collections:

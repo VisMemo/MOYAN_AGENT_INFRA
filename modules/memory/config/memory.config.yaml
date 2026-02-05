@@ -3,9 +3,10 @@ memory:
   # 说明：向量数据库配置。host/port 为服务地址；collections 为各模态集合名称。
   # embedding 用于当上游未提供向量时的兜底嵌入（可换成真实提供商）
   vector_store:
-    kind: qdrant            # backend type: qdrant|milvus (default qdrant)
-    host: ${QDRANT_HOST}    # Qdrant host; for Milvus use MILVUS_HOST
-    port: ${QDRANT_PORT}    # Qdrant port; for Milvus use MILVUS_PORT
+    # NOTE: Milvus temporarily disabled; leave MILVUS_HOST/MILVUS_PORT unset.
+    kind: qdrant            # backend type: qdrant (milvus temporarily disabled)
+    host: ${QDRANT_HOST}    # Qdrant host
+    port: ${QDRANT_PORT}    # Qdrant port
     collections:            # 各模态集合名（需与嵌入维度一致）
       text: memory_text
       image: memory_image
