@@ -1,21 +1,23 @@
-from modules.memory.application.topic_normalizer import normalize_topic_text
+from __future__ import annotations
+
+from modules.memory.application.topic_normalizer import (
+    TopicNormalizer,
+    normalize_events,
+    normalize_topic_text,
+)
 
 
-def test_topic_normalizer_ascii():
+def test_topic_normalizer_ascii() -> None:
     res = normalize_topic_text("Customer Demo")
     assert res.topic_path == "customer/demo"
     assert res.topic_id == "customer/demo"
 
 
-def test_topic_normalizer_non_ascii():
+def test_topic_normalizer_non_ascii() -> None:
     res = normalize_topic_text("客户演示 海城银行")
     assert res.topic_path == "客户演示/海城银行"
     assert res.topic_id == "客户演示/海城银行"
     assert res.tags and "客户演示" in res.tags
-from __future__ import annotations
-
-from modules.memory.application.topic_normalizer import TopicNormalizer
-from modules.memory.application.topic_normalizer import normalize_events
 
 
 def test_normalizer_rule_match() -> None:
@@ -65,7 +67,11 @@ def test_normalizer_existing_topic_path_passthrough() -> None:
 
 def test_normalizer_uncategorized_rewrite() -> None:
     norm = TopicNormalizer()
-    ev = {"summary": "参加舞蹈比赛", "topic_id": "dance competition", "topic_path": "_uncategorized/general"}
+    ev = {
+        "summary": "参加舞蹈比赛",
+        "topic_id": "dance competition",
+        "topic_path": "_uncategorized/general",
+    }
     out = norm.normalize_event(ev)
     assert out.get("topic_path") == "entertainment/dance"
 

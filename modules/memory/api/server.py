@@ -3870,7 +3870,7 @@ async def memory_relations_v1(body: SemanticRelationsBody, request: Request):
             err_resp = _resolution_error_response(resolution=other_resolution, key="other_entity")
             if err_resp is not None:
                 return err_resp
-            topic_hint = str(body.topic or body.topic_text or "").strip()
+            topic_hint = str(body.topic or getattr(body, "topic_text", None) or "").strip()
             candidate_events: List[Dict[str, Any]] = []
             other_entity_candidates: List[str] = []
             try:
@@ -4119,7 +4119,9 @@ async def memory_quotes_v1(body: SemanticQuotesBody, request: Request):
         if len(quotes) >= limit:
             break
 
-    topic_hint = str(body.topic_text or body.topic or body.event_text or "").strip()
+    topic_hint = str(
+        (body.topic_text or body.topic or getattr(body, "event_text", None) or "")
+    ).strip()
     if topic_hint:
         filtered_quotes = [
             q for q in quotes if _keyword_overlap_score(str(q.get("text") or ""), topic_hint) > 0

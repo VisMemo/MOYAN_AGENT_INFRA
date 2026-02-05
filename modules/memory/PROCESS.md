@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-02-05
+
+### 目标
+- 修复 topic_normalizer 单测文件的语法错误，恢复可运行状态。
+
+### 变更
+- `modules/memory/tests/unit/test_topic_normalizer.py`：将 `from __future__` 移到文件开头，重建被破坏的字符串字面量与用例，整理导入顺序。
+
+### 测试
+- `uv run pytest MOYAN_AGENT_INFRA/modules/memory/tests/unit/test_topic_normalizer.py -q`
+- 结果：11 passed
+- `uv run pytest MOYAN_AGENT_INFRA/modules/memory -q`
+- 结果：超时（>120s），待进一步拆分/定位卡点。
+
+### 备注
+- PowerShell profile 报错会产生 `0,kernel32,4096` 噪声，和 pytest 本身无关。
+
+---
+
 ## 2026-01-29
 
 ### 目标
