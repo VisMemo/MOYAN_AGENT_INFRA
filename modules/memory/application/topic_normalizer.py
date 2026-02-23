@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from collections import OrderedDict
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
@@ -104,6 +108,58 @@ def _all_keywords_hit(keywords: Sequence[str], needles: Sequence[str]) -> bool:
     return all(n in kw_set for n in needles if n)
 
 
+def _env_flag(name: str, default: str = "false") -> bool:
+    raw = str(os.getenv(name, default)).strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def _topic_registry_enabled() -> bool:
+    return _env_flag("MEMORY_TOPIC_REGISTRY_ENABLED", "true")
+
+
+def _topic_registry_override_topic_id() -> bool:
+    return _env_flag("MEMORY_TOPIC_REGISTRY_OVERRIDE_TOPIC_ID", "true")
+
+
+def _topic_registry_max_per_scope() -> int:
+    try:
+        return max(32, int(os.getenv("MEMORY_TOPIC_REGISTRY_MAX_PER_SCOPE", "2000") or 2000))
+    except Exception:
+        return 2000
+
+
+def _canonicalize_topic_token(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = text.casefold()
+    text = re.sub(r"[\s\-_]+", " ", text)
+    text = re.sub(r"[^\w\u4e00-\u9fff ]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _topic_text_basis(event: Dict[str, Any]) -> str:
+    for key in ("topic_id_raw", "topic_id", "summary", "desc"):
+        val = _canonicalize_topic_token(event.get(key))
+        if val:
+            return val
+    kws = [_canonicalize_topic_token(x) for x in (event.get("keywords") or [])]
+    kws = [x for x in kws if x]
+    return " ".join(kws[:6]).strip()
+
+
+def build_topic_canonical_key(event: Dict[str, Any]) -> str:
+    basis = _topic_text_basis(event)
+    topic_path = _canonicalize_topic_token(event.get("topic_path")) if not basis else ""
+    kw_part = ""
+    if not basis:
+        kws = [_canonicalize_topic_token(x) for x in (event.get("keywords") or [])]
+        kws = sorted(dict.fromkeys([k for k in kws if k]))[:6]
+        kw_part = ",".join(kws)
+    return f"v1|path={topic_path}|basis={basis}|kw={kw_part}"
+
+
 @dataclass
 class TopicVocab:
     version: str
@@ -112,6 +168,67 @@ class TopicVocab:
     tags_version: str
     rules: List[Dict[str, Any]]
     synonyms: Dict[str, str]
+
+
+@dataclass(frozen=True)
+class TopicNormalization:
+    """Normalized topic text payload for read/query-time reuse."""
+
+    topic_text: str
+    topic_id: str
+    topic_path: str
+    tags: Tuple[str, ...]
+    keywords: Tuple[str, ...]
+    tags_vocab_version: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "topic_text": self.topic_text,
+            "topic_id": self.topic_id,
+            "topic_path": self.topic_path,
+            "tags": list(self.tags),
+            "keywords": list(self.keywords),
+            "tags_vocab_version": self.tags_vocab_version,
+        }
+
+
+class TopicRegistry:
+    """In-memory topic registry with deterministic canonical key (no fuzzy merge yet)."""
+
+    def __init__(self, *, max_per_scope: int = 2000) -> None:
+        self.max_per_scope = max(32, int(max_per_scope or 2000))
+        self._lock = threading.RLock()
+        self._scopes: Dict[str, "OrderedDict[str, str]"] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._scopes.clear()
+
+    def _scope_key(self, *, tenant_id: Optional[str], memory_domain: Optional[str]) -> str:
+        t = str(tenant_id or "").strip() or "*"
+        d = str(memory_domain or "").strip() or "*"
+        return f"{t}::{d}"
+
+    def resolve(
+        self,
+        *,
+        canonical_key: str,
+        tenant_id: Optional[str] = None,
+        memory_domain: Optional[str] = None,
+    ) -> Tuple[str, bool]:
+        digest = hashlib.sha1(canonical_key.encode("utf-8")).hexdigest()[:16]
+        topic_id = f"tpk_{digest}"
+        scope = self._scope_key(tenant_id=tenant_id, memory_domain=memory_domain)
+        with self._lock:
+            bucket = self._scopes.setdefault(scope, OrderedDict())
+            if canonical_key in bucket:
+                val = bucket.pop(canonical_key)
+                bucket[canonical_key] = val
+                return val, True
+            bucket[canonical_key] = topic_id
+            while len(bucket) > self.max_per_scope:
+                bucket.popitem(last=False)
+            return topic_id, False
 
 
 class TopicNormalizer:
@@ -300,6 +417,32 @@ def enqueue_deferred_event(event: Dict[str, Any], *, queue_path: Optional[Path] 
         return False
 
 
+def apply_topic_registry(
+    event: Dict[str, Any],
+    *,
+    tenant_id: Optional[str] = None,
+    memory_domain: Optional[str] = None,
+) -> Dict[str, Any]:
+    out = dict(event)
+    raw_topic_id = str(out.get("topic_id") or "").strip() or None
+    if raw_topic_id:
+        out.setdefault("topic_id_raw", raw_topic_id)
+    if not _topic_registry_enabled():
+        return out
+
+    canonical_key = build_topic_canonical_key(out)
+    topic_id, cache_hit = get_topic_registry().resolve(
+        canonical_key=canonical_key,
+        tenant_id=tenant_id or out.get("tenant_id"),
+        memory_domain=memory_domain or out.get("memory_domain"),
+    )
+    out["topic_registry_key"] = canonical_key
+    out["topic_registry_source"] = "cache_hit" if cache_hit else "cache_miss"
+    if _topic_registry_override_topic_id():
+        out["topic_id"] = topic_id
+    return out
+
+
 def normalize_events(
     events: List[Dict[str, Any]],
     *,
@@ -313,6 +456,7 @@ def normalize_events(
     out: List[Dict[str, Any]] = []
     for ev in events:
         normalized = norm.normalize_event(ev)
+        normalized = apply_topic_registry(normalized)
         out.append(normalized)
         if norm_mode == "async":
             tp = str(normalized.get("topic_path") or "").strip()
@@ -322,6 +466,7 @@ def normalize_events(
 
 
 _NORMALIZER: Optional[TopicNormalizer] = None
+_TOPIC_REGISTRY: Optional[TopicRegistry] = None
 
 
 def get_topic_normalizer() -> TopicNormalizer:
@@ -329,3 +474,64 @@ def get_topic_normalizer() -> TopicNormalizer:
     if _NORMALIZER is None:
         _NORMALIZER = TopicNormalizer()
     return _NORMALIZER
+
+
+def get_topic_registry() -> TopicRegistry:
+    global _TOPIC_REGISTRY
+    max_per_scope = _topic_registry_max_per_scope()
+    if _TOPIC_REGISTRY is None:
+        _TOPIC_REGISTRY = TopicRegistry(max_per_scope=max_per_scope)
+    elif _TOPIC_REGISTRY.max_per_scope != max_per_scope:
+        _TOPIC_REGISTRY = TopicRegistry(max_per_scope=max_per_scope)
+    return _TOPIC_REGISTRY
+
+
+def _canonicalize_topic_text(topic_text: Any) -> str:
+    text = str(topic_text or "").strip()
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", text)
+
+
+@lru_cache(maxsize=1024)
+def _normalize_topic_text_cached(
+    canonical_text: str,
+    registry_enabled: bool,
+    registry_override: bool,
+) -> TopicNormalization:
+    normalizer = get_topic_normalizer()
+    normalized = normalizer.normalize_event({"summary": canonical_text, "topic_id": canonical_text})
+    if registry_enabled:
+        normalized = apply_topic_registry(normalized)
+        if not registry_override:
+            raw_topic_id = str(normalized.get("topic_id_raw") or "").strip()
+            if raw_topic_id:
+                normalized["topic_id"] = raw_topic_id
+
+    topic_id = str(normalized.get("topic_id") or canonical_text).strip() or canonical_text
+    topic_path = str(normalized.get("topic_path") or "_uncategorized/general").strip() or "_uncategorized/general"
+    tags = tuple(str(x).strip() for x in (normalized.get("tags") or []) if str(x).strip())
+    keywords = tuple(str(x).strip() for x in (normalized.get("keywords") or []) if str(x).strip())
+    tags_vocab_version = str(normalized.get("tags_vocab_version") or "").strip() or None
+    return TopicNormalization(
+        topic_text=canonical_text,
+        topic_id=topic_id,
+        topic_path=topic_path,
+        tags=tags,
+        keywords=keywords,
+        tags_vocab_version=tags_vocab_version,
+    )
+
+
+def normalize_topic_text(topic_text: str) -> TopicNormalization:
+    """Normalize free-text topic input for query-time APIs (LRU cached)."""
+    return _normalize_topic_text_cached(
+        _canonicalize_topic_text(topic_text),
+        _topic_registry_enabled(),
+        _topic_registry_override_topic_id(),
+    )
+
+
+# Expose cache controls for tests/debugging while keeping canonicalization wrapper.
+normalize_topic_text.cache_info = _normalize_topic_text_cached.cache_info  # type: ignore[attr-defined]
+normalize_topic_text.cache_clear = _normalize_topic_text_cached.cache_clear  # type: ignore[attr-defined]

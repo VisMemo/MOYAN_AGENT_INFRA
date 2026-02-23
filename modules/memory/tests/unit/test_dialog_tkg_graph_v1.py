@@ -97,6 +97,106 @@ def test_dialog_graph_upsert_v1_includes_knowledge_from_facts() -> None:
     assert any(e.rel_type == "CONTAINS" and e.src_type == "TimeSlice" and e.dst_type == "Knowledge" for e in req.edges)
 
 
+def test_dialog_graph_upsert_v1_consumes_llm_participants_and_fact_mentions() -> None:
+    turns = [
+        {"dia_id": "D1:1", "speaker": "Alice", "text": "I met Bob and discussed Carol's timeline.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
+        {"dia_id": "D1:2", "speaker": "Assistant", "text": "Understood.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
+    ]
+    events = [
+        {
+            "summary": "Alice discusses project timeline with Bob",
+            "event_type": "Atomic",
+            "source_turn_ids": ["D1:1"],
+            "evidence_status": "mapped",
+            "event_confidence": 0.9,
+            "participants": ["Alice", "Bob", " Bob "],  # duplicate + overlap with speaker
+        }
+    ]
+    facts = [
+        {
+            "op": "ADD",
+            "type": "fact",
+            "statement": "Bob and Carol are involved in the project timeline discussion.",
+            "source_sample_id": "sess-mentions",
+            "source_turn_ids": ["D1:1"],
+            "mentions": ["Bob", "Carol", "Carol"],
+        }
+    ]
+    build = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-mentions",
+        user_tokens=["u:alice"],
+        turns=turns,
+        memory_domain="dialog",
+        facts_raw=facts,
+        events_raw=events,
+        reference_time_iso="2025-01-01T00:00:00+00:00",
+        turn_interval_seconds=60,
+    )
+
+    req = build.request
+    entity_by_name = {str(getattr(ent, "name", "")): str(getattr(ent, "id", "")) for ent in req.entities}
+    assert "Alice" in entity_by_name
+    assert "Bob" in entity_by_name
+    assert "Carol" in entity_by_name
+
+    ev_id = str(req.events[0].id)
+    fact_id = str(req.knowledge[0].id)
+    bob_id = entity_by_name["Bob"]
+    carol_id = entity_by_name["Carol"]
+    alice_id = entity_by_name["Alice"]
+
+    # Event participants are consumed into Event-[INVOLVES]->Entity.
+    assert any(e.rel_type == "INVOLVES" and str(e.src_id) == ev_id and str(e.dst_id) == bob_id for e in req.edges)
+
+    # Speaker overlap ("Alice" in participants) should not create a duplicate INVOLVES edge.
+    alice_event_involves = [
+        e for e in req.edges if e.rel_type == "INVOLVES" and str(e.src_id) == ev_id and str(e.dst_id) == alice_id
+    ]
+    assert len(alice_event_involves) == 1
+
+    # Knowledge mentions are consumed into Knowledge-[MENTIONS]->Entity.
+    assert any(e.rel_type == "MENTIONS" and str(e.src_type) == "Knowledge" and str(e.src_id) == fact_id and str(e.dst_id) == bob_id for e in req.edges)
+    assert any(e.rel_type == "MENTIONS" and str(e.src_type) == "Knowledge" and str(e.src_id) == fact_id and str(e.dst_id) == carol_id for e in req.edges)
+
+    # graph_ids should include non-speaker entities as well (mainline participants/mentions).
+    assert bob_id in [str(x) for x in (build.graph_ids.get("entity_ids") or [])]
+    assert carol_id in [str(x) for x in (build.graph_ids.get("entity_ids") or [])]
+
+
+def test_dialog_graph_upsert_v1_entity_id_is_case_insensitive_across_requests() -> None:
+    build_speaker = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-a",
+        user_tokens=["u:alice"],
+        turns=[{"dia_id": "D1:1", "speaker": "Bob", "text": "hello"}],
+        memory_domain="dialog",
+        reference_time_iso="2025-01-01T00:00:00+00:00",
+        turn_interval_seconds=60,
+    )
+    bob_speaker = next(ent for ent in build_speaker.request.entities if str(getattr(ent, "name", "")) == "Bob")
+
+    build_participant = build_dialog_graph_upsert_v1(
+        tenant_id="t",
+        session_id="sess-b",
+        user_tokens=["u:alice"],
+        turns=[{"dia_id": "D2:1", "speaker": "Alice", "text": "I met bob."}],
+        memory_domain="dialog",
+        events_raw=[
+            {
+                "summary": "Alice met bob",
+                "source_turn_ids": ["D2:1"],
+                "participants": ["bob"],
+            }
+        ],
+        reference_time_iso="2025-01-02T00:00:00+00:00",
+        turn_interval_seconds=60,
+    )
+    bob_participant = next(ent for ent in build_participant.request.entities if str(getattr(ent, "name", "")) == "bob")
+
+    assert str(bob_speaker.id) == str(bob_participant.id)
+
+
 def test_dialog_graph_upsert_v1_maps_multi_session_turn_ids() -> None:
     turns = [
         {"dia_id": "D1:1", "speaker": "User", "text": "alpha"},

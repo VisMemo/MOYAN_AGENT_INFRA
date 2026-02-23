@@ -3436,3 +3436,729 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 - Test:
   - `PYTHONPATH=. python modules/memory/scripts/phase5/build_locomo_ground_truth.py --tenant-id locomo_bench_phase5 --user-token locomo_user_conv-26 --output-dir modules/memory/data/phase5/ground_truth/locomo_conv26_phase5`
   - `PYTHONPATH=. python modules/memory/scripts/phase5/eval_entity_profile.py --input modules/memory/data/phase5/ground_truth/locomo_conv26_phase5/entity_profile.jsonl --base-url http://127.0.0.1:8000 --tenant-id locomo_bench_phase5 --output modules/memory/outputs/phase5/locomo_conv26_phase5/entity_profile_report.json`
+
+---
+
+## 120. C9 Rewrite Phase 0 回补：GraphService/Neo4jStore 地基补齐（2026-02-21）
+
+- Why:
+  - 进入 `rewrite/memory-from-c9` 后，需要先补齐 feature 分支 c9 之后依赖的底层查询能力，作为 Explain 与语义解析链路的前置地基。
+  - 本阶段目标是“只补能力，不破坏现有行为”：新增方法参数全部可选、缺失方法时安全降级。
+
+- What:
+  - `modules/memory/application/graph_service.py`
+  - 新增 `list_events_by_ids`、`list_entities_by_ids`、`expand_neighbors`、`event_id_by_logical_id`。
+  - 增强 `resolve_entities`，新增可选参数 `user_ids`、`memory_domain` 并向下透传。
+  - 对可选 store 方法使用 `getattr + callable` 容错（方法缺失时返回空结果）。
+  - `modules/memory/infra/neo4j_store.py`
+  - 增强 `query_entities_by_name`，新增 user/domain 过滤参数并注入 fulltext/contains 两条查询路径。
+  - 新增 `query_entities_by_ids`（含 user/domain 过滤、按输入 ID 顺序返回、name 兜底）。
+  - 新增 `query_event_id_by_logical_id`（logical_event_id -> event_id 映射）。
+  - 新增单测：
+  - `modules/memory/tests/unit/test_graph_service_phase0_methods.py`
+  - `modules/memory/tests/unit/test_neo4j_phase0_methods.py`
+
+- Test:
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_graph_service_phase0_methods.py modules/memory/tests/unit/test_neo4j_phase0_methods.py`
+  - 结果：`9 passed`
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests`
+  - 结果：`483 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 总体目标（从 c9 干净重写并逐步回补）: Phase 0 已完成，提供后续 Phase 1/2 所需底层能力。
+  - 阶段目标（兼容优先）: 满足。新增参数均为可选，旧调用路径不受影响，且全测通过。
+  - 质量目标（代码整洁）: 满足。新增逻辑集中在 service/store 层，不引入路由重复，不改动对外接口语义。
+
+- 外部接口/SDK 变更:
+  - 本阶段无新增或变更对外 HTTP API/SDK 契约。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 无需更新。
+
+---
+
+## 121. C9 Rewrite P0（Infra-only）：Explain 端点 + Topic 文本归一化函数（2026-02-21）
+
+- Why:
+  - 按新架构边界（Infra 只做确定性能力，复杂语义解析交给 Agentic ADK），优先补齐高价值、低风险的原子能力：
+    - `POST /memory/v1/explain`（事件证据链溯源）
+    - `normalize_topic_text`（统一 topic 文本归一化入口，便于多个 v1 接口复用）
+  - 避免在 Infra 层引入复杂自然语言事件解析链路，保持 API 简洁稳定。
+
+- What:
+  - `modules/memory/application/topic_normalizer.py`
+  - 新增 `TopicNormalization` 数据结构（`topic_id/topic_path/tags/keywords/tags_vocab_version`）。
+  - 新增 `normalize_topic_text(topic_text)`（LRU 缓存，`maxsize=1024`）。
+  - 保留 `TopicNormalizer` / `normalize_events` 既有行为不变；新增函数通过包装现有规则引擎实现。
+  - `modules/memory/api/server.py`
+  - 新增 `ExplainBody` 与 `POST /memory/v1/explain`（仅支持 `event_id`，复用 `graph_svc.explain_event_evidence`）。
+  - 将 `topic-timeline / quotes / time-since` 三个接口中的重复 `TopicNormalizer().normalize_event(...)` 逻辑改为统一调用 `normalize_topic_text`。
+  - 新增/更新单测：
+  - `modules/memory/tests/unit/test_memory_explain.py`
+  - `modules/memory/tests/unit/test_topic_normalizer.py`（补 `normalize_topic_text` 结构与缓存测试）
+
+- Test:
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_topic_normalizer.py modules/memory/tests/unit/test_memory_explain.py modules/memory/tests/unit/test_memory_topic_timeline.py modules/memory/tests/unit/test_memory_quotes.py modules/memory/tests/unit/test_memory_time_since.py`
+  - 结果：`17 passed`
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests`
+  - 结果：`488 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。新增能力均为确定性原子接口/工具，不包含 Agentic 语义规划逻辑。
+  - 阶段目标（P0 高价值低风险）: 满足。Explain 已对外可用；topic 文本归一化入口抽象完成并接入 3 个现有接口。
+  - 质量目标（代码整洁）: 满足。减少了 `server.py` 中重复归一化代码路径，未引入额外路由别名或复杂开关。
+
+- 外部接口/SDK 变更:
+  - 新增对外 HTTP 接口：`POST /memory/v1/explain`（`memory.read`）。
+  - 已同步更新根目录文档：
+    - `SDK使用说明.md`
+    - `开发者API 说明文档.md`
+
+---
+
+## 122. C9 Rewrite P1（Infra-only）：TopicRegistry 确定性 Key（无相似合并）接入写入/查询归一化（2026-02-21）
+
+- Why:
+  - 在不把复杂语义解析下沉到 Infra 的前提下，先解决“同一 topic 文本大小写/空格漂移导致 `topic_id` 碎片化”的数据质量问题。
+  - 为后续 ADK 查询提供更稳定的 `topic_id`，同时保证写入侧 `normalize_events` 与查询侧 `normalize_topic_text` 产出一致。
+
+- What:
+  - `modules/memory/application/topic_normalizer.py`
+  - 新增 `TopicRegistry`（进程内、按 `tenant_id::memory_domain` 分桶、LRU 风格容量裁剪）。
+  - 新增 deterministic canonical key 生成：`build_topic_canonical_key(event)`。
+  - 新增 `apply_topic_registry(event)`，在 `normalize_events()` 中接入（写入前统一处理）。
+  - `normalize_topic_text()` 同步接入 TopicRegistry 规则，确保查询侧与写入侧 topic_id 对齐。
+  - 默认行为：
+    - `MEMORY_TOPIC_REGISTRY_ENABLED=true`
+    - `MEMORY_TOPIC_REGISTRY_OVERRIDE_TOPIC_ID=true`
+    - `MEMORY_TOPIC_REGISTRY_MAX_PER_SCOPE=2000`
+  - 迁移缓冲字段：
+    - 保留 `topic_id_raw`（当原始 topic_id 存在时）
+    - 附加 `topic_registry_key` / `topic_registry_source` 便于观测
+  - 本阶段明确不做：
+    - Jaccard/语义相似合并
+    - 持久化 registry（仅进程内）
+
+- Test:
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_topic_normalizer.py modules/memory/tests/unit/test_memory_topic_timeline.py modules/memory/tests/unit/test_memory_quotes.py modules/memory/tests/unit/test_memory_time_since.py`
+  - 结果：`16 passed`
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests`
+  - 结果：`490 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。该能力是写入/查询归一化增强，不引入 Agentic 规划逻辑。
+  - 阶段目标（干净地提升 topic 数据稳定性）: 满足。通过 deterministic key 先统一大小写/空格差异，且读写侧对齐。
+  - 风险控制: 满足。相似合并与持久化均未引入；保留 `topic_id_raw` 便于后续观测和回滚策略设计。
+
+- 外部接口/SDK 变更:
+  - 无新增 HTTP 路由或 SDK 方法。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 123. C9 Rewrite P2（Infra-only）：Mention 抽取（Shadow/默认关闭）接入 session_write 图增强（2026-02-21）
+
+- Why:
+  - 在不引入 Agentic NER 的前提下，先提供一层低成本、可灰度的 mention 增强能力，提高 Event/Entity 图谱覆盖率上限。
+  - 采用“默认关闭 + shadow/写入双开关”策略，避免规则误判直接污染生产图谱。
+
+- What:
+  - `modules/memory/session_write.py`
+  - 新增规则型 mention 抽取（英文专名词 + 中文姓名规则，带 stopwords 过滤）。
+  - 新增 `_augment_tkg_with_mentions(...)`，在 `build_dialog_graph_upsert_v1(...)` 之后、`graph_upsert_v0` 之前增强 `tkg_build.request`：
+    - `UtteranceEvidence -[MENTIONS]-> Entity`
+    - `Event -[INVOLVES]-> Entity`（基于已有 `Event -[SUPPORTED_BY]-> UtteranceEvidence` 链路回填）
+  - 新增稳定 mention entity ID（跨 session 可复用，按 `tenant/domain/user_tokens/name` 生成）。
+  - 增加 trace 输出 `trace["mention_entity"]`，记录候选数/新增实体数/新增边数。
+  - 开关（默认安全关闭）：
+    - `MENTION_ENTITY_ENABLED=false`（开启写图）
+    - `MENTION_ENTITY_SHADOW=false`（仅统计不写图）
+    - `MENTION_ENTITY_MAX_PER_UTTERANCE=8`
+  - 顺手修复：`session_write.py` 补充缺失的 `import os`（原文件在 state 更新逻辑中已使用 `os.getenv`）。
+
+- Test:
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_session_write_graph_upsert.py`
+  - 结果：`6 passed`
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_session_write_api.py modules/memory/tests/unit/test_dialog_tkg_graph_v1.py`
+  - 结果：`12 passed`
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests`
+  - 结果：`492 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。仅做规则型图增强和原子边写入，不做复杂语义解析/规划。
+  - 阶段目标（可灰度、默认安全）: 满足。默认不启用写入；可先用 shadow 模式观测候选质量。
+  - 风险控制: 满足。通过开关隔离写图副作用，并保留 trace 指标支持后续精度评估。
+
+- 外部接口/SDK 变更:
+  - 无新增 HTTP 路由或 SDK 方法。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 124. 文档对齐修订：Explain / Mention 能力说明与 API 契约校准（2026-02-22）
+
+- Why:
+  - 用户要求核验 `Explain` / `Mention` 的产品化理解是否与当前实现一致，并修正文档中的超前描述或不精确表述。
+  - `Explain` 已对外开放为 `/memory/v1/explain`，需要确保开发者文档中的 Request/Response 与代码真实契约一致。
+
+- What:
+  - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆API架构决议与用户故事_v1.md`
+  - 修正 `4.6 / 4.11` 中 Explain 的描述：
+    - 去除未实现参数（`max_evidence` / `include_knowledge`）
+    - 明确当前输入为 `event_id + debug`
+    - 明确 `found=false` 的稳定空结构返回语义（`200`）
+    - 将“推理步骤”表述收敛为“结构化证据链/关联知识”
+  - 修正 `4.14` 中 Mention 的描述措辞：
+    - 避免“每个人名都能被关联”的过度承诺，改为“规则命中时覆盖率提升”
+    - 补充 stopwords/self-mention 过滤等实现细节
+  - 修正 3.1 小节 `语义记忆查询族` 数量文字与表格不一致（`7` -> `10`）
+  - `开发者API 说明文档.md`
+  - 校准 `/memory/v1/explain` 的 Request/Response 说明：
+    - 明确当前仅支持 `event_id`、`debug`
+    - 增补 Response 字段表（`found/event_id/event/.../knowledge/trace`）
+    - 增补空输入/未命中时 `200 + found=false` 行为说明
+    - 明确自然语言事件解析不属于该接口职责（由 ADK 层完成）
+  - 顺手修正 `5.22` 开头的过期说明（不再描述为仅开放 topic-timeline）。
+
+- Test / Verification:
+  - 文档对齐型变更，无代码行为修改。
+  - 采用“代码对照核验”方式确认契约一致性：
+    - `modules/memory/api/server.py` (`ExplainBody`, `POST /memory/v1/explain`)
+    - `modules/memory/session_write.py` (Mention 开关、shadow 模式、trace 字段、边类型)
+    - `modules/memory/tests/unit/test_memory_explain.py`
+    - `modules/memory/tests/unit/test_session_write_graph_upsert.py`
+
+- 目标符合性评估:
+  - 满足。文档已与当前实现对齐，避免后续 ADK/产品设计基于错误接口假设施工。
+
+- 外部接口/SDK 变更:
+  - 无接口行为变更（仅文档修订）。
+  - 根目录 `开发者API 说明文档.md` 已更新；`SDK使用说明.md` 本轮无需变更。
+
+---
+
+## 125. 文档契约重建：`开发者API 说明文档.md` 第 5.22 节（Memory v1）全段重写并与 `server.py` 对齐（2026-02-22）
+
+- Why:
+  - `开发者API 说明文档.md` 的 `5.22` 段存在历史残留表格碎片与缺失字段，已不足以作为开发者/内部技术人员/产品经理的统一对齐手册。
+  - 用户明确要求该文档“绝对准确和一致”，因此需按代码真实契约重建 `5.22` 全段，而非局部修补。
+
+- What:
+  - `开发者API 说明文档.md`
+  - 将 `5.22` 整段重建为 `10` 个 `/memory/v1/*` 端点的完整说明：
+    - `GET /memory/v1/entities`
+    - `GET /memory/v1/topics`
+    - `POST /memory/v1/resolve-entity`
+    - `GET /memory/v1/state/properties`
+    - `POST /memory/v1/topic-timeline`
+    - `POST /memory/v1/entity-profile`
+    - `POST /memory/v1/quotes`
+    - `POST /memory/v1/relations`
+    - `POST /memory/v1/time-since`
+    - `POST /memory/v1/explain`
+  - 为每个端点补齐/校准：
+    - 输入（Query / Body）字段表、默认值、clamp 行为
+    - 返回体字段表（含可选字段与条件返回）
+    - 当前实现特有行为（空输入/未命中/歧义候选/AND 语义/保留字段未生效）
+    - 错误/熔断/超时语义（`400/503/504`）
+  - 清理 `5.22` 内历史损坏片段（孤立表格行），恢复 `5.22 -> 5.23` 章节结构连续性。
+
+- Test / Verification:
+  - 文档对齐型变更，无代码行为修改。
+  - 逐项对照 `modules/memory/api/server.py` 完成核验：
+    - 请求模型：`TopicTimelineBody / EntityProfileBody / QuotesBody / RelationsBody / ExplainBody / ResolveEntityBody / TimeSinceBody`
+    - 端点 handler：`/memory/v1/entities|topics|resolve-entity|state/properties|topic-timeline|entity-profile|quotes|relations|time-since|explain`
+    - 辅助函数：`_quotes_from_bundle`, `_resolve_entity_candidates`, `_missing_core_requirements`, `_gate_high_cost`
+  - 文档结构校验：
+    - 确认 `5.22` 段无残留损坏表格碎片
+    - 确认 `5.23` 起始章节衔接正常
+
+- 目标符合性评估:
+  - 满足。`开发者API 说明文档.md` 的 `5.22` 段已恢复为可执行、可验证、可对齐的契约文档。
+  - 风险控制：通过逐 handler 对照，避免“文档超前于实现”或“遗漏可选字段/特殊行为”。
+
+- 外部接口/SDK 变更:
+  - 无接口行为变更（仅文档重写）。
+  - 根目录 `开发者API 说明文档.md` 已更新；`SDK使用说明.md` 本轮无需变更。
+
+---
+
+## 126. 文档复核（Claude 审查意见）：`5.22 resolve-entity / explain` 细节措辞收紧（2026-02-22）
+
+- Why:
+  - 针对外部复核意见（Claude）再次核验 `5.22` 中 `resolve-entity` 与 `explain` 的契约说明，确认是否存在措辞误导。
+  - 用户强调 `开发者API 说明文档.md` 是开发/产品/技术对齐手册，需要持续提高表述精度。
+
+- What:
+  - `开发者API 说明文档.md`
+  - `5.22.3 /memory/v1/resolve-entity`
+    - 将 `candidates` 字段说明收紧为：
+      - 歧义时返回候选列表（通常非空）
+      - 非歧义时通常省略
+      - 空白 `name` 为特例，返回空数组
+  - `5.22.10 /memory/v1/explain`
+    - 补充说明本端点为轻量级图遍历接口，当前实现不经过高成本熔断（不调用 `_gate_high_cost`）
+
+- Test / Verification:
+  - 文档对齐型变更，无代码行为修改。
+  - 复核依据：
+    - `modules/memory/api/server.py` 中 `memory_resolve_entity()`、`_resolve_entity_candidates()`、`memory_explain()`、`_gate_high_cost()`
+
+- 目标符合性评估:
+  - 满足。消除了 `candidates` 字段与 explain 熔断行为的潜在误读点，进一步提升文档作为统一契约手册的可靠性。
+
+- 外部接口/SDK 变更:
+  - 无接口行为变更（仅文档措辞优化）。
+  - 根目录 `开发者API 说明文档.md` 已更新；`SDK使用说明.md` 本轮无需变更。
+
+---
+
+## 127. Mention Shadow 评估准备（Phase A / 无 DB）：离线候选统计脚本 + Runbook（2026-02-22）
+
+- Why:
+  - 后续计划已确认先做 `Mention shadow` 质量评估，再决定是否进入灰度写图。
+  - 为避免过早启动 `Neo4j + Qdrant`，先提供一个不依赖数据库的离线评估入口，快速量化规则型 mention 候选质量。
+
+- What:
+  - 新增离线统计脚本：`modules/memory/scripts/mention_shadow_candidate_report.py`
+    - 复用 `session_write.py` 中的规则提取器 `_extract_mention_candidates(...)`
+    - 支持输入格式：
+      - `locomo10`（LoCoMo 原始 `locomo10.json`）
+      - `turns_json`（`[{"text":...}]` 或 `{"turns":[...]}`）
+      - `turns_jsonl`（每行一条 utterance）
+    - 输出内容：
+      - `summary`（命中率、候选数、密度等）
+      - `top_candidates`（高频候选）
+      - `examples`（人工抽样样本）
+  - 新增评估 runbook：`modules/memory/docs/operations/mention_shadow_eval_runbook.md`
+    - 明确阶段划分：
+      - Phase A：离线评估（无 DB）
+      - Phase B：端到端 shadow（需 `Neo4j + Qdrant`）
+      - Phase C：灰度写图（需 `Neo4j + Qdrant`）
+    - 定义指标与建议阈值（推进/回滚条件）
+    - 提供执行命令模板与环境变量示例
+
+- Test:
+  - 离线脚本 smoke（无数据库）：
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && python modules/memory/scripts/mention_shadow_candidate_report.py --input <tmp_turns.json> --format turns_json --example-limit 5 --topk 10`
+  - 结果：脚本正常输出 `summary` 与 `top_candidates_preview`（本地 3 条样本，命中 `Bob/Google/张三/李四`）
+  - LoCoMo `conv-26` 离线统计（无数据库）：
+  - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && python modules/memory/scripts/mention_shadow_candidate_report.py --input benchmark/data/locomo/raw/locomo10.json --format locomo10 --sample-id conv-26 --example-limit 20 --topk 50 --output modules/memory/outputs/mention_shadow/locomo_conv26_report.json`
+  - 结果（摘要）：
+    - `utterances_total=419`
+    - `utterances_with_mentions=413`（命中率 `0.98568`）
+    - `candidates_total=1280`
+    - `avg_candidates_per_nonempty_utterance=3.054893`
+    - `max_candidates_per_utterance=8`
+  - 高频候选预览显示明显英文代词/语气词噪声（如 `It / Wow / What / That / We / You`），说明进入 Phase B 前应先收紧英文 stopwords / 规则边界。
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。当前仅做 Mention 质量评估准备，不引入新的语义解析能力到 Infra。
+  - 阶段目标（先评估质量再决定是否灰度）: 满足。已形成“不起库先评估”的可执行路径与阈值框架。
+  - 风险控制: 满足。明确仅在进入 Phase B / C 时才需要启动 `Neo4j + Qdrant`；当前离线结果已暴露噪声问题，避免过早进入端到端阶段。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 契约变更。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 128. Mention 路线调整（系统工程收敛）：删除规则 shadow 旁路，改为接通 LLM 主链路 `participants/mentions` 建边（2026-02-22）
+
+- Why:
+  - 复盘确认：Stage3 统一抽取器（LLM）已输出 `events[].participants` 与 `knowledge[].mentions`，真正断点在图构建层未消费这些字段。
+  - 为避免长期保留规则型 mention shadow 旁路（额外启发式、不必要开关与运维复杂度），按“修主管线优先”的原则，直接补全主链路消费与建边。
+  - 用户明确要求保持系统简洁、避免引入垃圾和无用代码。
+
+- What:
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 接通 `events_raw[].participants`：
+      - 规范化/去重 participant 名称
+      - 复用或创建 `Entity(PERSON)`（同 session scope 稳定 ID）
+      - 写入 `Event -[INVOLVES]-> Entity` 边（来源标记 `dialog_tkg_unified_extractor_v1`）
+      - 与 speaker 派生 `INVOLVES` 去重，避免重复边
+    - 接通 `facts_raw[].mentions`（即 unified extractor 的 `knowledge[].mentions`）：
+      - 规范化/去重 mention 名称
+      - 复用或创建 `Entity(PERSON)`
+      - 写入 `Knowledge -[MENTIONS]-> Entity` 边（来源标记 `dialog_tkg_unified_extractor_v1`）
+    - `graph_ids["entity_ids"]` 从“仅 speaker entities”扩展为“本次请求所有 entities”（包含 participants/mentions 衍生实体）
+  - `modules/memory/session_write.py`
+    - 删除规则型 mention 旁路实现（文本 regex 抽取 + shadow/write 双开关 + trace 注入）
+    - 删除 `session_write` 中对 `_augment_tkg_with_mentions(...)` 的调用
+    - 写入主链路恢复为：`LLM抽取 -> build_dialog_graph_upsert_v1 -> graph_upsert`
+  - 清理同日新增的旁路资产（避免误导后续施工）：
+    - 删除 `modules/memory/scripts/mention_shadow_candidate_report.py`
+    - 删除 `modules/memory/docs/operations/mention_shadow_eval_runbook.md`
+    - 删除临时离线报告产物 `modules/memory/outputs/mention_shadow/locomo_conv26_report.json`
+  - `modules/memory/docs/C9_REWRITE_MIGRATION_MEMO.md`
+    - mention 相关章节改写为“主链路消费 LLM `participants/mentions`”
+    - 去除对规则 shadow / 环境变量开关的规划描述
+
+- Test:
+  - 语法检查：
+    - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && python -m py_compile modules/memory/session_write.py modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 结果：通过
+  - 针对性单测：
+    - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests/unit/test_dialog_tkg_graph_v1.py modules/memory/tests/unit/test_session_write_graph_upsert.py`
+    - 结果：`12 passed`
+  - 全量测试：
+    - `cd MOYAN_AGENT_INFRA && source .venv/bin/activate && pytest -q modules/memory/tests`
+    - 结果：`492 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。仅补全 LLM 主链路的图消费与建边，不把复杂语义解析下沉到 Infra。
+  - 代码整洁目标: 满足。移除规则型 mention 旁路与 shadow 资产，减少启发式分支和开关复杂度。
+  - 产品/业务价值目标: 满足。事件参与者与知识 mention 终于进入图结构，可被 explain / 图查询链路消费。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 契约变更（均为写入主链路内部实现调整）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 129. 文档对齐：`语义记忆API架构决议与用户故事_v1.md` 同步主链路 Mention 实现（2026-02-22）
+
+- Why:
+  - `modules/memory/domain/dialog_tkg_graph_v1.py` 已改为主链路消费 LLM `events[].participants` / `knowledge[].mentions` 建边，原架构决议文档仍描述为“规则型 mention shadow（默认关）”，与当前实现不一致。
+  - 该文档是产品/研发/内部技术对齐手册，需保持与代码状态一致，避免后续按错误路线继续施工。
+
+- What:
+  - 更新 `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆API架构决议与用户故事_v1.md`
+    - `2.4` 决议表：Mention 改为“主链路消费 LLM participants/mentions”
+    - `4.10` 场景链：将“规则 Mention 边”改为 `INVOLVES / MENTIONS` 关联边（主链路消费）
+    - `4.14` 整段重写：从“规则 shadow 路线”改为“图建造工厂消费 LLM 输出并建边”
+    - `6` 路线图 Phase 3：状态改为“主链路已接通”
+  - 保留 Explain 端点描述（已与当前 `/memory/v1/explain` 实现一致）
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 使用 `rg` 复核，确认文档中已无 `MENTION_ENTITY_*` / `shadow` 的旧实现描述残留
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。文档明确 Mention 属于 Infra 图建造主链路消费，不再误导为规则旁路。
+  - 文档对齐目标: 满足。产品视角描述与当前代码实现一致。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 契约变更。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 130. Agent 可用性评估沉淀：`/memory/v1/*` + `/memory/state/*` 的 ADK 改造遵循文档（2026-02-22）
+
+- Why:
+  - 用户明确要求将“按 Agent 可用性评估 API + 针对性改造建议”沉淀为正式文档，作为后续 Agent 开发与 API/ADK 改造的统一遵循。
+  - 当前 `开发者API 说明文档.md` 侧重 HTTP 契约，缺少“哪些接口可直接做 Agent 工具、哪些必须语义封装”的分层指导。
+
+- What:
+  - 新增文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`
+  - 文档内容包括：
+    - Infra / ADK / Agent 的分层原则（不把复杂语义解析塞回 Infra）
+    - `/memory/v1/*` 与 `/memory/state/*` 逐项 Agent 可用性评估（18 个路由）
+    - ADK/SDK/MCP 语义门面建议（收敛成 8~10 个语义工具）
+    - 错误归一化、歧义处理、轻重查询策略
+    - 对 `开发者API 说明文档.md` 的 P0/P1 补齐建议（尤其 5.23 状态接口）
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 本次评估依据为：
+    - `开发者API 说明文档.md` 第 `5.22 / 5.23` 节
+    - `modules/memory/api/server.py` 当前请求模型与 handler
+    - `modules/memory/application/graph_service.py` / `modules/memory/infra/neo4j_store.py` 状态接口返回结构
+
+- 目标符合性评估:
+  - 总体目标（Infra/ADK 分层）: 满足。文档明确“语义调用方式”应落在 ADK/SDK/MCP 门面层，而非回退到 Infra 复杂语义解析。
+  - 施工指导目标: 满足。已形成可直接用于后续 Agent 开发和 API/ADK 改造排期的依据文档。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 契约变更（本轮仅新增遵循文档）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮未修改。
+
+---
+
+## 131. 文档补充：检索路径分层（图过滤 / 图检索 / Retrieval-RAG）与 ADK 选路原则（2026-02-22）
+
+- Why:
+  - 用户提出关键问题：哪些能力能用 `topic/tag/keywords` 低成本过滤，哪些需要关键词图检索或 Retrieval/RAG；以及 Agent 是否“都用图检索”。
+  - 该问题直接影响后续 ADK 工具选路、成本控制和观测设计，需沉淀到遵循文档中，避免后续实现时混淆“图过滤 / 图检索 / RAG”边界。
+
+- What:
+  - 更新文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`
+  - 新增 `3.3 检索路径分层与选路原则（图过滤 / 图检索 / Retrieval-RAG）`，明确：
+    - 三类路径的定义与使用边界
+    - 当前可直接使用 `topic_id/topic_path/tags/keywords` 低成本过滤的核心对象为 `Event`
+    - `UtteranceEvidence / Knowledge / Entity` 多数通过“先筛 Event 再展开”间接受益
+    - `/memory/v1/topic-timeline`、`/memory/v1/quotes`、`/memory/v1/time-since` 为 graph-first + retrieval fallback
+    - `/memory/state/*` 为独立图查询链（不走 topic/tag，也不走 retrieval）
+    - ADK 工具层应记录 `graph_filter / graph_search / retrieval_rag` 来源模式，便于性能与质量分析
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 依据代码核验：
+    - `modules/memory/api/server.py`（`topic-timeline / quotes / time-since / retrieval / graph_search` 路由分支）
+    - `modules/memory/application/graph_service.py`（`topic_timeline` 分派）
+    - `modules/memory/infra/neo4j_store.py`（`query_events_by_topic` 的 `topic_id/topic_path/tags/keywords` 过滤条件）
+
+- 目标符合性评估:
+  - 架构边界目标: 满足。文档明确区分 Memory API、图检索、Retrieval/RAG 的产品边界与实现桥接关系。
+  - ADK 施工指导目标: 满足。新增选路原则与可观测要求，可直接用于后续工具编排设计。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 契约变更（本轮仅文档补充）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 132. ADK 设计阶段启动：状态接口契约补齐（5.23）+ 阶段目标与实施思路文档（2026-02-22）
+
+- Why:
+  - 用户确认进入“ADK 设计阶段”，要求先补齐工作主线中的 P0 前置项：逐 API 做 ADK 使用设计前，需先补全状态接口契约（避免字段猜测），并落一份 ADK 设计阶段的顶层目标与实施思路。
+  - `开发者API 说明文档.md` 第 `5.23` 节此前存在返回体描述过于简略、重复小节等问题，会直接拖慢 ADK 语义工具设计与实现。
+
+- What:
+  - 更新 `开发者API 说明文档.md` 第 `5.23` 节（状态记忆）：
+    - 新增通用约定（`tenant_id` 来源、`subject_id/property` 语义、时间解析容错、节点属性透传约定）
+    - 为 `current / at_time / changes / what-changed / time-since / pending/list / pending/approve / pending/reject` 补齐请求/返回字段与错误语义
+    - 明确 `404 state_not_found / pending_state_not_found` 行为
+    - 明确 `changes/what-changed/time-since` 的 `start_iso/end_iso` 解析失败按 `null` 处理
+    - 删除重复的 `what-changed / time-since` 小节
+  - 新增 ADK 设计阶段顶层规划文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/ADK语义工具与AgenticAPI设计阶段目标与实施思路_v1.md`
+    - 内容覆盖：阶段目标、边界、实施思路、工具设计模板、交付物、分阶段 TODO、风险控制
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 契约核验依据：
+    - `modules/memory/api/server.py`（状态端点请求模型与 handler 返回逻辑）
+    - `modules/memory/application/graph_service.py`（状态服务透传/审批返回结构）
+    - `modules/memory/infra/neo4j_store.py`（`State`/`PendingState` 常见节点属性与时间字段转换）
+    - `modules/memory/tests/unit/test_memory_state_endpoints.py`（端点行为 smoke）
+
+- 目标符合性评估:
+  - ADK 设计阶段启动目标: 满足。已完成 P0 契约补齐，并形成阶段性顶层规划文档。
+  - 文档对齐目标: 满足。`5.23` 状态接口文档与当前代码行为的关键点（返回 envelope / 错误语义 / 时间解析容错）已对齐。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 行为变更（本轮仅文档修订与规划文档新增）。
+  - 根目录 `SDK使用说明.md` 本轮无需更新。
+
+---
+
+## 133. 文档升级（评审反馈落地）：`语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md` 从“评估报告”升级为“执行规范主文档”（2026-02-22）
+
+- Why:
+  - 用户对逐 API Agent 可用性评估提出关键评审：当前文档方法论正确，但仍停留在“问题清单”层面，尚不足以作为 ADK 实现阶段的可执行规范。
+  - 用户明确要求先把该文档明确为“每个 API 的产品化和 ADK 语义调用方案”主文档，后续再据此改造 API 与实现 ADK。
+
+- What:
+  - 升级文档定位与版本说明（`v1.1`）：
+    - 明确该文档同时承担“逐 API 产品化与 ADK 语义调用执行规范”的角色
+  - 新增规范化章节：
+    - `3.4` 文档角色升级（评估索引层 + 详细规范层）
+    - `3.5` 逐 API 执行规范模板（统一 8+1 项：工具签名/调用链/输出映射/边界行为/预算等）
+    - `3.6` 评级修订（基于评审意见）
+    - `6.3` 全量 API 返回体上下文预算分级（S/M/L/XL）
+    - `6.4` 首批详细可执行规范示范（`resolve-entity` 内部辅助定位、`memory_get_entity_profile`、`memory_get_time_since`）
+    - `6.5` 全量 API 详细规范覆盖计划（18 个接口分波次覆盖）
+  - 按评审意见修订关键评级与建议：
+    - `resolve-entity`：`高 -> 中`（内部辅助步骤）
+    - `entity-profile`：`中高 -> 高`
+    - `quotes`：`高 -> 中高`
+    - `time-since`：`高 -> 中高`
+    - `what-changed`：`中高 -> 中`
+    - `entity-profile` 建议改为“单工具 + include 参数”，取消 `profile_basic/profile_full` 双工具拆分建议
+  - 同步清理文档中过时表述：
+    - 将 `5.23` 文档补齐/重复修复从“待办”改为“已完成首轮补齐”
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 复核项：
+    - 关键评级修订已写入索引层
+    - 新模板/预算/示范规范/全量覆盖计划章节已落地
+
+- 目标符合性评估:
+  - ADK 设计阶段目标: 满足。文档已从“评估”升级为“执行规范入口”，可直接指导后续工具规范与 API 改造设计。
+  - 架构边界目标: 满足。仍坚持复杂语义处理在 ADK/SDK/MCP 门面层，不回退到 Infra handler。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 行为变更（本轮仅文档升级）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 134. 文档审查修复：三层架构方案（Layer 0/1/2）与 ADK 阶段文档一致性校准（2026-02-22）
+
+- Why:
+  - 用户提交了与 Claude 的联合方案（Layer 0 Infra / Layer 1 ADK Tools / Layer 2 Semantic Router API）及 §6 改进版，要求审查并修复文档一致性问题。
+  - 复核发现两份文档存在“改动已落地但仍有旧口径残留”的问题，包括：
+    - `ADK` 文档中仍残留旧工具命名（`memory_*`）
+    - 旧返回结构字段口径（`ok/...`）残留
+    - Layer 1/Layer 2 边界表述可误解
+    - 主文档 §6.0 的“绝对不另起工具名”与实际例外（`entity_status` / `status_changes` / `review_pending`）存在张力
+
+- What:
+  - 更新 `语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`：
+    - §6.0 明确作用域为 **Layer 1 ADK**（不是 Layer 2 Agentic API）
+    - 将“绝对不另起工具名”修正为“默认与 Infra 路由同名，命名冲突/组合工具允许例外”
+    - 增加补充约束：Layer 2 上层路由不属于 Infra 路由新增；ADK 工具契约需版本化管理
+    - 修复残留旧工具名示例（`memory_find_entity` / `memory_get_entity_profile` / `memory_get_state_changes` -> `find_entity` / `entity_profile` / `status_changes`）
+  - 更新 `ADK语义工具与AgenticAPI设计阶段目标与实施思路_v1.md`：
+    - §4.3 标题改为“模型在 Layer 2 / 上层 Agent 编排中的职责”，避免误解 Layer 1 含 LLM
+    - §5 工具模板的输出结构更新为“LLM 可见层 + 调试层”双层口径
+    - §6.2/Phase C 工具清单统一为新命名（`find_entity/entity_profile/time_since/...`）
+    - Phase D 验收中的错误反馈表述与双层输出设计对齐
+
+- Test:
+  - 文档改动，未运行测试（无代码行为变更）
+  - 复核方式：
+    - `rg` 检查两份文档是否仍残留 `memory_get_* / memory_find_entity / ok/matched` 等旧方案口径
+    - 人工复核 §2 / §4 / §6 / Phase D 关键段落的层级边界与术语一致性
+
+- 目标符合性评估:
+  - 三层架构边界目标: 满足。Layer 1（工具层）与 Layer 2（语义路由 API）职责描述清晰，避免后续实现误把 LLM 下沉到工具层。
+  - 文档执行规范目标: 满足。主文档与阶段文档的工具命名、返回结构、Layer 2 定位已统一，可继续推进 Wave 1 详细规范与实现。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 行为变更（本轮仅文档审查修复）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 135. ADK 设计阶段（Wave 1）详细可执行规范扩展：状态类工具与属性词表缓存映射（2026-02-22）
+
+- Why:
+  - 用户已对 `resolve-entity / entity_profile / time_since / explain` 的详细规范给出“通过”裁决，并要求继续推进 Wave 1 剩余工具的详细可执行规范。
+  - 状态类工具（`entity_status / status_changes / state_time_since`）是 Wave 1 的关键复杂点，涉及多端点聚合、属性映射、时间归一化与空结果/404 语义差异，必须先在文档层固化，避免实现阶段散架。
+
+- What:
+  - 更新主文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`
+  - 新增 Wave 1 详细规范：
+    - `6.6.4 entity_status`（覆盖 `/memory/state/current` + `/memory/state/at_time`）
+    - `6.6.5 status_changes`（覆盖 `/memory/state/what-changed` + `/memory/state/changes`）
+    - `6.6.6 state_time_since`（覆盖 `/memory/state/time-since`）
+    - `6.6.7 state property vocab`（ADK 启动缓存 + 属性映射辅助规范，非终态 Agent 工具）
+  - 每个新增规范均补齐：
+    - 工具签名（或辅助组件签名）
+    - 内部调用链（resolve / 属性映射 / 时间归一化 / 选路）
+    - 输出映射规则（底层 -> LLM 可见层）
+    - 边界行为映射表（含 `404` / 空结果 / 时间解析容错差异）
+    - 上下文预算
+    - 测试要点（每项至少 3 条）
+  - 同步修正文档一致性：
+    - 将 `state_time_since` 纳入 `6.1` 工具暴露表（辅助与深入工具）
+    - `6.2` 工具总数由 `12` 更新为 `13`
+    - 动态注入示例增加 `state_time_since`
+    - `6.7` 覆盖计划中 Wave 1 状态类项从“待展开”更新为“已展开（详细规范）”
+  - 更新阶段规划文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/ADK语义工具与AgenticAPI设计阶段目标与实施思路_v1.md`
+    - Layer 1 工具数量由 `12` 修正为 `13`（含 `state_time_since`）
+
+- Test / Verification:
+  - 文档改动，未运行测试（无代码行为变更）。
+  - 核验依据：
+    - `modules/memory/api/server.py`（`/memory/v1/state/properties` 与 `/memory/state/*` handler/request body）
+    - `开发者API 说明文档.md` 第 `5.23` 节（状态接口请求/返回/错误语义）
+  - 复核方式：
+    - 检查 Wave 1 覆盖项是否全部转为“已展开（详细规范）”
+    - 检查 `state_time_since` 是否已纳入工具暴露表与工具总数计数
+
+- 目标符合性评估:
+  - ADK 设计阶段目标: 满足。Wave 1 状态类工具的文档规范已达到可直接指导实现的粒度。
+  - 一致性目标: 满足。主文档与阶段规划文档在工具命名、工具数量、Layer 1/2 边界与返回结构口径上保持一致。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 行为变更（本轮仅文档规范扩展与规划文档校准）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+---
+
+## 136. ADK 设计阶段（Wave 2）详细可执行规范扩展：Memory 查询/发现工具（topic_timeline / quotes / relations / list_entities / list_topics）（2026-02-22）
+
+- Why:
+  - 用户已对 Wave 1 状态类规范给出“全部通过，可直接进入实现阶段”的裁决，并要求继续完成 Wave 2 剩余 Memory 查询/发现 API 的详细规范后，再统一进入实现阶段。
+  - Wave 2 涉及 graph-first + retrieval fallback、分页游标隐藏、重型 payload 默认裁剪、以及底层 `found` 语义拆分等关键设计点，若不先固化规范，后续工具实现容易在边界行为上发散。
+
+- What:
+  - 更新主文档：
+    - `docs/时空知识记忆系统构建理论/8. Python SDK 、api 、mcp设计/语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`
+  - 新增 Wave 2 详细规范：
+    - `6.6.8 topic_timeline`
+    - `6.6.9 quotes`
+    - `6.6.10 relations`
+    - `6.6.11 list_entities`
+    - `6.6.12 list_topics`
+  - 每个规范均补齐：
+    - ADK 工具签名
+    - 内部调用链（含选路/fallback）
+    - 输出映射规则（底层 -> LLM 可见层）
+    - 边界行为映射表（`missing_core_requirements` / 503 纯文本 / 504 超时 / 空结果 / 静默容错风险）
+    - 上下文预算估算
+    - 测试要点（至少 3 条）
+  - 关键设计落点（本轮）：
+    - `topic_timeline` 使用 `include=["quotes","entities"]` 替代 `with_quotes/with_entities`
+    - `quotes/relations` 对实体歧义采用 ADK 严格策略（`needs_disambiguation=true` 并终止），不沿用底层“候选+继续执行”的混合行为
+    - `relations` 明确拆分底层 `found` 语义（实体已解析）与业务 `matched`（是否有关系）
+    - `list_entities/list_topics` 明确“发现工具”定位、隐藏 cursor 分页，并防御底层无效 cursor 静默回首页
+  - 更新 `6.7` Wave 2 覆盖计划状态：
+    - `/memory/v1/entities`
+    - `/memory/v1/topics`
+    - `/memory/v1/topic-timeline`
+    - `/memory/v1/quotes`
+    - `/memory/v1/relations`
+    - 均从“评估索引已完成，待展开”更新为“已展开（详细规范）”
+
+- Test / Verification:
+  - 文档改动，未运行测试（无代码行为变更）。
+  - 核验依据：
+    - `modules/memory/api/server.py`（相关请求模型、handler、fallback 行为、错误返回）
+    - `开发者API 说明文档.md` 第 `5.22` 节（请求/返回/错误契约说明）
+  - 复核方式：
+    - 人工检查 Wave 2 规范与实际 handler 行为一致（高成本熔断、超时、空结果语义、trace/source）
+    - 检查 `6.7` 覆盖表 Wave 2 五项均已标记为“已展开（详细规范）”
+
+- 目标符合性评估:
+  - ADK 设计阶段目标: 满足。Wave 1 + Wave 2 的主要用户面向工具规范均已完成，可统一进入 Layer 1 工具实现阶段。
+  - 一致性目标: 满足。工具命名、返回结构、歧义策略、选路原则均与主文档既有约束保持一致。
+
+- 外部接口/SDK 变更:
+  - 无对外 HTTP API / SDK 行为变更（本轮仅文档规范扩展）。
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本轮无需更新。
+
+## 137. Explain 作用域过滤修复 + 实体 ID 大小写归一（2026-02-23）
+
+- 背景 / 目标:
+  - 修复 `/memory/v1/explain` 仅按 `tenant_id + event_id` 查询导致的作用域过滤缺失风险（至少补齐事件根节点的 `user_tokens/memory_domain` 过滤）。
+  - 修复主链路消费 LLM `participants/mentions` 时实体 ID 对大小写敏感，可能造成跨请求实体碎片（如 `Bob` vs `bob`）。
+  - 保持现有 API 调用兼容（不破坏旧请求体）。
+
+- 代码实现:
+  - `modules/memory/api/server.py`
+    - `ExplainBody` 增加可选 `user_tokens`、`memory_domain`
+    - `memory_explain()` 在未传 `user_tokens` 时按 `tenant_id` 派生 `u:{tenant_id}`，并向下透传 explain 作用域过滤参数
+  - `modules/memory/application/graph_service.py`
+    - `explain_event_evidence()` 增加可选 `user_ids` / `memory_domain`
+    - explain cache key 纳入 `user_ids` / `memory_domain`，避免不同作用域命中同一缓存
+  - `modules/memory/infra/neo4j_store.py`
+    - `query_event_evidence()` 增加可选 `user_ids` / `memory_domain`
+    - 在 `Event` 根节点查询条件中加入作用域过滤
+  - `modules/memory/domain/dialog_tkg_graph_v1.py`
+    - 统一实体 ID 生成使用大小写无关 canonical key（`casefold`）；
+      保持实体显示名不变，仅影响生成 UUID 的稳定 key
+
+- 测试验证:
+  - 新增/更新回归测试：
+    - `test_memory_explain.py`：校验 explain 默认 tenant 派生作用域透传 + 可选 `user_tokens/memory_domain` 透传
+    - `test_graph_explain_service.py`：校验 explain cache key 按作用域区分（不同 user/domain 不串缓存）
+    - `test_dialog_tkg_graph_v1.py`：校验 `Bob`（speaker）与 `bob`（participant）跨请求实体 ID 一致
+  - 计划运行：
+    - `pytest modules/memory/tests -q`
+
+- 文档记录:
+  - 更新 `开发者API 说明文档.md` explain 请求体（新增可选 `user_tokens` / `memory_domain`）及过滤语义说明
+  - 更新 `SDK使用说明.md` explain 示例与说明（新增可选作用域过滤提示）
+
+- 目标符合性评估:
+  - 安全性/隔离性: 改善。`/memory/v1/explain` 不再仅依赖 `tenant_id + event_id`，可进行事件级作用域过滤；并保留兼容默认值。
+  - 数据质量: 改善。主链路 participants/mentions 生成的实体 ID 对大小写不再敏感，降低实体碎片风险。
+  - 兼容性: 满足。新增 explain 字段均为可选，旧调用保持可用。

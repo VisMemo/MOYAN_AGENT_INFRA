@@ -50,8 +50,18 @@ def _derive_time_bucket(t_start: Optional[datetime], t_end: Optional[datetime]) 
         return []
 
 
+def _normalize_entity_name(value: object) -> str:
+    return " ".join(str(value or "").strip().split())
+
+
+def _entity_name_id_key(value: object) -> str:
+    norm = _normalize_entity_name(value)
+    return norm.casefold() if norm else ""
+
+
 def _stable_speaker_entity_id(*, tenant_id: str, memory_domain: str, user_tokens: Sequence[str], speaker: str) -> str:
-    key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|speaker={speaker}"
+    speaker_key = _entity_name_id_key(speaker) or _normalize_entity_name(speaker)
+    key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens])}|speaker={speaker_key}"
     return generate_uuid("tkg.dialog.entity", key)
 
 
@@ -120,6 +130,7 @@ def build_dialog_graph_upsert_v1(
 
     # Build utterances/entities + edges.
     entities_by_speaker: Dict[str, str] = {}
+    entities_by_name: Dict[str, str] = {}
     entities: List[Entity] = []
     utterances: List[UtteranceEvidence] = []
     events: List[Event] = []
@@ -152,7 +163,45 @@ def build_dialog_graph_upsert_v1(
         )
         entities_by_speaker[str(speaker)] = ent_id
         entities.append(ent)
+        norm = _normalize_entity_name(speaker)
+        if norm:
+            entities_by_name.setdefault(norm.casefold(), ent_id)
         return ent_id, ent
+
+    def _entity_for_name(name: object) -> Optional[Tuple[str, Entity]]:
+        norm = _normalize_entity_name(name)
+        if not norm:
+            return None
+        key = norm.casefold()
+        ent_id = entities_by_name.get(key)
+        if ent_id:
+            return ent_id, next(e for e in entities if e.id == ent_id)
+        ent_id = _stable_speaker_entity_id(
+            tenant_id=str(tenant_id),
+            memory_domain=str(memory_domain),
+            user_tokens=list(user_tokens),
+            speaker=norm,
+        )
+        ent = Entity(
+            id=ent_id,
+            tenant_id=str(tenant_id),
+            type="PERSON",
+            name=norm,
+            cluster_label=norm,
+            manual_name=norm,
+            time_origin=time_origin,
+            provenance={"source": "dialog_tkg_unified_extractor_v1"},
+        )
+        entities.append(ent)
+        entities_by_name[key] = ent_id
+        return ent_id, ent
+
+    def _append_edge_if_absent(edge: GraphEdge) -> None:
+        key = (str(edge.src_id), str(edge.dst_id), str(edge.rel_type))
+        for existing in edges:
+            if (str(existing.src_id), str(existing.dst_id), str(existing.rel_type)) == key:
+                return
+        edges.append(edge)
 
     event_ids: List[str] = []
     utterance_ids: List[str] = []
@@ -581,6 +630,7 @@ def build_dialog_graph_upsert_v1(
                         provenance={"source": source},
                     )
                 )
+                entities_by_name.setdefault(_normalize_entity_name(speaker).casefold(), ent_id)
             edges.append(
                 GraphEdge(
                     tenant_id=str(tenant_id),
@@ -594,6 +644,36 @@ def build_dialog_graph_upsert_v1(
                     layer="fact",
                     kind="observed",
                     source=source,
+                    time_origin=time_origin,
+                )
+            )
+
+        # Event participants from unified extractor (LLM-mainline).
+        # This complements speaker-derived INVOLVES edges above.
+        participants = [_normalize_entity_name(x) for x in (ev.get("participants") or []) if _normalize_entity_name(x)]
+        seen_participants: set[str] = set()
+        for participant in participants:
+            pkey = participant.casefold()
+            if pkey in seen_participants:
+                continue
+            seen_participants.add(pkey)
+            ent = _entity_for_name(participant)
+            if ent is None:
+                continue
+            ent_id, _ = ent
+            _append_edge_if_absent(
+                GraphEdge(
+                    tenant_id=str(tenant_id),
+                    src_id=ev_id,
+                    dst_id=ent_id,
+                    rel_type="INVOLVES",
+                    src_type="Event",
+                    dst_type="Entity",
+                    confidence=evd_conf if evd_conf is not None else (ev_conf if ev_conf is not None else 0.8),
+                    weight=1.0,
+                    layer="fact",
+                    kind="derived",
+                    source="dialog_tkg_unified_extractor_v1",
                     time_origin=time_origin,
                 )
             )
@@ -721,6 +801,38 @@ def build_dialog_graph_upsert_v1(
                 )
             )
 
+            mentioned_names = [
+                _normalize_entity_name(x)
+                for x in list((fact or {}).get("mentions") or [])
+                if _normalize_entity_name(x)
+            ]
+            mentioned_seen: set[str] = set()
+            for mname in mentioned_names:
+                mkey = mname.casefold()
+                if mkey in mentioned_seen:
+                    continue
+                mentioned_seen.add(mkey)
+                ent = _entity_for_name(mname)
+                if ent is None:
+                    continue
+                ent_id, _ = ent
+                _append_edge_if_absent(
+                    GraphEdge(
+                        tenant_id=str(tenant_id),
+                        src_id=fact_id,
+                        dst_id=ent_id,
+                        rel_type="MENTIONS",
+                        src_type="Knowledge",
+                        dst_type="Entity",
+                        confidence=1.0,
+                        weight=1.0,
+                        layer="semantic",
+                        kind="derived",
+                        source="dialog_tkg_unified_extractor_v1",
+                        time_origin=time_origin,
+                    )
+                )
+
             # Session contains this fact/knowledge.
             edges.append(
                 GraphEdge(
@@ -809,6 +921,7 @@ def build_dialog_graph_upsert_v1(
                             provenance={"source": source},
                         )
                     )
+                    entities_by_name.setdefault(_normalize_entity_name(speaker).casefold(), ent_id)
                 edges.append(
                     GraphEdge(
                         tenant_id=str(tenant_id),
@@ -906,7 +1019,7 @@ def build_dialog_graph_upsert_v1(
             "timeslice_id": ts_id,
             "event_ids": list(event_ids),
             "utterance_ids": list(utterance_ids),
-            "entity_ids": list(entities_by_speaker.values()),
+            "entity_ids": [str(getattr(ent, "id", "")) for ent in entities if str(getattr(ent, "id", "")).strip()],
             "speaker_entity_map": dict(entities_by_speaker),
         },
     )

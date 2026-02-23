@@ -186,6 +186,20 @@ resp = httpx.post(
 print(resp.json())
 ```
 
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/explain",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={"event_id": "evt-123", "memory_domain": "dialog"},
+)
+print(resp.json())
+```
+
+说明：
+- `POST /memory/v1/explain` 是面向 ADK/前端的“事件证据链”接口，输入明确 `event_id`，返回 `event/evidences/utterances/knowledge` 等结构化溯源信息。
+- 可选传 `user_tokens` / `memory_domain` 以收紧 explain 的事件级作用域过滤；未传 `user_tokens` 时服务端会按 `tenant_id` 派生稳定值。
+- 当前版本仅支持 `event_id`（确定性查询）；自然语言事件解析建议放在 Agentic ADK 层完成。
+
 ---
 
 ## 强类型返回值

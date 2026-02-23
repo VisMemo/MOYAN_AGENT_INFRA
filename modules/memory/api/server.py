@@ -34,7 +34,7 @@ except Exception:
 from pydantic import BaseModel, ConfigDict
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
-from modules.memory.application.topic_normalizer import TopicNormalizer
+from modules.memory.application.topic_normalizer import normalize_topic_text
 from modules.memory.application.config import (
     SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
@@ -2200,6 +2200,13 @@ class RelationsBody(BaseModel):
     debug: bool = False
 
 
+class ExplainBody(BaseModel):
+    event_id: str
+    user_tokens: Optional[List[str]] = None
+    memory_domain: Optional[str] = None
+    debug: bool = False
+
+
 class ResolveEntityBody(BaseModel):
     name: str
     type: Optional[str] = None
@@ -4182,6 +4189,62 @@ async def memory_state_properties(
 
 
 # ---- Memory semantic (Phase 4) ----
+@app.post("/memory/v1/explain")
+async def memory_explain(body: ExplainBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    event_id = str(body.event_id or "").strip()
+    empty_resp: Dict[str, Any] = {
+        "found": False,
+        "event_id": event_id or None,
+        "event": None,
+        "entities": [],
+        "places": [],
+        "timeslices": [],
+        "evidences": [],
+        "utterances": [],
+        "utterance_speakers": [],
+        "knowledge": [],
+    }
+    if not event_id:
+        return empty_resp
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        # Keep explain compatible with existing callers while applying tenant-scoped filtering.
+        user_tokens = [f"u:{tenant_id}"]
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    bundle = await graph_svc.explain_event_evidence(
+        tenant_id=tenant_id,
+        event_id=event_id,
+        user_ids=(list(user_tokens) if user_tokens else None),
+        memory_domain=memory_domain,
+    )
+    resp: Dict[str, Any] = dict(empty_resp)
+    resp.update(
+        {
+            "event": bundle.get("event"),
+            "entities": list(bundle.get("entities") or []),
+            "places": list(bundle.get("places") or []),
+            "timeslices": list(bundle.get("timeslices") or []),
+            "evidences": list(bundle.get("evidences") or []),
+            "utterances": list(bundle.get("utterances") or []),
+            "utterance_speakers": list(bundle.get("utterance_speakers") or []),
+            "knowledge": list(bundle.get("knowledge") or []),
+        }
+    )
+    if resp.get("event"):
+        resp["found"] = True
+        resp["event_id"] = str(resp["event"].get("id") or event_id)
+    if body.debug:
+        resp["trace"] = {"source": "graph_svc.explain_event_evidence"}
+    return resp
+
+
 @app.post("/memory/v1/topic-timeline")
 async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
     ctx = await _enforce_security(request)
@@ -4224,18 +4287,12 @@ async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
     norm_keywords: Optional[List[str]] = None
     if not topic_path and topic:
         try:
-            normalizer = TopicNormalizer()
-            normalized = normalizer.normalize_event(
-                {
-                    "summary": topic,
-                    "topic_id": topic,
-                }
-            )
-            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
             if not topic_id:
-                topic_id = str(normalized.get("topic_id") or topic).strip() or None
-            norm_tags = list(normalized.get("tags") or []) or None
-            norm_keywords = list(normalized.get("keywords") or []) or None
+                topic_id = str(normalized.topic_id or topic).strip() or None
+            norm_tags = list(normalized.tags) or None
+            norm_keywords = list(normalized.keywords) or None
         except Exception:
             pass
 
@@ -4606,11 +4663,10 @@ async def memory_quotes(body: QuotesBody, request: Request):
     explicit_topic_id = bool(topic_id)
     if not topic_path and topic:
         try:
-            normalizer = TopicNormalizer()
-            normalized = normalizer.normalize_event({"summary": topic, "topic_id": topic})
-            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
             if not topic_id:
-                topic_id = str(normalized.get("topic_id") or topic).strip() or None
+                topic_id = str(normalized.topic_id or topic).strip() or None
         except Exception:
             pass
 
@@ -4925,11 +4981,10 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
     resolved_topic: Optional[Dict[str, Any]] = None
     if not topic_path and topic:
         try:
-            normalizer = TopicNormalizer()
-            normalized = normalizer.normalize_event({"summary": topic, "topic_id": topic})
-            topic_path = str(normalized.get("topic_path") or "").strip() or None
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
             if not topic_id:
-                topic_id = str(normalized.get("topic_id") or topic).strip() or None
+                topic_id = str(normalized.topic_id or topic).strip() or None
             resolved_topic = {
                 "topic_path": topic_path,
                 "topic_id": topic_id,
