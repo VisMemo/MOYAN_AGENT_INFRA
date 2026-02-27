@@ -4162,3 +4162,704 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
   - 安全性/隔离性: 改善。`/memory/v1/explain` 不再仅依赖 `tenant_id + event_id`，可进行事件级作用域过滤；并保留兼容默认值。
   - 数据质量: 改善。主链路 participants/mentions 生成的实体 ID 对大小写不再敏感，降低实体碎片风险。
   - 兼容性: 满足。新增 explain 字段均为可选，旧调用保持可用。
+
+## 138. ADK 阶段 A1：共享骨架初始化（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK Layer 1 实施规划启动阶段 A1，先落地共享基础件（统一返回结构、调试层、错误归一化），为后续 `_resolve_if_needed` 与 `state_property_vocab` 提供复用底座。
+  - 采用模块级过程记录方式：在 `modules/memory/adk/` 新建 `TODO.md` 与 `PROCESS.md`，形成 ADK 子模块的独立施工记录。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/` 包：
+    - `__init__.py`
+    - `models.py`（`ToolResult` / `ToolDebugTrace`）
+    - `errors.py`（`AdkErrorInfo` / `normalize_http_error()` / `normalize_exception()`）
+    - `TODO.md`（ADK 分阶段总任务表）
+    - `PROCESS.md`（ADK 子模块过程记录）
+  - 设计约束已落地：
+    - LLM 可见层严格 4 字段（`matched / needs_disambiguation / message / data`）
+    - 调试层与 LLM 层分离（`ToolDebugTrace`）
+    - 错误归一化覆盖常见 HTTP 状态与本地异常（400/404/503/504/timeout/connection）
+
+- 测试验证:
+  - 新增单测：
+    - `modules/memory/tests/unit/test_adk_models.py`
+    - `modules/memory/tests/unit/test_adk_errors.py`
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_models.py modules/memory/tests/unit/test_adk_errors.py -q` -> `7 passed`
+    - `pytest modules/memory/tests -q` -> `502 passed, 6 skipped`
+
+- 文档记录:
+  - 已创建并更新：
+    - `modules/memory/adk/TODO.md`
+    - `modules/memory/adk/PROCESS.md`
+  - 对外接口/SDK 变更：
+    - 无（本周期仅 ADK 内部基础件）
+    - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 无需更新
+
+- 目标符合性评估:
+  - 阶段 A1 目标: 满足。基础骨架已成型且通过新增单测与 memory 模块全回归。
+  - 风险控制: 满足。未改动 Infra 行为，未引入对外契约漂移。
+
+## 139. ADK 阶段 A2：`_resolve_if_needed` 共享组件实现（2026-02-23）
+
+- 背景 / 目标:
+  - 承接 ADK 阶段 A1 的共享骨架，落地实体型工具通用的 `_resolve_if_needed()` 辅助步骤。
+  - 统一实体解析逻辑与歧义处理策略，避免后续各工具重复实现并产生行为偏差。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/resolve.py`
+    - `ResolveIfNeededOutcome`
+    - `_resolve_if_needed(...)`
+  - 关键行为：
+    - `entity_id` 直通跳过 resolve
+    - 缺少 `entity/entity_id` 时 ADK 前置拦截（`invalid_input`）
+    - `resolve-entity` 返回 `candidates` 时立即终止并返回 `needs_disambiguation=true`
+    - 解析未命中返回 `matched=false`
+    - resolver 异常通过 A1 错误归一化 helper 处理（含 retryable）
+    - `resolve_limit` 在 ADK 层 clamp 到 `1..5`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `_resolve_if_needed` 与 `ResolveIfNeededOutcome`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_resolve.py`（7 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_resolve.py -q` -> `7 passed`
+    - `pytest modules/memory/tests -q` -> `509 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（A2 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 002 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 A2 目标: 满足。实体解析共享入口已落地，可直接支撑 A3 状态属性映射组件和后续工具实现。
+  - 一致性目标: 满足。与 ADK 详细规范（`resolve-entity` 仅作内部辅助步骤、歧义即终止）保持一致。
+
+## 140. ADK 阶段 A3：`state_property_vocab` 共享组件实现（2026-02-23）
+
+- 背景 / 目标:
+  - 落地状态类工具共享基础组件：`/memory/v1/state/properties` 词表加载缓存 + 属性映射（canonical/alias/normalized）。
+  - 将属性歧义显式建模（候选 + `needs_disambiguation`），避免状态类工具静默使用错误属性。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/state_property_vocab.py`
+    - `StatePropertyVocabManager`（按 tenant 缓存、支持 `force_refresh`）
+    - `StatePropertyVocab` / `StatePropertyDef`
+    - `PropertyResolutionResult`
+    - `map_state_property(...)`
+    - `StatePropertyVocabLoadError`（包装 `AdkErrorInfo`）
+  - 关键能力：
+    - canonical 精确、alias 精确、normalized 匹配
+    - 规范化歧义候选返回
+    - `vocab_version` 变化标记（`vocab_refreshed`）
+    - 加载失败统一错误归一化（复用 A1 `errors.py`）
+  - 更新 `modules/memory/adk/__init__.py` 导出
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_state_property_vocab.py`（6 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_state_property_vocab.py -q` -> `6 passed`
+    - `pytest modules/memory/tests -q` -> `515 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（A3 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 003 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 A3 目标: 满足。状态类三件套所需的属性映射基础件已到位。
+  - 风险控制: 满足。歧义场景显式建模，不静默猜测属性。
+
+## 141. ADK 阶段 A4：状态类工具前置链路组合验证（2026-02-23）
+
+- 背景 / 目标:
+  - 在进入状态类三件套实现前，将 A2（实体解析）与 A3（状态属性词表映射）组合成统一前置链路。
+  - 通过独立组合组件与单测，提前收敛“缺参 / 词表失败 / 属性歧义”等高风险分支，减少后续工具实现重复逻辑。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/state_preflight.py`
+    - `StateQueryPreflightOutcome`
+    - `prepare_state_query_preflight(...)`
+  - 关键行为：
+    - 统一执行 `_resolve_if_needed -> load_state_property_vocab -> map_state_property`
+    - 支持 `entity_id`、`property_canonical` 高级直通
+    - 缺少状态属性时 ADK 前置拦截（`invalid_input`）
+    - 词表加载失败映射为终止 `ToolResult`（含 retryable/error_type）
+    - 属性歧义返回 `needs_disambiguation=true` + `property_candidates`
+    - 成功路径输出 `entity_id + property_canonical + resolution_meta`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `prepare_state_query_preflight`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_state_preflight.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_state_preflight.py -q` -> `5 passed`
+    - `pytest modules/memory/tests -q` -> `520 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（A4 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 004 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 A4 目标: 满足。状态类工具共享前置链路已可直接复用，ADK 阶段 A（基础件）完成。
+  - 阶段推进条件: 满足。可以按计划进入阶段 B（`entity_status / status_changes / state_time_since`）。
+
+## 142. ADK 阶段 B1：`entity_status` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现状态类首个工具 `entity_status`，统一封装 `/memory/state/current` 与 `/memory/state/at_time`。
+  - 用真实工具落地验证 Stage A 基础件（实体解析、属性映射、前置链路组合）的复用性。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/state_tools.py`
+    - `entity_status(...)`
+    - 默认严格 ISO 时间解析（支持注入 `when_parser` 作为后续自然语言时间解析扩展点）
+  - 关键行为：
+    - `when=None` 调 `/memory/state/current`
+    - `when!=None` 前置解析 `t_iso` 后调 `/memory/state/at_time`
+    - 复用 `prepare_state_query_preflight(...)` 处理实体解析/属性映射/歧义终止
+    - `404 state_not_found` 映射为 `matched=false`
+    - 统一返回 `ToolResult`（LLM 可见层 4 字段 + 调试层 trace）
+  - 更新 `modules/memory/adk/__init__.py` 导出 `entity_status`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_state_tools_entity_status.py`（6 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_state_tools_entity_status.py -q` -> `6 passed`
+    - `pytest modules/memory/tests -q` -> `526 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（B1 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 005 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 B1 目标: 满足。`entity_status` 已达到可直接复用与可测试的实现粒度。
+  - 阶段推进条件: 满足。可继续进入 B2 `status_changes` 与 B3 `state_time_since`。
+
+## 143. ADK 阶段 B2：`status_changes` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现状态类第二个工具 `status_changes`，统一封装 `/memory/state/what-changed`。
+  - 验证状态类“时间范围前置归一化与防御性拦截”策略在工具实现中可稳定执行。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/state_tools.py`
+    - 新增 `status_changes(...)`
+    - 新增共享 helper：
+      - `_parse_time_range(...)`
+      - `_normalize_order(...)`
+      - `_clamp_limit(...)`
+  - 关键行为：
+    - 默认调用 `/memory/state/what-changed`
+    - `order` 归一化（非法值回退 `desc`）
+    - `limit` ADK clamp `1..50`
+    - `when/time_range` 解析失败前置拦截（避免误查全量历史）
+    - `items=[]` 映射为 `matched=false`（非错误）
+    - 复用 Stage A 前置链路处理实体/属性歧义终止
+  - 更新 `modules/memory/adk/__init__.py` 导出 `status_changes`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_state_tools_status_changes.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_state_tools_status_changes.py -q` -> `5 passed`
+    - `pytest modules/memory/tests -q` -> `531 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（B2 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 006 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 B2 目标: 满足。`status_changes` 已具备可复用、可测试、可观测的实现粒度。
+  - 风险控制: 满足。时间范围解析失败在 ADK 层被稳定拦截，避免底层静默容错扩大查询范围。
+
+## 144. ADK 阶段 B3：`state_time_since` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现状态类第三个工具 `state_time_since`，封装 `/memory/state/time-since`。
+  - 完成状态类三件套（`entity_status / status_changes / state_time_since`）的实现闭环，并验证共享 helper 的复用质量。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/state_tools.py`
+    - 新增 `state_time_since(...)`
+    - 复用 `prepare_state_query_preflight(...)` 与 B2 的 `_parse_time_range(...)`
+  - 关键行为：
+    - 成功返回透传 `seconds_ago` 字段（不改名）
+    - `404 state_not_found` 映射为 `matched=false` + “未找到状态变化记录”
+    - 时间范围解析失败 ADK 前置拦截
+    - 实体/属性歧义严格终止，不继续调用底层接口
+    - `last_changed_at` 缺失时仍 `matched=true`，并在消息与调试层标记时间信息不足
+  - 更新 `modules/memory/adk/__init__.py` 导出 `state_time_since`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_state_tools_state_time_since.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_state_tools_state_time_since.py -q` -> `5 passed`
+    - `pytest modules/memory/tests -q` -> `536 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（B3 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 007 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 B3 目标: 满足。状态类三件套已全部落地并通过全量回归。
+  - 阶段推进条件: 满足。可以按计划进入阶段 C（核心记忆类工具）。
+
+## 145. ADK 阶段 C1：`entity_profile` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现核心记忆类首个工具 `entity_profile`，封装 `/memory/v1/entity-profile`。
+  - 验证 ADK 通用骨架在 memory/v1 查询工具中的复用能力（实体解析、统一结果结构、错误归一化、调试层分离）。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/memory_tools.py`
+    - `entity_profile(...)`
+  - 关键行为：
+    - `include: list[str]` 收敛到底层 `include_*` 布尔开关
+    - `limit` 统一映射到 `facts/relations/events/quotes` limits，并在 ADK 层 clamp `1..50`
+    - 缺省 `user_tokens` 时按 `tenant_id` 自动派生 `u:{tenant_id}`
+    - 复用 `_resolve_if_needed(...)`，实体歧义严格终止
+    - `503 temporarily unavailable` 映射为 `rate_limit + retryable`
+    - 维持 LLM 可见层 4 字段；调试层记录 `resolution_meta` 与 `api_route`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `entity_profile`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_entity_profile.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_entity_profile.py -q` -> `5 passed`
+    - ADK 增量回归（相关工具）-> `21 passed`
+    - `pytest modules/memory/tests -q` -> `541 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（C1 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 008 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C1 目标: 满足。`entity_profile` 已可直接作为 Layer 1 工具被 Layer 2 语义路由或上层 Agent 编排调用。
+  - 阶段推进条件: 满足。可继续进入 C2 `time_since`、C3 `relations`、C4 `quotes`、C5 `topic_timeline`。
+
+## 146. ADK 阶段 C2：`time_since`（memory/v1）工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现核心记忆类工具 `time_since`，封装 `/memory/v1/time-since`。
+  - 验证记忆类工具在 AND 语义提示、时间范围前置校验、错误归一化方面与既有 ADK 基础件/状态类工具的一致性。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/memory_tools.py`
+    - 新增 `time_since(...)`
+    - 增加时间范围 ISO 归一化 helper（ADK 前置校验）
+  - 关键行为：
+    - 支持 `entity/topic` 语义参数与 `entity_id/topic_id/topic_path` 高级直通
+    - 缺少查询条件 ADK 前置拦截（`invalid_input`）
+    - 复用 `_resolve_if_needed(...)` 处理实体歧义终止
+    - `last_mentioned=null` 映射为 `matched=false`
+    - `entity + topic` 同时传入时补充 AND 语义说明消息
+    - 调试层记录 `filter_semantics`
+    - `504` 映射为 `timeout + retryable`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `time_since`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_time_since.py`（7 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_time_since.py -q` -> `7 passed`
+    - `pytest modules/memory/tests -q` -> `548 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（C2 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 009 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C2 目标: 满足。`time_since` 已达到可复用、可测试、可观测的实现粒度。
+  - 阶段推进条件: 满足。可继续进入 C3 `relations` / C4 `quotes` / C5 `topic_timeline`。
+
+## 147. ADK 阶段 C3：`relations` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现核心记忆类工具 `relations`，封装 `/memory/v1/relations`。
+  - 将底层 `found`（实体已解析）与 ADK `matched`（是否有关系结果）显式拆分，避免 Agent 误判语义。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/memory_tools.py`
+    - 新增 `relations(...)`
+    - 新增 `relation_type` 归一化 helper（仅支持 `co_occurs_with`）
+  - 关键行为：
+    - 非支持 `relation_type` ADK 前置拦截（`invalid_input`）
+    - 复用 `_resolve_if_needed(...)` 实体歧义严格终止
+    - `time_range` 前置 ISO 校验
+    - 底层 `found=true + relations=[]` 映射为 `matched=false`（但调试层标注 `entity_resolved=true`）
+    - `504 relations_timeout` 映射为 `timeout + retryable`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `relations`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_relations.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_relations.py -q` -> `5 passed`
+    - `pytest modules/memory/tests -q` -> `553 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（C3 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 010 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C3 目标: 满足。`relations` 已具备可复用、可测试、可观测的实现粒度。
+  - 阶段推进条件: 满足。可继续进入 C4 `quotes` / C5 `topic_timeline`。
+
+## 148. ADK 阶段 C4：`quotes` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现核心记忆类工具 `quotes`，封装 `/memory/v1/quotes`。
+  - 落地三条查询路径（实体/话题/实体+话题）、实体歧义严格终止、时间范围前置校验与高成本错误语义映射。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/memory_tools.py`
+    - 新增 `quotes(...)`
+    - 新增 `_quotes_source_mode(...)`（调试层来源模式推断）
+  - 关键行为：
+    - 缺少实体/话题参数 ADK 前置拦截（`invalid_input`）
+    - 复用 `_resolve_if_needed(...)`，实体歧义终止（不沿用底层“候选+继续查 quotes”的混合行为）
+    - `time_range` 前置 ISO 校验
+    - `limit` clamp `1..10`（默认 `5`）
+    - `503 temporarily unavailable` -> `rate_limit + retryable`
+    - `504 quotes_timeout` -> `timeout + retryable`
+    - `quotes=[]` -> `matched=false`
+    - 调试层记录 `source_mode` 与 `fallback_used`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `quotes`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_quotes.py`（7 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_quotes.py -q` -> `7 passed`
+    - `pytest modules/memory/tests -q` -> `560 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（C4 勾选完成）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 011 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C4 目标: 满足。`quotes` 已达到可复用、可测试、可观测的实现粒度，并完成关键的歧义严格终止与错误映射。
+  - 阶段推进条件: 满足。可继续进入 C5 `topic_timeline`。
+
+## 149. ADK 阶段 C5：`topic_timeline` 工具实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范实现核心记忆类工具 `topic_timeline`，封装 `/memory/v1/topic-timeline`。
+  - 落地 `include` 列表封装、时间范围前置校验、空时间线语义映射、超时/熔断错误归一化与调试来源标记。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/memory_tools.py`
+    - 新增 `topic_timeline(...)`
+    - 新增 `_normalize_timeline_include(...)`
+    - 新增 `_topic_timeline_source_mode(...)`
+  - 关键行为：
+    - 缺少 `topic/topic_id/topic_path/keywords` 时 ADK 前置拦截（`invalid_input`）
+    - `include: list[str]` -> 底层 `with_quotes/with_entities`
+    - `limit` clamp `1..20`（默认 `10`）
+    - `time_range` 前置 ISO 校验
+    - `timeline=[]` -> `matched=false`
+    - `503 temporarily unavailable` -> `rate_limit + retryable`
+    - `504 timeline_timeout` -> `timeout + retryable`
+    - 调试层记录 `source_mode / fallback_used / heavy_expand`
+  - 更新 `modules/memory/adk/__init__.py` 导出 `topic_timeline`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_topic_timeline.py`（6 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_topic_timeline.py -q` -> `6 passed`
+    - `pytest modules/memory/tests -q` -> `566 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（C5 勾选完成，阶段 C 收口）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 012 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C5 目标: 满足。`topic_timeline` 已达到可复用、可测试、可观测的实现粒度。
+  - 阶段收口评估: 满足。ADK 阶段 C（核心记忆类工具）已全部完成，可进入阶段 D（发现类工具）或开始补写 ADK 开发者说明文档。
+
+## 150. ADK 阶段 C6：`explain`（原子工具）实现（2026-02-23）
+
+- 背景 / 目标:
+  - 按 ADK 详细规范 §6.4 补齐 Layer 1 `explain(event_id)` 工具，封装 `/memory/v1/explain`。
+  - 保持工具原子性（只接受 `event_id`，不做事件搜索），为上层组合调用提供稳定证据链查询能力。
+
+- 代码实现:
+  - 更新 `modules/memory/adk/memory_tools.py`
+    - 新增 `explain(...)`
+  - 关键行为：
+    - 空白 `event_id` 前置拦截（`invalid_input`）
+    - 缺省 `user_tokens` 自动派生 `u:{tenant_id}`
+    - 支持透传 `memory_domain`
+    - 底层 `found=false` 映射为 `matched=false`，但保留结构化 bundle 数据
+    - `503 temporarily unavailable` -> `rate_limit + retryable`
+    - 调试层固定 `source_mode="graph_filter"`（确定性图遍历）
+  - 更新 `modules/memory/adk/__init__.py` 导出 `explain`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_adk_memory_tools_explain.py`（5 条）
+  - 执行结果：
+    - `pytest modules/memory/tests/unit/test_adk_memory_tools_explain.py -q` -> `5 passed`
+    - `pytest modules/memory/tests -q` -> `571 passed, 6 skipped`
+
+- 文档记录:
+  - 已更新 `modules/memory/adk/TODO.md`（新增并勾选 C6 explain）
+  - 已更新 `modules/memory/adk/PROCESS.md`（新增 013 周期记录）
+  - 对外接口/SDK 变更：无；根目录 API/SDK 文档无需更新
+
+- 目标符合性评估:
+  - 阶段 C6 目标: 满足。`explain` 已按原子性约束落地，并与 Infra explain 的作用域过滤行为对齐。
+  - 阶段收口评估: 满足。Wave 1 + Wave 2 的高优先 ADK 工具已全部落地，可开始编写根目录 ADK 开发者说明文档。
+
+## 151. 根目录 `ADK开发者说明文档.md` 建立（2026-02-24）
+
+- 背景 / 目标:
+  - 按开发者手册风格在项目根目录建立 ADK 事实文档，作为 Layer 1 实现现状、统一返回结构、错误语义与后续 Layer 2 对接的统一参考。
+  - 在成文前先完成与规范文档（`语义记忆与状态API_Agent可用性评估及ADK改造遵循_v1.md`）的对齐复核，确保内容准确。
+
+- 文档实现:
+  - 新增：
+    - `ADK开发者说明文档.md`
+  - 覆盖内容：
+    - 三层架构边界（Layer 0 / Layer 1 / Layer 2）
+    - ADK 统一返回结构与调试层
+    - 错误归一化语义
+    - 共享基础件（`_resolve_if_needed` / `state_property_vocab` / `prepare_state_query_preflight`）
+    - Layer 1 工具实现状态总览（已实现/未实现）
+    - 已实现工具详细说明（含 `explain`）
+    - 调试与观测约定（`source_mode` / `fallback_used`）
+    - 当前测试状态与后续计划
+
+- 测试验证:
+  - 文档周期（doc-only），无代码行为变更
+  - 不新增测试；以当前实现基线全测结果作为事实引用：
+    - `pytest modules/memory/tests -q` -> `571 passed, 6 skipped`
+
+- 对外接口/SDK 变更:
+  - 无（新增 ADK 开发者文档，不涉及对外 HTTP API / SDK 契约变更）
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本周期无需更新
+
+- 目标符合性评估:
+  - 文档目标: 满足。根目录 ADK 说明文档已可作为后续 Layer 1/Layer 2 开发与联调的统一参考手册。
+
+## 152. 根目录 ADK 文档可用性增强：接入示例与 Agent 工具列表定义（2026-02-24）
+
+- 背景 / 目标:
+  - 根据评审反馈修复根目录 `ADK开发者说明文档.md` 的可用性不足问题（“看完只知道有哪些工具，但不知道怎么用、怎么定义 Agent 工具列表”）。
+  - 将文档从“事实手册”增强为“事实手册 + 最小接入手册”。
+
+- 文档实现:
+  - 更新 `ADK开发者说明文档.md`
+  - 新增：
+    - `12. 如何接入 ADK（最小可用示例）`
+    - `13. Agent 工具列表怎么定义（可直接照做）`
+    - `14. 给 Layer 2（Semantic Router）的对接约定`
+  - 关键补充：
+    - `MemoryInfraAdapter` / `MemoryAdkRuntime` 绑定示例
+    - `ToolResult.to_llm_dict()` 与调试层分离用法
+    - 默认工具组 / 按需注入工具组
+    - Tool Registry 推荐结构与示例
+    - 已实现工具输入 schema 示例（含 `explain`）
+    - Layer 2 对接边界与禁止事项
+
+- 测试验证:
+  - 文档周期（doc-only），无代码行为变更
+  - 不新增测试；沿用当前实现基线全测结果：
+    - `pytest modules/memory/tests -q` -> `571 passed, 6 skipped`
+
+- 对外接口/SDK 变更:
+  - 无（文档增强，不涉及对外 HTTP API / SDK 契约变更）
+  - 根目录 `SDK使用说明.md`、`开发者API 说明文档.md` 本周期无需更新
+
+- 目标符合性评估:
+  - 可用性目标: 满足。文档已具备“如何定义工具列表与接入运行时”的直接指导能力，可支撑后续 Agent/Router 开发落地。
+
+## 153. ADK 封装实现（T1/T2/T3/T5）完成：开箱运行时 + 工具定义导出（2026-02-27）
+
+- 背景 / 目标:
+  - 将 ADK 从“函数库”升级为“可直接接入的运行时”，降低 Agent 集成复杂度。
+  - 建立工具 schema 的代码单一信源，避免文档手写与实现漂移。
+
+- 代码实现:
+  - 新增 `modules/memory/adk/infra_adapter.py`
+    - HTTP 适配器 `HttpMemoryInfraAdapter`
+    - 覆盖 12 个 `/memory/v1/*` 与 `/memory/state/*` 方法
+    - 统一错误载荷：`{"status_code": int, "body": Any}`（JSON 优先，文本回退）
+  - 新增 `modules/memory/adk/runtime.py`
+    - `MemoryAdkRuntime`（9 个工具方法）
+    - `create_memory_runtime(...)` 同步工厂
+    - `default_user_tokens` 与调用级覆盖策略
+  - 新增 `modules/memory/adk/tool_definitions.py`
+    - `MemoryToolDefinition`
+    - `TOOL_DEFINITIONS`（9 个工具）
+    - `to_openai_tools()` / `to_mcp_tools()`
+  - 更新 `modules/memory/adk/__init__.py` 导出新入口
+
+- 测试验证:
+  - 新增：
+    - `modules/memory/tests/unit/test_adk_infra_adapter.py`
+    - `modules/memory/tests/unit/test_adk_runtime.py`
+    - `modules/memory/tests/unit/test_adk_tool_definitions.py`
+  - 回归结果：
+    - `pytest modules/memory/tests/unit/test_adk_*.py -q` -> `88 passed`
+    - `pytest modules/memory/tests -q` -> `582 passed, 7 skipped`
+
+- 文档记录:
+  - 更新 `ADK开发者说明文档.md`
+    - 三行接入（`create_memory_runtime`）
+    - 自定义 adapter 高级用法
+    - 工具定义单一信源说明（`tool_definitions.py`）
+    - 意图 -> 工具速查表
+    - 租户隔离条件式表述
+  - 同步根目录文档：
+    - `SDK使用说明.md`（新增 ADK Runtime 接入）
+    - `开发者API 说明文档.md`（补充 ADK 文档入口）
+  - 更新 `modules/memory/adk/TODO.md`（阶段 F 完成）
+
+- 目标符合性评估:
+  - 当前阶段目标满足：ADK 已具备开箱运行时 + 工具 schema 导出能力，可直接支撑 Layer 2 路由器开发。
+
+## 154. ADK 审查问题修复：state_properties GET 查询参数确认 + quotes schema 上限对齐（2026-02-27）
+
+- 背景 / 问题:
+  - 审查指出：
+    1) `state_properties_api` 的 GET + query list 需契约确认。
+    2) `quotes.limit.maximum`（schema）与运行时 clamp 不一致。
+
+- 代码修复:
+  - `modules/memory/adk/tool_definitions.py`
+    - `quotes.limit.maximum`: `50 -> 10`。
+  - `modules/memory/tests/unit/test_adk_infra_adapter.py`
+    - 增加 `user_tokens` 多值 query 参数断言（重复 query key 形式）。
+  - `modules/memory/tests/unit/test_adk_tool_definitions.py`
+    - 增加 schema/runtime 上限一致性测试。
+
+- 测试结果:
+  - `pytest modules/memory/tests/unit/test_adk_infra_adapter.py modules/memory/tests/unit/test_adk_tool_definitions.py -q` -> `8 passed`
+  - `pytest modules/memory/tests -q` -> `584 passed, 6 skipped`
+
+- 结论:
+  - 两个审查问题均已闭环，当前实现与契约一致。
+
+## 155. ADK 文档进展对齐：测试统计口径修正（2026-02-27）
+
+- 背景:
+  - 按 `ADK开发者说明文档.md` 开展进展对齐复核，发现测试统计仍引用旧值。
+
+- 修订内容:
+  - `ADK开发者说明文档.md` §11：
+    - 测试文件数更新为 `17`（新增 runtime/adapter/tool_definitions 三组）
+    - ADK 单测结果更新为 `89 passed`
+    - 全量回归更新为 `584 passed, 6 skipped`
+
+- 评估:
+  - 文档状态已与当前代码和测试基线一致。
+
+## 156. Stage D 收口：ADK 发现工具 `list_entities` / `list_topics` 完成（2026-02-27）
+
+- 背景 / 目标:
+  - 按 ADK 规划完成 Stage D，补齐低频发现类工具，支撑 Agent 的候选浏览与面板型查询。
+
+- 代码实现:
+  - `modules/memory/adk/memory_tools.py`
+    - 新增 `list_entities`、`list_topics`
+    - 增加 cursor 校验、分页聚合、参数归一与错误映射
+  - `modules/memory/adk/infra_adapter.py`
+    - 新增 `list_entities_api`（GET `/memory/v1/entities`）
+    - 新增 `list_topics_api`（GET `/memory/v1/topics`）
+  - `modules/memory/adk/runtime.py`
+    - 新增 `runtime.list_entities` / `runtime.list_topics`
+  - `modules/memory/adk/tool_definitions.py`
+    - 新增 2 个工具定义（默认不进入核心工具集）
+  - `modules/memory/adk/__init__.py`
+    - 导出新增工具函数
+
+- 测试验证:
+  - 新增：
+    - `test_adk_memory_tools_list_entities.py`
+    - `test_adk_memory_tools_list_topics.py`
+  - 更新：
+    - `test_adk_infra_adapter.py`
+    - `test_adk_runtime.py`
+    - `test_adk_tool_definitions.py`
+  - 结果：
+    - `pytest modules/memory/tests/unit/test_adk_*.py -q` -> `100 passed`
+    - `pytest modules/memory/tests -q` -> `595 passed, 6 skipped`
+
+- 文档记录:
+  - 更新 `ADK开发者说明文档.md`（Stage D 状态、工具速查、注入示例、测试基线）
+  - 更新 `modules/memory/adk/TODO.md`（D1/D2 完成）
+
+- 目标符合性评估:
+  - Stage D 完成，Layer 1 当前剩余重点进入 Wave 3 ops 工具与 Layer 2 路由实现。
+
+## 157. ADK 工具卡片可执行化重构（2026-02-27）
+
+- 背景 / 目标:
+  - 对齐评审意见：`ADK工具卡片.md` 需要从“工具介绍”提升为“可直接用于 System Prompt + 可执行 tool call 集成指南”。
+
+- 实施内容:
+  - 重写 `ADK工具卡片.md`：
+    - 新增“可直接复制的 System Prompt”正文
+    - 新增 OpenAI `tool_calls` 与 `role=tool` 回传格式示例
+    - 新增 MCP `tools/call` 示例
+    - 新增 11 工具最小参数速查表与常见示例
+    - 新增 explain 两步链路、歧义处理、误用清单
+    - 新增最小集成代码片段（含 `TOOL_EXECUTORS`）
+
+- 测试验证:
+  - 本次为文档重构，不涉及可执行代码变更；无新增测试。
+
+- 目标符合性评估:
+  - 文档已满足“对 Agent 开发者开箱即用”的最低要求：可直接拷贝 prompt、可直接照抄工具调用闭环。
+
+## 158. ADK 工具卡片二次对齐：System Prompt 与 Tool Call 协议一体化（2026-02-27）
+
+- 背景 / 目标:
+  - 根据评审意见，要求在同一文档中同时给出“System Prompt 纯净版”和“开发者集成版”，并确保 Prompt 本体具备明确的工具调用约束。
+
+- 实施内容:
+  - 重构 `ADK工具卡片.md`：
+    - 新增 Part A（可直接粘贴 Prompt）
+    - 新增 Part B（OpenAI/MCP 调用协议、工具速查、最小集成代码）
+    - 将调用协议约束前置到 Prompt 本体（函数名、JSON 参数、四字段结果决策）
+
+- 测试验证:
+  - 本次为文档重排与语义增强，无代码行为变更；无新增测试。
+
+- 目标符合性评估:
+  - 当前文档满足“模型指令可直接复用 + 工程集成可直接落地”的双重目标。
+
+## 159. ADK 工具卡片补全调用闭环示例（2026-02-27）
+
+- 背景 / 目标:
+  - 用户要求补充“工具 schema 传入模型后，模型如何产生 tool call、业务方如何执行、再如何回注模型”的完整链路。
+
+- 实施内容:
+  - 更新 `ADK工具卡片.md`：新增完整两段式调用示例（请求1/请求2）与流程图。
+  - 明确 `function.name` 与 `function.arguments` 的来源（来自模型 `tool_calls`）。
+
+- 测试验证:
+  - 文档更新，不涉及代码逻辑变更；无新增测试。
+
+- 目标符合性评估:
+  - 文档已可直接指导 Agent 开发者实现 OpenAI function calling 的最小闭环。
+
+## 160. ADK 工具卡片评审问题修复：异步调用与统一 fallback（2026-02-27）
+
+- 背景 / 目标:
+  - 根据评审反馈，修复 `ADK工具卡片.md` 中两个直接影响可复制运行的问题。
+
+- 实施内容:
+  - B6：`OpenAI` -> `AsyncOpenAI`，并将两次 `chat.completions.create` 改为 `await`。
+  - B5：`unknown tool` 回包改为 `ToolResult.no_match(...).to_llm_dict()`，统一输出口径。
+
+- 测试验证:
+  - 文档示例更新，不涉及源码逻辑变更；无新增测试。
+
+- 目标符合性评估:
+  - 示例代码运行语义一致、接口返回口径统一，可直接作为开发模板使用。

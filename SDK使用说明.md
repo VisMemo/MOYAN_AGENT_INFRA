@@ -200,6 +200,31 @@ print(resp.json())
 - 可选传 `user_tokens` / `memory_domain` 以收紧 explain 的事件级作用域过滤；未传 `user_tokens` 时服务端会按 `tenant_id` 派生稳定值。
 - 当前版本仅支持 `event_id`（确定性查询）；自然语言事件解析建议放在 Agentic ADK 层完成。
 
+### ADK Layer 1 Runtime（开箱即用）
+
+若你在 Agent 工程里直接调用语义工具，建议使用 `modules.memory.adk` 里的运行时封装（不再手写注入层）：
+
+```python
+from modules.memory.adk import create_memory_runtime
+
+runtime = create_memory_runtime(
+    base_url="http://localhost:8000",
+    tenant_id="xiaomo",
+    user_tokens=["u:xiaomo"],
+)
+
+async with runtime:
+    res = await runtime.entity_profile(entity="Alice")
+    print(res.to_llm_dict())
+```
+
+工具 schema 建议从代码导出，而不是手写：
+
+```python
+openai_tools = runtime.get_openai_tools()               # 默认 5 个核心工具
+state_tools = runtime.get_openai_tools(names=["entity_status", "status_changes", "state_time_since"])
+```
+
 ---
 
 ## 强类型返回值
