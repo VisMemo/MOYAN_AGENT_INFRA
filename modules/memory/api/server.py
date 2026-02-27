@@ -59,6 +59,7 @@ from modules.memory.application.llm_adapter import (
     LLMAdapter,
     LLMUsageContext,
     build_llm_from_byok,
+    resolve_openai_compatible_chat_target,
     reset_llm_usage_context,
     reset_llm_usage_hook,
     set_llm_usage_context,
@@ -134,6 +135,7 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/graph/v1/": "memory.read",
     "/memory/state/pending/": "memory.admin",
     "/memory/state/": "memory.read",
+    "/memory/agentic/": "memory.read",
     "/memory/v1/": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
@@ -676,6 +678,8 @@ def _category_for_path(path: str) -> tuple[str, str]:
         return "graph", "图谱接口"
     if path.startswith("/memory/v1"):
         return "memory_semantic", "语义记忆"
+    if path.startswith("/memory/agentic"):
+        return "memory_agentic", "Agentic 语义路由"
     if path.startswith("/memory/state"):
         return "memory_state", "状态记忆"
     if path.startswith("/config"):
@@ -710,6 +714,269 @@ def _iter_api_routes() -> List[Dict[str, Any]]:
     out.sort(key=lambda x: (x["path"], ",".join(x["methods"])))
     return out
 
+
+_AGENTIC_ROUTER_SYSTEM_PROMPT = """你是 memory tools 的单步路由器。
+你只能选择 1 个最合适的工具，不能生成自然语言答案。
+不要在工具调用之外输出任何文本。
+必须严格输出工具调用：function.name + function.arguments(JSON)。
+禁止臆造 UUID；优先使用实体名/话题名/属性名文本参数。
+若没有合适工具，不调用工具。
+高频意图映射：entity_profile=实体画像；topic_timeline=话题时间线；time_since=上次提及时间；quotes=原话；relations=关系。"""
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = str(os.getenv(name, "1" if default else "0") or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _agentic_router_model_override() -> Optional[str]:
+    raw = str(os.getenv("MEMORY_AGENTIC_ROUTER_MODEL") or "").strip()
+    return raw or None
+
+
+def _agentic_router_provider_override() -> Optional[str]:
+    raw = str(os.getenv("MEMORY_AGENTIC_ROUTER_PROVIDER") or "").strip()
+    return raw or None
+
+
+def _agentic_router_timeout_s() -> float:
+    try:
+        return max(1.0, min(float(os.getenv("MEMORY_AGENTIC_ROUTER_TIMEOUT_S", "8") or 8), 60.0))
+    except Exception:
+        return 8.0
+
+
+def _agentic_runtime_timeout_s() -> float:
+    try:
+        return max(1.0, min(float(os.getenv("MEMORY_AGENTIC_RUNTIME_TIMEOUT_S", "30") or 30), 120.0))
+    except Exception:
+        return 30.0
+
+
+def _agentic_infra_base_url(request: Request) -> str:
+    raw = str(os.getenv("MEMORY_AGENTIC_INFRA_BASE_URL") or "").strip()
+    if raw:
+        return raw.rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _agentic_request_id(body_request_id: Optional[str], request: Request) -> Optional[str]:
+    rid = str(body_request_id or "").strip() or _request_id_from_request(request)
+    return str(rid or "").strip() or None
+
+
+def _agentic_effective_tool_names(
+    tool_whitelist: Optional[List[str]],
+    *,
+    include_disabled_default: bool = False,
+) -> List[str]:
+    from modules.memory.adk.tool_definitions import TOOL_DEFINITIONS, get_tool_definitions
+
+    if tool_whitelist is None:
+        defs = get_tool_definitions(enabled_only=(not include_disabled_default))
+        return [d.name for d in defs]
+
+    names: List[str] = []
+    for raw in tool_whitelist:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if name not in names:
+            names.append(name)
+    if not names:
+        raise HTTPException(status_code=400, detail="empty_tool_whitelist")
+    unknown = [n for n in names if n not in TOOL_DEFINITIONS]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unknown_tools:{','.join(unknown)}")
+    return names
+
+
+def _agentic_tools_payload(format_name: str, names: List[str]) -> List[Dict[str, Any]]:
+    from modules.memory.adk import to_mcp_tools, to_openai_tools
+
+    fmt = str(format_name or "openai").strip().lower()
+    if fmt == "openai":
+        return to_openai_tools(names=names)
+    if fmt == "mcp":
+        return to_mcp_tools(names=names)
+    raise HTTPException(status_code=400, detail="invalid_tools_format")
+
+
+def _agentic_validate_tool_args(tool_name: str, args: Any) -> Dict[str, Any]:
+    from modules.memory.adk.tool_definitions import TOOL_DEFINITIONS
+
+    if not isinstance(args, dict):
+        raise HTTPException(status_code=400, detail="tool_args_must_be_object")
+    definition = TOOL_DEFINITIONS.get(str(tool_name or "").strip())
+    if definition is None:
+        raise HTTPException(status_code=400, detail=f"unknown_tool:{tool_name}")
+    schema = dict(definition.input_schema or {})
+    props = schema.get("properties") or {}
+    allowed = set(str(k) for k in props.keys())
+    normalized: Dict[str, Any] = {}
+    for key, value in args.items():
+        name = str(key or "").strip()
+        if not name:
+            continue
+        if name not in allowed:
+            raise HTTPException(status_code=400, detail=f"unknown_tool_arg:{name}")
+        normalized[name] = value
+    required = [str(x) for x in (schema.get("required") or []) if str(x).strip()]
+    missing: List[str] = []
+    for key in required:
+        val = normalized.get(key)
+        if val is None:
+            missing.append(key)
+            continue
+        if isinstance(val, str) and not val.strip():
+            missing.append(key)
+    if missing:
+        raise HTTPException(status_code=400, detail=f"missing_required_args:{','.join(missing)}")
+    return normalized
+
+
+def _agentic_auth_token_from_request(request: Request) -> Optional[str]:
+    direct = _extract_bearer_token(request.headers.get("Authorization") or request.headers.get("authorization") or "")
+    if direct:
+        return direct
+    settings = _auth_settings()
+    header = str(settings.get("header") or "").strip()
+    if not header:
+        return None
+    raw = str(request.headers.get(header) or "").strip()
+    if not raw:
+        return None
+    return _extract_bearer_token(raw) or raw
+
+
+def _create_agentic_runtime(*, request: Request, tenant_id: str, user_tokens: List[str]):
+    from modules.memory.adk import create_memory_runtime
+
+    token = _agentic_auth_token_from_request(request)
+    return create_memory_runtime(
+        base_url=_agentic_infra_base_url(request),
+        tenant_id=tenant_id,
+        user_tokens=list(user_tokens),
+        auth_token=token,
+        auth_header="Authorization",
+        timeout_s=_agentic_runtime_timeout_s(),
+        verify_tls=_env_flag("MEMORY_AGENTIC_RUNTIME_VERIFY_TLS", True),
+    )
+
+
+async def _agentic_route_tool_call(
+    *,
+    query: str,
+    tools: List[Dict[str, Any]],
+    request_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    from openai import AsyncOpenAI
+
+    target = resolve_openai_compatible_chat_target(
+        kind="agentic_router",
+        provider_override=_agentic_router_provider_override(),
+        model_override=str(model or _agentic_router_model_override() or "").strip() or None,
+        base_url_override=str(os.getenv("MEMORY_AGENTIC_ROUTER_BASE_URL") or "").strip() or None,
+    )
+    if not target:
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable")
+
+    model_name = str(target.get("model") or "").strip()
+    if not model_name:
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable")
+
+    client_kwargs: Dict[str, Any] = {
+        "timeout": _agentic_router_timeout_s(),
+        "api_key": str(target.get("api_key") or "EMPTY"),
+    }
+    base_url = str(target.get("base_url") or "").strip()
+    if base_url:
+        client_kwargs["base_url"] = base_url
+
+    client = AsyncOpenAI(**client_kwargs)
+    try:
+        resp = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": _AGENTIC_ROUTER_SYSTEM_PROMPT},
+                {"role": "user", "content": query},
+            ],
+            tools=tools,
+            tool_choice="auto",
+            temperature=0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "agentic.router.error",
+            extra={
+                "request_id": request_id,
+                "trace_id": trace_id,
+                "error": str(exc)[:200],
+            },
+        )
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable") from None
+
+    choice = (list(resp.choices or []) or [None])[0]
+    message = choice.message if choice is not None else None
+    tool_calls = list(getattr(message, "tool_calls", []) or [])
+    out: Dict[str, Any] = {
+        "has_tool_call": bool(tool_calls),
+        "finish_reason": getattr(choice, "finish_reason", None) if choice is not None else None,
+        "model": str(getattr(resp, "model", model_name) or model_name),
+        "provider": str(target.get("provider") or ""),
+    }
+    if not tool_calls:
+        return out
+
+    call = tool_calls[0]
+    fn = getattr(call, "function", None)
+    tool_name = str(getattr(fn, "name", "") or "").strip()
+    raw_args = str(getattr(fn, "arguments", "") or "")
+    parsed_args: Dict[str, Any] = {}
+    args_invalid = False
+    if raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                parsed_args = parsed
+            else:
+                args_invalid = True
+        except Exception:
+            args_invalid = True
+
+    out.update(
+        {
+            "tool_call_id": str(getattr(call, "id", "") or ""),
+            "tool_name": tool_name,
+            "tool_args": parsed_args,
+            "tool_args_raw": raw_args,
+            "tool_args_invalid": bool(args_invalid),
+        }
+    )
+    return out
+
+
+async def _execute_agentic_tool(*, runtime: Any, tool_name: str, args: Dict[str, Any]):
+    from modules.memory.adk import ToolResult
+
+    fn = getattr(runtime, str(tool_name or "").strip(), None)
+    if not callable(fn):
+        return ToolResult.no_match(message=f"unknown tool: {tool_name}")
+    try:
+        result = await fn(**dict(args or {}))
+    except TypeError:
+        return ToolResult.no_match(message="tool_args_invalid")
+    except Exception:
+        logger.exception("agentic.execute.error", extra={"tool_name": tool_name})
+        return ToolResult.no_match(message="tool_execution_failed")
+
+    if hasattr(result, "to_llm_dict") and hasattr(result, "to_wire_dict"):
+        return result
+    if isinstance(result, dict):
+        return ToolResult.success(data=result)
+    return ToolResult.no_match(message="tool_execution_failed")
 
 
 def _authenticate_request(request: Request) -> AuthContext:
@@ -2226,6 +2493,20 @@ class TimeSinceBody(BaseModel):
     memory_domain: Optional[str] = None
     limit: int = 50
     debug: bool = False
+
+
+class AgenticQueryBody(BaseModel):
+    query: str
+    tool_whitelist: Optional[List[str]] = None
+    include_debug: bool = False
+    request_id: Optional[str] = None
+
+
+class AgenticExecuteBody(BaseModel):
+    tool_name: str
+    args: Dict[str, Any] = {}
+    include_debug: bool = False
+    request_id: Optional[str] = None
 
 
 class WriteBody(BaseModel):
@@ -5150,6 +5431,163 @@ async def memory_time_since(body: TimeSinceBody, request: Request):
     except Exception as exc:
         _record_breaker_outcome("time_since", exc)
         raise
+
+
+@app.get("/memory/agentic/tools")
+async def memory_agentic_tools(
+    request: Request,
+    format: str = "openai",
+    tool_whitelist: Optional[List[str]] = Query(None),
+    include_disabled_default: bool = False,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    tool_names = _agentic_effective_tool_names(
+        tool_whitelist,
+        include_disabled_default=bool(include_disabled_default),
+    )
+    tools = _agentic_tools_payload(format_name=format, names=tool_names)
+    return {
+        "format": str(format or "openai").strip().lower(),
+        "tool_names": tool_names,
+        "tools": tools,
+        "count": len(tools),
+    }
+
+
+@app.post("/memory/agentic/execute")
+async def memory_agentic_execute(body: AgenticExecuteBody, request: Request):
+    from modules.memory.adk import ToolResult
+
+    started = time.perf_counter()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    tool_name = str(body.tool_name or "").strip()
+    if not tool_name:
+        raise HTTPException(status_code=400, detail="missing_tool_name")
+    try:
+        _agentic_effective_tool_names([tool_name], include_disabled_default=True)
+    except HTTPException:
+        result = ToolResult.no_match(message=f"unknown tool: {tool_name}")
+        return {
+            "tool_used": tool_name,
+            "tool_args": {},
+            "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+            "meta": {
+                "router_mode": "direct_execute_v1",
+                "request_id": _agentic_request_id(body.request_id, request),
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "tool_found": False,
+            },
+        }
+
+    tool_args = _agentic_validate_tool_args(tool_name, body.args or {})
+    runtime = _create_agentic_runtime(
+        request=request,
+        tenant_id=tenant_id,
+        user_tokens=[f"u:{tenant_id}"],
+    )
+    try:
+        result = await _execute_agentic_tool(runtime=runtime, tool_name=tool_name, args=tool_args)
+    finally:
+        with suppress(Exception):
+            await runtime.aclose()
+
+    return {
+        "tool_used": tool_name,
+        "tool_args": tool_args,
+        "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+        "meta": {
+            "router_mode": "direct_execute_v1",
+            "request_id": _agentic_request_id(body.request_id, request),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "tool_found": True,
+        },
+    }
+
+
+@app.post("/memory/agentic/query")
+async def memory_agentic_query(body: AgenticQueryBody, request: Request):
+    from modules.memory.adk import ToolResult
+
+    started = time.perf_counter()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    query = str(body.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="missing_query")
+
+    request_id = _agentic_request_id(body.request_id, request)
+    trace_id = str(request.headers.get("X-Trace-ID") or "").strip() or None
+    tool_names = _agentic_effective_tool_names(body.tool_whitelist, include_disabled_default=False)
+    tools = _agentic_tools_payload(format_name="openai", names=tool_names)
+
+    route = await _agentic_route_tool_call(
+        query=query,
+        tools=tools,
+        request_id=request_id,
+        trace_id=trace_id,
+        model=None,
+    )
+
+    selected_tool = str(route.get("tool_name") or "").strip() or None
+    selected_args: Dict[str, Any] = {}
+    result: ToolResult
+    if not bool(route.get("has_tool_call")):
+        result = ToolResult.no_match(message="未识别到可执行的记忆工具")
+    elif not selected_tool or selected_tool not in tool_names:
+        result = ToolResult.no_match(message="router_selected_unknown_tool")
+    elif bool(route.get("tool_args_invalid")):
+        result = ToolResult.no_match(message="router_returned_invalid_tool_args")
+    else:
+        raw_args = dict(route.get("tool_args") or {})
+        try:
+            selected_args = _agentic_validate_tool_args(selected_tool, raw_args)
+        except HTTPException:
+            result = ToolResult.no_match(message="router_returned_invalid_tool_args")
+        else:
+            runtime = _create_agentic_runtime(
+                request=request,
+                tenant_id=tenant_id,
+                user_tokens=[f"u:{tenant_id}"],
+            )
+            try:
+                result = await _execute_agentic_tool(runtime=runtime, tool_name=selected_tool, args=selected_args)
+            finally:
+                with suppress(Exception):
+                    await runtime.aclose()
+
+    meta: Dict[str, Any] = {
+        "router_mode": "single_tool_v1",
+        "request_id": request_id,
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+        "provider": route.get("provider"),
+        "model": route.get("model"),
+        "finish_reason": route.get("finish_reason"),
+        "has_tool_call": bool(route.get("has_tool_call")),
+    }
+    if body.include_debug:
+        meta["tool_whitelist"] = list(tool_names)
+        meta["selected_tool"] = selected_tool
+        meta["tool_call_id"] = route.get("tool_call_id")
+        meta["tool_args_raw"] = route.get("tool_args_raw")
+        meta["tool_args_invalid"] = bool(route.get("tool_args_invalid"))
+
+    return {
+        "tool_used": selected_tool,
+        "tool_args": selected_args,
+        "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+        "meta": meta,
+    }
 
 
 # ---- Memory state (Phase 3) ----

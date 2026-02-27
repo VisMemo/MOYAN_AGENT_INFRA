@@ -225,6 +225,55 @@ openai_tools = runtime.get_openai_tools()               # 默认 5 个核心工�
 state_tools = runtime.get_openai_tools(names=["entity_status", "status_changes", "state_time_since"])
 ```
 
+### Agentic Query API（Layer 2，单工具路由）
+
+如果你不想在业务 Agent 内自己维护“LLM 路由 + tool_call 执行”闭环，可直接用服务端统一入口：
+
+- `POST /memory/agentic/query`：自然语言 -> 选择一个工具并执行 -> 返回结构化 `ToolResult`
+- `POST /memory/agentic/execute`：直接执行指定工具（适合你已有自定义 Planner 的场景）
+- `GET /memory/agentic/tools`：导出 OpenAI/MCP 工具 schema
+
+`/memory/agentic/query` 示例：
+
+```python
+import httpx
+
+resp = httpx.post(
+    "http://localhost:8000/memory/agentic/query",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "query": "张三最近在忙什么？",
+        # 可选：限制路由候选工具，降低误选
+        "tool_whitelist": ["entity_profile", "time_since", "quotes"],
+        "include_debug": False,
+    },
+    timeout=20.0,
+)
+print(resp.json())
+```
+
+响应关键字段：
+- `tool_used`：本次实际执行的工具名（单工具 v1）
+- `tool_args`：执行时的工具参数
+- `result`：标准四字段（`matched/needs_disambiguation/message/data`）
+- `meta`：路由元信息（provider、模型、耗时、是否产生 tool_call）
+
+路由模型默认从配置读取（可按环境覆盖）：
+
+```yaml
+# modules/memory/config/memory.config.yaml
+memory:
+  llm:
+    agentic_router:
+      provider: openrouter
+      model: google/gemini-2.5-flash-lite
+```
+
+可选环境覆盖：
+- `MEMORY_AGENTIC_ROUTER_PROVIDER`
+- `MEMORY_AGENTIC_ROUTER_MODEL`
+- `MEMORY_AGENTIC_ROUTER_BASE_URL`
+
 ---
 
 ## 强类型返回值

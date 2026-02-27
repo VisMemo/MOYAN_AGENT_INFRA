@@ -1,4 +1,5 @@
 ﻿memory:
+  # 当 `USE_HYDRA_CONFIG=1`（或 `load_memory_config(use_hydra=True)`）时，本文件作为主配置源。
   vector_store:
     # NOTE: Milvus temporarily disabled; leave MILVUS_HOST/MILVUS_PORT unset.
     kind: qdrant  # qdrant (milvus temporarily disabled)
@@ -54,6 +55,9 @@
     text:
       provider: glm
       model: glm-4.6
+    agentic_router:
+      provider: glm
+      model: glm-4.6
     multimodal:
       provider: gemini
       model: "gemini-2.5-flash-lite"
@@ -96,11 +100,6 @@
     importance_overrides:
       work: 0.1
 
-  api:
-    topk_defaults:
-      search: 10
-      retrieval: 15
-      graph_search: 10
   ingest:
     executor:
       enabled: true
@@ -160,6 +159,10 @@
     publish_memory_ready: true
 
   api:
+    topk_defaults:
+      search: 10
+      retrieval: 15
+      graph_search: 10
     auth:
       enabled: false
       header: X-API-Token

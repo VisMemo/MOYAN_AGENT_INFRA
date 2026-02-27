@@ -839,3 +839,116 @@
 
 - 目标符合性评估：
   - 示例可直接在异步环境执行，且错误返回口径与 `ToolResult` 单一信源一致。
+
+## 024. Stage E（Layer 2）落地：`/memory/agentic/*` 单工具路由 API（已完成 E1/E2）
+
+- 目标：
+  - 将“自然语言 -> 单工具调用 -> 结构化结果”下沉为服务端 API，避免业务 Agent 重复实现 tool routing 闭环。
+  - 保持 v1 克制：**单请求只执行 1 个工具**，不做多步编排，不生成自然语言答案。
+
+- 代码实现：
+  - 更新 `modules/memory/api/server.py`
+    - 新增路由：
+      - `GET /memory/agentic/tools`
+      - `POST /memory/agentic/execute`
+      - `POST /memory/agentic/query`
+    - 新增请求模型：`AgenticQueryBody`、`AgenticExecuteBody`
+    - 新增辅助能力：
+      - tool whitelist 归一化与未知工具校验
+      - 工具参数 schema 校验（unknown arg / required args）
+      - router 调用（OpenAI function calling，单 tool call）
+      - runtime 执行与 ToolResult 统一输出
+    - 新增鉴权 scope 映射：`/memory/agentic/` -> `memory.read`
+    - 新增 `/api/list` 分类：`memory_agentic`
+
+- 测试验证：
+  - 新增 `modules/memory/tests/unit/test_memory_agentic_api.py`
+    - 覆盖 tools/execute/query 三端点
+    - 覆盖无 tool_call、未知工具、router 参数非法、required 参数缺失等边界
+  - 回归结果：
+    - `pytest modules/memory/tests/unit/test_memory_agentic_api.py -q` -> `7 passed`
+    - `pytest modules/memory/tests -q` -> `602 passed, 6 skipped`
+
+- 文档记录：
+  - 更新根目录文档：
+    - `SDK使用说明.md`（新增 Agentic Query API 接入示例）
+    - `开发者API 说明文档.md`（新增 5.24 Agentic 语义路由章节）
+  - 更新 ADK 文档：
+    - `ADK开发者说明文档.md`（Layer 2 状态从未实现改为已实现，版本升级到 v2.3）
+  - 更新 TODO：
+    - `modules/memory/adk/TODO.md` 勾选 E1/E2，保留 E3（准确率/延迟验收）
+
+- 目标符合性评估：
+  - Stage E1/E2 已闭环：路由协议、单工具执行、结构化返回均落地且通过回归。
+  - 后续仅剩 E3（线上路由质量与时延指标验收）。
+
+## 025. Stage E 路由器适配升级：统一多 Provider 配置解析（已完成）
+
+- 背景：
+  - `/memory/agentic/query` 初版路由器直接依赖 OpenAI SDK 默认配置，无法稳定覆盖多 provider 场景。
+  - 本轮目标：把 Layer 2 路由模型选择对齐到统一 adapter 路径，支持从 `modules/memory/config` 指定 provider/model。
+
+- 实施内容：
+  - 新增 `llm_adapter` 统一解析函数：
+    - `resolve_openai_compatible_chat_target(kind="agentic_router")`
+    - 解析优先级：`memory.llm.agentic_router` -> `memory.llm.text`
+    - 支持 provider：`openai/openrouter/qwen(dashscope)/glm/deepseek/moonshot/sglang/openai_compat`
+  - Layer 2 调整：
+    - `_agentic_route_tool_call` 改为依赖上述解析结果创建 client
+    - 增加 env 覆盖：`MEMORY_AGENTIC_ROUTER_PROVIDER/MODEL/BASE_URL`
+    - query 返回 `meta.provider`，便于观测实际路由 provider
+  - 配置补齐：
+    - `modules/memory/config/memory.config.yaml` 增加 `memory.llm.agentic_router`
+    - `modules/memory/config/hydra/memory.yaml` 增加 `memory.llm.agentic_router`
+
+- 测试验证：
+  - 新增 `modules/memory/tests/unit/test_llm_adapter_chat_target.py`（4 用例）
+  - 回归：
+    - `pytest modules/memory/tests/unit/test_llm_adapter_chat_target.py modules/memory/tests/unit/test_memory_agentic_api.py -q` -> `11 passed`
+    - `pytest modules/memory/tests -q` -> `607 passed, 6 skipped`
+
+- 文档同步：
+  - `开发者API 说明文档.md`：补充 `meta.provider` 与 router 选模优先级
+  - `SDK使用说明.md`：补充 `agentic_router` 配置示例
+  - `ADK开发者说明文档.md`：补充 Layer 2 路由配置入口与环境覆盖
+
+- 目标符合性评估：
+  - Layer 2 已具备“统一 adapter 入口 + 配置驱动选模”的可运维能力。
+
+## 026. 评审收敛修复：Layer 2 Prompt / Config / Fallback（已完成）
+
+- 背景：
+  - 收到评审后，确认三项问题需立即收敛：
+    - router prompt 约束不足（意图映射信息不够）
+    - 配置文件重复 `api` key 造成 `topk_defaults` 被覆盖
+    - 路由模型 fallback 链跨 provider 串值风险
+
+- 修复内容：
+  - `server.py`
+    - 强化 `_AGENTIC_ROUTER_SYSTEM_PROMPT`：
+      - 明确“不要在工具调用之外输出任何文本”
+      - 增加高频工具意图映射（entity_profile/topic_timeline/time_since/quotes/relations）
+  - `memory.config.yaml` + `hydra/memory.yaml`
+    - 合并重复 `api` 节点，保留 `topk_defaults` 与 `auth/limits/retrieval`
+  - `llm_adapter.py`
+    - `resolve_openai_compatible_chat_target` 的 model fallback 改为 provider 内收敛，不再跨 provider 读取 `*_MODEL`
+
+- 测试验证：
+  - `test_config_hydra_loader.py` 新增：
+    - `test_api_topk_defaults_and_auth_coexist_in_loaded_config`
+  - `test_llm_adapter_chat_target.py` 新增：
+    - `test_resolve_chat_target_does_not_cross_fallback_other_provider_models`
+  - 回归：
+    - `pytest modules/memory/tests/unit/test_llm_adapter_chat_target.py modules/memory/tests/unit/test_config_hydra_loader.py modules/memory/tests/unit/test_memory_agentic_api.py -q` -> `17 passed`
+    - `pytest modules/memory/tests -q` -> `609 passed, 6 skipped`
+
+- 文档同步：
+  - `ADK工具卡片.md`
+    - 补充 Layer 1/Layer 2 边界说明
+    - 新增 `B9`（Layer 2 直连样例）
+  - `ADK开发者说明文档.md`
+    - 版本更新到 `v2.4`
+    - 补充 Layer 2 选模与观测信息
+
+- 目标符合性评估：
+  - 评审提及的高优先级工程风险均已修复并经回归验证通过。

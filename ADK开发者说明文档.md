@@ -1,6 +1,6 @@
 # ADK 开发者说明文档（Layer 1）
 
-版本：`v2.2`
+版本：`v2.4`
 更新日期：`2026-02-27`
 适用范围：`MOYAN_AGENT_INFRA/modules/memory/adk`（Layer 1 ADK Tools）
 
@@ -39,9 +39,11 @@ Layer 1: ADK Tools（← 本文档）
   职责：resolve → normalize → call → wrap
   输出：统一 ToolResult（LLM 可见层 + 调试层分离）
 
-Layer 2: Semantic Router API（未实现）
-  形态：POST /memory/agentic/query
+Layer 2: Semantic Router API（已实现：单工具 v1）
+  形态：GET /memory/agentic/tools、POST /memory/agentic/execute、POST /memory/agentic/query
   职责：自然语言 → 单工具路由 → 结构化返回（不生成自然语言答案）
+  选模：`memory.llm.agentic_router`（回退 `memory.llm.text`，可 env 覆盖）
+  可观测：query 响应包含 `meta.provider` + `meta.model`
 ```
 
 ### 2.2 Layer 1 明确不做的事
@@ -366,7 +368,10 @@ tool_registry = {
 
 | 能力 | 状态 |
 | --- | --- |
-| `POST /memory/agentic/query`（单工具路由） | ⏳ 未实现，待 Layer 1 稳定后启动 |
+| `GET /memory/agentic/tools` | ✅ 已实现（OpenAI/MCP tool schema 导出） |
+| `POST /memory/agentic/execute` | ✅ 已实现（直接执行单工具） |
+| `POST /memory/agentic/query`（单工具路由） | ✅ 已实现（不生成自然语言答案） |
+| 路由模型配置（多 provider） | ✅ 已实现（`memory.llm.agentic_router` + `MEMORY_AGENTIC_ROUTER_*` 覆盖） |
 
 ---
 
@@ -802,7 +807,7 @@ tool_registry = {
 pytest modules/memory/tests -q
 ```
 
-截至本文更新：`595 passed, 6 skipped`
+截至本文更新：`609 passed, 6 skipped`
 
 ### 11.3 端到端测试（待建设）
 
@@ -816,11 +821,14 @@ pytest modules/memory/tests -q
 
 - Wave 3：`review_pending`（ops 审核工具，可后置）
 
-### 12.2 Layer 2
+### 12.2 Layer 2（已落地）
 
-- `POST /memory/agentic/query`（单工具路由 v1）
-- 一次 LLM 调用完成：意图识别 + 参数提取
-- 调用 Layer 1 工具并返回结构化结果（不生成自然语言答案）
+- `GET /memory/agentic/tools`：导出 OpenAI/MCP 工具定义
+- `POST /memory/agentic/execute`：直接执行指定工具
+- `POST /memory/agentic/query`：一次 LLM 调用完成意图识别 + 参数提取 + 单工具执行
+- 返回统一结构化结果（不生成自然语言答案）
+- 路由模型配置：优先读取 `memory.llm.agentic_router`（`modules/memory/config/memory.config.yaml`），缺省回退到 `memory.llm.text`
+- 环境覆盖：`MEMORY_AGENTIC_ROUTER_PROVIDER` / `MEMORY_AGENTIC_ROUTER_MODEL` / `MEMORY_AGENTIC_ROUTER_BASE_URL`
 
 ### 12.3 Layer 2 对接约定（写在这里，避免后续踩坑）
 

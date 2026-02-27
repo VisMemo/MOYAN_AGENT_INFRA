@@ -41,3 +41,15 @@ def test_hydra_loader_custom_path(monkeypatch, tmp_path: Path):
         path=str(cfg_file), use_hydra=True, overrides=["memory.search.ann.default_topk=7"]
     )
     assert cfg["memory"]["search"]["ann"]["default_topk"] == 7
+
+
+def test_api_topk_defaults_and_auth_coexist_in_loaded_config():
+    cfg_plain = load_memory_config(use_hydra=False)
+    api_plain = (cfg_plain.get("memory") or {}).get("api") or {}
+    assert "topk_defaults" in api_plain
+    assert "auth" in api_plain
+
+    cfg_hydra = load_memory_config(use_hydra=True, overrides=None)
+    api_hydra = (cfg_hydra.get("memory") or {}).get("api") or {}
+    assert "topk_defaults" in api_hydra
+    assert "auth" in api_hydra

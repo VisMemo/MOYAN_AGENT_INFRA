@@ -6,6 +6,9 @@
 
 ## Part A. System Prompt 纯净版（可直接粘贴）
 
+> 适用范围：Layer 1（业务 Agent 自己做 tool calling 编排）。
+> 如果你直接使用服务端 Layer 2 路由 API（`/memory/agentic/query`），请看本文 `B9`。
+
 ```text
 你是一个“记忆检索型 Agent”。你拥有一组 memory tools，可从历史对话与图谱中检索结构化事实。
 
@@ -271,3 +274,30 @@ User Query
 2. `needs_disambiguation=true` 仍继续检索。
 3. 把 debug 字段回传给 LLM。
 4. 把 `matched=false` 误判为系统错误。
+
+---
+
+## B9. Layer 2 直连用法（不在业务 Agent 内实现 tool calling）
+
+当你不想在业务侧维护 `tools + function calling + tool 执行闭环`，可直接调用服务端路由入口：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/memory/agentic/query" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: tenant_demo" \
+  -d '{
+    "query": "张三最近在忙什么？",
+    "tool_whitelist": ["entity_profile","time_since","quotes"],
+    "include_debug": false
+  }'
+```
+
+返回结构要点：
+- `tool_used`：本次被选中的单个工具
+- `tool_args`：执行参数
+- `result`：`matched/needs_disambiguation/message/data`
+- `meta.provider/meta.model`：路由模型观测字段
+
+注意：
+- 这是服务端内部路由（使用独立 Router Prompt），不是 Part A 的外部 Agent Prompt。
+- v1 是单工具模式；不做多步工具链编排。

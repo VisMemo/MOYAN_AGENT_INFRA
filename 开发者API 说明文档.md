@@ -1716,6 +1716,114 @@ POST body（`ModalityWeightsBody`）：
 
 ---
 
+### 5.24 Agentic 语义路由（Memory Agentic / Beta）
+
+> 说明：本节为 Layer 2 单工具路由入口。  
+> 设计边界：`/memory/agentic/query` 只做“选 1 个工具并执行”，不生成自然语言答案。
+
+#### 5.24.1 工具定义导出（GET `/memory/agentic/tools`）
+
+- Purpose：导出工具 schema，供外部 Agent/网关注册 function tools
+- Auth：需要 `memory.read`
+- Query 参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `format` | `string` | 否 | `openai`（默认）或 `mcp` |
+| `tool_whitelist` | `string[]` | 否 | 指定要导出的工具名列表（重复 query key 形式） |
+| `include_disabled_default` | `bool` | 否 | 未传 `tool_whitelist` 时，是否包含默认禁用工具 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `format` | `string` | 实际导出格式（`openai/mcp`） |
+| `tool_names` | `string[]` | 工具名列表（按返回顺序） |
+| `tools` | `array<object>` | 工具定义（OpenAI 或 MCP 结构） |
+| `count` | `int` | 工具数量 |
+
+- Errors（当前实现）：
+  - `400 invalid_tools_format`
+  - `400 empty_tool_whitelist`
+  - `400 unknown_tools:<name1,name2,...>`
+
+#### 5.24.2 直接执行工具（POST `/memory/agentic/execute`）
+
+- Purpose：执行指定工具（不做语义路由）
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `tool_name` | `string` | 是 | 要执行的工具名 |
+| `args` | `object` | 否 | 工具参数（默认 `{}`） |
+| `include_debug` | `bool` | 否 | 是否在 `result` 中包含 `debug` |
+| `request_id` | `string` | 否 | 请求追踪 ID（未传时服务端按请求头推导） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tool_used` | `string` | 实际执行工具名（回显） |
+| `tool_args` | `object` | 生效参数（通过 schema 校验后的参数） |
+| `result` | `object` | `ToolResult`（四字段；`include_debug=true` 时追加 `debug`） |
+| `meta.router_mode` | `string` | 固定 `direct_execute_v1` |
+| `meta.request_id` | `string \| null` | 请求 ID |
+| `meta.latency_ms` | `int` | 总耗时毫秒 |
+| `meta.tool_found` | `bool` | 工具是否存在于当前定义 |
+
+- 参数校验错误（当前实现）：
+  - `400 missing_tool_name`
+  - `400 tool_args_must_be_object`
+  - `400 unknown_tool_arg:<arg_name>`
+  - `400 missing_required_args:<field1,field2,...>`
+
+- 工具不存在（当前实现）：
+  - 返回 `200` + `result.matched=false`，`message="unknown tool: <tool_name>"`
+
+#### 5.24.3 自然语言单工具路由（POST `/memory/agentic/query`）
+
+- Purpose：自然语言输入 -> LLM 选 1 个工具 -> 执行工具 -> 返回结构化结果
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `query` | `string` | 是 | 用户自然语言问题 |
+| `tool_whitelist` | `string[]` | 否 | 限制可路由工具集合；未传时使用默认核心工具集 |
+| `include_debug` | `bool` | 否 | 是否输出路由调试元信息 |
+| `request_id` | `string` | 否 | 请求追踪 ID |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tool_used` | `string \| null` | 被路由并执行的工具名（无 tool_call 时为 `null`） |
+| `tool_args` | `object` | 实际执行参数（schema 校验后） |
+| `result` | `object` | `ToolResult`（四字段；`include_debug=true` 时追加 `debug`） |
+| `meta.router_mode` | `string` | 固定 `single_tool_v1` |
+| `meta.request_id` | `string \| null` | 请求 ID |
+| `meta.latency_ms` | `int` | 总耗时毫秒 |
+| `meta.provider` | `string \| null` | 路由模型 provider（如 `openrouter/openai/sglang`） |
+| `meta.model` | `string \| null` | 路由模型名 |
+| `meta.finish_reason` | `string \| null` | LLM 返回 finish_reason |
+| `meta.has_tool_call` | `bool` | 本次是否产生 tool_call |
+| `meta.tool_whitelist` | `string[]` | 仅 `include_debug=true` 时返回 |
+| `meta.selected_tool` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_call_id` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_args_raw` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_args_invalid` | `bool` | 仅 `include_debug=true` 时返回 |
+
+- 关键行为（当前实现）：
+  - 无工具调用：返回 `200`，`result.matched=false`，`message="未识别到可执行的记忆工具"`
+  - Router 选中未知工具：返回 `200`，`message="router_selected_unknown_tool"`
+  - Router 返回无效参数：返回 `200`，`message="router_returned_invalid_tool_args"`
+  - 路由模型选择优先级：`memory.llm.agentic_router`（`modules/memory/config/memory.config.yaml`） -> `memory.llm.text` 回退；环境变量 `MEMORY_AGENTIC_ROUTER_PROVIDER/MEMORY_AGENTIC_ROUTER_MODEL/MEMORY_AGENTIC_ROUTER_BASE_URL` 可覆盖
+  - `query` 空白：返回 `400 missing_query`
+  - Router 不可用（未配置可用模型凭据或调用失败）：返回 `503 agentic_router_unavailable`
+
+---
+
 ### 5.18 Agent SDK 专用（Agent Integration）
 
 > 目的：对 Agent/业务方只暴露“会话写入/会话检索”，屏蔽底层 `/write` 与 `/graph/*` 的细节。

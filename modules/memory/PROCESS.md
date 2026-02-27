@@ -4863,3 +4863,127 @@ modules/memory/tests/unit/test_qdrant_multimodal_search.py`
 
 - 目标符合性评估:
   - 示例代码运行语义一致、接口返回口径统一，可直接作为开发模板使用。
+
+## 161. Stage E 实现：`/memory/agentic/*` 单工具语义路由 API（2026-02-27）
+
+- 背景 / 目标:
+  - 在 Layer 1 ADK 基础上，新增 Layer 2 统一入口，降低业务 Agent 接入成本。
+  - v1 约束为单工具路由，不做多步编排，不输出自然语言答案。
+
+- 代码实现:
+  - `modules/memory/api/server.py` 新增：
+    - `GET /memory/agentic/tools`
+    - `POST /memory/agentic/execute`
+    - `POST /memory/agentic/query`
+  - 新增 agentic 相关 helper：tool 选择、参数校验、router 调用、runtime 执行、结果封装。
+  - 安全与治理：
+    - `PATH_SCOPE_REQUIREMENTS` 增加 `/memory/agentic/` 前缀（`memory.read`）
+    - `/api/list` 分类新增 `memory_agentic`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_memory_agentic_api.py`（7 个用例）
+  - 全量回归：`pytest modules/memory/tests -q` -> `602 passed, 6 skipped`
+
+- 文档同步:
+  - `SDK使用说明.md`：新增 Agentic Query API 快速接入示例
+  - `开发者API 说明文档.md`：新增 5.24 Agentic 语义路由章节
+  - `ADK开发者说明文档.md`：Layer 2 状态更新为已实现（v2.3）
+
+- 目标符合性评估:
+  - Layer 2 单工具版可用，已满足“自然语言入口 + 结构化输出”的阶段目标。
+  - 后续工作聚焦 E3：路由准确率与延迟验收。
+
+## 162. Stage E 路由适配升级：多 Provider 统一 Adapter 路径 + Config 选模（2026-02-27）
+
+- 背景 / 目标:
+  - 现状 `Layer 2` 路由调用直接绑定 `AsyncOpenAI + OPENAI_API_KEY`，不满足多 provider 与配置化选模要求。
+  - 目标是让 `/memory/agentic/query` 与现有 LLM 体系一致：走统一 adapter 解析路径，并支持 `modules/memory/config` 指定 router 模型。
+
+- 代码实现:
+  - `modules/memory/application/llm_adapter.py`
+    - 新增 `resolve_openai_compatible_chat_target(...)`：
+      - 读取 `memory.llm.agentic_router`，缺省回退 `memory.llm.text`
+      - 统一解析 `provider/model/api_key/base_url`
+      - 支持 `openai/openrouter/qwen(dashscope)/glm/deepseek/moonshot/sglang/openai_compat`
+      - 对本地 OpenAI 兼容端点使用 `api_key="EMPTY"` 兜底，避免 SDK 因空 key 初始化失败
+  - `modules/memory/api/server.py`
+    - `_agentic_route_tool_call` 改为调用 `resolve_openai_compatible_chat_target(...)`
+    - 新增环境覆盖：
+      - `MEMORY_AGENTIC_ROUTER_PROVIDER`
+      - `MEMORY_AGENTIC_ROUTER_MODEL`
+      - `MEMORY_AGENTIC_ROUTER_BASE_URL`
+    - query 响应 `meta` 新增 `provider`
+  - 配置文件补齐：
+    - `modules/memory/config/memory.config.yaml` 新增 `memory.llm.agentic_router`
+    - `modules/memory/config/hydra/memory.yaml` 新增 `memory.llm.agentic_router`
+
+- 测试验证:
+  - 新增 `modules/memory/tests/unit/test_llm_adapter_chat_target.py`（4 用例）
+    - agentic_router 配置读取
+    - 缺省回退到 `llm.text`
+    - sglang 无 key 兜底
+    - provider 凭据缺失返回 `None`
+  - 回归结果：
+    - `pytest modules/memory/tests/unit/test_llm_adapter_chat_target.py modules/memory/tests/unit/test_memory_agentic_api.py -q` -> `11 passed`
+    - `pytest modules/memory/tests/unit/test_api_scope_coverage.py -q` -> `1 passed`
+    - `pytest modules/memory/tests/unit/test_api_list_endpoint.py -q` -> `2 passed`
+    - `pytest modules/memory/tests -q` -> `607 passed, 6 skipped`
+
+- 文档同步:
+  - `开发者API 说明文档.md`
+    - 5.24.3 补充 `meta.provider`
+    - 新增路由模型选择优先级说明（config + env 覆盖）
+  - `SDK使用说明.md`
+    - 补充 `memory.llm.agentic_router` 配置示例与环境覆盖说明
+  - `ADK开发者说明文档.md`
+    - Layer 2 章节补充 router 配置入口与覆盖变量
+
+- 目标符合性评估:
+  - Layer 2 现在满足“多 provider 统一 adapter 路径 + 配置化模型指定”的目标。
+  - 后续可在不改代码的前提下，仅通过配置/环境切换路由模型。
+
+## 163. 评审收敛修复：Prompt/Config/Fallback 三项高优先级问题（2026-02-27）
+
+- 背景 / 目标:
+  - 根据评审意见，优先修复 3 个可能引发线上行为偏差的问题：
+    1) router prompt 信息密度不足；
+    2) `memory.config.yaml` / `hydra/memory.yaml` 出现重复 `api` 键导致配置覆盖；
+    3) router 模型 fallback 链跨 provider 串值风险。
+
+- 代码实现:
+  - `modules/memory/api/server.py`
+    - 强化 `_AGENTIC_ROUTER_SYSTEM_PROMPT`：新增“不得输出工具调用外文本”与高频工具意图映射。
+  - `modules/memory/config/memory.config.yaml`
+    - 合并重复 `api` 节点：`topk_defaults` 与 `auth/limits/retrieval` 统一放在同一 `api` 下。
+    - 在 `llm` 段新增注释，明确 Hydra 启动时配置优先级。
+  - `modules/memory/config/hydra/memory.yaml`
+    - 同步合并重复 `api` 节点，避免 `topk_defaults` 被覆盖。
+  - `modules/memory/application/llm_adapter.py`
+    - `resolve_openai_compatible_chat_target(...)` 的 `model` fallback 改为：
+      - 通用层仅到 `LLM_MODEL`
+      - provider 专属模型环境变量仅在对应 provider 分支内生效
+    - 补充注释解释 `api_key="EMPTY"` 的设计边界（仅用于 keyless 本地 OpenAI 兼容端点）。
+
+- 测试验证:
+  - 新增/增强单测：
+    - `modules/memory/tests/unit/test_config_hydra_loader.py`
+      - 新增 `test_api_topk_defaults_and_auth_coexist_in_loaded_config`
+    - `modules/memory/tests/unit/test_llm_adapter_chat_target.py`
+      - 新增 `test_resolve_chat_target_does_not_cross_fallback_other_provider_models`
+  - 回归结果：
+    - `pytest modules/memory/tests/unit/test_llm_adapter_chat_target.py modules/memory/tests/unit/test_config_hydra_loader.py modules/memory/tests/unit/test_memory_agentic_api.py -q` -> `17 passed`
+    - `pytest modules/memory/tests -q` -> `609 passed, 6 skipped`
+  - 实测确认配置修复生效：`load_memory_config()` 在 plain/hydra 两条路径均可同时读取 `memory.api.topk_defaults` 与 `memory.api.auth`。
+
+- 文档同步:
+  - `ADK工具卡片.md`
+    - 增加 Layer 1/Layer 2 使用边界说明
+    - 新增 `B9`：`/memory/agentic/query` 直连示例
+  - `ADK开发者说明文档.md`
+    - 版本升级 `v2.4`
+    - 2.1 与 7.3 补充 Layer 2 选模与可观测能力
+    - 测试基线更新为 `609 passed, 6 skipped`
+
+- 目标符合性评估:
+  - 已消除配置覆盖隐患与跨 provider fallback 风险。
+  - Layer 2 路由行为、配置行为、文档说明三者已重新对齐。
