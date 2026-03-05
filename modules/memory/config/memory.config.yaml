@@ -91,7 +91,7 @@ memory:
     # QA 回答生成 LLM
     qa:
       provider: dashscope
-      model: qwen-flash
+      model: qwen-plus
     # Judge 评测 LLM
     judge:
       provider: openrouter
