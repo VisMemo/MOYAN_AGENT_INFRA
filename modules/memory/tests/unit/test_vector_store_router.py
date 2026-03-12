@@ -44,6 +44,21 @@ class _FakeMilvus(_FakeQdrant):
         return [{"id": "m1"}]
 
 
+class _FlakyQdrant(_FakeQdrant):
+    def __init__(self, results):
+        self.results = list(results)
+        self.called = 0
+
+    async def tenant_exists(self, tenant_id: str):
+        self.called += 1
+        if not self.results:
+            raise RuntimeError("no more probe results")
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
 @pytest.mark.asyncio
 async def test_router_prefers_qdrant_when_tenant_exists():
     qdr = _FakeQdrant(True)
@@ -61,3 +76,17 @@ async def test_router_falls_back_to_milvus_on_probe_error():
     router = VectorStoreRouter(qdr, mil)
     res = await router.search_vectors("q", {"tenant_id": "t1"}, 1)
     assert res[0]["id"] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_router_does_not_cache_milvus_route_on_probe_error():
+    qdr = _FlakyQdrant([RuntimeError("boom"), True])
+    mil = _FakeMilvus(True)
+    router = VectorStoreRouter(qdr, mil)
+
+    first = await router.search_vectors("q", {"tenant_id": "t1"}, 1)
+    second = await router.search_vectors("q", {"tenant_id": "t1"}, 1)
+
+    assert first[0]["id"] == "m1"
+    assert second[0]["id"] == "q1"
+    assert qdr.called == 2

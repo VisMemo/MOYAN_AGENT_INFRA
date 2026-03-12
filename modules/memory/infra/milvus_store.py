@@ -745,18 +745,25 @@ class MilvusStore:
 
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:
-            coll = self.collections.get("text")
-            if not coll:
-                return None
-            row = await asyncio.to_thread(self._get_sync, coll, entry_id)
-            if not row:
-                return None
-            pl = row.get(self._PAYLOAD_FIELD)
-            if pl is None:
-                return None
-            if not self._payload_json and isinstance(pl, str):
-                pl = json.loads(pl)
-            return MemoryEntry.model_validate(pl)
+            collection_names: List[str] = []
+            seen: set[str] = set()
+            for name in self.collections.values():
+                cname = str(name or "").strip()
+                if not cname or cname in seen:
+                    continue
+                seen.add(cname)
+                collection_names.append(cname)
+            for coll in collection_names:
+                row = await asyncio.to_thread(self._get_sync, coll, entry_id)
+                if not row:
+                    continue
+                pl = row.get(self._PAYLOAD_FIELD)
+                if pl is None:
+                    continue
+                if not self._payload_json and isinstance(pl, str):
+                    pl = json.loads(pl)
+                return MemoryEntry.model_validate(pl)
+            return None
         except Exception:
             return None
 

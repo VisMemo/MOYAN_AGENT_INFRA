@@ -76,11 +76,13 @@ class VectorStoreRouter:
             cached = self._route_table.get(tid)
         if cached:
             return cached
-        route = "milvus"
         try:
             exists = await self._qdrant.tenant_exists(tid)
         except Exception:
-            exists = None
+            # Probe failures are non-authoritative; fall back to Milvus for this
+            # request, but do not persist a sticky route choice.
+            return "milvus"
+        route = "milvus"
         if exists is True:
             route = "qdrant"
         elif exists is False:
