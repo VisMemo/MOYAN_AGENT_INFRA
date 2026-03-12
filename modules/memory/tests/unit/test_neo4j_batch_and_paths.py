@@ -68,7 +68,7 @@ def test_merge_nodes_edges_batch_builds_unwind_and_splits():
     store._driver = _Driver(calls)  # type: ignore[attr-defined]
 
     entries = [
-        MemoryEntry(kind="semantic", modality="text", contents=[f"c{i}"], metadata={"source": "t"}, id=f"id{i}")
+        MemoryEntry(kind="semantic", modality="text", contents=[f"c{i}"], metadata={"source": "t", "tenant_id": "tenant-a"}, id=f"id{i}")
         for i in range(3)
     ]
     edges = [Edge(src_id="id0", dst_id="id1", rel_type="prefer", weight=1.0)]
@@ -79,6 +79,8 @@ def test_merge_nodes_edges_batch_builds_unwind_and_splits():
     node_merges = [c for c in calls if c["cypher"].startswith("UNWIND $nodes AS n")]
     assert len(node_merges) >= 2
     assert all("MERGE (e:MemoryNode" in c["cypher"] for c in node_merges), "memory nodes must use :MemoryNode label"
+    assert all("e.tenant_id=CASE WHEN e.tenant_id IS NULL THEN n.tenant ELSE e.tenant_id END" in c["cypher"] for c in node_merges)
+    assert all(all(node.get("tenant") == "tenant-a" for node in c["params"]["nodes"]) for c in node_merges)
     # Relationship MERGE statements present
     rel_merges = [c for c in calls if "MERGE (s)-[e:" in c["cypher"]]
     assert len(rel_merges) >= 1

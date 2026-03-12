@@ -9,7 +9,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypedDict, TYPE_CHECKING
 import logging
 import time
 import hashlib
@@ -31,7 +31,7 @@ try:
 except Exception:
     # dotenv not installed or no .env present; skip silently
     pass
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
 from modules.memory.application.topic_normalizer import normalize_topic_text
@@ -137,6 +137,7 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/memory/state/pending/": "memory.admin",
     "/memory/state/": "memory.read",
     "/memory/agentic/": "memory.read",
+    "/memory/v1/clear": "memory.clear",
     "/memory/v1/": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
@@ -159,6 +160,8 @@ _graph_svc: Optional[Any] = None
 _equiv_store: Optional[Any] = None
 _rtconf_loaded = False
 _init_lock = threading.RLock()
+_tenant_clear_locks: Dict[str, asyncio.Lock] = {}
+_tenant_clear_locks_guard = threading.Lock()
 
 
 class _LazyProxy:
@@ -630,11 +633,9 @@ def _normalize_scopes(raw: Any) -> List[str]:
 def _required_scope_for_path(path: str) -> Optional[str]:
     if path in PUBLIC_PATHS:
         return None
-    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
-        if pattern.endswith("/") and path.startswith(pattern):
-            return scope
-        if path == pattern:
-            return scope
+    scope, _ = _match_scope_mapping(path)
+    if scope is not None:
+        return scope
     return "memory.admin"
 
 
@@ -653,16 +654,57 @@ def _check_scope(ctx: AuthContext, required_scope: Optional[str]) -> None:
         raise HTTPException(status_code=403, detail="insufficient_scope")
 
 
+def _require_explicit_scope(ctx: AuthContext, *allowed_scopes: str) -> None:
+    if ctx.get("method") == "disabled":
+        return
+    scopes = list(ctx.get("scopes") or [])
+    if "memory.admin" in scopes:
+        return
+    if not scopes:
+        raise HTTPException(status_code=403, detail="insufficient_scope")
+    if not any(scope in scopes for scope in allowed_scopes):
+        raise HTTPException(status_code=403, detail="insufficient_scope")
+
+
+def _resolve_request_api_key_id(request: Request, ctx: AuthContext) -> Optional[str]:
+    for header in ("X-API-Key-Id", "X-Principal-ApiKey-Id"):
+        value = str(request.headers.get(header) or "").strip()
+        if value:
+            return value
+    subject = str(ctx.get("subject") or "").strip()
+    return subject or None
+
+
+def _get_tenant_clear_lock(tenant_id: str) -> asyncio.Lock:
+    tid = str(tenant_id or "").strip()
+    with _tenant_clear_locks_guard:
+        lock = _tenant_clear_locks.get(tid)
+        if lock is None:
+            lock = asyncio.Lock()
+            _tenant_clear_locks[tid] = lock
+        return lock
+
+
 def _lookup_scope_mapping(path: str) -> tuple[Optional[str], bool]:
     """Return (required_scope, matched_explicit_rule)."""
     if path in PUBLIC_PATHS:
         return None, True
+    scope, matched = _match_scope_mapping(path)
+    if matched:
+        return scope, True
+    return "memory.admin", False
+
+
+def _match_scope_mapping(path: str) -> tuple[Optional[str], bool]:
+    # Exact matches must win over prefix rules, otherwise `/memory/v1/clear`
+    # gets swallowed by the broader `/memory/v1/` read scope.
+    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
+        if not pattern.endswith("/") and path == pattern:
+            return scope, True
     for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
         if pattern.endswith("/") and path.startswith(pattern):
             return scope, True
-        if path == pattern:
-            return scope, True
-    return "memory.admin", False
+    return None, False
 
 
 def _category_for_path(path: str) -> tuple[str, str]:
@@ -2411,6 +2453,16 @@ class RetrievalDialogBody(BaseModel):
     entity_hints: Optional[List[str]] = None
     time_hints: Optional[Dict[str, Any]] = None
     client_meta: Optional[Dict[str, Any]] = None
+    candidate_k: Optional[int] = None
+    seed_topn: Optional[int] = None
+    e_vec_oversample: Optional[int] = None
+    graph_cap: Optional[int] = None
+    rrf_k: Optional[int] = None
+    qa_evidence_cap_l2: Optional[int] = None
+    qa_evidence_cap_l4: Optional[int] = None
+    enable_entity_route: Optional[bool] = None
+    enable_time_route: Optional[bool] = None
+    dialog_v2_weights: Optional[Dict[str, float]] = None
 
 
 class TopicTimelineBody(BaseModel):
@@ -2541,6 +2593,35 @@ class LinkBody(BaseModel):
 
 class RollbackBody(BaseModel):
     version: str
+
+
+class ClearRequest(BaseModel):
+    scope: Literal["tenant", "apikey"] = "tenant"
+    api_key_id: Optional[str] = None
+    confirm: bool = False
+    reason: str
+
+
+class ClearStoreStatus(BaseModel):
+    status: Literal["estimated", "cleared", "error"]
+    count: int = 0
+    detail: Optional[str] = None
+
+
+class ClearResponse(BaseModel):
+    tenant_id: str
+    scope: Literal["tenant", "apikey"] = "tenant"
+    api_key_id: Optional[str] = None
+    dry_run: bool
+    status: Literal["completed", "partial_failure"]
+    estimated_vectors: int = 0
+    estimated_graph_nodes: int = 0
+    estimated_ingest_jobs: int = 0
+    cleared_vectors: int = 0
+    cleared_graph_nodes: int = 0
+    cleared_ingest_jobs: int = 0
+    warnings: List[str] = Field(default_factory=list)
+    stores: Dict[str, ClearStoreStatus] = Field(default_factory=dict)
 
 
 @app.get("/health")
@@ -2758,29 +2839,53 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             )
         )
     try:
+        retrieval_kwargs: Dict[str, Any] = {
+            "tenant_id": str(tenant_id),
+            "user_tokens": list(user_tokens),
+            "query": query,
+            "strategy": str(body.strategy or "dialog_v2"),
+            "topk": topk,
+            "memory_domain": str(body.memory_domain or "dialog"),
+            "user_match": "all",
+            "run_id": (str(body.run_id) if body.run_id else None),
+            "debug": bool(body.debug),
+            "with_answer": bool(body.with_answer),
+            "task": str(body.task or "GENERAL"),
+            "llm_policy": str(body.llm_policy or "best_effort"),
+            "backend": str(body.backend or "tkg"),
+            "tkg_explain": bool(body.tkg_explain),
+            "qa_generate": qa_generate,
+            "entity_hints": list(body.entity_hints or []) if body.entity_hints else None,
+            "time_hints": dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
+            "request_id": _request_id_from_request(request),
+            "trace_id": str(request.headers.get("X-Trace-ID") or "").strip() or None,
+            "byok_route": llm_route,
+        }
+        if body.candidate_k is not None:
+            retrieval_kwargs["candidate_k"] = int(body.candidate_k)
+        if body.seed_topn is not None:
+            retrieval_kwargs["seed_topn"] = int(body.seed_topn)
+        if body.e_vec_oversample is not None:
+            retrieval_kwargs["e_vec_oversample"] = int(body.e_vec_oversample)
+        if body.graph_cap is not None:
+            retrieval_kwargs["graph_cap"] = int(body.graph_cap)
+        if body.rrf_k is not None:
+            retrieval_kwargs["rrf_k"] = int(body.rrf_k)
+        if body.qa_evidence_cap_l2 is not None:
+            retrieval_kwargs["qa_evidence_cap_l2"] = int(body.qa_evidence_cap_l2)
+        if body.qa_evidence_cap_l4 is not None:
+            retrieval_kwargs["qa_evidence_cap_l4"] = int(body.qa_evidence_cap_l4)
+        if body.enable_entity_route is not None:
+            retrieval_kwargs["enable_entity_route"] = bool(body.enable_entity_route)
+        if body.enable_time_route is not None:
+            retrieval_kwargs["enable_time_route"] = bool(body.enable_time_route)
+        if isinstance(body.dialog_v2_weights, dict):
+            retrieval_kwargs["dialog_v2_weights"] = dict(body.dialog_v2_weights)
+
         res = await asyncio.wait_for(
             retrieval(
                 svc,
-                tenant_id=str(tenant_id),
-                user_tokens=list(user_tokens),
-                query=query,
-                strategy=str(body.strategy or "dialog_v2"),
-                topk=topk,
-                memory_domain=str(body.memory_domain or "dialog"),
-                user_match="all",
-                run_id=(str(body.run_id) if body.run_id else None),
-                debug=bool(body.debug),
-                with_answer=bool(body.with_answer),
-                task=str(body.task or "GENERAL"),
-                llm_policy=str(body.llm_policy or "best_effort"),
-                backend=str(body.backend or "tkg"),
-                tkg_explain=bool(body.tkg_explain),
-                qa_generate=qa_generate,
-                entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
-                time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
-                request_id=_request_id_from_request(request),
-                trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
-                byok_route=llm_route,
+                **retrieval_kwargs,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )
@@ -3042,6 +3147,195 @@ async def api_list(request: Request, category: Optional[str] = None, include_int
         "categories": categories,
         "ungrouped": ungrouped,
     }
+
+
+@app.post("/memory/v1/clear", response_model=ClearResponse)
+async def memory_clear(body: ClearRequest, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    _require_explicit_scope(ctx, "memory.clear")
+    tenant_id = str(ctx.get("tenant_id") or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    reason = str(body.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="reason_required")
+    if body.scope != "tenant":
+        raise HTTPException(status_code=400, detail="scope_not_supported_yet")
+
+    clear_lock = _get_tenant_clear_lock(tenant_id)
+    if clear_lock.locked():
+        raise HTTPException(status_code=409, detail="tenant_clear_in_progress")
+
+    dry_run = not bool(body.confirm)
+    api_key_id = _resolve_request_api_key_id(request, ctx)
+    service = _get_svc()
+    vector_store = getattr(service, "vectors", None)
+    graph_store = getattr(service, "graph", None)
+    audit_store = getattr(service, "audit", None)
+    warnings: List[str] = []
+    stores: Dict[str, ClearStoreStatus] = {}
+    vector_entry_ids: List[str] = []
+    estimated_vectors = 0
+    estimated_graph_nodes = 0
+    estimated_ingest_jobs = 0
+    cleared_vectors = 0
+    cleared_graph_nodes = 0
+    cleared_ingest_jobs = 0
+    partial_failure = False
+
+    async with clear_lock:
+        async def _estimate(name: str, obj: Any, method_name: str, **kwargs: Any) -> int:
+            nonlocal partial_failure
+            fn = getattr(obj, method_name, None)
+            if not callable(fn):
+                partial_failure = True
+                detail = f"{method_name}_not_supported"
+                warnings.append(f"{name}:{detail}")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+            try:
+                count = int(await fn(**kwargs))
+                stores[name] = ClearStoreStatus(status="estimated", count=count)
+                return count
+            except Exception as exc:
+                partial_failure = True
+                detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+                warnings.append(f"{name}:estimate_failed")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+
+        async def _execute(name: str, obj: Any, method_name: str, **kwargs: Any) -> int:
+            nonlocal partial_failure
+            fn = getattr(obj, method_name, None)
+            if not callable(fn):
+                partial_failure = True
+                detail = f"{method_name}_not_supported"
+                warnings.append(f"{name}:{detail}")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+            try:
+                count = int(await fn(**kwargs))
+                stores[name] = ClearStoreStatus(status="cleared", count=count)
+                return count
+            except Exception as exc:
+                partial_failure = True
+                detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+                warnings.append(f"{name}:clear_failed")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+
+        estimated_vectors = await _estimate("vectors", vector_store, "count_by_filter", tenant_id=tenant_id)
+        estimated_ingest_jobs = await _estimate("ingest_jobs", ingest_store, "count_by_tenant", tenant_id=tenant_id)
+        try:
+            list_ids_fn = getattr(vector_store, "list_entry_ids_by_filter", None)
+            if not callable(list_ids_fn):
+                list_ids_fn = getattr(vector_store, "list_ids_by_filter", None)
+            if callable(list_ids_fn):
+                vector_entry_ids = list(await list_ids_fn(tenant_id=tenant_id))
+            elif estimated_vectors > 0:
+                warnings.append("vectors:list_ids_not_supported")
+        except Exception as exc:
+            partial_failure = True
+            warnings.append("vectors:list_ids_failed")
+            stores["vectors"] = ClearStoreStatus(
+                status="error",
+                count=estimated_vectors,
+                detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
+            vector_entry_ids = []
+
+        graph_direct = await _estimate("graph", graph_store, "count_tenant_nodes", tenant_id=tenant_id)
+        graph_legacy = 0
+        if vector_entry_ids:
+            legacy_count_fn = getattr(graph_store, "count_legacy_memory_nodes_by_ids", None)
+            if callable(legacy_count_fn):
+                try:
+                    graph_legacy = int(await legacy_count_fn(vector_entry_ids))
+                except Exception as exc:
+                    partial_failure = True
+                    warnings.append("graph:legacy_estimate_failed")
+                    stores["graph"] = ClearStoreStatus(
+                        status="error",
+                        count=graph_direct,
+                        detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+                    )
+            elif estimated_vectors > 0:
+                warnings.append("graph:legacy_estimate_not_supported")
+        estimated_graph_nodes = int(graph_direct + graph_legacy)
+        if "graph" in stores and stores["graph"].status == "estimated":
+            stores["graph"] = ClearStoreStatus(status="estimated", count=estimated_graph_nodes)
+
+        if not dry_run:
+            cleared_vectors = await _execute("vectors", vector_store, "delete_by_filter", tenant_id=tenant_id)
+            cleared_ingest_jobs = await _execute("ingest_jobs", ingest_store, "clear_by_tenant", tenant_id=tenant_id)
+            graph_primary = await _execute("graph", graph_store, "purge_tenant", tenant_id=tenant_id)
+            graph_legacy_deleted = 0
+            if vector_entry_ids:
+                legacy_purge_fn = getattr(graph_store, "purge_legacy_memory_nodes_by_ids", None)
+                if callable(legacy_purge_fn):
+                    try:
+                        graph_legacy_deleted = int(await legacy_purge_fn(vector_entry_ids))
+                    except Exception as exc:
+                        partial_failure = True
+                        warnings.append("graph:legacy_clear_failed")
+                        stores["graph"] = ClearStoreStatus(
+                            status="error",
+                            count=graph_primary,
+                            detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+                        )
+                elif estimated_vectors > 0:
+                    warnings.append("graph:legacy_clear_not_supported")
+            cleared_graph_nodes = int(graph_primary + graph_legacy_deleted)
+            if "graph" in stores and stores["graph"].status == "cleared":
+                stores["graph"] = ClearStoreStatus(status="cleared", count=cleared_graph_nodes)
+
+    status: Literal["completed", "partial_failure"] = "partial_failure" if partial_failure else "completed"
+    request_id = _request_id_from_request(request)
+    audit_payload = {
+        "event_type": "memory_clear",
+        "tenant_id": tenant_id,
+        "api_key_id": api_key_id,
+        "scope": body.scope,
+        "dry_run": dry_run,
+        "reason": reason,
+        "request_id": request_id,
+        "status": status,
+        "estimated_vectors": estimated_vectors,
+        "estimated_graph_nodes": estimated_graph_nodes,
+        "estimated_ingest_jobs": estimated_ingest_jobs,
+        "cleared_vectors": cleared_vectors,
+        "cleared_graph_nodes": cleared_graph_nodes,
+        "cleared_ingest_jobs": cleared_ingest_jobs,
+        "warnings": list(warnings),
+    }
+    try:
+        audit_logger.warning("memory.clear", extra=audit_payload)
+    except Exception:
+        pass
+    try:
+        add_one = getattr(audit_store, "add_one", None)
+        if callable(add_one):
+            event_name = "CLEAR_TENANT_DRY_RUN" if dry_run else "CLEAR_TENANT"
+            audit_obj_id = f"{tenant_id}:{request_id or uuid.uuid4().hex[:12]}"
+            await add_one(event_name, audit_obj_id, audit_payload, reason=reason)
+    except Exception:
+        pass
+
+    return ClearResponse(
+        tenant_id=tenant_id,
+        scope=body.scope,
+        api_key_id=api_key_id,
+        dry_run=dry_run,
+        status=status,
+        estimated_vectors=estimated_vectors,
+        estimated_graph_nodes=estimated_graph_nodes,
+        estimated_ingest_jobs=estimated_ingest_jobs,
+        cleared_vectors=cleared_vectors,
+        cleared_graph_nodes=cleared_graph_nodes,
+        cleared_ingest_jobs=cleared_ingest_jobs,
+        warnings=warnings,
+        stores=stores,
+    )
 
 
 @app.post("/write")

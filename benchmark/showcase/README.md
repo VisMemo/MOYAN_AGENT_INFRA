@@ -60,6 +60,34 @@ python memory_showcase.py \
 5. 生成一份对外展示用的 `showcase_report.md`；
 6. 同时生成内部排障用的 `showcase_debug.md`。
 
+## 参数优化
+
+如果你要在固定 ingest state 上做 `dialog_v2` 的参数优化，可以用：
+
+```bash
+cd showcase
+python dialog_v2_param_optimizer.py \
+  --state-file ./outputs/<your_run>/showcase_state.json \
+  --skip-ingest
+```
+
+这个脚本会：
+
+1. 复用同一个 `tenant_id / user_id / session_id`
+2. 先跑 service 层 preset 粗筛
+3. 再跑 `dialog_v2` 外层参数的轴向粗筛
+4. 再做组合粗筛和 winner 周边细筛
+5. 输出 `report.md` 和 `results.json`
+
+当前优化脚本主要搜索这些外层参数：
+
+- `rrf_k`
+- `knowledge`
+- `multi`
+- `graph_cap`
+
+如果不传 `--state-file`，fresh run 也会自动生成唯一 tenant，并先做一次 ingest。
+
 ## 结果边界
 
 这个 showcase 有一个必须明确的边界：
@@ -87,6 +115,8 @@ python memory_showcase.py \
 
 - `memory_showcase.py`
   - 对外体验脚本
+- `dialog_v2_param_optimizer.py`
+  - fixed-state 的 coarse-to-fine 参数优化脚本
 - `showcase_pack_v1.json`
   - 手工设计的中文体验包
 - `outputs/`

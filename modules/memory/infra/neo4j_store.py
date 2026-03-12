@@ -3834,6 +3834,126 @@ RETURN count(*) AS created
             )
             return {"nodes": 0, "edges": 0, "dry_run": dry_run}
 
+    async def count_tenant_nodes(self, tenant_id: str) -> int:
+        if not self._driver:
+            return 0
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    """
+                    MATCH (n {tenant_id: $tenant})
+                    RETURN count(n) AS total
+                    """,
+                    tenant=tid,
+                ).single()
+                return int((row or {}).get("total", 0) or 0)
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.count_tenant_nodes.error",
+                extra={"event": "neo4j.count_tenant_nodes", "tenant_id": tid, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def count_legacy_memory_nodes_by_ids(self, ids: List[str], *, chunk_size: int = 512) -> int:
+        if not self._driver:
+            return 0
+        item_ids = [str(item).strip() for item in (ids or []) if str(item).strip()]
+        if not item_ids:
+            return 0
+        total = 0
+        chunk = max(1, int(chunk_size))
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                for start in range(0, len(item_ids), chunk):
+                    row = sess.run(
+                        f"""
+                        MATCH (n:{MEMORY_NODE_LABEL})
+                        WHERE n.id IN $ids AND n.tenant_id IS NULL
+                        RETURN count(n) AS total
+                        """,
+                        ids=item_ids[start : start + chunk],
+                    ).single()
+                    total += int((row or {}).get("total", 0) or 0)
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.count_legacy_memory_nodes_by_ids.error",
+                extra={"event": "neo4j.count_legacy_memory_nodes_by_ids", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def purge_legacy_memory_nodes_by_ids(self, ids: List[str], *, chunk_size: int = 512) -> int:
+        if not self._driver:
+            return 0
+        item_ids = [str(item).strip() for item in (ids or []) if str(item).strip()]
+        if not item_ids:
+            return 0
+        total = 0
+        chunk = max(1, int(chunk_size))
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                for start in range(0, len(item_ids), chunk):
+                    row = sess.run(
+                        f"""
+                        MATCH (n:{MEMORY_NODE_LABEL})
+                        WHERE n.id IN $ids AND n.tenant_id IS NULL
+                        WITH collect(n) AS nodes
+                        UNWIND nodes AS n
+                        DETACH DELETE n
+                        RETURN count(n) AS deleted
+                        """,
+                        ids=item_ids[start : start + chunk],
+                    ).single()
+                    total += int((row or {}).get("deleted", 0) or 0)
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_legacy_memory_nodes_by_ids.error",
+                extra={"event": "neo4j.purge_legacy_memory_nodes_by_ids", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def purge_tenant(self, tenant_id: str, *, batch_size: int = 10_000) -> int:
+        if not self._driver:
+            return 0
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        batch = max(1, int(batch_size))
+        total = 0
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                while True:
+                    row = sess.run(
+                        """
+                        MATCH (n {tenant_id: $tenant})
+                        WITH collect(n)[0..$batch_size] AS nodes
+                        UNWIND nodes AS n
+                        DETACH DELETE n
+                        RETURN count(n) AS deleted
+                        """,
+                        tenant=tid,
+                        batch_size=batch,
+                    ).single()
+                    deleted = int((row or {}).get("deleted", 0) or 0)
+                    total += deleted
+                    if deleted < batch:
+                        break
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_tenant.error",
+                extra={"event": "neo4j.purge_tenant", "tenant_id": tid, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
     async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> Dict[str, int]:
         """Delete all graph nodes related to a specific source_id (demo/testing helper)."""
         import time as _t
@@ -4132,6 +4252,7 @@ RETURN count(ev) AS deleted
                     # Merge MemoryEntry projection node (separate from typed TKG graph :Entity label).
                     sess.run(
                         f"MERGE (n:{MEMORY_NODE_LABEL} {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
+                        "n.tenant_id=CASE WHEN n.tenant_id IS NULL THEN $tenant ELSE n.tenant_id END, "
                         "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids, n.memory_scope=$scope "
                         # label backfill for node
                         "FOREACH (_ IN CASE WHEN $kind = 'episodic' THEN [1] ELSE [] END | SET n:Episodic) "
@@ -4146,6 +4267,7 @@ RETURN count(ev) AS deleted
                         source=md.get("source"),
                         ts=md.get("timestamp"),
                         clip=md.get("clip_id"),
+                        tenant=md.get("tenant_id"),
                         domain=md.get("memory_domain"),
                         run=md.get("run_id"),
                         uids=md.get("user_id"),
@@ -4692,6 +4814,7 @@ RETURN count(ev) AS deleted
                 "source": md.get("source"),
                 "ts": md.get("timestamp"),
                 "clip": md.get("clip_id"),
+                "tenant": md.get("tenant_id"),
                 "domain": md.get("memory_domain"),
                 "run": md.get("run_id"),
                 "uids": md.get("user_id"),
@@ -4702,7 +4825,8 @@ RETURN count(ev) AS deleted
                 "UNWIND $nodes AS n "
                 f"MERGE (e:{MEMORY_NODE_LABEL} {{id:n.id}}) "
                 "SET e.kind=n.kind, e.modality=n.modality, e.text=n.text, e.source=n.source, "
-                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
+                "e.timestamp=n.ts, e.clip_id=n.clip, e.tenant_id=CASE WHEN e.tenant_id IS NULL THEN n.tenant ELSE e.tenant_id END, "
+                "e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
                 # label backfill for each node
                 "FOREACH (_ IN CASE WHEN n.kind = 'episodic' THEN [1] ELSE [] END | SET e:Episodic) "
                 "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'image' THEN [1] ELSE [] END | SET e:Image) "

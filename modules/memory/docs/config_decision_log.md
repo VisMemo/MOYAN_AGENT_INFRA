@@ -34,6 +34,28 @@ As of 2026-03-12:
   `qa = qwen-plus`
   `judge = gpt-4o-mini`
 
+## Current Working Baseline
+
+### 2026-03-13 Dialog V2 Knowledge 0.6
+
+- Baseline file:
+  [2026-03-13_dialog_v2_knowledge_0_6_working_baseline.yaml](/Users/zhaoxiang/工作/MOYAN/MOYAN_AGENT_INFRA/modules/memory/config/experiments/2026-03-13_dialog_v2_knowledge_0_6_working_baseline.yaml)
+- Status:
+  recorded as the current working baseline for outer-fusion tuning
+- Decision:
+  Temporarily hardcode `_DIALOG_V2_DEFAULT_WEIGHTS["knowledge"] = 0.6` in
+  `modules/memory/retrieval.py` and treat that code-level change as the anchor baseline for
+  the next tuning phase.
+- Reason:
+  On the fixed-state showcase run, the score improved from `15/19` to `19/19`. On the larger
+  `conv-26` run with `topk=20`, the system reached `158/199` accuracy with
+  `j_overall_binary = 0.8277`. This is strong enough to serve as the current search anchor,
+  but not yet broad enough to be promoted into `memory.config.yaml`.
+- Note:
+  This is intentionally different from the formal config baseline. Until broader validation is
+  complete, the formal source of truth remains `memory.config.yaml`, while this code-level
+  working baseline is used for the next parameter search.
+
 ## Recorded Candidates
 
 ### 2026-03-12 Showcase BM25 Mid
@@ -66,6 +88,9 @@ As of 2026-03-12:
 
 ## Next Decision Gates
 
-1. Repeat the same fixed-state comparison on `conv26`.
-2. Run a fixed-state A/B for the `bm25-mid` candidate, not just lexical on/off.
-3. If one candidate is consistently better, promote it into `memory.config.yaml`.
+1. Use the working baseline `knowledge=0.6` as the starting point for outer-fusion tuning.
+2. Search `knowledge x rrf_k` on `conv-26`, with `showcase_pack_v1` fixed-state as a
+   regression guard.
+3. Fine-tune `multi` only after a stable `knowledge x rrf_k` region appears.
+4. Validate the winner on `conv-30` and additional held-out conversation samples.
+5. Promote the winner into `memory.config.yaml` only after repeated isolated reruns.

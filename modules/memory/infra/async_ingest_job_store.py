@@ -426,6 +426,63 @@ class AsyncIngestJobStore:
     async def get_session(self, session_id: str) -> Dict[str, Any]:
         return await asyncio.to_thread(self._get_session_sync, session_id)
 
+    def _count_by_tenant_sync(self, tenant_id: str) -> int:
+        conn = self._get_conn_sync()
+        try:
+            cursor = conn.execute("SELECT COUNT(*) FROM ingest_jobs WHERE tenant_id=?", (str(tenant_id),))
+            row = cursor.fetchone()
+            return int((row or [0])[0] or 0)
+        finally:
+            conn.close()
+
+    async def count_by_tenant(self, tenant_id: str) -> int:
+        return await asyncio.to_thread(self._count_by_tenant_sync, tenant_id)
+
+    def _clear_by_tenant_sync(self, tenant_id: str) -> int:
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        conn = self._get_conn_sync()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            session_rows = conn.execute(
+                "SELECT DISTINCT session_id FROM ingest_jobs WHERE tenant_id=?",
+                (tid,),
+            ).fetchall()
+            session_ids = [str(row[0]) for row in session_rows if row and str(row[0] or "").strip()]
+            cursor = conn.execute("DELETE FROM ingest_jobs WHERE tenant_id=?", (tid,))
+            deleted = int(cursor.rowcount or 0)
+            conn.execute("DELETE FROM ingest_session_state WHERE session_id NOT IN (SELECT DISTINCT session_id FROM ingest_jobs)")
+            try:
+                conn.execute(
+                    """
+                    DELETE FROM ingest_commit_index_v2
+                    WHERE tenant_id=?
+                    """,
+                    (tid,),
+                )
+            except Exception:
+                pass
+            if session_ids:
+                qs = ",".join("?" for _ in session_ids)
+                try:
+                    conn.execute(
+                        f"DELETE FROM ingest_commit_index WHERE session_id IN ({qs})",
+                        tuple(session_ids),
+                    )
+                except Exception:
+                    pass
+            conn.commit()
+            return deleted
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        return await asyncio.to_thread(self._clear_by_tenant_sync, tenant_id)
+
     def _list_jobs_by_status_sync(self, statuses: List[str]) -> List["IngestJobRecord"]:
         if not statuses:
             return []

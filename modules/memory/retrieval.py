@@ -182,7 +182,9 @@ def _extract_event_hits_v2(hits) -> List[Dict[str, Any]]:
 _DIALOG_V2_DEFAULT_WEIGHTS: Dict[str, float] = {
     "event_vec": 0.6,
     "vec": 0.6,
-    "knowledge": 1.0,
+    # Temporary tuned default. Keep hardcoded until the larger benchmark sweep
+    # settles and we promote a config-driven version.
+    "knowledge": 0.6,
     "entity": 0.3,
     "time": 0.3,
     "recency": 0.35,

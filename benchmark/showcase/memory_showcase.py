@@ -489,6 +489,7 @@ def _render_report(
     target_base_url: str,
     ingest_status: str,
     ingest_metrics: Dict[str, Any],
+    retrieval_overrides: Dict[str, Any],
     rows: Sequence[QueryResult],
 ) -> str:
     correct = sum(1 for row in rows if row.correct)
@@ -514,6 +515,9 @@ def _render_report(
     lines.append("> 这是一份产品化体验报告。评分基于内置标准答案的确定性匹配，不依赖 LLM judge。")
     lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做规则评分与排版展示。")
     lines.append("")
+    if retrieval_overrides:
+        lines.append(f"> 本次检索注入参数：`{json.dumps(retrieval_overrides, ensure_ascii=False, sort_keys=True)}`")
+        lines.append("")
 
     # ── 故事背景 ──
     lines.append("## 故事背景")
@@ -607,6 +611,7 @@ def _render_debug_report(
     target_base_url: str,
     ingest_status: str,
     ingest_metrics: Dict[str, Any],
+    retrieval_overrides: Dict[str, Any],
     rows: Sequence[QueryResult],
 ) -> str:
     """Render a detailed debug report with evidence, tokens, costs, and raw data."""
@@ -623,6 +628,8 @@ def _render_debug_report(
     lines.append(f"- pack_id: `{pack.get('pack_id')}`")
     lines.append(f"- target_base_url: `{target_base_url}`")
     lines.append(f"- ingest_status: `{ingest_status}`")
+    if retrieval_overrides:
+        lines.append(f"- retrieval_overrides: `{json.dumps(retrieval_overrides, ensure_ascii=False, sort_keys=True)}`")
 
     correct = sum(1 for row in rows if row.correct)
     total = len(rows)
@@ -710,6 +717,38 @@ def _render_debug_report(
         lines.extend(_format_evidence_lines(row.evidence_details, limit=5))
         lines.append("")
     return "\n".join(lines)
+
+
+def _build_dialog_v2_request_overrides(args: argparse.Namespace) -> Dict[str, Any]:
+    overrides: Dict[str, Any] = {}
+    if getattr(args, "candidate_k", None) is not None:
+        overrides["candidate_k"] = int(args.candidate_k)
+    if getattr(args, "seed_topn", None) is not None:
+        overrides["seed_topn"] = int(args.seed_topn)
+    if getattr(args, "e_vec_oversample", None) is not None:
+        overrides["e_vec_oversample"] = int(args.e_vec_oversample)
+    if getattr(args, "graph_cap", None) is not None:
+        overrides["graph_cap"] = int(args.graph_cap)
+    if getattr(args, "rrf_k", None) is not None:
+        overrides["rrf_k"] = int(args.rrf_k)
+
+    weights: Dict[str, float] = {}
+    for arg_name, key in (
+        ("dialog_v2_event_vec", "event_vec"),
+        ("dialog_v2_vec", "vec"),
+        ("dialog_v2_knowledge", "knowledge"),
+        ("dialog_v2_entity", "entity"),
+        ("dialog_v2_time", "time"),
+        ("dialog_v2_recency", "recency"),
+        ("dialog_v2_signal", "signal"),
+        ("dialog_v2_multi", "multi"),
+    ):
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            weights[key] = float(value)
+    if weights:
+        overrides["dialog_v2_weights"] = weights
+    return overrides
 
 
 def _resolve_api_token_header(token: str, explicit_header: Optional[str]) -> str:
@@ -851,6 +890,7 @@ async def _run(args: argparse.Namespace) -> int:
     ingest_status = "UNKNOWN"
     ingest_metrics: Dict[str, Any] = {}
     rows: List[QueryResult] = []
+    retrieval_overrides = _build_dialog_v2_request_overrides(args)
 
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         if bool(getattr(args, "skip_ingest", False)):
@@ -923,6 +963,8 @@ async def _run(args: argparse.Namespace) -> int:
                 "run_id": session_id,
                 "topk": int(args.topk),
             }
+            if retrieval_overrides:
+                body_obj.update(retrieval_overrides)
             started = time.perf_counter()
             try:
                 response = await http_client.retrieval(client, body_obj)
@@ -973,6 +1015,7 @@ async def _run(args: argparse.Namespace) -> int:
         target_base_url=str(args.base_url),
         ingest_status=ingest_status,
         ingest_metrics=ingest_metrics,
+        retrieval_overrides=retrieval_overrides,
         rows=rows,
     )
     report_path.write_text(report, encoding="utf-8")
@@ -983,6 +1026,7 @@ async def _run(args: argparse.Namespace) -> int:
         target_base_url=str(args.base_url),
         ingest_status=ingest_status,
         ingest_metrics=ingest_metrics,
+        retrieval_overrides=retrieval_overrides,
         rows=rows,
     )
     debug_path = output_dir / "showcase_debug.md"
@@ -1042,6 +1086,19 @@ def main() -> int:
         choices=["dialog_v1", "dialog_v2"],
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--candidate-k", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--seed-topn", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--e-vec-oversample", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--graph-cap", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--rrf-k", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-event-vec", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-vec", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-knowledge", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-entity", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-time", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-recency", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-signal", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dialog-v2-multi", type=float, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--timeout-seconds",
         default=180.0,

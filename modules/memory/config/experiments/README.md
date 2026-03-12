@@ -1,6 +1,6 @@
 # Experiment Configs
 
-This directory stores experiment records as deltas relative to
+This directory stores experiment records and tuning protocols relative to
 `modules/memory/config/memory.config.yaml`.
 
 ## Principles
@@ -9,6 +9,8 @@ This directory stores experiment records as deltas relative to
 - `runtime_overrides.json` is local-only runtime state and is intentionally not tracked.
 - Each experiment file stores only the changed knobs, benchmark context, and observed
   results.
+- Markdown protocol files may live beside YAML records when we need to document the
+  optimization process, isolation rules, or promotion gates for a tuning phase.
 
 ## File Format
 
@@ -40,3 +42,9 @@ python modules/memory/scripts/materialize_experiment_config.py \
 ```
 
 This renders a full merged config for inspection without mutating the formal baseline.
+
+## Recommended Layout
+
+- `*.yaml`: machine-readable experiment deltas, baseline snapshots, and observed results.
+- `*.md`: human-readable optimization protocols, search plans, and promotion notes for the
+  current tuning phase.

@@ -256,6 +256,44 @@ class InMemVectorStore:
         for i in ids:
             self._entries.pop(i, None)
 
+    async def count_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        total = 0
+        for entry in self._entries.values():
+            metadata = dict(entry.metadata or {})
+            if str(metadata.get("tenant_id") or "") != str(tenant_id):
+                continue
+            if api_key_id is not None and str(metadata.get("api_key_id") or "") != str(api_key_id):
+                continue
+            total += 1
+        return total
+
+    async def list_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        out: List[str] = []
+        for entry_id, entry in self._entries.items():
+            metadata = dict(entry.metadata or {})
+            if str(metadata.get("tenant_id") or "") != str(tenant_id):
+                continue
+            if api_key_id is not None and str(metadata.get("api_key_id") or "") != str(api_key_id):
+                continue
+            out.append(str(entry_id))
+        return out
+
+    async def list_entry_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        return await self.list_ids_by_filter(tenant_id=tenant_id, api_key_id=api_key_id)
+
+    async def delete_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        to_delete: List[str] = []
+        for entry_id, entry in self._entries.items():
+            metadata = dict(entry.metadata or {})
+            if str(metadata.get("tenant_id") or "") != str(tenant_id):
+                continue
+            if api_key_id is not None and str(metadata.get("api_key_id") or "") != str(api_key_id):
+                continue
+            to_delete.append(str(entry_id))
+        for entry_id in to_delete:
+            self._entries.pop(entry_id, None)
+        return len(to_delete)
+
     async def set_published(self, ids: List[str], published: bool) -> int:
         updated = 0
         for i in ids or []:

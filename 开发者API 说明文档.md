@@ -81,6 +81,7 @@ Memory Server (Service Root)
 │   ├── POST /delete                (删除条目)
 │   ├── POST /link                  (创建关联)
 │   ├── POST /batch_delete          (批量删除)
+│   ├── POST /memory/v1/clear       (按 tenant 清除记忆，支持 dry run)
 │   └── POST /rollback              (版本回滚)
 │
 ├── 🔍 2. 核心检索 (Core Search)
@@ -225,7 +226,7 @@ graph TD
   - static_token：单一 token + tenant_id 配置。
 
 **JWT Scope（建议）**
-- `scopes` / `scope`：权限列表（如 `memory.read`, `memory.write`, `memory.admin`）
+- `scopes` / `scope`：权限列表（如 `memory.read`, `memory.write`, `memory.clear`, `memory.admin`）
 
 > 你不需要猜：服务端会用 `401` 明确告诉你是 `missing_token / invalid_token / unauthorized / tenant_claim_missing`。
 
@@ -479,7 +480,7 @@ graph LR
 >
 > 公开范围提示（写死，防误用）：
 > - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
-> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/v1/*`（Phase 4 beta）、`/memory/state/*`（Phase 3 beta，需白名单场景）。
+> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/v1/*`（Phase 4 beta；其中 `/memory/v1/clear` 为变更接口）、`/memory/state/*`（Phase 3 beta，需白名单场景）。
 
 ### 5.1 健康与指标
 
@@ -1048,14 +1049,15 @@ POST body（`ModalityWeightsBody`）：
 
 ### 5.22 语义记忆（Memory v1 / Beta）
 
-> 说明：本节覆盖当前分支已实现的 `10` 个 `/memory/v1/*` 语义记忆相关端点（发现/解析/查询）。  
-> 对外开放建议：白名单或内网使用；权限通常需要 `memory.read`（实际以网关/鉴权配置为准）。
+> 说明：本节覆盖当前分支已实现的 `11` 个 `/memory/v1/*` 语义记忆相关端点（发现/解析/查询/清除）。  
+> 对外开放建议：白名单或内网使用；大多数查询端点需要 `memory.read`，`/memory/v1/clear` 需要 `memory.clear`（或 `memory.admin`）。
 
 > 通用约定（以当前 `modules/memory/api/server.py` 实现为准）：
 > - `user_tokens` 未传时，多数查询端点会回退为 `["u:{tenant_id}"]`。
 > - `time_range` 支持 `start/end`、`gte/lte`、`from/to`；值支持 ISO 时间字符串或 epoch 秒数字符串。
 > - `debug=true` 时，部分端点会增加 `trace` 字段；`trace` 结构非稳定契约，建议仅用于诊断。
 > - 高成本端点可能被熔断短路：返回 `503` 纯文本 `temporarily unavailable`，并带 `Retry-After`。
+> - `POST /memory/v1/clear` 属于变更接口：当前强制要求签名校验，并按 tenant 串行执行。
 
 #### 5.22.1 实体发现（GET `/memory/v1/entities`）
 
@@ -1467,6 +1469,107 @@ POST body（`ModalityWeightsBody`）：
   - `event_id` 不存在：返回 `200`，`found=false`，`event_id` 回显原值，`event=null`，其余字段为空数组。
 
 > 说明：该接口不负责自然语言事件解析（例如“上周聊的那件事”）。自然语言到 `event_id` 的解析建议放在 Agentic ADK 层。
+
+#### 5.22.11 清除当前租户记忆（POST `/memory/v1/clear`）
+
+- Purpose：按当前请求上下文中的 tenant 清除记忆数据，覆盖向量库、Neo4j 图数据与 ingest job 元数据；默认先 dry run 预估。
+- Auth：需要 `memory.clear` 或 `memory.admin`；**当前实现固定要求签名**
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `scope` | `string` | 否 | 当前仅支持 `"tenant"`；传 `"apikey"` 会返回 `400 scope_not_supported_yet` |
+| `api_key_id` | `string \| null` | 否 | 预留给 Phase 2；当前不会驱动按 key 粒度删除 |
+| `confirm` | `bool` | 否 | 默认 `false`；`false` 表示 dry run，仅返回预计删除数量 |
+| `reason` | `string` | 是 | 审计必填；空白值返回 `400 reason_required` |
+
+- 行为说明（当前实现）：
+  - 直连 Memory 服务时路径为 `POST /memory/v1/clear`；若经 SaaS 网关对外暴露，通常为 `POST /api/v1/memory/v1/clear`。
+  - 租户以服务端鉴权上下文为准，不从 body 中接收 tenant 参数。
+  - `confirm=false` 时不会执行删除，返回 `dry_run=true` 与各存储层预估数量。
+  - `confirm=true` 时执行真实删除；当前顺序为 vectors → ingest_jobs → graph。
+  - 同一 tenant 同时只能有一个 clear 在执行中；并发请求返回 `409 tenant_clear_in_progress`。
+  - 返回 `status="partial_failure"` 表示至少一个存储层的 count/delete 失败，但其它存储层可能已经成功。
+  - Neo4j 清理同时覆盖两类数据：
+    - 正常带 `tenant_id` 的图节点；
+    - 历史 legacy `MemoryNode.tenant_id IS NULL` 节点，此时会通过向量 payload 中的业务 `entry.id` 回查并删除。
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tenant_id` | `string` | 实际生效的 tenant |
+| `scope` | `string` | 当前固定返回 `tenant` |
+| `api_key_id` | `string \| null` | 从请求头/JWT `sub` 推导出的 api key 标识（若存在） |
+| `dry_run` | `bool` | 是否为预估模式 |
+| `status` | `string` | `completed` 或 `partial_failure` |
+| `estimated_vectors` | `int` | 预计删除的向量数 |
+| `estimated_graph_nodes` | `int` | 预计删除的图节点数（含 legacy `MemoryNode`） |
+| `estimated_ingest_jobs` | `int` | 预计删除的 ingest job 记录数 |
+| `cleared_vectors` | `int` | 实际删除的向量数；dry run 时为 `0` |
+| `cleared_graph_nodes` | `int` | 实际删除的图节点数；dry run 时为 `0` |
+| `cleared_ingest_jobs` | `int` | 实际删除的 ingest job 记录数；dry run 时为 `0` |
+| `warnings` | `string[]` | best-effort 告警列表 |
+| `stores` | `object` | 按存储层展开的执行结果 |
+| `stores.<name>.status` | `string` | `estimated` / `cleared` / `error` |
+| `stores.<name>.count` | `int` | 该存储层的计数结果 |
+| `stores.<name>.detail` | `string \| null` | 失败详情（若有） |
+
+- 示例：dry run（下例省略签名，仅适用于未启用签名校验的开发环境）
+
+```bash
+curl -sS "http://127.0.0.1:8000/memory/v1/clear" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
+  -d '{
+    "scope": "tenant",
+    "reason": "preview user initiated clear"
+  }'
+```
+
+```json
+{
+  "tenant_id": "t1",
+  "scope": "tenant",
+  "api_key_id": "key_123",
+  "dry_run": true,
+  "status": "completed",
+  "estimated_vectors": 42,
+  "estimated_graph_nodes": 17,
+  "estimated_ingest_jobs": 3,
+  "cleared_vectors": 0,
+  "cleared_graph_nodes": 0,
+  "cleared_ingest_jobs": 0,
+  "warnings": [],
+  "stores": {
+    "vectors": { "status": "estimated", "count": 42, "detail": null },
+    "ingest_jobs": { "status": "estimated", "count": 3, "detail": null },
+    "graph": { "status": "estimated", "count": 17, "detail": null }
+  }
+}
+```
+
+- 示例：真实执行（下例同样省略签名；生产环境需补 `X-Signature-*` 头）
+
+```bash
+curl -sS "http://127.0.0.1:8000/memory/v1/clear" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
+  -d '{
+    "scope": "tenant",
+    "confirm": true,
+    "reason": "user requested full memory wipe"
+  }'
+```
+
+- 常见错误（当前实现）：
+  - `400 reason_required`
+  - `400 scope_not_supported_yet`
+  - `403 insufficient_scope`
+  - `409 tenant_clear_in_progress`
+  - `401 unauthorized`（tenant 解析失败）
 
 ---
 
@@ -1945,9 +2048,9 @@ curl -sS "http://127.0.0.1:8000/retrieval/dialog/v2" \
 | 400 | 参数/缺 header | 修参数；开发环境缺 `X-Tenant-ID` 直接补上 |
 | 401 | 鉴权/签名失败 | 检查 token、tenant、签名 ts/secret、时钟偏移 |
 | 402 | 配额超限 | 降低请求频率/缩小 topk，或升级套餐 |
-| 403 | 权限不足 | 检查 JWT scopes 是否具备 `memory.read/write/admin` |
+| 403 | 权限不足 | 检查 JWT scopes 是否具备 `memory.read/write/clear/admin` |
 | 404 | 资源不存在 | 检查 id 是否属于当前 tenant |
-| 409 | 安全策略冲突 | 需要 `confirm=true` 或调整操作（避免误删/误写） |
+| 409 | 安全策略冲突 | 需要 `confirm=true`、避免重复 clear，或调整操作（如 `tenant_clear_in_progress`） |
 | 413 | 请求体过大 | 减小 payload（对话建议按 turn 分批） |
 | 422 | schema 校验失败 | 对齐字段类型/枚举值（常见于 graph upsert） |
 | 429 | 限流 | 按 `Retry-After` 退避重试 |
