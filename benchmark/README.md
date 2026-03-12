@@ -1,5 +1,30 @@
 # LoCoMo Benchmark Pipeline
 
+## 0. Memory Showcase (Product Demo)
+
+如果你要的是“给外部用户快速试一下 Memory 到底有没有效果”，不要先跑 LoCoMo benchmark，直接用展示脚本：
+
+```bash
+python benchmark/showcase/memory_showcase.py --api-token <YOUR_TOKEN>
+```
+
+这个脚本会：
+
+1. 自动加载内置的中文多会话记忆包；
+2. 自动执行 ingest；
+3. 自动跑一组预设 QA；
+4. 用内置标准答案做确定性评分；
+5. 只输出一份 `showcase_report.md`。
+
+设计目标不是“跑 CI”，而是让第一次试用的人在几分钟内建立直觉：
+
+- 记忆有没有写进去；
+- 问答能不能答对；
+- 在偏好更新 / 时间变更 / 跨会话问题上是否稳定。
+
+> 注意：这份 showcase 报告是产品化体验报告，不是论文 benchmark。
+> Showcase 相关脚本和体验包统一放在 `benchmark/showcase/` 目录下。
+
 ## 0. E2E HTTP Benchmark (Recommended)
 
 这是最新的端到端测试工具，直接调用 Memory Service HTTP API (`/ingest/dialog/v1` 和 `/retrieval/dialog/v2`)，模拟真实集成场景。
