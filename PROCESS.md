@@ -1,5 +1,30 @@
 # PROCESS
 
+## 2026-01-29
+
+### 顶层 TODO List（阶段总览）
+1. Phase 0/0.5（词表与归一化）
+   - 数据驱动扩展词表，完成覆盖率/uncategorized 门槛验证
+2. Phase 1（Schema 与索引补齐）
+   - Event 新字段落库与向量 payload 过滤链路打通
+3. Phase 2（抽取增强）
+   - topic/tags/keywords 抽取与归一化异步化
+4. Phase 3（State 更新链）
+   - StateKey/幂等/乱序分档与事务写入
+5. Phase 4（语义 API）
+   - explain/topic-timeline/relations/quotes/entity-profile/time-since/temporal-stats + feedback + prompt-compile
+6. Phase 5（评估）
+   - 召回/污染率/证据覆盖率基线与门槛验证
+7. Phase 6（对外文档）
+   - SDK 与开发者 API 文档同步
+
+### 本轮目标（Phase 1 起步）
+- 打通 Event 结构化字段 → Qdrant filter → SearchFilters 传递链路。
+- 交付最小单测与过程记录（Memory 模块 PROCESS.md）。
+
+### 测试
+- 计划新增单测（Qdrant filter 新字段映射），执行后补录结果。
+
 ## 2026-01-02
 
 ### 目标

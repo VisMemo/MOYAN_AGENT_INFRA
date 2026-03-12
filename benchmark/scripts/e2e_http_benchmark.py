@@ -14,7 +14,7 @@ http_proxy="" https_proxy="" all_proxy=""
 python3 benchmark/scripts/e2e_http_benchmark.py \
   --base-url "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory" \
   --api-token-header "x-api-key" \
-  --api-token "qbk_18458222dc63469fb9742d95eee6dc37" \
+  --api-token "qbk_88eeb8a271c74c0a90cea900ec347229" \
   --tenant "" \
   --sample-id "conv-30" \
   --with-answer \
@@ -346,6 +346,53 @@ def _task_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return dict(sorted(by_task.items(), key=lambda kv: kv[0]))
 
 
+def _compute_locomo_binary_scores(by_task: Dict[str, Any]) -> Tuple[Optional[float], Dict[str, float]]:
+    """Compute LoCoMo-style binary category scores and J-Overall.
+
+    Mapping:
+    - L1 -> Multi-Hop
+    - L2 -> Temporal
+    - L3 -> Open-Domain
+    - L4 -> Single-Hop
+    - L5 -> Adversarial (reported only; excluded from J-Overall)
+
+    Important:
+    - J-Overall averages ONLY core tasks that are present in this run.
+      Missing core tasks (e.g. no L3 samples) are excluded from denominator.
+    """
+
+    def _acc(task: str) -> float:
+        b = by_task.get(task) if isinstance(by_task, dict) else None
+        if not isinstance(b, dict):
+            return 0.0
+        v = b.get("accuracy")
+        try:
+            return float(v) if v is not None else 0.0
+        except Exception:
+            return 0.0
+
+    per_category_accuracy: Dict[str, float] = {
+        "Multi-Hop": _acc("L1"),
+        "Temporal": _acc("L2"),
+        "Open-Domain": _acc("L3"),
+        "Single-Hop": _acc("L4"),
+        "Adversarial": _acc("L5"),
+    }
+
+    present_core_acc: List[float] = []
+    for t in ("L1", "L2", "L3", "L4"):
+        b = by_task.get(t) if isinstance(by_task, dict) else None
+        c = int((b or {}).get("count") or 0) if isinstance(b, dict) else 0
+        if c > 0:
+            present_core_acc.append(_acc(t))
+
+    if not present_core_acc:
+        return None, per_category_accuracy
+
+    j_overall_binary = sum(present_core_acc) / float(len(present_core_acc))
+    return j_overall_binary, per_category_accuracy
+
+
 def _render_report_md(aggregate: Dict[str, Any]) -> str:
     lines: List[str] = []
     lines.append(f"# E2E Report: ingest+poll + retrieval ({aggregate.get('sample_id')})")
@@ -356,6 +403,8 @@ def _render_report_md(aggregate: Dict[str, Any]) -> str:
     lines.append(f"- judge_enabled: `{aggregate.get('judge_enabled')}`")
     if aggregate.get("accuracy") is not None:
         lines.append(f"- accuracy: `{aggregate.get('accuracy'):.4f}`")
+    if aggregate.get("j_overall_binary") is not None:
+        lines.append(f"- j_overall_binary (exclude L5): `{aggregate.get('j_overall_binary'):.4f}`")
     lines.append("")
     lines.append("## Accuracy By Task")
     for task, b in (aggregate.get("by_task") or {}).items():
@@ -1058,6 +1107,9 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
     if judge is not None:
         judge_model_info = f"{judge.config.backend}/{judge.config.model}"
 
+    by_task = (_task_summary(results_rows) if bool(judge is not None) and bool(args.with_answer) else {})
+    j_overall_binary, per_category_accuracy = _compute_locomo_binary_scores(by_task)
+
     agg = {
         "sample_id": session_id,
         "meta": {
@@ -1073,7 +1125,9 @@ async def _run_one_sample(args: argparse.Namespace, sample_id: str, out_dir: Pat
         "judged": total,
         "correct": correct,
         "accuracy": (correct / total if total else None),
-        "by_task": (_task_summary(results_rows) if bool(judge is not None) and bool(args.with_answer) else {}),
+        "by_task": by_task,
+        "per_category_accuracy": per_category_accuracy,
+        "j_overall_binary": j_overall_binary,
         "token_usage": {
             "prompt_tokens": _scalar_stats(prompt_tokens_per_query),
             "completion_tokens": _scalar_stats(completion_tokens_per_query),

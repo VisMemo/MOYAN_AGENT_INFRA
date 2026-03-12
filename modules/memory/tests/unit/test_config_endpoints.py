@@ -16,6 +16,7 @@ def _setup_client(monkeypatch, tmp_path) -> TestClient:
     rtconf.clear_graph_params_override()
     rtconf.clear_scoping_override()
     rtconf.clear_ann_override()
+    rtconf.clear_lexical_hybrid_override()
     rtconf.clear_write_override()
 
     srv.svc = MemoryService(InMemVectorStore(), InMemGraphStore(), AuditStore())
@@ -34,6 +35,7 @@ def test_config_get_and_patch(monkeypatch, tmp_path):
 
     hot_paths = {item["path"] for item in data["hot_update"]["paths"]}
     assert "memory.search.rerank" in hot_paths
+    assert "memory.search.lexical_hybrid" in hot_paths
     mod_item = next(item for item in data["hot_update"]["paths"] if item["path"] == "memory.vector_store.search.modality_weights")
     assert mod_item["supported"] is False
 
@@ -55,6 +57,12 @@ def test_config_get_and_patch(monkeypatch, tmp_path):
                 "default_modalities": ["text"],
                 "default_all_modalities": False,
             },
+            "lexical_hybrid": {
+                "enabled": True,
+                "corpus_limit": 321,
+                "lexical_topn": 17,
+                "normalize_scores": True,
+            },
         },
         "graph": {
             "max_hops": 2,
@@ -69,9 +77,12 @@ def test_config_get_and_patch(monkeypatch, tmp_path):
     assert "memory.search.graph" in applied
     assert "memory.search.scoping" in applied
     assert "memory.search.ann" in applied
+    assert "memory.search.lexical_hybrid" in applied
 
     r3 = client.get("/config")
     effective = (r3.json().get("hot_update") or {}).get("effective") or {}
     assert effective.get("search", {}).get("rerank", {}).get("alpha_vector") == 0.4
     assert effective.get("graph", {}).get("max_hops") == 2
     assert effective.get("search", {}).get("scoping", {}).get("default_scope") == "domain"
+    assert effective.get("search", {}).get("lexical_hybrid", {}).get("enabled") is True
+    assert effective.get("search", {}).get("lexical_hybrid", {}).get("corpus_limit") == 321

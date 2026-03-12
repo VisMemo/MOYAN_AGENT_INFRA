@@ -17,7 +17,7 @@ KEY RULES
 9) Output STRICT JSON only (no extra text). Make sure the word "JSON" appears in your response.
 
 OUTPUT CONTRACT (STRICT)
-Return a JSON object with two lists:
+Return a JSON object with three lists:
 
 {
   "events": [
@@ -31,7 +31,22 @@ Return a JSON object with two lists:
       "source_turn_ids": ["D1:3", "D1:5"],
       "participants": ["Entity1", "Entity2"],
       "time_hint": "original time phrase if any",
-      "topic_id": "optional short topic label"
+      "topic_id": "optional short topic label",
+      "topic_path": "optional normalized topic path, e.g. travel/japan",
+      "tags": ["optional", "controlled", "tags"],
+      "keywords": ["optional", "free", "keywords"]
+    }
+  ],
+  "states": [
+    {
+      "subject_ref": "user|assistant|<speaker name>",
+      "property": "job_status|relationship_status|mood",
+      "value": "employed|unemployed|job_seeking|retired|single|partnered|married|divorced|happy|sad|angry|neutral|anxious|_other",
+      "raw_value": "original phrase if value=_other",
+      "confidence": 0.0-1.0,
+      "source_turn_ids": ["D1:3", "D1:5"],
+      "time_hint": "original time phrase if any",
+      "negated": false
     }
   ],
   "knowledge": [
@@ -56,6 +71,12 @@ Return a JSON object with two lists:
     }
   ]
 }
+
+STATE RULES (STRICT)
+- Only output states for: job_status, relationship_status, mood.
+- subject_ref MUST match a speaker label in the turns (usually "user" or "assistant").
+- If the user explicitly negates a state ("I'm not employed"), set negated=true and OMIT the item.
+- If you cannot decide the value, use value="_other" and fill raw_value with the original phrase.
 
 TEMPORAL GROUNDING (STRICT)
 - If a knowledge item contains ANY time expression (absolute or relative), temporal_grounding MUST be non-empty.

@@ -77,6 +77,54 @@ def create_query_object(q: dict) -> Query:
     )
 
 
+def _collect_tkg_explain_utterance_ids(answer: dict | None) -> list[str]:
+    """Collect IDs from answer.evidence_details[*].tkg_explain.utterances.
+
+    These IDs are used as an auxiliary hit pool for evidence matching to avoid
+    under-counting cases where retrieval explains a hit via utterance chain.
+    """
+    if not isinstance(answer, dict):
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(v: object) -> None:
+        s = str(v or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    details = answer.get("evidence_details") or []
+    if not isinstance(details, list):
+        return out
+
+    for d in details:
+        if not isinstance(d, dict):
+            continue
+        ex = d.get("tkg_explain")
+        if not isinstance(ex, dict):
+            continue
+        utterances = ex.get("utterances") or []
+        if not isinstance(utterances, list):
+            continue
+        for utt in utterances:
+            if not isinstance(utt, dict):
+                continue
+            for key in ("id", "event_id", "tkg_event_id", "entry_id", "utterance_id"):
+                _add(utt.get(key))
+            md = utt.get("metadata")
+            if isinstance(md, dict):
+                for key in ("event_id", "tkg_event_id", "entry_id", "tkg_utterance_id"):
+                    _add(md.get(key))
+                ev_ids = md.get("tkg_event_ids")
+                if isinstance(ev_ids, list):
+                    for ev_id in ev_ids:
+                        _add(ev_id)
+
+    return out
+
+
 def audit_retrieval(query: Query, retrieval: dict, q_data: dict, answer: dict = None) -> dict:
     """审计检索结果（与 V1 一致）
     
@@ -94,11 +142,18 @@ def audit_retrieval(query: Query, retrieval: dict, q_data: dict, answer: dict = 
     if answer:
         evidence_details_list = answer.get("evidence_details", [])
     
-    # 检查 evidence 召回（基于 event_id）
-    retrieved_event_ids = [c.get("event_id", "") for c in candidates]
+    # 检查 evidence 召回（命中池 = event_id + tkg_explain.utterances[*].id）
+    retrieved_event_ids = [str(c.get("event_id", "") or "").strip() for c in candidates if str(c.get("event_id", "") or "").strip()]
+    retrieved_hit_pool_ids = list(retrieved_event_ids)
+    pool_seen = set(retrieved_hit_pool_ids)
+    for extra_id in _collect_tkg_explain_utterance_ids(answer):
+        if extra_id not in pool_seen:
+            pool_seen.add(extra_id)
+            retrieved_hit_pool_ids.append(extra_id)
+
     evidence_hits = []
     for eid in evidence_ids:
-        hit = any(eid in rid for rid in retrieved_event_ids if rid)
+        hit = any(eid in rid for rid in retrieved_hit_pool_ids if rid)
         evidence_hits.append({"expected": eid, "found": hit})
     
     hit_count = sum(1 for h in evidence_hits if h["found"])

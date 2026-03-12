@@ -59,6 +59,8 @@ memory:
   # ---- LLM（文本/多模选择） ----
   # 说明：env 中可以配置多个 Provider 与多个 Key；此处只负责“选哪个 Provider 的哪个模型”。
   # 文本与多模可分别指定；多模默认要求为“支持图像+文本”的模型。
+  # 注意：当 `USE_HYDRA_CONFIG=1`（或 `load_memory_config(use_hydra=True)`）时，
+  # 以 `modules/memory/config/hydra/memory.yaml` 为主配置来源。
   #
   # 支持的 provider:
   #   - sglang:       本地 SGLang 服务（推荐用于本地开发/私有部署）
@@ -89,11 +91,15 @@ memory:
     # QA 回答生成 LLM
     qa:
       provider: dashscope
-      model: qwen-flash
+      model: qwen-plus
     # Judge 评测 LLM
     judge:
       provider: openrouter
-      model: google/gemini-2.5-flash-lite  # gemini-2.5-flash-lite via OpenRouter
+      model: openai/gpt-4o-mini
+    # Agentic 路由 LLM（Layer 2：工具路由，不生成自然语言答案）
+    agentic_router:
+      provider: openrouter
+      model: qwen/qwen3.5-flash-02-23
     # 文本 LLM（通用/兜底）
     text:
       provider: openrouter
@@ -148,13 +154,6 @@ memory:
       work: 0.1
 
   # ---- Search / Graph expansion / Cache / Rerank ----
-  api:
-    # 高层 API（/search, /retrieval/dialog/v2, /graph/v1/search）的默认返回条数
-    # 注意：这不是 ANN 的召回数量（见 memory.search.ann.default_topk），两者语义不同
-    topk_defaults:
-      search: 10
-      retrieval: 15
-      graph_search: 10
   ingest:
     executor:
       enabled: true
@@ -181,6 +180,11 @@ memory:
       # 二者同时存在时，以 default_modalities 优先
       default_modalities: [text, image, audio]      # 默认文本/图像/音频
       default_all_modalities: false
+    lexical_hybrid:
+      enabled: false
+      corpus_limit: 500
+      lexical_topn: 50
+      normalize_scores: true
     scoping:
       default_scope: domain            # 默认作用域：session|domain|user
       user_match_mode: any             # user_id 匹配模式：any|all
@@ -206,15 +210,15 @@ memory:
       enabled: false                    # 是否启用搜索采样日志（默认关闭）
       rate: 0.05                        # 采样比例 0..1，建议 1%-10%
     rerank:
-      # 当前权重（由历史 runtime_overrides 迁移，避免行为变化）
-      alpha_vector: 0.295
-      beta_bm25: 0.295
-      gamma_graph: 0.295
-      delta_recency: 0.115
+      # 当前正式默认权重；实验配置不再通过 repo-tracked runtime_overrides 承载
+      alpha_vector: 0.4
+      beta_bm25: 0.5
+      gamma_graph: 0.05
+      delta_recency: 0.05
       user_boost: 0.0                    # user_id 交集加分（保持）
       domain_boost: 0.15                 # memory_domain 加分（保持）
       session_boost: 0.0                 # run_id 加分（保持）
-      # 说明：如需调整权重，请以此处为唯一配置来源
+      # 说明：如需长期调整，请以此处为唯一正式配置来源；实验参数请记录到 config/experiments/
 
   # ---- Events ----
   # 说明：是否在写入后发布 memory_ready 事件
@@ -224,6 +228,12 @@ memory:
   # ---- API Minimal Auth（可选） ----
   # 说明：用于保护写/连边等敏感操作；/health /metrics_prom 始终放行。
   api:
+    # 高层 API（/search, /retrieval/dialog/v2, /graph/v1/search）的默认返回条数
+    # 注意：这不是 ANN 的召回数量（见 memory.search.ann.default_topk），两者语义不同
+    topk_defaults:
+      search: 10
+      retrieval: 15
+      graph_search: 10
     auth:
       enabled: false                 # 开启后需携带固定 Token
       header: X-API-Token            # 请求头名

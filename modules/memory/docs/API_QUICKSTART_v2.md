@@ -97,7 +97,7 @@ curl -sS http://127.0.0.1:8000/write \
 
 本 quickstart 默认以“本地开发/评测姿态”为准（auth/signing 关闭），但文档里所有隔离键（tenant/user_id/domain/run_id）在生产一样成立。
 
-重要：当前实现 **不读取** `Authorization: Bearer ...`，鉴权 token/JWT 必须放在 `X-API-Token`（或你在配置里指定的 header）里。
+重要：当前实现默认读取 `X-API-Token`（或你在配置里指定的 header），同时也支持回退解析 `Authorization: Bearer ...`。如果你走内网网关，仍建议统一转发为 `X-API-Token`，这样和现有签名/转发辅助逻辑最一致。
 
 ### 2.1.2 产品 APIK（用户隔离）怎么用？（你说的“不是 BYOK 的 key”）
 
@@ -429,7 +429,7 @@ LLM 的 provider/模型选择优先级（规划与现有 `llm_adapter` 对齐）
 - 选项 A：直通 OIDC JWT（最少组件）
   - 每个环境只对接一个 IdP/JWKS；
   - 配置 `jwks_url/issuer/audience/tenant_claim`；
-  - 客户端/边界网关把 `Authorization: Bearer <JWT>` **转发/映射**到 `X-API-Token: <JWT>`（因为当前服务端不解析 Authorization）。
+  - 客户端/边界网关把 `Authorization: Bearer <JWT>` **转发/映射**到 `X-API-Token: <JWT>`（不是因为服务端完全不支持 `Authorization`，而是为了和当前内网转发、签名与文档约定保持一致）。
 
 - 选项 B：网关归一化（最稳、最推荐给“还没定 SaaS”的阶段）
   - 外部任何 SaaS/IdP → 网关验签/换票/归一化 claims；

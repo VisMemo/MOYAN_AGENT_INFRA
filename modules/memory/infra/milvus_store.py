@@ -354,6 +354,12 @@ class MilvusStore:
 
         return " and ".join(terms)
 
+    def _collection_names(self) -> List[str]:
+        cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+        if not cols:
+            cols = ["memory_text", "memory_image", "memory_audio"]
+        return list(dict.fromkeys(str(col) for col in cols if str(col or "").strip()))
+
     async def upsert_vectors(self, entries: List[MemoryEntry]) -> None:
         buckets: Dict[str, List[Dict[str, Any]]] = {"text": [], "image": [], "audio": [], "clip_image": [], "face": []}
         emb_cfg = self.settings.get("embedding", {}) or {}
@@ -739,18 +745,25 @@ class MilvusStore:
 
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:
-            coll = self.collections.get("text")
-            if not coll:
-                return None
-            row = await asyncio.to_thread(self._get_sync, coll, entry_id)
-            if not row:
-                return None
-            pl = row.get(self._PAYLOAD_FIELD)
-            if pl is None:
-                return None
-            if not self._payload_json and isinstance(pl, str):
-                pl = json.loads(pl)
-            return MemoryEntry.model_validate(pl)
+            collection_names: List[str] = []
+            seen: set[str] = set()
+            for name in self.collections.values():
+                cname = str(name or "").strip()
+                if not cname or cname in seen:
+                    continue
+                seen.add(cname)
+                collection_names.append(cname)
+            for coll in collection_names:
+                row = await asyncio.to_thread(self._get_sync, coll, entry_id)
+                if not row:
+                    continue
+                pl = row.get(self._PAYLOAD_FIELD)
+                if pl is None:
+                    continue
+                if not self._payload_json and isinstance(pl, str):
+                    pl = json.loads(pl)
+                return MemoryEntry.model_validate(pl)
+            return None
         except Exception:
             return None
 
@@ -780,6 +793,124 @@ class MilvusStore:
         if not expr_ids:
             return
         collection.delete(expr=f"{self._ID_FIELD} in [{expr_ids}]")
+
+    async def count_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        if api_key_id is not None:
+            raise NotImplementedError("milvus_api_key_clear_not_supported")
+        expr = self._build_expr({"tenant_id": tenant_id})
+        total = 0
+        for coll in self._collection_names():
+            total += await asyncio.to_thread(self._count_by_expr_sync, coll, expr)
+        return total
+
+    async def list_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        if api_key_id is not None:
+            raise NotImplementedError("milvus_api_key_clear_not_supported")
+        expr = self._build_expr({"tenant_id": tenant_id})
+        out: List[str] = []
+        seen: set[str] = set()
+        for coll in self._collection_names():
+            ids = await asyncio.to_thread(self._list_ids_by_expr_sync, coll, expr)
+            for item in ids:
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        return out
+
+    async def list_entry_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        return await self.list_ids_by_filter(tenant_id=tenant_id, api_key_id=api_key_id)
+
+    def _count_by_expr_sync(self, collection_name: str, expr: str) -> int:
+        from pymilvus import Collection, utility
+
+        if not utility.has_collection(collection_name, using=self._alias):
+            return 0
+        collection = Collection(collection_name, using=self._alias)
+        collection.load()
+        total = 0
+        offset = 0
+        page = 512
+        while True:
+            rows = collection.query(
+                expr=(expr or None),
+                offset=offset,
+                limit=page,
+                output_fields=[self._ID_FIELD],
+            )
+            batch = len(rows or [])
+            total += batch
+            if batch < page:
+                break
+            offset += batch
+        return total
+
+    def _list_ids_by_expr_sync(self, collection_name: str, expr: str) -> List[str]:
+        from pymilvus import Collection, utility
+
+        if not utility.has_collection(collection_name, using=self._alias):
+            return []
+        collection = Collection(collection_name, using=self._alias)
+        collection.load()
+        out: List[str] = []
+        offset = 0
+        page = 512
+        while True:
+            rows = collection.query(
+                expr=(expr or None),
+                offset=offset,
+                limit=page,
+                output_fields=[self._ID_FIELD],
+            )
+            batch = [str(row.get(self._ID_FIELD) or "").strip() for row in (rows or []) if str(row.get(self._ID_FIELD) or "").strip()]
+            if not batch:
+                break
+            out.extend(batch)
+            if len(batch) < page:
+                break
+            offset += len(batch)
+        return out
+
+    async def delete_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        if api_key_id is not None:
+            raise NotImplementedError("milvus_api_key_clear_not_supported")
+        expr = self._build_expr({"tenant_id": tenant_id})
+        total = 0
+        for coll in self._collection_names():
+            total += await asyncio.to_thread(self._delete_by_expr_sync, coll, expr)
+        return total
+
+    def _delete_by_expr_sync(self, collection_name: str, expr: str) -> int:
+        from pymilvus import Collection, utility
+
+        if not utility.has_collection(collection_name, using=self._alias):
+            return 0
+        collection = Collection(collection_name, using=self._alias)
+        collection.load()
+        ids: List[str] = []
+        offset = 0
+        page = 512
+        while True:
+            rows = collection.query(
+                expr=(expr or None),
+                offset=offset,
+                limit=page,
+                output_fields=[self._ID_FIELD],
+            )
+            batch = [str(row.get(self._ID_FIELD) or "").strip() for row in (rows or []) if str(row.get(self._ID_FIELD) or "").strip()]
+            if not batch:
+                break
+            ids.extend(batch)
+            if len(batch) < page:
+                break
+            offset += len(batch)
+        if not ids:
+            return 0
+        chunk = 256
+        for start in range(0, len(ids), chunk):
+            expr_ids = ", ".join(json.dumps(item) for item in ids[start : start + chunk])
+            if expr_ids:
+                collection.delete(expr=f"{self._ID_FIELD} in [{expr_ids}]")
+        return len(ids)
 
     async def health(self) -> Dict[str, Any]:
         try:

@@ -1,5 +1,13 @@
 {
-  "rerank": {},
+  "rerank": {
+    "alpha_vector": 0.4,
+    "beta_bm25": 0.5,
+    "gamma_graph": 0.05,
+    "delta_recency": 0.05,
+    "user_boost": 0.0,
+    "domain_boost": 0.15,
+    "session_boost": 0.0
+  },
   "graph": {},
   "scoping": {
     "default_scope": "domain",
@@ -12,5 +20,11 @@
     "require_user": false
   },
   "ann": {},
+  "lexical_hybrid": {
+    "enabled": false,
+    "corpus_limit": 500,
+    "lexical_topn": 50,
+    "normalize_scores": true
+  },
   "write": {}
 }

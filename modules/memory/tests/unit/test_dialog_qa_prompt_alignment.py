@@ -6,8 +6,12 @@ from pathlib import Path
 from modules.memory.application.qa_dialog_v1 import QA_SYSTEM_PROMPT_GENERAL, build_qa_user_prompt
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
 def _extract_benchmark_prompt() -> str:
-    text = Path("benchmark/adapters/moyan_memory_qa_adapter.py").read_text(encoding="utf-8")
+    text = (_repo_root() / "benchmark" / "adapters" / "moyan_memory_qa_adapter.py").read_text(encoding="utf-8")
     m = re.search(r'QA_SYSTEM_PROMPT_GENERAL\s*=\s*\"\"\"(.*?)\"\"\"', text, re.S)
     assert m, "QA_SYSTEM_PROMPT_GENERAL not found in benchmark/adapters/moyan_memory_qa_adapter.py"
     return m.group(1)

@@ -12,6 +12,31 @@
   - 如何启动 Memory API
   - `/write` `/search` 的最小正确调用（包含租户与隔离键）
   - 高层编排 API：`memory.session_write(...)` / `memory.retrieval(...)`（客户端库，无新端口）
+- `modules/memory/docs/API Key 级别记忆清除（0313_open）.md`
+  - API Key / tenant 级记忆清除的落地方案
+  - 已按当前 `modules/memory` 代码对齐：鉴权、scope、Qdrant 多 collection、Neo4j、ingest store、gateway header/JWT 合同
+  - 已补充并发边界、`dry_run`、恢复策略、Milvus / Router 注意事项、结构化审计与测试矩阵
+  - 适合作为 Phase 1 / Phase 2 的施工说明
+- `modules/memory/docs/架构演化方向.md`
+  - 当前双内核现状：Legacy kernel vs TKG kernel
+  - 两套内核在图、向量、检索编排层的耦合关系
+  - 为什么 TKG 应该成为唯一未来内核，以及推荐的演化方向
+- `modules/memory/docs/TKG与Zep对比及论文叙事方向.md`
+  - Zep 论文与当前 TKG 实现的系统化对比
+  - 哪些设计差异最可能解释 benchmark 提升
+  - 如果要写成论文，应该如何组织主张、边界与实验故事
+- `modules/memory/docs/TKG与Zep对比及论文叙事方向_v2.0.md`
+  - 推荐作为论文工作主文档使用的 V2.0 版本
+  - 从问题定义、Zep 原始叙事、MOYAN 理论演化、当前 TKG 实现到 benchmark 叙事形成一套完整闭环
+  - 明确论文最安全的主张、最关键的差异点与必须补的实验
+- `modules/memory/docs/TKG顶会论文规划路线图.md`
+  - 面向未来 1 年的顶会论文组合规划
+  - 对系统论文、可学习路由、多分辨率理论、公理体系四条线做收益/风险/投入评估
+  - 给出推荐优先级、时间预算、投稿方向与资源分工建议
+- `modules/memory/docs/TKG论文叙事方向_二次审视.md`
+  - 结合理论演化文档、当前实现与 Zep 原文做的第二轮校准
+  - 明确哪些点是论文安全主张，哪些只是架构愿景
+  - 修正第一版 memo 中可能过强或不够精确的表述
 - `modules/memory/docs/GRAPH_v1.md`
   - 图模型 v1 与“图扩展”的默认行为（几跳、白名单、上限与治理）
 - `modules/memory/docs/RETRIEVAL_API_AND_WORKFLOW.md`
@@ -32,7 +57,7 @@
 - **生产模式（推荐）**：`memory.api.auth.enabled=true`
   - tenant 由 token/JWT 解析得到（不再依赖 `X-Tenant-ID`）；
   - 你仍可以额外传 `X-Tenant-ID` 做显式标注，但不应依赖它作为唯一来源。
-  - 注意：当前实现读取的鉴权 header 默认是 `X-API-Token`，不会解析 `Authorization: Bearer ...`。
+  - 注意：当前实现默认读取 `X-API-Token`（或配置指定的 header），同时也支持回退解析 `Authorization: Bearer ...`；内网网关仍建议统一转发为 `X-API-Token`。
 
 ### 2.2 强隔离主轴：`metadata.user_id: list[str]`
 

@@ -3,7 +3,7 @@
 > **版本信息**  
 > - SDK 版本：v2.0.0+  
 > - API 稳定性：`/ingest/dialog/v1` 和 `/retrieval/dialog/v2` 为 **GA（稳定）** 接口  
-> - 最后更新：2025-01-05
+> - 最后更新：2026-01-29
 
 ---
 
@@ -29,6 +29,16 @@ mem.add("conv-001", [
 result = mem.search("我什么时候去西湖？")
 if result:
     print(result.to_prompt())  # 格式化为 LLM 可用的字符串
+
+# 结构化过滤（主题/标签/时间桶）
+result = mem.search(
+    "日本旅行进展",
+    filters={
+        "topic_path": ["travel/japan"],
+        "tags": ["travel", "planning"],
+        "time_bucket": ["2026", "2026-01"],
+    },
+)
 
 # TKG 图查询（omem 特有能力）
 timeline = mem.get_entity_timeline("Caroline")
@@ -94,6 +104,175 @@ events = mem.get_events_by_time(
 ```
 
 **注意**：TKG API 在 tenant 级别操作，不受 `user_tokens` 隔离限制。
+
+---
+
+## 语义记忆 API（Beta）
+
+> 当前 SDK 尚未封装 `/memory/v1/*` 语义端点（Phase 4）；若需要主题时间线，可直接调用 HTTP。
+
+```python
+import httpx
+
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/topic-timeline",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "topic": "日本旅行",
+        "user_tokens": ["u:xiaomo"],
+        "time_range": {"start": "2024-01-01"},
+        "limit": 50,
+    },
+)
+print(resp.json())
+```
+
+说明：
+- `topic` 会尝试归一化为 `topic_path`（如 `travel/japan`）。
+- 当无法归一化时，服务端会退化为 `retrieval/dialog/v2` 候选集 + 图查询（仍避免直接输出语义召回结果）。
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/entity-profile",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "facts_limit": 20,
+        "relations_limit": 10,
+        "events_limit": 10,
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/quotes",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 20,
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/relations",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "entity": "Alice",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 20,
+        "time_range": {"start": "2026-01-01", "end": "2026-01-31"},
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/time-since",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "topic": "日本旅行",
+        "user_tokens": ["u:xiaomo"],
+        "limit": 50,
+    },
+)
+print(resp.json())
+```
+
+```python
+resp = httpx.post(
+    "http://localhost:8000/memory/v1/explain",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={"event_id": "evt-123", "memory_domain": "dialog"},
+)
+print(resp.json())
+```
+
+说明：
+- `POST /memory/v1/explain` 是面向 ADK/前端的“事件证据链”接口，输入明确 `event_id`，返回 `event/evidences/utterances/knowledge` 等结构化溯源信息。
+- 可选传 `user_tokens` / `memory_domain` 以收紧 explain 的事件级作用域过滤；未传 `user_tokens` 时服务端会按 `tenant_id` 派生稳定值。
+- 当前版本仅支持 `event_id`（确定性查询）；自然语言事件解析建议放在 Agentic ADK 层完成。
+
+### ADK Layer 1 Runtime（开箱即用）
+
+若你在 Agent 工程里直接调用语义工具，建议使用 `modules.memory.adk` 里的运行时封装（不再手写注入层）：
+
+```python
+from modules.memory.adk import create_memory_runtime
+
+runtime = create_memory_runtime(
+    base_url="http://localhost:8000",
+    tenant_id="xiaomo",
+    user_tokens=["u:xiaomo"],
+)
+
+async with runtime:
+    res = await runtime.entity_profile(entity="Alice")
+    print(res.to_llm_dict())
+```
+
+工具 schema 建议从代码导出，而不是手写：
+
+```python
+openai_tools = runtime.get_openai_tools()               # 默认 5 个核心工具
+state_tools = runtime.get_openai_tools(names=["entity_status", "status_changes", "state_time_since"])
+```
+
+### Agentic Query API（Layer 2，单工具路由）
+
+如果你不想在业务 Agent 内自己维护“LLM 路由 + tool_call 执行”闭环，可直接用服务端统一入口：
+
+- `POST /memory/agentic/query`：自然语言 -> 选择一个工具并执行 -> 返回结构化 `ToolResult`
+- `POST /memory/agentic/execute`：直接执行指定工具（适合你已有自定义 Planner 的场景）
+- `GET /memory/agentic/tools`：导出 OpenAI/MCP 工具 schema
+
+`/memory/agentic/query` 示例：
+
+```python
+import httpx
+
+resp = httpx.post(
+    "http://localhost:8000/memory/agentic/query",
+    headers={"X-Tenant-ID": "xiaomo"},
+    json={
+        "query": "张三最近在忙什么？",
+        # 可选：限制路由候选工具，降低误选
+        "tool_whitelist": ["entity_profile", "time_since", "quotes"],
+        "include_debug": False,
+    },
+    timeout=20.0,
+)
+print(resp.json())
+```
+
+响应关键字段：
+- `tool_used`：本次实际执行的工具名（单工具 v1）
+- `tool_args`：执行时的工具参数
+- `result`：标准四字段（`matched/needs_disambiguation/message/data`）
+- `meta`：路由元信息（provider、模型、耗时、是否产生 tool_call）
+
+路由模型默认从配置读取（可按环境覆盖）：
+
+```yaml
+# modules/memory/config/memory.config.yaml
+memory:
+  llm:
+    agentic_router:
+      provider: openrouter
+      model: google/gemini-2.5-flash-lite
+```
+
+可选环境覆盖：
+- `MEMORY_AGENTIC_ROUTER_PROVIDER`
+- `MEMORY_AGENTIC_ROUTER_MODEL`
+- `MEMORY_AGENTIC_ROUTER_BASE_URL`
 
 ---
 
@@ -572,7 +751,71 @@ curl -sS -X PATCH "http://127.0.0.1:8000/config" \
   }'
 ```
 
-## 14. API 列表：GET /api/list
+## 14. 状态记忆（Phase 3 / Beta）
+
+> 说明：以下接口用于读取 **State 更新链** 的结果（当前/历史变化），不属于稳定 GA；适合内网或白名单场景。
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/current" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/at_time" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","t_iso":"2026-01-01T10:00:00Z"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/changes" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","start_iso":"2026-01-01T00:00:00Z","end_iso":"2026-01-31T00:00:00Z"}'
+```
+
+what‑changed / time‑since：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/what-changed" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status","limit":20}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/time-since" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"subject_id":"entity-123","property":"job_status"}'
+```
+
+Pending 审批（管理员/白名单）：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/list" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"pending","limit":20}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/approve" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"pending_id":"pstate-xxx","apply":true,"note":"confirmed"}'
+```
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/memory/state/pending/reject" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"pending_id":"pstate-xxx","note":"invalid"}'
+```
+
+## 15. API 列表：GET /api/list
 
 用于“自发现”当前服务端暴露的端点清单（按业务域分类）。默认只返回对外端点；内部/管理端点需要 `include_internal=true` 且调用方具备 `memory.admin`（或服务端关闭鉴权）才会返回。
 
@@ -587,3 +830,20 @@ curl -sS "http://127.0.0.1:8000/api/list" \
 curl -sS "http://127.0.0.1:8000/api/list?category=search" \
   -H "X-Tenant-ID: demo_tenant"
 ```
+
+## 16. 图谱维护（管理员）
+
+如需构建实体共现关系（`CO_OCCURS_WITH`），可调用图谱管理端点（需 `memory.admin` 或签名）：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/graph/v0/admin/build_cooccurs" \
+  -H "X-Tenant-ID: demo_tenant" \
+  -H "Content-Type: application/json" \
+  -d '{"min_weight":1,"mode":"event"}'
+```
+
+`mode` 说明：
+- `timeslice`：基于 TimeSlice 覆盖聚合共现  
+- `event`：基于 Event 共现聚合  
+
+更多细节见 `开发者API 说明文档.md`。

@@ -22,6 +22,67 @@ def _precision_recall_f1(pred_tokens: List[str], gold_tokens: List[str]) -> Tupl
     return precision, recall, f1
 
 
+def _collect_retrieved_ids(retrieval: Dict[str, Any], answer: Dict[str, Any]) -> List[str]:
+    """Build evidence-hit pool for recall/precision matching.
+
+    Pool includes:
+    - retrieval.candidates[*].event_id
+    - answer.evidence[*]
+    - answer.evidence_details[*].event_id / tkg_event_id
+    - answer.evidence_details[*].tkg_explain.utterances[*] related ids
+    """
+    out: List[str] = []
+    seen: set[str] = set()
+
+    def _add(v: Any) -> None:
+        s = str(v or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    # Base retrieval candidates
+    for candidate in retrieval.get("candidates", []) if isinstance(retrieval, dict) else []:
+        if isinstance(candidate, dict):
+            _add(candidate.get("event_id"))
+
+    if not isinstance(answer, dict):
+        return out
+
+    # API-level evidence ids
+    for ev in answer.get("evidence") or []:
+        _add(ev)
+
+    # Rich evidence details + tkg_explain utterance chain
+    details = answer.get("evidence_details") or []
+    if isinstance(details, list):
+        for d in details:
+            if not isinstance(d, dict):
+                continue
+            _add(d.get("event_id"))
+            _add(d.get("tkg_event_id"))
+            ex = d.get("tkg_explain")
+            if not isinstance(ex, dict):
+                continue
+            utterances = ex.get("utterances") or []
+            if not isinstance(utterances, list):
+                continue
+            for utt in utterances:
+                if not isinstance(utt, dict):
+                    continue
+                for key in ("id", "event_id", "tkg_event_id", "entry_id", "utterance_id"):
+                    _add(utt.get(key))
+                md = utt.get("metadata")
+                if isinstance(md, dict):
+                    for key in ("event_id", "tkg_event_id", "entry_id", "tkg_utterance_id"):
+                        _add(md.get(key))
+                    ev_ids = md.get("tkg_event_ids")
+                    if isinstance(ev_ids, list):
+                        for ev_id in ev_ids:
+                            _add(ev_id)
+
+    return out
+
+
 def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, Any]) -> Dict[str, float]:
     """Compute lightweight offline metrics to avoid external LLM calls.
 
@@ -85,11 +146,7 @@ def compute_metrics(query: Query, retrieval: Dict[str, Any], answer: Dict[str, A
         gold_evidence = metadata.get("gold_event_ids") or metadata.get("evidence") or metadata.get("evidence_ids") or []
     
     if gold_evidence:
-        retrieved_ids = [
-            candidate.get("event_id", "")
-            for candidate in retrieval.get("candidates", [])
-            if isinstance(candidate, dict)
-        ]
+        retrieved_ids = _collect_retrieved_ids(retrieval, answer)
         
         # LoCoMo evidence 格式匹配: 
         # - 直接匹配: "D1:3" == "D1:3"
@@ -131,4 +188,3 @@ def aggregate_metrics(records: Iterable[Dict[str, float]]) -> Dict[str, float]:
     for key, values in buckets.items():
         aggregates[key] = sum(values) / len(values) if values else 0.0
     return aggregates
-

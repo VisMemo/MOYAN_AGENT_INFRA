@@ -9,12 +9,14 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypedDict, TYPE_CHECKING
 import logging
 import time
 import hashlib
 import httpx
 import jwt
+import yaml
+from pathlib import Path
 from jwt import InvalidTokenError, PyJWKClient
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import PlainTextResponse, JSONResponse
@@ -29,15 +31,17 @@ try:
 except Exception:
     # dotenv not installed or no .env present; skip silently
     pass
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from modules.memory.application.service import MemoryService, SafetyError
 from modules.memory.application.graph_service import GraphService, GraphValidationError
+from modules.memory.application.topic_normalizer import normalize_topic_text
 from modules.memory.application.config import (
     SEARCH_TOPK_HARD_LIMIT,
     load_memory_config,
     get_ann_settings,
     get_api_topk_defaults,
     get_ingest_executor_settings,
+    resolve_lexical_hybrid_settings,
     get_graph_settings,
     get_search_weights,
 )
@@ -56,6 +60,7 @@ from modules.memory.application.llm_adapter import (
     LLMAdapter,
     LLMUsageContext,
     build_llm_from_byok,
+    resolve_openai_compatible_chat_target,
     reset_llm_usage_context,
     reset_llm_usage_hook,
     set_llm_usage_context,
@@ -99,6 +104,8 @@ HIGH_COST_TIMEOUT_FALLBACK = 15.0
 HIGH_COST_FAILURE_THRESHOLD = 4
 HIGH_COST_COOLDOWN_SECONDS = 20
 DEFAULT_JWKS_CACHE_SECONDS = 300
+TOPIC_STATUS_ONGOING_DAYS = int(os.getenv("MEMORY_TOPIC_STATUS_ONGOING_DAYS", "14") or 14)
+TOPIC_STATUS_PAUSED_DAYS = int(os.getenv("MEMORY_TOPIC_STATUS_PAUSED_DAYS", "90") or 90)
 PUBLIC_PATHS = {"/health", "/metrics", "/metrics_prom"}
 PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/api/list": "memory.read",
@@ -127,6 +134,11 @@ PATH_SCOPE_REQUIREMENTS: Dict[str, str] = {
     "/equiv/pending/remove": "memory.admin",
     "/graph/v0/": "memory.admin",
     "/graph/v1/": "memory.read",
+    "/memory/state/pending/": "memory.admin",
+    "/memory/state/": "memory.read",
+    "/memory/agentic/": "memory.read",
+    "/memory/v1/clear": "memory.clear",
+    "/memory/v1/": "memory.read",
     "/config/": "memory.admin",
     "/admin/": "memory.admin",
 }
@@ -148,6 +160,8 @@ _graph_svc: Optional[Any] = None
 _equiv_store: Optional[Any] = None
 _rtconf_loaded = False
 _init_lock = threading.RLock()
+_tenant_clear_locks: Dict[str, asyncio.Lock] = {}
+_tenant_clear_locks_guard = threading.Lock()
 
 
 class _LazyProxy:
@@ -619,11 +633,9 @@ def _normalize_scopes(raw: Any) -> List[str]:
 def _required_scope_for_path(path: str) -> Optional[str]:
     if path in PUBLIC_PATHS:
         return None
-    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
-        if pattern.endswith("/") and path.startswith(pattern):
-            return scope
-        if path == pattern:
-            return scope
+    scope, _ = _match_scope_mapping(path)
+    if scope is not None:
+        return scope
     return "memory.admin"
 
 
@@ -642,16 +654,57 @@ def _check_scope(ctx: AuthContext, required_scope: Optional[str]) -> None:
         raise HTTPException(status_code=403, detail="insufficient_scope")
 
 
+def _require_explicit_scope(ctx: AuthContext, *allowed_scopes: str) -> None:
+    if ctx.get("method") == "disabled":
+        return
+    scopes = list(ctx.get("scopes") or [])
+    if "memory.admin" in scopes:
+        return
+    if not scopes:
+        raise HTTPException(status_code=403, detail="insufficient_scope")
+    if not any(scope in scopes for scope in allowed_scopes):
+        raise HTTPException(status_code=403, detail="insufficient_scope")
+
+
+def _resolve_request_api_key_id(request: Request, ctx: AuthContext) -> Optional[str]:
+    for header in ("X-API-Key-Id", "X-Principal-ApiKey-Id"):
+        value = str(request.headers.get(header) or "").strip()
+        if value:
+            return value
+    subject = str(ctx.get("subject") or "").strip()
+    return subject or None
+
+
+def _get_tenant_clear_lock(tenant_id: str) -> asyncio.Lock:
+    tid = str(tenant_id or "").strip()
+    with _tenant_clear_locks_guard:
+        lock = _tenant_clear_locks.get(tid)
+        if lock is None:
+            lock = asyncio.Lock()
+            _tenant_clear_locks[tid] = lock
+        return lock
+
+
 def _lookup_scope_mapping(path: str) -> tuple[Optional[str], bool]:
     """Return (required_scope, matched_explicit_rule)."""
     if path in PUBLIC_PATHS:
         return None, True
+    scope, matched = _match_scope_mapping(path)
+    if matched:
+        return scope, True
+    return "memory.admin", False
+
+
+def _match_scope_mapping(path: str) -> tuple[Optional[str], bool]:
+    # Exact matches must win over prefix rules, otherwise `/memory/v1/clear`
+    # gets swallowed by the broader `/memory/v1/` read scope.
+    for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
+        if not pattern.endswith("/") and path == pattern:
+            return scope, True
     for pattern, scope in PATH_SCOPE_REQUIREMENTS.items():
         if pattern.endswith("/") and path.startswith(pattern):
             return scope, True
-        if path == pattern:
-            return scope, True
-    return "memory.admin", False
+    return None, False
 
 
 def _category_for_path(path: str) -> tuple[str, str]:
@@ -666,6 +719,12 @@ def _category_for_path(path: str) -> tuple[str, str]:
         return "search", "核心检索"
     if path.startswith("/graph"):
         return "graph", "图谱接口"
+    if path.startswith("/memory/v1"):
+        return "memory_semantic", "语义记忆"
+    if path.startswith("/memory/agentic"):
+        return "memory_agentic", "Agentic 语义路由"
+    if path.startswith("/memory/state"):
+        return "memory_state", "状态记忆"
     if path.startswith("/config"):
         return "config", "配置管理"
     if path.startswith("/admin") or path.startswith("/equiv") or path in {
@@ -698,6 +757,269 @@ def _iter_api_routes() -> List[Dict[str, Any]]:
     out.sort(key=lambda x: (x["path"], ",".join(x["methods"])))
     return out
 
+
+_AGENTIC_ROUTER_SYSTEM_PROMPT = """你是 memory tools 的单步路由器。
+你只能选择 1 个最合适的工具，不能生成自然语言答案。
+不要在工具调用之外输出任何文本。
+必须严格输出工具调用：function.name + function.arguments(JSON)。
+禁止臆造 UUID；优先使用实体名/话题名/属性名文本参数。
+若没有合适工具，不调用工具。
+高频意图映射：entity_profile=实体画像；topic_timeline=话题时间线；time_since=上次提及时间；quotes=原话；relations=关系。"""
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = str(os.getenv(name, "1" if default else "0") or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _agentic_router_model_override() -> Optional[str]:
+    raw = str(os.getenv("MEMORY_AGENTIC_ROUTER_MODEL") or "").strip()
+    return raw or None
+
+
+def _agentic_router_provider_override() -> Optional[str]:
+    raw = str(os.getenv("MEMORY_AGENTIC_ROUTER_PROVIDER") or "").strip()
+    return raw or None
+
+
+def _agentic_router_timeout_s() -> float:
+    try:
+        return max(1.0, min(float(os.getenv("MEMORY_AGENTIC_ROUTER_TIMEOUT_S", "8") or 8), 60.0))
+    except Exception:
+        return 8.0
+
+
+def _agentic_runtime_timeout_s() -> float:
+    try:
+        return max(1.0, min(float(os.getenv("MEMORY_AGENTIC_RUNTIME_TIMEOUT_S", "30") or 30), 120.0))
+    except Exception:
+        return 30.0
+
+
+def _agentic_infra_base_url(request: Request) -> str:
+    raw = str(os.getenv("MEMORY_AGENTIC_INFRA_BASE_URL") or "").strip()
+    if raw:
+        return raw.rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _agentic_request_id(body_request_id: Optional[str], request: Request) -> Optional[str]:
+    rid = str(body_request_id or "").strip() or _request_id_from_request(request)
+    return str(rid or "").strip() or None
+
+
+def _agentic_effective_tool_names(
+    tool_whitelist: Optional[List[str]],
+    *,
+    include_disabled_default: bool = False,
+) -> List[str]:
+    from modules.memory.adk.tool_definitions import TOOL_DEFINITIONS, get_tool_definitions
+
+    if tool_whitelist is None:
+        defs = get_tool_definitions(enabled_only=(not include_disabled_default))
+        return [d.name for d in defs]
+
+    names: List[str] = []
+    for raw in tool_whitelist:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if name not in names:
+            names.append(name)
+    if not names:
+        raise HTTPException(status_code=400, detail="empty_tool_whitelist")
+    unknown = [n for n in names if n not in TOOL_DEFINITIONS]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unknown_tools:{','.join(unknown)}")
+    return names
+
+
+def _agentic_tools_payload(format_name: str, names: List[str]) -> List[Dict[str, Any]]:
+    from modules.memory.adk import to_mcp_tools, to_openai_tools
+
+    fmt = str(format_name or "openai").strip().lower()
+    if fmt == "openai":
+        return to_openai_tools(names=names)
+    if fmt == "mcp":
+        return to_mcp_tools(names=names)
+    raise HTTPException(status_code=400, detail="invalid_tools_format")
+
+
+def _agentic_validate_tool_args(tool_name: str, args: Any) -> Dict[str, Any]:
+    from modules.memory.adk.tool_definitions import TOOL_DEFINITIONS
+
+    if not isinstance(args, dict):
+        raise HTTPException(status_code=400, detail="tool_args_must_be_object")
+    definition = TOOL_DEFINITIONS.get(str(tool_name or "").strip())
+    if definition is None:
+        raise HTTPException(status_code=400, detail=f"unknown_tool:{tool_name}")
+    schema = dict(definition.input_schema or {})
+    props = schema.get("properties") or {}
+    allowed = set(str(k) for k in props.keys())
+    normalized: Dict[str, Any] = {}
+    for key, value in args.items():
+        name = str(key or "").strip()
+        if not name:
+            continue
+        if name not in allowed:
+            raise HTTPException(status_code=400, detail=f"unknown_tool_arg:{name}")
+        normalized[name] = value
+    required = [str(x) for x in (schema.get("required") or []) if str(x).strip()]
+    missing: List[str] = []
+    for key in required:
+        val = normalized.get(key)
+        if val is None:
+            missing.append(key)
+            continue
+        if isinstance(val, str) and not val.strip():
+            missing.append(key)
+    if missing:
+        raise HTTPException(status_code=400, detail=f"missing_required_args:{','.join(missing)}")
+    return normalized
+
+
+def _agentic_auth_token_from_request(request: Request) -> Optional[str]:
+    direct = _extract_bearer_token(request.headers.get("Authorization") or request.headers.get("authorization") or "")
+    if direct:
+        return direct
+    settings = _auth_settings()
+    header = str(settings.get("header") or "").strip()
+    if not header:
+        return None
+    raw = str(request.headers.get(header) or "").strip()
+    if not raw:
+        return None
+    return _extract_bearer_token(raw) or raw
+
+
+def _create_agentic_runtime(*, request: Request, tenant_id: str, user_tokens: List[str]):
+    from modules.memory.adk import create_memory_runtime
+
+    token = _agentic_auth_token_from_request(request)
+    return create_memory_runtime(
+        base_url=_agentic_infra_base_url(request),
+        tenant_id=tenant_id,
+        user_tokens=list(user_tokens),
+        auth_token=token,
+        auth_header="Authorization",
+        timeout_s=_agentic_runtime_timeout_s(),
+        verify_tls=_env_flag("MEMORY_AGENTIC_RUNTIME_VERIFY_TLS", True),
+    )
+
+
+async def _agentic_route_tool_call(
+    *,
+    query: str,
+    tools: List[Dict[str, Any]],
+    request_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    from openai import AsyncOpenAI
+
+    target = resolve_openai_compatible_chat_target(
+        kind="agentic_router",
+        provider_override=_agentic_router_provider_override(),
+        model_override=str(model or _agentic_router_model_override() or "").strip() or None,
+        base_url_override=str(os.getenv("MEMORY_AGENTIC_ROUTER_BASE_URL") or "").strip() or None,
+    )
+    if not target:
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable")
+
+    model_name = str(target.get("model") or "").strip()
+    if not model_name:
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable")
+
+    client_kwargs: Dict[str, Any] = {
+        "timeout": _agentic_router_timeout_s(),
+        "api_key": str(target.get("api_key") or "EMPTY"),
+    }
+    base_url = str(target.get("base_url") or "").strip()
+    if base_url:
+        client_kwargs["base_url"] = base_url
+
+    client = AsyncOpenAI(**client_kwargs)
+    try:
+        resp = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": _AGENTIC_ROUTER_SYSTEM_PROMPT},
+                {"role": "user", "content": query},
+            ],
+            tools=tools,
+            tool_choice="auto",
+            temperature=0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "agentic.router.error",
+            extra={
+                "request_id": request_id,
+                "trace_id": trace_id,
+                "error": str(exc)[:200],
+            },
+        )
+        raise HTTPException(status_code=503, detail="agentic_router_unavailable") from None
+
+    choice = (list(resp.choices or []) or [None])[0]
+    message = choice.message if choice is not None else None
+    tool_calls = list(getattr(message, "tool_calls", []) or [])
+    out: Dict[str, Any] = {
+        "has_tool_call": bool(tool_calls),
+        "finish_reason": getattr(choice, "finish_reason", None) if choice is not None else None,
+        "model": str(getattr(resp, "model", model_name) or model_name),
+        "provider": str(target.get("provider") or ""),
+    }
+    if not tool_calls:
+        return out
+
+    call = tool_calls[0]
+    fn = getattr(call, "function", None)
+    tool_name = str(getattr(fn, "name", "") or "").strip()
+    raw_args = str(getattr(fn, "arguments", "") or "")
+    parsed_args: Dict[str, Any] = {}
+    args_invalid = False
+    if raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                parsed_args = parsed
+            else:
+                args_invalid = True
+        except Exception:
+            args_invalid = True
+
+    out.update(
+        {
+            "tool_call_id": str(getattr(call, "id", "") or ""),
+            "tool_name": tool_name,
+            "tool_args": parsed_args,
+            "tool_args_raw": raw_args,
+            "tool_args_invalid": bool(args_invalid),
+        }
+    )
+    return out
+
+
+async def _execute_agentic_tool(*, runtime: Any, tool_name: str, args: Dict[str, Any]):
+    from modules.memory.adk import ToolResult
+
+    fn = getattr(runtime, str(tool_name or "").strip(), None)
+    if not callable(fn):
+        return ToolResult.no_match(message=f"unknown tool: {tool_name}")
+    try:
+        result = await fn(**dict(args or {}))
+    except TypeError:
+        return ToolResult.no_match(message="tool_args_invalid")
+    except Exception:
+        logger.exception("agentic.execute.error", extra={"tool_name": tool_name})
+        return ToolResult.no_match(message="tool_execution_failed")
+
+    if hasattr(result, "to_llm_dict") and hasattr(result, "to_wire_dict"):
+        return result
+    if isinstance(result, dict):
+        return ToolResult.success(data=result)
+    return ToolResult.no_match(message="tool_execution_failed")
 
 
 def _authenticate_request(request: Request) -> AuthContext:
@@ -776,6 +1098,268 @@ def _parse_payload_raw(payload_raw: Optional[str]) -> Optional[Dict[str, Any]]:
         return dict(data) if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        return datetime.fromisoformat(raw)
+    except Exception:
+        return None
+
+
+def _parse_time_value(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except Exception:
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except Exception:
+            return None
+    return _parse_iso_datetime(raw)
+
+
+def _parse_time_range_dict(time_range: Optional[Dict[str, Any]]) -> tuple[Optional[datetime], Optional[datetime]]:
+    if not isinstance(time_range, dict):
+        return None, None
+    start = time_range.get("start") or time_range.get("gte") or time_range.get("from")
+    end = time_range.get("end") or time_range.get("lte") or time_range.get("to")
+    return _parse_time_value(start), _parse_time_value(end)
+
+
+def _decode_cursor(cursor: Optional[str]) -> int:
+    raw = str(cursor or "").strip()
+    if not raw:
+        return 0
+    if raw.startswith(("c:", "o:")):
+        raw = raw[2:]
+    if raw.isdigit():
+        return max(0, int(raw))
+    return 0
+
+
+def _encode_cursor(offset: int) -> str:
+    return f"c:{max(0, int(offset))}"
+
+
+def _parse_user_tokens_param(value: Optional[List[str] | str]) -> List[str]:
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def _normalize_confidence(score: Any) -> Optional[float]:
+    if score is None:
+        return None
+    try:
+        val = float(score)
+    except Exception:
+        return None
+    # Heuristic: scores around ~2-3 are common for fulltext; map to (0,1]
+    return max(0.0, min(1.0, val / 3.0))
+
+
+def _map_match_source(matched: Optional[str]) -> Optional[str]:
+    raw = str(matched or "").strip().lower()
+    if not raw:
+        return None
+    if "alias" in raw:
+        return "alias"
+    if raw in ("fulltext", "exact"):
+        return "exact"
+    return "fuzzy"
+
+
+def _topic_status_from_last(last_ts: Optional[datetime]) -> str:
+    if last_ts is None:
+        return "paused"
+    now = datetime.now(timezone.utc)
+    delta = now - last_ts
+    days = delta.total_seconds() / 86400.0
+    if days <= max(1, int(TOPIC_STATUS_ONGOING_DAYS)):
+        return "ongoing"
+    # If no explicit "done" signal is available, keep paused for long gaps
+    if days <= max(1, int(TOPIC_STATUS_PAUSED_DAYS)):
+        return "paused"
+    return "paused"
+
+
+async def _resolve_entity_candidates(
+    *,
+    tenant_id: str,
+    name: str,
+    entity_type: Optional[str] = None,
+    limit: int = 5,
+) -> tuple[Optional[str], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    resolve_kwargs = {
+        "tenant_id": tenant_id,
+        "name": name,
+        "limit": limit,
+    }
+    if entity_type:
+        resolve_kwargs["entity_type"] = entity_type
+    hits = await graph_svc.resolve_entities(**resolve_kwargs)
+    candidates: List[Dict[str, Any]] = []
+    for h in hits or []:
+        ent_id = str(h.get("entity_id") or "").strip()
+        if not ent_id:
+            continue
+        cand = {
+            "id": ent_id,
+            "name": h.get("name"),
+            "type": h.get("type"),
+            "confidence": _normalize_confidence(h.get("score")),
+            "match_source": _map_match_source(h.get("matched")),
+        }
+        candidates.append(cand)
+
+    resolved = candidates[0] if candidates else None
+    entity_id = resolved.get("id") if resolved else None
+    if not candidates:
+        return None, None, []
+
+    # ambiguity rules
+    top1_conf = resolved.get("confidence") if resolved else None
+    top2_conf = candidates[1].get("confidence") if len(candidates) > 1 else None
+    exact_matches = [c for c in candidates if c.get("match_source") in ("exact", "alias")]
+    ambiguous = False
+    if top1_conf is None or top1_conf < 0.7:
+        ambiguous = True
+    if top2_conf is not None and top1_conf is not None and (top1_conf - top2_conf) < 0.2:
+        ambiguous = True
+    if len(exact_matches) > 1:
+        ambiguous = True
+
+    return entity_id, resolved, (candidates if ambiguous else [])
+
+
+_STATE_PROPERTIES_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _load_state_properties() -> Dict[str, Any]:
+    global _STATE_PROPERTIES_CACHE
+    if _STATE_PROPERTIES_CACHE is not None:
+        return _STATE_PROPERTIES_CACHE
+    root = Path(__file__).resolve().parents[3]
+    fp = root / "modules" / "memory" / "vocab" / "state_properties.yaml"
+    data: Dict[str, Any] = {}
+    try:
+        data = yaml.safe_load(fp.read_text(encoding="utf-8")) or {}
+    except Exception:
+        data = {}
+    _STATE_PROPERTIES_CACHE = data
+    return data
+
+
+def _entity_display_name(ent: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(ent, dict):
+        return None
+    for key in ("name", "manual_name", "cluster_label"):
+        val = ent.get(key)
+        if val and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _build_entity_name_map(entities: List[Dict[str, Any]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for ent in entities or []:
+        eid = str(ent.get("id") or ent.get("entity_id") or "").strip()
+        if not eid:
+            continue
+        name = _entity_display_name(ent)
+        if name:
+            out[eid] = name
+    return out
+
+
+def _quotes_from_bundle(
+    bundle: Dict[str, Any],
+    *,
+    entity_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    quotes: List[Dict[str, Any]] = []
+    event_obj = bundle.get("event") if isinstance(bundle, dict) else None
+    event_id = None
+    event_time = None
+    topic_path = None
+    if isinstance(event_obj, dict):
+        event_id = str(event_obj.get("id") or "").strip() or None
+        event_time = event_obj.get("t_abs_start") or event_obj.get("t_abs_end")
+        topic_path = event_obj.get("topic_path")
+
+    speaker_map: Dict[str, str] = {}
+    speaker_name_map: Dict[str, str] = {}
+    entity_name_map = _build_entity_name_map(list(bundle.get("entities") or []))
+    for item in bundle.get("utterance_speakers") or []:
+        uid = str(item.get("utterance_id") or "").strip()
+        sid = str(item.get("entity_id") or "").strip()
+        if uid and sid:
+            speaker_map[uid] = sid
+            if sid in entity_name_map:
+                speaker_name_map[uid] = entity_name_map[sid]
+
+    for utt in bundle.get("utterances") or []:
+        utt_id = str(utt.get("id") or utt.get("utterance_id") or "").strip()
+        text = str(utt.get("raw_text") or utt.get("text") or "").strip()
+        if not utt_id or not text:
+            continue
+        speaker_id = speaker_map.get(utt_id)
+        if entity_id and speaker_id and speaker_id != entity_id:
+            continue
+        if entity_id and speaker_id is None:
+            continue
+        quotes.append(
+            {
+                "utterance_id": utt_id,
+                "text": text,
+                "event_id": event_id,
+                "when": event_time,
+                "t_media_start": utt.get("t_media_start"),
+                "t_media_end": utt.get("t_media_end"),
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name_map.get(utt_id),
+                "speaker_track_id": utt.get("speaker_track_id"),
+                "topic_path": topic_path,
+            }
+        )
+    return quotes
+
+
+def _timeline_status(events: List[Dict[str, Any]], *, recent_days: int = 30) -> str:
+    if not events:
+        return "done"
+    last_ts: Optional[datetime] = None
+    for ev in reversed(events):
+        ts = _parse_iso_datetime(ev.get("t_abs_start") or ev.get("timestamp_iso") or ev.get("timestamp"))
+        if ts is not None:
+            last_ts = ts
+            break
+    if last_ts is None:
+        return "paused"
+    now = datetime.now(timezone.utc)
+    if now - last_ts <= dt.timedelta(days=max(1, int(recent_days))):
+        return "ongoing"
+    return "paused"
 
 
 async def _require_signature(request: Request, ctx: AuthContext) -> None:
@@ -1102,6 +1686,11 @@ HIGH_COST_BREAKERS: Dict[str, SimpleCircuitBreaker] = {
     "graph_expand": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "graph_search": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
     "retrieval": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "topic_timeline": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "entity_profile": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "quotes": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "relations": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
+    "time_since": SimpleCircuitBreaker(_cb_failure_threshold, _cb_cooldown_seconds),
 }
 
 _LIMIT_SKIP_PATHS = {"/health", "/metrics", "/metrics_prom"}
@@ -1864,6 +2453,113 @@ class RetrievalDialogBody(BaseModel):
     entity_hints: Optional[List[str]] = None
     time_hints: Optional[Dict[str, Any]] = None
     client_meta: Optional[Dict[str, Any]] = None
+    candidate_k: Optional[int] = None
+    seed_topn: Optional[int] = None
+    e_vec_oversample: Optional[int] = None
+    graph_cap: Optional[int] = None
+    rrf_k: Optional[int] = None
+    qa_evidence_cap_l2: Optional[int] = None
+    qa_evidence_cap_l4: Optional[int] = None
+    enable_entity_route: Optional[bool] = None
+    enable_time_route: Optional[bool] = None
+    dialog_v2_weights: Optional[Dict[str, float]] = None
+
+
+class TopicTimelineBody(BaseModel):
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    keywords: Optional[List[str]] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    session_id: Optional[str] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    with_quotes: bool = False
+    with_entities: bool = False
+    debug: bool = False
+
+
+class EntityProfileBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    memory_domain: Optional[str] = None
+    facts_limit: int = 20
+    relations_limit: int = 20
+    events_limit: int = 20
+    include_quotes: bool = False
+    include_relations: bool = True
+    include_events: bool = True
+    include_states: bool = False
+    quotes_limit: int = 20
+    debug: bool = False
+
+
+class QuotesBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class RelationsBody(BaseModel):
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    relation_type: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class ExplainBody(BaseModel):
+    event_id: str
+    user_tokens: Optional[List[str]] = None
+    memory_domain: Optional[str] = None
+    debug: bool = False
+
+
+class ResolveEntityBody(BaseModel):
+    name: str
+    type: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    limit: int = 5
+    debug: bool = False
+
+
+class TimeSinceBody(BaseModel):
+    topic: Optional[str] = None
+    topic_id: Optional[str] = None
+    topic_path: Optional[str] = None
+    entity: Optional[str] = None
+    entity_id: Optional[str] = None
+    user_tokens: Optional[List[str]] = None
+    time_range: Optional[Dict[str, Any]] = None
+    memory_domain: Optional[str] = None
+    limit: int = 50
+    debug: bool = False
+
+
+class AgenticQueryBody(BaseModel):
+    query: str
+    tool_whitelist: Optional[List[str]] = None
+    include_debug: bool = False
+    request_id: Optional[str] = None
+
+
+class AgenticExecuteBody(BaseModel):
+    tool_name: str
+    args: Dict[str, Any] = {}
+    include_debug: bool = False
+    request_id: Optional[str] = None
 
 
 class WriteBody(BaseModel):
@@ -1897,6 +2593,35 @@ class LinkBody(BaseModel):
 
 class RollbackBody(BaseModel):
     version: str
+
+
+class ClearRequest(BaseModel):
+    scope: Literal["tenant", "apikey"] = "tenant"
+    api_key_id: Optional[str] = None
+    confirm: bool = False
+    reason: str
+
+
+class ClearStoreStatus(BaseModel):
+    status: Literal["estimated", "cleared", "error"]
+    count: int = 0
+    detail: Optional[str] = None
+
+
+class ClearResponse(BaseModel):
+    tenant_id: str
+    scope: Literal["tenant", "apikey"] = "tenant"
+    api_key_id: Optional[str] = None
+    dry_run: bool
+    status: Literal["completed", "partial_failure"]
+    estimated_vectors: int = 0
+    estimated_graph_nodes: int = 0
+    estimated_ingest_jobs: int = 0
+    cleared_vectors: int = 0
+    cleared_graph_nodes: int = 0
+    cleared_ingest_jobs: int = 0
+    warnings: List[str] = Field(default_factory=list)
+    stores: Dict[str, ClearStoreStatus] = Field(default_factory=dict)
 
 
 @app.get("/health")
@@ -2114,29 +2839,53 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             )
         )
     try:
+        retrieval_kwargs: Dict[str, Any] = {
+            "tenant_id": str(tenant_id),
+            "user_tokens": list(user_tokens),
+            "query": query,
+            "strategy": str(body.strategy or "dialog_v2"),
+            "topk": topk,
+            "memory_domain": str(body.memory_domain or "dialog"),
+            "user_match": "all",
+            "run_id": (str(body.run_id) if body.run_id else None),
+            "debug": bool(body.debug),
+            "with_answer": bool(body.with_answer),
+            "task": str(body.task or "GENERAL"),
+            "llm_policy": str(body.llm_policy or "best_effort"),
+            "backend": str(body.backend or "tkg"),
+            "tkg_explain": bool(body.tkg_explain),
+            "qa_generate": qa_generate,
+            "entity_hints": list(body.entity_hints or []) if body.entity_hints else None,
+            "time_hints": dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
+            "request_id": _request_id_from_request(request),
+            "trace_id": str(request.headers.get("X-Trace-ID") or "").strip() or None,
+            "byok_route": llm_route,
+        }
+        if body.candidate_k is not None:
+            retrieval_kwargs["candidate_k"] = int(body.candidate_k)
+        if body.seed_topn is not None:
+            retrieval_kwargs["seed_topn"] = int(body.seed_topn)
+        if body.e_vec_oversample is not None:
+            retrieval_kwargs["e_vec_oversample"] = int(body.e_vec_oversample)
+        if body.graph_cap is not None:
+            retrieval_kwargs["graph_cap"] = int(body.graph_cap)
+        if body.rrf_k is not None:
+            retrieval_kwargs["rrf_k"] = int(body.rrf_k)
+        if body.qa_evidence_cap_l2 is not None:
+            retrieval_kwargs["qa_evidence_cap_l2"] = int(body.qa_evidence_cap_l2)
+        if body.qa_evidence_cap_l4 is not None:
+            retrieval_kwargs["qa_evidence_cap_l4"] = int(body.qa_evidence_cap_l4)
+        if body.enable_entity_route is not None:
+            retrieval_kwargs["enable_entity_route"] = bool(body.enable_entity_route)
+        if body.enable_time_route is not None:
+            retrieval_kwargs["enable_time_route"] = bool(body.enable_time_route)
+        if isinstance(body.dialog_v2_weights, dict):
+            retrieval_kwargs["dialog_v2_weights"] = dict(body.dialog_v2_weights)
+
         res = await asyncio.wait_for(
             retrieval(
                 svc,
-                tenant_id=str(tenant_id),
-                user_tokens=list(user_tokens),
-                query=query,
-                strategy=str(body.strategy or "dialog_v2"),
-                topk=topk,
-                memory_domain=str(body.memory_domain or "dialog"),
-                user_match="all",
-                run_id=(str(body.run_id) if body.run_id else None),
-                debug=bool(body.debug),
-                with_answer=bool(body.with_answer),
-                task=str(body.task or "GENERAL"),
-                llm_policy=str(body.llm_policy or "best_effort"),
-                backend=str(body.backend or "tkg"),
-                tkg_explain=bool(body.tkg_explain),
-                qa_generate=qa_generate,
-                entity_hints=list(body.entity_hints or []) if body.entity_hints else None,
-                time_hints=dict(body.time_hints) if isinstance(body.time_hints, dict) else None,
-                request_id=_request_id_from_request(request),
-                trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
-                byok_route=llm_route,
+                **retrieval_kwargs,
             ),
             timeout=HIGH_COST_TIMEOUT,
         )
@@ -2398,6 +3147,195 @@ async def api_list(request: Request, category: Optional[str] = None, include_int
         "categories": categories,
         "ungrouped": ungrouped,
     }
+
+
+@app.post("/memory/v1/clear", response_model=ClearResponse)
+async def memory_clear(body: ClearRequest, request: Request):
+    ctx = await _enforce_security(request, require_signature=True)
+    _require_explicit_scope(ctx, "memory.clear")
+    tenant_id = str(ctx.get("tenant_id") or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    reason = str(body.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="reason_required")
+    if body.scope != "tenant":
+        raise HTTPException(status_code=400, detail="scope_not_supported_yet")
+
+    clear_lock = _get_tenant_clear_lock(tenant_id)
+    if clear_lock.locked():
+        raise HTTPException(status_code=409, detail="tenant_clear_in_progress")
+
+    dry_run = not bool(body.confirm)
+    api_key_id = _resolve_request_api_key_id(request, ctx)
+    service = _get_svc()
+    vector_store = getattr(service, "vectors", None)
+    graph_store = getattr(service, "graph", None)
+    audit_store = getattr(service, "audit", None)
+    warnings: List[str] = []
+    stores: Dict[str, ClearStoreStatus] = {}
+    vector_entry_ids: List[str] = []
+    estimated_vectors = 0
+    estimated_graph_nodes = 0
+    estimated_ingest_jobs = 0
+    cleared_vectors = 0
+    cleared_graph_nodes = 0
+    cleared_ingest_jobs = 0
+    partial_failure = False
+
+    async with clear_lock:
+        async def _estimate(name: str, obj: Any, method_name: str, **kwargs: Any) -> int:
+            nonlocal partial_failure
+            fn = getattr(obj, method_name, None)
+            if not callable(fn):
+                partial_failure = True
+                detail = f"{method_name}_not_supported"
+                warnings.append(f"{name}:{detail}")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+            try:
+                count = int(await fn(**kwargs))
+                stores[name] = ClearStoreStatus(status="estimated", count=count)
+                return count
+            except Exception as exc:
+                partial_failure = True
+                detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+                warnings.append(f"{name}:estimate_failed")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+
+        async def _execute(name: str, obj: Any, method_name: str, **kwargs: Any) -> int:
+            nonlocal partial_failure
+            fn = getattr(obj, method_name, None)
+            if not callable(fn):
+                partial_failure = True
+                detail = f"{method_name}_not_supported"
+                warnings.append(f"{name}:{detail}")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+            try:
+                count = int(await fn(**kwargs))
+                stores[name] = ClearStoreStatus(status="cleared", count=count)
+                return count
+            except Exception as exc:
+                partial_failure = True
+                detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+                warnings.append(f"{name}:clear_failed")
+                stores[name] = ClearStoreStatus(status="error", count=0, detail=detail)
+                return 0
+
+        estimated_vectors = await _estimate("vectors", vector_store, "count_by_filter", tenant_id=tenant_id)
+        estimated_ingest_jobs = await _estimate("ingest_jobs", ingest_store, "count_by_tenant", tenant_id=tenant_id)
+        try:
+            list_ids_fn = getattr(vector_store, "list_entry_ids_by_filter", None)
+            if not callable(list_ids_fn):
+                list_ids_fn = getattr(vector_store, "list_ids_by_filter", None)
+            if callable(list_ids_fn):
+                vector_entry_ids = list(await list_ids_fn(tenant_id=tenant_id))
+            elif estimated_vectors > 0:
+                warnings.append("vectors:list_ids_not_supported")
+        except Exception as exc:
+            partial_failure = True
+            warnings.append("vectors:list_ids_failed")
+            stores["vectors"] = ClearStoreStatus(
+                status="error",
+                count=estimated_vectors,
+                detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
+            vector_entry_ids = []
+
+        graph_direct = await _estimate("graph", graph_store, "count_tenant_nodes", tenant_id=tenant_id)
+        graph_legacy = 0
+        if vector_entry_ids:
+            legacy_count_fn = getattr(graph_store, "count_legacy_memory_nodes_by_ids", None)
+            if callable(legacy_count_fn):
+                try:
+                    graph_legacy = int(await legacy_count_fn(vector_entry_ids))
+                except Exception as exc:
+                    partial_failure = True
+                    warnings.append("graph:legacy_estimate_failed")
+                    stores["graph"] = ClearStoreStatus(
+                        status="error",
+                        count=graph_direct,
+                        detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+                    )
+            elif estimated_vectors > 0:
+                warnings.append("graph:legacy_estimate_not_supported")
+        estimated_graph_nodes = int(graph_direct + graph_legacy)
+        if "graph" in stores and stores["graph"].status == "estimated":
+            stores["graph"] = ClearStoreStatus(status="estimated", count=estimated_graph_nodes)
+
+        if not dry_run:
+            cleared_vectors = await _execute("vectors", vector_store, "delete_by_filter", tenant_id=tenant_id)
+            cleared_ingest_jobs = await _execute("ingest_jobs", ingest_store, "clear_by_tenant", tenant_id=tenant_id)
+            graph_primary = await _execute("graph", graph_store, "purge_tenant", tenant_id=tenant_id)
+            graph_legacy_deleted = 0
+            if vector_entry_ids:
+                legacy_purge_fn = getattr(graph_store, "purge_legacy_memory_nodes_by_ids", None)
+                if callable(legacy_purge_fn):
+                    try:
+                        graph_legacy_deleted = int(await legacy_purge_fn(vector_entry_ids))
+                    except Exception as exc:
+                        partial_failure = True
+                        warnings.append("graph:legacy_clear_failed")
+                        stores["graph"] = ClearStoreStatus(
+                            status="error",
+                            count=graph_primary,
+                            detail=f"{type(exc).__name__}: {str(exc)[:200]}",
+                        )
+                elif estimated_vectors > 0:
+                    warnings.append("graph:legacy_clear_not_supported")
+            cleared_graph_nodes = int(graph_primary + graph_legacy_deleted)
+            if "graph" in stores and stores["graph"].status == "cleared":
+                stores["graph"] = ClearStoreStatus(status="cleared", count=cleared_graph_nodes)
+
+    status: Literal["completed", "partial_failure"] = "partial_failure" if partial_failure else "completed"
+    request_id = _request_id_from_request(request)
+    audit_payload = {
+        "event_type": "memory_clear",
+        "tenant_id": tenant_id,
+        "api_key_id": api_key_id,
+        "scope": body.scope,
+        "dry_run": dry_run,
+        "reason": reason,
+        "request_id": request_id,
+        "status": status,
+        "estimated_vectors": estimated_vectors,
+        "estimated_graph_nodes": estimated_graph_nodes,
+        "estimated_ingest_jobs": estimated_ingest_jobs,
+        "cleared_vectors": cleared_vectors,
+        "cleared_graph_nodes": cleared_graph_nodes,
+        "cleared_ingest_jobs": cleared_ingest_jobs,
+        "warnings": list(warnings),
+    }
+    try:
+        audit_logger.warning("memory.clear", extra=audit_payload)
+    except Exception:
+        pass
+    try:
+        add_one = getattr(audit_store, "add_one", None)
+        if callable(add_one):
+            event_name = "CLEAR_TENANT_DRY_RUN" if dry_run else "CLEAR_TENANT"
+            audit_obj_id = f"{tenant_id}:{request_id or uuid.uuid4().hex[:12]}"
+            await add_one(event_name, audit_obj_id, audit_payload, reason=reason)
+    except Exception:
+        pass
+
+    return ClearResponse(
+        tenant_id=tenant_id,
+        scope=body.scope,
+        api_key_id=api_key_id,
+        dry_run=dry_run,
+        status=status,
+        estimated_vectors=estimated_vectors,
+        estimated_graph_nodes=estimated_graph_nodes,
+        estimated_ingest_jobs=estimated_ingest_jobs,
+        cleared_vectors=cleared_vectors,
+        cleared_graph_nodes=cleared_graph_nodes,
+        cleared_ingest_jobs=cleared_ingest_jobs,
+        warnings=warnings,
+        stores=stores,
+    )
 
 
 @app.post("/write")
@@ -2670,6 +3608,7 @@ def _hot_update_paths() -> List[Dict[str, Any]]:
         {"path": "memory.search.graph", "endpoint": "/config/graph", "supported": True},
         {"path": "memory.search.scoping", "endpoint": "/config/search/scoping", "supported": True},
         {"path": "memory.search.ann", "endpoint": "/config/search/ann", "supported": True},
+        {"path": "memory.search.lexical_hybrid", "endpoint": "/config/search/lexical_hybrid", "supported": True},
         {
             "path": "memory.vector_store.search.modality_weights",
             "endpoint": "/config/search/modality_weights",
@@ -2703,6 +3642,9 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if ann_override:
         ann_effective.update(ann_override)
 
+    lexical_override = rtconf.get_lexical_hybrid_override()
+    lexical_effective = resolve_lexical_hybrid_settings(cfg, lexical_override)
+
     modality_effective = _effective_modality_weights(cfg)
 
     return {
@@ -2711,6 +3653,7 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "graph": graph_override,
             "scoping": scoping_override,
             "ann": ann_override,
+            "lexical_hybrid": lexical_override,
             "modality_weights": _current_modality_weights(),
         },
         "effective": {
@@ -2718,6 +3661,7 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "rerank": rerank_effective,
                 "scoping": scoping_effective,
                 "ann": ann_effective,
+                "lexical_hybrid": lexical_effective,
             },
             "graph": graph_effective,
             "vector_store": {"search": {"modality_weights": modality_effective}},
@@ -2849,6 +3793,32 @@ async def set_ann_params(body: AnnParamsBody, request: Request):
     return {"ok": True, "override": rtconf.get_ann_override()}
 
 
+class LexicalHybridParamsBody(BaseModel):
+    enabled: Optional[bool] = None
+    corpus_limit: Optional[int] = None
+    lexical_topn: Optional[int] = None
+    normalize_scores: Optional[bool] = None
+
+
+@app.get("/config/search/lexical_hybrid")
+async def get_lexical_hybrid_params(request: Request):
+    await _enforce_security(request)
+    return rtconf.get_lexical_hybrid_override()
+
+
+@app.post("/config/search/lexical_hybrid")
+async def set_lexical_hybrid_params(body: LexicalHybridParamsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
+    rtconf.set_lexical_hybrid_params(
+        enabled=body.enabled,
+        corpus_limit=body.corpus_limit,
+        lexical_topn=body.lexical_topn,
+        normalize_scores=body.normalize_scores,
+    )
+    rtconf.save_overrides()
+    return {"ok": True, "override": rtconf.get_lexical_hybrid_override()}
+
+
 # ---- Graph v0.1 endpoints ----
 class GraphUpsertBody(GraphUpsertRequest):
     """Graph upsert body without requiring tenant_id from client."""
@@ -2861,6 +3831,51 @@ class GraphSearchV1Body(BaseModel):
     topk: Optional[int] = None
     source_id: Optional[str] = None
     include_evidence: bool = True
+
+
+class StateCurrentBody(BaseModel):
+    subject_id: str
+    property: str
+
+
+class StateAtTimeBody(BaseModel):
+    subject_id: str
+    property: str
+    t_iso: str
+
+
+class StateChangesBody(BaseModel):
+    subject_id: str
+    property: str
+    start_iso: Optional[str] = None
+    end_iso: Optional[str] = None
+    limit: int = 200
+    order: str = "asc"
+
+
+class StateTimeSinceBody(BaseModel):
+    subject_id: str
+    property: str
+    start_iso: Optional[str] = None
+    end_iso: Optional[str] = None
+
+
+class StatePendingListBody(BaseModel):
+    subject_id: Optional[str] = None
+    property: Optional[str] = None
+    status: Optional[str] = None
+    limit: int = 200
+
+
+class StatePendingApproveBody(BaseModel):
+    pending_id: str
+    apply: bool = True
+    note: Optional[str] = None
+
+
+class StatePendingRejectBody(BaseModel):
+    pending_id: str
+    note: Optional[str] = None
 
 
 @app.post("/graph/v1/search")
@@ -3449,6 +4464,7 @@ async def graph_build_timeslices(body: BuildTimeSlicesBody, request: Request):
 
 class BuildCooccursBody(BaseModel):
     min_weight: float = 1.0
+    mode: Optional[str] = None  # timeslice|event
 
 
 class BuildFirstMeetingsBody(BaseModel):
@@ -3461,10 +4477,19 @@ async def graph_build_cooccurs(body: BuildCooccursBody, request: Request):
     tenant_id = str(ctx.get("tenant_id"))
     started = time.perf_counter()
     try:
-        res = await graph_svc.build_cooccurs_from_timeslices(
-            tenant_id=tenant_id,
-            min_weight=body.min_weight,
-        )
+        mode = str(body.mode or "timeslice").strip().lower()
+        if mode in {"event", "events"}:
+            res = await graph_svc.build_cooccurs_from_events(
+                tenant_id=tenant_id,
+                min_weight=body.min_weight,
+            )
+        elif mode in {"timeslice", "timeslices"}:
+            res = await graph_svc.build_cooccurs_from_timeslices(
+                tenant_id=tenant_id,
+                min_weight=body.min_weight,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="invalid_cooccurs_mode")
         _record_graph_metrics("admin.cooccurs", started)
         return {"result": res}
     except Exception:
@@ -3575,6 +4600,1535 @@ async def graph_list_timeslices_range(
         raise
 
 
+# ---- Memory discovery (v2.0) ----
+@app.get("/memory/v1/entities")
+async def memory_entities(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    type: Optional[str] = Query(None, alias="type"),
+    query: Optional[str] = None,
+    mentioned_since: Optional[str] = None,
+    limit: int = 20,
+    cursor: Optional[str] = None,
+    memory_domain: Optional[str] = None,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    tokens = _parse_user_tokens_param(user_tokens)
+    if not tokens:
+        tokens = [f"u:{tenant_id}"]
+    bounded_limit = max(1, min(int(limit or 20), 100))
+    offset = _decode_cursor(cursor)
+    start_dt = _parse_iso_datetime(mentioned_since)
+    memory_domain = str(memory_domain or "").strip() or None
+
+    total = await graph_svc.count_entities_overview(
+        tenant_id=tenant_id,
+        entity_type=type,
+        query=query,
+        mentioned_since=start_dt,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+    )
+    rows = await graph_svc.list_entities_overview(
+        tenant_id=tenant_id,
+        entity_type=type,
+        query=query,
+        mentioned_since=start_dt,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+        limit=bounded_limit,
+        offset=offset,
+    )
+    entities: List[Dict[str, Any]] = []
+    for row in rows:
+        ent = row.get("entity") or {}
+        ent_id = ent.get("id")
+        name = ent.get("name") or ent.get("manual_name") or ent.get("cluster_label")
+        aliases = []
+        for key in ("name", "manual_name", "cluster_label"):
+            val = ent.get(key)
+            if val and str(val).strip():
+                aliases.append(str(val).strip())
+        aliases = list(dict.fromkeys(aliases))
+        entities.append(
+            {
+                "id": ent_id,
+                "name": name,
+                "type": ent.get("type"),
+                "aliases": aliases,
+                "first_mentioned": row.get("first_mentioned"),
+                "last_mentioned": row.get("last_mentioned"),
+                "mention_count": row.get("mention_count") or 0,
+            }
+        )
+
+    has_more = (offset + len(entities)) < total
+    resp: Dict[str, Any] = {
+        "entities": entities,
+        "total": total,
+        "has_more": has_more,
+    }
+    if has_more:
+        resp["next_cursor"] = _encode_cursor(offset + len(entities))
+    return resp
+
+
+@app.get("/memory/v1/topics")
+async def memory_topics(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    query: Optional[str] = None,
+    parent_path: Optional[str] = None,
+    min_events: Optional[int] = None,
+    limit: int = 20,
+    cursor: Optional[str] = None,
+    memory_domain: Optional[str] = None,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    tokens = _parse_user_tokens_param(user_tokens)
+    if not tokens:
+        tokens = [f"u:{tenant_id}"]
+    bounded_limit = max(1, min(int(limit or 20), 100))
+    offset = _decode_cursor(cursor)
+    memory_domain = str(memory_domain or "").strip() or None
+
+    total = await graph_svc.count_topics_overview(
+        tenant_id=tenant_id,
+        query=query,
+        parent_path=parent_path,
+        min_events=min_events,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+    )
+    rows = await graph_svc.list_topics_overview(
+        tenant_id=tenant_id,
+        query=query,
+        parent_path=parent_path,
+        min_events=min_events,
+        user_ids=tokens,
+        memory_domain=memory_domain,
+        limit=bounded_limit,
+        offset=offset,
+    )
+    topics: List[Dict[str, Any]] = []
+    for row in rows:
+        last_ts = _parse_iso_datetime(row.get("last_mentioned"))
+        topics.append(
+            {
+                "topic_path": row.get("topic_path"),
+                "display_name": None,
+                "event_count": row.get("event_count") or 0,
+                "first_mentioned": row.get("first_mentioned"),
+                "last_mentioned": row.get("last_mentioned"),
+                "status": _topic_status_from_last(last_ts),
+            }
+        )
+
+    has_more = (offset + len(topics)) < total
+    resp: Dict[str, Any] = {
+        "topics": topics,
+        "total": total,
+        "has_more": has_more,
+        "status_thresholds": {
+            "ongoing_days": int(TOPIC_STATUS_ONGOING_DAYS),
+            "paused_days": int(TOPIC_STATUS_PAUSED_DAYS),
+        },
+    }
+    if has_more:
+        resp["next_cursor"] = _encode_cursor(offset + len(topics))
+    return resp
+
+
+@app.post("/memory/v1/resolve-entity")
+async def memory_resolve_entity(body: ResolveEntityBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    name = str(body.name or "").strip()
+    if not name:
+        return {"found": False, "resolved_entity": None, "candidates": []}
+    _ = _parse_user_tokens_param(body.user_tokens)
+    entity_id, resolved, candidates = await _resolve_entity_candidates(
+        tenant_id=tenant_id,
+        name=name,
+        entity_type=str(body.type or "").strip() or None,
+        limit=max(1, min(int(body.limit or 5), 20)),
+    )
+    resp: Dict[str, Any] = {"found": bool(entity_id), "resolved_entity": resolved}
+    if candidates:
+        resp["candidates"] = candidates
+    return resp
+
+
+@app.get("/memory/v1/state/properties")
+async def memory_state_properties(
+    request: Request,
+    user_tokens: Optional[List[str]] = Query(None),
+    limit: int = 50,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    _ = _parse_user_tokens_param(user_tokens)
+    data = _load_state_properties()
+    props = []
+    for it in data.get("properties") or []:
+        if not isinstance(it, dict):
+            continue
+        props.append(
+            {
+                "name": it.get("name"),
+                "description": it.get("description"),
+                "value_type": it.get("value_type"),
+                "allowed_values": it.get("allowed_values"),
+                "allow_raw_value": bool(it.get("allow_raw_value")),
+            }
+        )
+    bounded_limit = max(1, min(int(limit or 50), 200))
+    return {"vocab_version": data.get("version"), "properties": props[:bounded_limit]}
+
+
+# ---- Memory semantic (Phase 4) ----
+@app.post("/memory/v1/explain")
+async def memory_explain(body: ExplainBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    event_id = str(body.event_id or "").strip()
+    empty_resp: Dict[str, Any] = {
+        "found": False,
+        "event_id": event_id or None,
+        "event": None,
+        "entities": [],
+        "places": [],
+        "timeslices": [],
+        "evidences": [],
+        "utterances": [],
+        "utterance_speakers": [],
+        "knowledge": [],
+    }
+    if not event_id:
+        return empty_resp
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        # Keep explain compatible with existing callers while applying tenant-scoped filtering.
+        user_tokens = [f"u:{tenant_id}"]
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    bundle = await graph_svc.explain_event_evidence(
+        tenant_id=tenant_id,
+        event_id=event_id,
+        user_ids=(list(user_tokens) if user_tokens else None),
+        memory_domain=memory_domain,
+    )
+    resp: Dict[str, Any] = dict(empty_resp)
+    resp.update(
+        {
+            "event": bundle.get("event"),
+            "entities": list(bundle.get("entities") or []),
+            "places": list(bundle.get("places") or []),
+            "timeslices": list(bundle.get("timeslices") or []),
+            "evidences": list(bundle.get("evidences") or []),
+            "utterances": list(bundle.get("utterances") or []),
+            "utterance_speakers": list(bundle.get("utterance_speakers") or []),
+            "knowledge": list(bundle.get("knowledge") or []),
+        }
+    )
+    if resp.get("event"):
+        resp["found"] = True
+        resp["event_id"] = str(resp["event"].get("id") or event_id)
+    if body.debug:
+        resp["trace"] = {"source": "graph_svc.explain_event_evidence"}
+    return resp
+
+
+@app.post("/memory/v1/topic-timeline")
+async def memory_topic_timeline(body: TopicTimelineBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("topic_timeline")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+    raw_keywords = [str(k).strip() for k in (body.keywords or []) if str(k).strip()]
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not topic and not topic_id and not topic_path and not raw_keywords:
+        missing.append("topic|keywords")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="topic_timeline")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    norm_tags: Optional[List[str]] = None
+    norm_keywords: Optional[List[str]] = None
+    if not topic_path and topic:
+        try:
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.topic_id or topic).strip() or None
+            norm_tags = list(normalized.tags) or None
+            norm_keywords = list(normalized.keywords) or None
+        except Exception:
+            pass
+
+    keywords: Optional[List[str]] = None
+    if raw_keywords:
+        keywords = raw_keywords
+    elif norm_keywords:
+        keywords = list(norm_keywords)
+
+    # If topic_path is derived and falls into _uncategorized, fallback to retrieval.
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    async def _run_graph_query(event_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        return await graph_svc.topic_timeline(
+            tenant_id=tenant_id,
+            topic_id=topic_id if not topic_path else None,
+            topic_path=topic_path,
+            tags=norm_tags,
+            keywords=keywords,
+            start=start_dt,
+            end=end_dt,
+            user_ids=user_tokens,
+            memory_domain=memory_domain,
+            limit=limit,
+            event_ids=event_ids,
+        )
+
+    try:
+        trace: Dict[str, Any] = {}
+        if (topic_path or topic_id) and not force_retrieval:
+            events = await asyncio.wait_for(_run_graph_query(), timeout=HIGH_COST_TIMEOUT)
+            trace["source"] = "graph_topic_filter"
+        else:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or " ".join(raw_keywords)).strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=(str(body.session_id) if body.session_id else None),
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids: List[str] = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await asyncio.wait_for(_run_graph_query(event_ids=event_ids), timeout=HIGH_COST_TIMEOUT)
+            trace["source"] = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+
+        timeline: List[Dict[str, Any]] = []
+        for ev in events or []:
+            when = ev.get("t_abs_start") or ev.get("t_abs_end")
+            evidence_count = ev.get("evidence_count")
+            if evidence_count is None:
+                evidence_count = len(ev.get("source_turn_ids") or [])
+            ev_id = ev.get("id")
+            item: Dict[str, Any] = {
+                "event_id": ev_id,
+                "logical_event_id": ev.get("logical_event_id"),
+                "when": when,
+                "summary": ev.get("summary") or ev.get("desc") or "",
+                "confidence": ev.get("event_confidence") or ev.get("importance"),
+                "evidence_count": evidence_count,
+            }
+            if (body.with_quotes or body.with_entities) and ev_id:
+                bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=str(ev_id))
+                if body.with_quotes:
+                    item["quotes"] = _quotes_from_bundle(bundle)
+                if body.with_entities:
+                    ents = list(bundle.get("entities") or [])
+                    item["entities"] = [
+                        {
+                            "id": e.get("id") or e.get("entity_id"),
+                            "name": _entity_display_name(e),
+                            "type": e.get("type"),
+                        }
+                        for e in ents
+                    ]
+            timeline.append(item)
+
+        resp: Dict[str, Any] = {
+            "topic": topic,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "status": _timeline_status(events or []),
+            "timeline": timeline,
+            "total": len(timeline),
+        }
+        if body.debug:
+            trace["count"] = len(timeline)
+            trace["normalized_tags"] = norm_tags
+            trace["normalized_keywords"] = norm_keywords
+            resp["trace"] = trace
+        _record_breaker_outcome("topic_timeline", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("topic_timeline", exc)
+        raise HTTPException(status_code=504, detail="timeline_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("topic_timeline", exc)
+        raise
+
+
+@app.post("/memory/v1/entity-profile")
+async def memory_entity_profile(body: EntityProfileBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("entity_profile")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not entity_name and not entity_id:
+        missing.append("entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="entity_profile")
+
+    facts_limit = max(0, min(int(body.facts_limit or 0), 200))
+    relations_limit = max(0, min(int(body.relations_limit or 0), 200))
+    events_limit = max(0, min(int(body.events_limit or 0), 200))
+    quotes_limit = max(0, min(int(body.quotes_limit or 0), 200))
+    memory_domain = str(body.memory_domain or "").strip() or None
+
+    trace: Dict[str, Any] = {}
+    resolved = None
+    if not entity_id and entity_name:
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        resolved = resolved_entity
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
+
+    if not entity_id:
+        return {
+            "found": False,
+            "entity": None,
+            "facts": [],
+            "relations": [],
+            "recent_events": [],
+        }
+
+    entity_detail = await graph_svc.entity_detail(tenant_id=tenant_id, entity_id=entity_id)
+    if not entity_detail and isinstance(resolved, dict):
+        entity_detail = {
+            "id": entity_id,
+            "name": resolved.get("name"),
+            "type": resolved.get("type"),
+        }
+
+    aliases: List[str] = []
+    for key in ("name", "manual_name", "cluster_label"):
+        val = entity_detail.get(key) if isinstance(entity_detail, dict) else None
+        if val and str(val).strip():
+            aliases.append(str(val).strip())
+    aliases = list(dict.fromkeys(aliases))
+
+    facts = []
+    if facts_limit > 0:
+        facts = await graph_svc.entity_facts(tenant_id=tenant_id, entity_id=entity_id, limit=facts_limit)
+
+    relations = []
+    if body.include_relations and relations_limit > 0:
+        raw_relations = await graph_svc.entity_relations(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            limit=relations_limit,
+        )
+        relations = []
+        for r in raw_relations or []:
+            strength = int(r.get("weight") or r.get("strength") or 0)
+            relations.append(
+                {
+                    "entity_id": r.get("entity_id") or r.get("id"),
+                    "name": r.get("name"),
+                    "type": r.get("type"),
+                    "relation_type": "co_occurs_with",
+                    "relation_source": "inferred",
+                    "relation_semantics": f"在 {strength} 个事件中共同出现",
+                    "strength": strength,
+                }
+            )
+
+    recent_events = []
+    if body.include_events and events_limit > 0:
+        recent_events = await graph_svc.list_events(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            user_ids=list(user_tokens),
+            memory_domain=memory_domain,
+            limit=events_limit,
+        )
+
+    recent_events_out = []
+    for ev in recent_events or []:
+        recent_events_out.append(
+            {
+                "event_id": ev.get("id"),
+                "summary": ev.get("summary"),
+                "t_abs_start": ev.get("t_abs_start"),
+                "t_abs_end": ev.get("t_abs_end"),
+            }
+        )
+
+    resp: Dict[str, Any] = {
+        "found": True,
+        "resolved_entity": resolved if resolved else {"id": entity_id, "name": entity_detail.get("name") if isinstance(entity_detail, dict) else None},
+        "entity": {
+            "id": entity_id,
+            "name": entity_detail.get("name") if isinstance(entity_detail, dict) else None,
+            "type": entity_detail.get("type") if isinstance(entity_detail, dict) else None,
+            "aliases": aliases,
+        },
+        "facts": facts,
+        "relations": relations,
+        "recent_events": recent_events_out,
+    }
+    if body.include_quotes and quotes_limit > 0:
+        quotes: List[Dict[str, Any]] = []
+        events_for_quotes = list(recent_events or [])
+        if not events_for_quotes:
+            events_for_quotes = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=list(user_tokens),
+                memory_domain=memory_domain,
+                limit=max(events_limit, min(quotes_limit * 3, 200)),
+            )
+        for ev in events_for_quotes:
+            if len(quotes) >= quotes_limit:
+                break
+            ev_id = str(ev.get("id") or "").strip()
+            if not ev_id:
+                continue
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+            quotes.extend(_quotes_from_bundle(bundle, entity_id=entity_id))
+        quotes.sort(
+            key=lambda x: (
+                _parse_iso_datetime(x.get("when")) or datetime.min.replace(tzinfo=timezone.utc),
+                float(x.get("t_media_start") or 0.0),
+            ),
+            reverse=True,
+        )
+        resp["quotes"] = quotes[:quotes_limit]
+
+    if body.include_states:
+        states: List[Dict[str, Any]] = []
+        vocab = _load_state_properties()
+        props = [p for p in (vocab.get("properties") or []) if isinstance(p, dict)]
+        mvp_props = [p for p in props if p.get("mvp")] or props
+        for prop in mvp_props:
+            name = str(prop.get("name") or "").strip()
+            if not name:
+                continue
+            try:
+                item = await graph_svc.get_current_state(
+                    tenant_id=tenant_id,
+                    subject_id=entity_id,
+                    property=name,
+                )
+            except Exception:
+                item = None
+            if item:
+                states.append(item)
+        resp["states"] = states
+    if body.debug:
+        trace["facts_count"] = len(facts)
+        trace["relations_count"] = len(relations)
+        trace["events_count"] = len(recent_events_out)
+        resp["trace"] = trace
+    _record_breaker_outcome("entity_profile", None)
+    return resp
+
+
+@app.post("/memory/v1/quotes")
+async def memory_quotes(body: QuotesBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("quotes")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not (entity_name or entity_id or topic or topic_id or topic_path):
+        missing.append("entity|topic")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="quotes")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    memory_domain = str(body.memory_domain or "").strip() or None
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    trace: Dict[str, Any] = {}
+
+    # Resolve entity if needed
+    resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
+    if not entity_id and entity_name:
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
+
+    # Normalize topic if needed
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+    if not topic_path and topic:
+        try:
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.topic_id or topic).strip() or None
+        except Exception:
+            pass
+
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    quotes: List[Dict[str, Any]] = []
+
+    async def _collect_from_events(events: List[Dict[str, Any]]) -> None:
+        for ev in events:
+            if len(quotes) >= limit:
+                break
+            ev_id = str(ev.get("id") or "").strip()
+            if not ev_id:
+                continue
+            bundle = await graph_svc.explain_event_evidence(tenant_id=tenant_id, event_id=ev_id)
+            quotes.extend(_quotes_from_bundle(bundle, entity_id=entity_id))
+
+    try:
+        events: List[Dict[str, Any]] = []
+        if topic_path or topic_id:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=None,
+            )
+            trace["source"] = "graph_topic_filter"
+        elif topic and not force_retrieval:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=None,
+            )
+            trace["source"] = "graph_topic_filter"
+        elif topic or force_retrieval:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or "").strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=None,
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=None,
+                topic_path=None,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 2, 200)),
+                event_ids=event_ids,
+            )
+            trace["source"] = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+        elif entity_id:
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(1, min(limit * 3, 200)),
+            )
+            trace["source"] = "graph_entity_events"
+
+        # Entity-only path (no topic)
+        if entity_id and not (topic or topic_id or topic_path):
+            await _collect_from_events(events)
+        else:
+            await _collect_from_events(events)
+
+        # Post-filter by time range if needed
+        if start_dt or end_dt:
+            filtered: List[Dict[str, Any]] = []
+            for q in quotes:
+                ts = _parse_iso_datetime(q.get("when"))
+                if start_dt and ts and ts < start_dt:
+                    continue
+                if end_dt and ts and ts > end_dt:
+                    continue
+                filtered.append(q)
+            quotes = filtered
+
+        quotes.sort(
+            key=lambda x: (
+                _parse_iso_datetime(x.get("when")) or datetime.min.replace(tzinfo=timezone.utc),
+                float(x.get("t_media_start") or 0.0),
+            ),
+            reverse=True,
+        )
+        quotes = quotes[:limit]
+
+        resp: Dict[str, Any] = {
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
+            "entity_id": entity_id,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "quotes": quotes,
+            "total": len(quotes),
+        }
+        if candidates:
+            resp["candidates"] = candidates
+        if body.debug:
+            trace["count"] = len(quotes)
+            resp["trace"] = trace
+        _record_breaker_outcome("quotes", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("quotes", exc)
+        raise HTTPException(status_code=504, detail="quotes_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("quotes", exc)
+        raise
+
+
+@app.post("/memory/v1/relations")
+async def memory_relations(body: RelationsBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("relations")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not entity_name and not entity_id:
+        missing.append("entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="relations")
+
+    limit = int(body.limit or 50)
+    if limit <= 0:
+        limit = 1
+    if limit > SEARCH_TOPK_HARD_LIMIT:
+        limit = SEARCH_TOPK_HARD_LIMIT
+
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    trace: Dict[str, Any] = {}
+
+    resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
+    if not entity_id and entity_name:
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
+
+    if not entity_id:
+        return {"found": False, "entity_id": None, "relations": []}
+
+    relation_type = str(body.relation_type or "").strip().lower() or "co_occurs_with"
+    if relation_type not in {"co_occurs_with", "co-occurs-with"}:
+        return {"found": True, "entity_id": entity_id, "relations": [], "total": 0}
+
+    try:
+        rels = await graph_svc.entity_relations_by_events(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            start=start_dt,
+            end=end_dt,
+            limit=limit,
+        )
+        out = []
+        for r in rels:
+            strength = int(r.get("strength") or 0)
+            out.append(
+                {
+                    "entity_id": r.get("entity_id"),
+                    "name": r.get("name"),
+                    "type": r.get("type"),
+                    "relation_type": "co_occurs_with",
+                    "relation_source": "inferred",
+                    "relation_semantics": f"在 {strength} 个事件中共同出现",
+                    "strength": strength,
+                    "first_mentioned": r.get("first_mentioned"),
+                    "last_mentioned": r.get("last_mentioned"),
+                    "evidence_event_ids": list(r.get("evidence_event_ids") or []),
+                }
+            )
+        resp: Dict[str, Any] = {
+            "found": True,
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
+            "entity_id": entity_id,
+            "relations": out,
+            "total": len(out),
+        }
+        if candidates:
+            resp["candidates"] = candidates
+        if body.debug:
+            trace["count"] = len(out)
+            resp["trace"] = trace
+        _record_breaker_outcome("relations", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("relations", exc)
+        raise HTTPException(status_code=504, detail="relations_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("relations", exc)
+        raise
+
+
+@app.post("/memory/v1/time-since")
+async def memory_time_since(body: TimeSinceBody, request: Request):
+    ctx = await _enforce_security(request)
+    gate = _gate_high_cost("time_since")
+    if gate:
+        return gate
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    topic = str(body.topic or "").strip() or None
+    topic_id = str(body.topic_id or "").strip() or None
+    topic_path = str(body.topic_path or "").strip() or None
+    entity_name = str(body.entity or "").strip() or None
+    entity_id = str(body.entity_id or "").strip() or None
+
+    user_tokens = [str(x).strip() for x in (body.user_tokens or []) if str(x).strip()]
+    if not user_tokens and tenant_id:
+        user_tokens = [f"u:{tenant_id}"]
+
+    missing: List[str] = []
+    if not (topic or topic_id or topic_path or entity_name or entity_id):
+        missing.append("topic|entity")
+    if not user_tokens:
+        missing.append("user_tokens")
+    if missing:
+        return _missing_core_requirements(missing, target="time_since")
+
+    memory_domain = str(body.memory_domain or "").strip() or None
+    start_dt, end_dt = _parse_time_range_dict(body.time_range)
+    limit = max(1, min(int(body.limit or 50), SEARCH_TOPK_HARD_LIMIT))
+
+    trace: Dict[str, Any] = {}
+
+    resolved_entity = None
+    candidates: List[Dict[str, Any]] = []
+    if not entity_id and entity_name:
+        entity_id, resolved_entity, candidates = await _resolve_entity_candidates(
+            tenant_id=tenant_id,
+            name=entity_name,
+            entity_type=None,
+            limit=5,
+        )
+        if candidates:
+            trace["resolved_candidates"] = len(candidates)
+
+    explicit_topic_path = bool(topic_path)
+    explicit_topic_id = bool(topic_id)
+    resolved_topic: Optional[Dict[str, Any]] = None
+    if not topic_path and topic:
+        try:
+            normalized = normalize_topic_text(topic)
+            topic_path = str(normalized.topic_path or "").strip() or None
+            if not topic_id:
+                topic_id = str(normalized.topic_id or topic).strip() or None
+            resolved_topic = {
+                "topic_path": topic_path,
+                "topic_id": topic_id,
+                "confidence": None,
+                "source": "normalizer",
+            }
+        except Exception:
+            resolved_topic = None
+    elif topic_path or topic_id:
+        resolved_topic = {
+            "topic_path": topic_path,
+            "topic_id": topic_id,
+            "confidence": 1.0,
+            "source": "explicit",
+        }
+
+    force_retrieval = False
+    if not explicit_topic_path and not explicit_topic_id and topic_path and topic_path.startswith("_uncategorized/"):
+        topic_path = None
+        force_retrieval = True
+
+    try:
+        events: List[Dict[str, Any]] = []
+        source = None
+        if entity_id and not (topic or topic_id or topic_path):
+            events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+            )
+            source = "graph_entity_events"
+        elif topic_path or topic_id:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id if not topic_path else None,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=None,
+            )
+            source = "graph_topic_filter"
+        elif topic and not force_retrieval:
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=topic_id,
+                topic_path=topic_path,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=None,
+            )
+            source = "graph_topic_filter"
+        else:
+            time_hints = {}
+            if start_dt:
+                time_hints["start_iso"] = start_dt.isoformat()
+            if end_dt:
+                time_hints["end_iso"] = end_dt.isoformat()
+            retrieval_res = await asyncio.wait_for(
+                retrieval(
+                    svc,
+                    tenant_id=str(tenant_id),
+                    user_tokens=list(user_tokens),
+                    query=str(topic or topic_id or "").strip(),
+                    strategy="dialog_v2",
+                    topk=limit,
+                    memory_domain=str(memory_domain or "dialog"),
+                    user_match="all",
+                    run_id=None,
+                    debug=bool(body.debug),
+                    with_answer=False,
+                    task="GENERAL",
+                    llm_policy="best_effort",
+                    backend="tkg",
+                    tkg_explain=False,
+                    time_hints=time_hints if time_hints else None,
+                    request_id=_request_id_from_request(request),
+                    trace_id=str(request.headers.get("X-Trace-ID") or "").strip() or None,
+                    byok_route=None,
+                ),
+                timeout=HIGH_COST_TIMEOUT,
+            )
+            evidence_details = list((retrieval_res or {}).get("evidence_details") or [])
+            event_ids = []
+            for item in evidence_details:
+                ev_id = str(item.get("tkg_event_id") or item.get("event_id") or "").strip()
+                if ev_id:
+                    event_ids.append(ev_id)
+            events = await graph_svc.topic_timeline(
+                tenant_id=tenant_id,
+                topic_id=None,
+                topic_path=None,
+                tags=None,
+                keywords=None,
+                start=start_dt,
+                end=end_dt,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=limit,
+                event_ids=event_ids,
+            )
+            source = "retrieval_dialog_v2"
+            trace["retrieval_evidence"] = len(evidence_details)
+
+        # AND semantics: entity + topic together -> intersect event sets
+        if entity_id and (topic_path or topic_id or topic or force_retrieval):
+            entity_events = await graph_svc.list_events(
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                user_ids=user_tokens,
+                memory_domain=memory_domain,
+                limit=max(limit, 200),
+            )
+            entity_ids = {str(e.get("id") or "") for e in (entity_events or []) if str(e.get("id") or "")}
+            events = [ev for ev in events or [] if str(ev.get("id") or "") in entity_ids]
+
+        last = None
+        for ev in reversed(events or []):
+            ts = _parse_iso_datetime(ev.get("t_abs_start") or ev.get("t_abs_end"))
+            if ts is not None:
+                last = ev
+                break
+
+        last_ts = _parse_iso_datetime(last.get("t_abs_start") or last.get("t_abs_end")) if isinstance(last, dict) else None
+        now = datetime.now(timezone.utc)
+        days_ago = None
+        if last_ts is not None:
+            delta = now - last_ts
+            days_ago = max(0.0, delta.total_seconds() / 86400.0)
+
+        resp: Dict[str, Any] = {
+            "resolved_entity": resolved_entity if resolved_entity else ({"id": entity_id, "name": entity_name} if entity_id else None),
+            "resolved_topic": resolved_topic,
+            "topic_id": topic_id,
+            "topic_path": topic_path,
+            "entity_id": entity_id,
+            "last_mentioned": last_ts.isoformat() if last_ts is not None else None,
+            "days_ago": days_ago,
+            "summary": (last.get("summary") if isinstance(last, dict) else None),
+        }
+        if candidates:
+            resp["candidates"] = candidates
+        if body.debug:
+            trace["source"] = source
+            trace["events_count"] = len(events or [])
+            resp["trace"] = trace
+        _record_breaker_outcome("time_since", None)
+        return resp
+    except asyncio.TimeoutError as exc:
+        _record_breaker_outcome("time_since", exc)
+        raise HTTPException(status_code=504, detail="time_since_timeout") from None
+    except Exception as exc:
+        _record_breaker_outcome("time_since", exc)
+        raise
+
+
+@app.get("/memory/agentic/tools")
+async def memory_agentic_tools(
+    request: Request,
+    format: str = "openai",
+    tool_whitelist: Optional[List[str]] = Query(None),
+    include_disabled_default: bool = False,
+):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    tool_names = _agentic_effective_tool_names(
+        tool_whitelist,
+        include_disabled_default=bool(include_disabled_default),
+    )
+    tools = _agentic_tools_payload(format_name=format, names=tool_names)
+    return {
+        "format": str(format or "openai").strip().lower(),
+        "tool_names": tool_names,
+        "tools": tools,
+        "count": len(tools),
+    }
+
+
+@app.post("/memory/agentic/execute")
+async def memory_agentic_execute(body: AgenticExecuteBody, request: Request):
+    from modules.memory.adk import ToolResult
+
+    started = time.perf_counter()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    tool_name = str(body.tool_name or "").strip()
+    if not tool_name:
+        raise HTTPException(status_code=400, detail="missing_tool_name")
+    try:
+        _agentic_effective_tool_names([tool_name], include_disabled_default=True)
+    except HTTPException:
+        result = ToolResult.no_match(message=f"unknown tool: {tool_name}")
+        return {
+            "tool_used": tool_name,
+            "tool_args": {},
+            "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+            "meta": {
+                "router_mode": "direct_execute_v1",
+                "request_id": _agentic_request_id(body.request_id, request),
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "tool_found": False,
+            },
+        }
+
+    tool_args = _agentic_validate_tool_args(tool_name, body.args or {})
+    runtime = _create_agentic_runtime(
+        request=request,
+        tenant_id=tenant_id,
+        user_tokens=[f"u:{tenant_id}"],
+    )
+    try:
+        result = await _execute_agentic_tool(runtime=runtime, tool_name=tool_name, args=tool_args)
+    finally:
+        with suppress(Exception):
+            await runtime.aclose()
+
+    return {
+        "tool_used": tool_name,
+        "tool_args": tool_args,
+        "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+        "meta": {
+            "router_mode": "direct_execute_v1",
+            "request_id": _agentic_request_id(body.request_id, request),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "tool_found": True,
+        },
+    }
+
+
+@app.post("/memory/agentic/query")
+async def memory_agentic_query(body: AgenticQueryBody, request: Request):
+    from modules.memory.adk import ToolResult
+
+    started = time.perf_counter()
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id") or "")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    query = str(body.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="missing_query")
+
+    request_id = _agentic_request_id(body.request_id, request)
+    trace_id = str(request.headers.get("X-Trace-ID") or "").strip() or None
+    tool_names = _agentic_effective_tool_names(body.tool_whitelist, include_disabled_default=False)
+    tools = _agentic_tools_payload(format_name="openai", names=tool_names)
+
+    route = await _agentic_route_tool_call(
+        query=query,
+        tools=tools,
+        request_id=request_id,
+        trace_id=trace_id,
+        model=None,
+    )
+
+    selected_tool = str(route.get("tool_name") or "").strip() or None
+    selected_args: Dict[str, Any] = {}
+    result: ToolResult
+    if not bool(route.get("has_tool_call")):
+        result = ToolResult.no_match(message="未识别到可执行的记忆工具")
+    elif not selected_tool or selected_tool not in tool_names:
+        result = ToolResult.no_match(message="router_selected_unknown_tool")
+    elif bool(route.get("tool_args_invalid")):
+        result = ToolResult.no_match(message="router_returned_invalid_tool_args")
+    else:
+        raw_args = dict(route.get("tool_args") or {})
+        try:
+            selected_args = _agentic_validate_tool_args(selected_tool, raw_args)
+        except HTTPException:
+            result = ToolResult.no_match(message="router_returned_invalid_tool_args")
+        else:
+            runtime = _create_agentic_runtime(
+                request=request,
+                tenant_id=tenant_id,
+                user_tokens=[f"u:{tenant_id}"],
+            )
+            try:
+                result = await _execute_agentic_tool(runtime=runtime, tool_name=selected_tool, args=selected_args)
+            finally:
+                with suppress(Exception):
+                    await runtime.aclose()
+
+    meta: Dict[str, Any] = {
+        "router_mode": "single_tool_v1",
+        "request_id": request_id,
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+        "provider": route.get("provider"),
+        "model": route.get("model"),
+        "finish_reason": route.get("finish_reason"),
+        "has_tool_call": bool(route.get("has_tool_call")),
+    }
+    if body.include_debug:
+        meta["tool_whitelist"] = list(tool_names)
+        meta["selected_tool"] = selected_tool
+        meta["tool_call_id"] = route.get("tool_call_id")
+        meta["tool_args_raw"] = route.get("tool_args_raw")
+        meta["tool_args_invalid"] = bool(route.get("tool_args_invalid"))
+
+    return {
+        "tool_used": selected_tool,
+        "tool_args": selected_args,
+        "result": result.to_wire_dict(include_debug=bool(body.include_debug)),
+        "meta": meta,
+    }
+
+
+# ---- Memory state (Phase 3) ----
+@app.post("/memory/state/current")
+async def memory_state_current(body: StateCurrentBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_current_state(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+        )
+        if not data:
+            _record_graph_metrics("state.current", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        _record_graph_metrics("state.current", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.current", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.current", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/at_time")
+async def memory_state_at_time(body: StateAtTimeBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    t_val = _parse_iso_datetime(body.t_iso)
+    if not t_val:
+        _record_graph_metrics("state.at_time", started, "bad_request")
+        raise HTTPException(status_code=400, detail="invalid_time")
+    try:
+        data = await graph_svc.get_state_at_time(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            t=t_val,
+        )
+        if not data:
+            _record_graph_metrics("state.at_time", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        _record_graph_metrics("state.at_time", started)
+        return {"item": data}
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.at_time", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.at_time", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/changes")
+async def memory_state_changes(body: StateChangesBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    start_dt = _parse_iso_datetime(body.start_iso)
+    end_dt = _parse_iso_datetime(body.end_iso)
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=start_dt,
+            end=end_dt,
+            limit=body.limit,
+            order=body.order,
+        )
+        _record_graph_metrics("state.changes", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.changes", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/what-changed")
+async def memory_state_what_changed(body: StateChangesBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=_parse_iso_datetime(body.start_iso),
+            end=_parse_iso_datetime(body.end_iso),
+            limit=body.limit,
+            order=body.order,
+        )
+        _record_graph_metrics("state.what_changed", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.what_changed", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/time-since")
+async def memory_state_time_since(body: StateTimeSinceBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.get_state_changes(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            start=_parse_iso_datetime(body.start_iso),
+            end=_parse_iso_datetime(body.end_iso),
+            limit=1,
+            order="desc",
+        )
+        if not data:
+            _record_graph_metrics("state.time_since", started, "not_found")
+            raise HTTPException(status_code=404, detail="state_not_found")
+        last = data[0]
+        ts = _parse_iso_datetime(last.get("valid_from")) if isinstance(last, dict) else None
+        now = datetime.now(timezone.utc)
+        seconds_ago = int((now - ts).total_seconds()) if ts else None
+        _record_graph_metrics("state.time_since", started)
+        return {
+            "subject_id": body.subject_id,
+            "property": body.property,
+            "last_changed_at": last.get("valid_from"),
+            "value": last.get("value"),
+            "seconds_ago": seconds_ago,
+        }
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.time_since", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.time_since", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/list")
+async def memory_state_pending_list(body: StatePendingListBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.list_pending_states(
+            tenant_id=tenant_id,
+            subject_id=body.subject_id,
+            property=body.property,
+            status=body.status,
+            limit=body.limit,
+        )
+        _record_graph_metrics("state.pending.list", started)
+        return {"items": data}
+    except Exception:
+        _record_graph_metrics("state.pending.list", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/approve")
+async def memory_state_pending_approve(body: StatePendingApproveBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.approve_pending_state(
+            tenant_id=tenant_id,
+            pending_id=body.pending_id,
+            apply=body.apply,
+            note=body.note,
+        )
+        if not data:
+            _record_graph_metrics("state.pending.approve", started, "not_found")
+            raise HTTPException(status_code=404, detail="pending_state_not_found")
+        _record_graph_metrics("state.pending.approve", started)
+        return data
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.pending.approve", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.pending.approve", started, "server_error")
+        raise
+
+
+@app.post("/memory/state/pending/reject")
+async def memory_state_pending_reject(body: StatePendingRejectBody, request: Request):
+    ctx = await _enforce_security(request)
+    tenant_id = str(ctx.get("tenant_id"))
+    started = time.perf_counter()
+    try:
+        data = await graph_svc.reject_pending_state(
+            tenant_id=tenant_id,
+            pending_id=body.pending_id,
+            note=body.note,
+        )
+        if not data:
+            _record_graph_metrics("state.pending.reject", started, "not_found")
+            raise HTTPException(status_code=404, detail="pending_state_not_found")
+        _record_graph_metrics("state.pending.reject", started)
+        return data
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            _record_graph_metrics("state.pending.reject", started, _graph_status_from_code(exc.status_code))
+        raise
+    except Exception:
+        _record_graph_metrics("state.pending.reject", started, "server_error")
+        raise
+
+
 # ---- Qdrant modality weights hot-config ----
 class ModalityWeightsBody(BaseModel):
     weights: Optional[Dict[str, float]] = None
@@ -3609,6 +6163,7 @@ class ConfigSearchPatch(BaseModel):
     rerank: Optional[RerankWeightsBody] = None
     scoping: Optional[ScopingParamsBody] = None
     ann: Optional[AnnParamsBody] = None
+    lexical_hybrid: Optional[LexicalHybridParamsBody] = None
     model_config = ConfigDict(extra="forbid")
 
 
@@ -3669,6 +6224,16 @@ async def patch_config(body: ConfigPatchBody, request: Request):
             default_all_modalities=body.search.ann.default_all_modalities,
         )
         applied["memory.search.ann"] = body.search.ann.model_dump(exclude_none=True)
+        persist = True
+
+    if body.search and body.search.lexical_hybrid:
+        rtconf.set_lexical_hybrid_params(
+            enabled=body.search.lexical_hybrid.enabled,
+            corpus_limit=body.search.lexical_hybrid.corpus_limit,
+            lexical_topn=body.search.lexical_hybrid.lexical_topn,
+            normalize_scores=body.search.lexical_hybrid.normalize_scores,
+        )
+        applied["memory.search.lexical_hybrid"] = body.search.lexical_hybrid.model_dump(exclude_none=True)
         persist = True
 
     if body.vector_store and body.vector_store.modality_weights is not None:

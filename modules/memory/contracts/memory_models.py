@@ -111,6 +111,12 @@ class SearchFilters(BaseModel):
     user_match: Optional[Literal['any', 'all']] = 'any'  # how to match user_id list
     # Character scoping (P2): match entries annotated with a character id/name
     character_id: Optional[List[str]] = None
+    # Topic/tag filters (P1): hard filters for semantic API
+    topic_path: Optional[List[str]] = None
+    tags: Optional[List[str]] = None
+    keywords: Optional[List[str]] = None
+    time_bucket: Optional[List[str]] = None
+    tags_vocab_version: Optional[str] = None
 
 
 class Hit(BaseModel):

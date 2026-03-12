@@ -52,6 +52,7 @@ logs/
 .env.local
 .env.*.local
 config.local.*
+modules/memory/config/runtime_overrides.json
 
 # Claude Code
 .claude/
@@ -67,6 +68,7 @@ config.local.*
 
 # Ingest outputs
 modules/memory/outputs/ingest_jobs.db
+modules/memory/outputs/
 benchmark/outputs/
 
 # pytest

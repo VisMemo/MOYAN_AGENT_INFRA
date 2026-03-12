@@ -9,6 +9,7 @@
 
 适用范围说明：
 - **SDK 集成**请优先查看 `SDK使用说明.md`（SDK 的调用时机/错误处理/最佳实践都在那里）。
+- **ADK 语义工具层（Layer 1）**请查看 `ADK开发者说明文档.md`（`create_memory_runtime`、工具 schema 导出、Agent 工具编排约定）。
 - 本文只覆盖**对外 HTTP 契约**；内部施工/过程文档不对外暴露。
 - 本文会明确**公开端点**与**内部/诊断端点**边界，避免误用。
 
@@ -80,6 +81,7 @@ Memory Server (Service Root)
 │   ├── POST /delete                (删除条目)
 │   ├── POST /link                  (创建关联)
 │   ├── POST /batch_delete          (批量删除)
+│   ├── POST /memory/v1/clear       (按 tenant 清除记忆，支持 dry run)
 │   └── POST /rollback              (版本回滚)
 │
 ├── 🔍 2. 核心检索 (Core Search)
@@ -224,7 +226,7 @@ graph TD
   - static_token：单一 token + tenant_id 配置。
 
 **JWT Scope（建议）**
-- `scopes` / `scope`：权限列表（如 `memory.read`, `memory.write`, `memory.admin`）
+- `scopes` / `scope`：权限列表（如 `memory.read`, `memory.write`, `memory.clear`, `memory.admin`）
 
 > 你不需要猜：服务端会用 `401` 明确告诉你是 `missing_token / invalid_token / unauthorized / tenant_claim_missing`。
 
@@ -421,6 +423,11 @@ graph TD
 | `source` | `string[]` | 来源过滤（例如 `["m3","mem0","ctrl"]`，以及你们内部索引来源） |
 | `entities` | `string[]` | 实体过滤（如果写入时做过实体标注） |
 | `published` | `boolean` | 仅返回已发布节点（默认 `true`；`false` 仅用于内部排障） |
+| `topic_path` | `string[]` | 主题路径过滤（`travel/japan` 等，硬过滤） |
+| `tags` | `string[]` | 受控标签过滤（OR 语义） |
+| `keywords` | `string[]` | 关键词过滤（OR 语义） |
+| `time_bucket` | `string[]` | 时间桶过滤（如 `YYYY`/`YYYY-MM`/`YYYY-MM-DD`） |
+| `tags_vocab_version` | `string` | 标签词表版本过滤（如 `v1`） |
 
 ### 4.4 /search 的工作方式（可解释版本）
 
@@ -473,7 +480,7 @@ graph LR
 >
 > 公开范围提示（写死，防误用）：
 > - **对外稳定面**：`/ingest/dialog/v1`、`/ingest/jobs/*`、`/ingest/sessions/*`、`/retrieval/dialog/v2`、`/search`、`/write/update/delete/link/batch_*`、`/graph/v1/search`、`/graph/v0/*`（只读 GET 类）。
-> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`（仅限内部或白名单场景）。
+> - **内部/诊断端点**：`/graph/v0/upsert`、`/config/*`、`/admin/*`、`/graph/v0/admin/*`、`/equiv/*`、`/timeline_summary`、`/speech_search`、`/object_search`、`/memory/v1/*`（Phase 4 beta；其中 `/memory/v1/clear` 为变更接口）、`/memory/state/*`（Phase 3 beta，需白名单场景）。
 
 ### 5.1 健康与指标
 
@@ -1031,8 +1038,892 @@ POST body（`ModalityWeightsBody`）：
 - `GET /graph/v0/admin/export_srot`：导出 SROT 视图（**可能需要签名**）
 - `POST /graph/v0/admin/build_event_relations`：构建 NEXT_EVENT/CAUSES 等（**可能需要签名**）
 - `POST /graph/v0/admin/build_timeslices`：基于 segments 构建 timeslices（**可能需要签名**）
-- `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**）
+- `POST /graph/v0/admin/build_cooccurs`：构建共现边（**可能需要签名**，`mode=timeslice|event`）
 - `/graph/v0/admin/equiv/*`：pending/approve/reject（部分写操作可能需要签名）
+
+> `build_cooccurs` Body 示例：`{"min_weight": 1.0, "mode": "event"}`  
+> - `timeslice`：基于 TimeSlice 覆盖聚合（更贴近“同一时间窗口”）  
+> - `event`：基于 Event 共现聚合（更贴近“同一事件”）  
+
+---
+
+### 5.22 语义记忆（Memory v1 / Beta）
+
+> 说明：本节覆盖当前分支已实现的 `11` 个 `/memory/v1/*` 语义记忆相关端点（发现/解析/查询/清除）。  
+> 对外开放建议：白名单或内网使用；大多数查询端点需要 `memory.read`，`/memory/v1/clear` 需要 `memory.clear`（或 `memory.admin`）。
+
+> 通用约定（以当前 `modules/memory/api/server.py` 实现为准）：
+> - `user_tokens` 未传时，多数查询端点会回退为 `["u:{tenant_id}"]`。
+> - `time_range` 支持 `start/end`、`gte/lte`、`from/to`；值支持 ISO 时间字符串或 epoch 秒数字符串。
+> - `debug=true` 时，部分端点会增加 `trace` 字段；`trace` 结构非稳定契约，建议仅用于诊断。
+> - 高成本端点可能被熔断短路：返回 `503` 纯文本 `temporarily unavailable`，并带 `Retry-After`。
+> - `POST /memory/v1/clear` 属于变更接口：当前强制要求签名校验，并按 tenant 串行执行。
+
+#### 5.22.1 实体发现（GET `/memory/v1/entities`）
+
+- Purpose：分页浏览实体概览（名称、类型、首次/最近提及时间、提及次数）
+- Auth：需要 `memory.read`
+- Query 参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `user_tokens` | `string[]` / `csv string` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `type` | `string` | 否 | 实体类型过滤（查询参数名就是 `type`） |
+| `query` | `string` | 否 | 名称模糊搜索 |
+| `mentioned_since` | `string` | 否 | 最早提及时间下界（ISO） |
+| `limit` | `int` | 否 | 每页条数，默认 `20`，服务端 clamp 到 `1..100` |
+| `cursor` | `string` | 否 | 分页游标；接受 `c:<offset>` / `o:<offset>` / 纯数字 |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `entities` | `array<object>` | 实体列表 |
+| `entities[].id` | `string \| null` | 实体 ID |
+| `entities[].name` | `string \| null` | 展示名（`name/manual_name/cluster_label` 之一） |
+| `entities[].type` | `string \| null` | 实体类型 |
+| `entities[].aliases` | `string[]` | 去重后的别名集合（来自 `name/manual_name/cluster_label`） |
+| `entities[].first_mentioned` | `string \| null` | 首次提及时间（ISO） |
+| `entities[].last_mentioned` | `string \| null` | 最近提及时间（ISO） |
+| `entities[].mention_count` | `int` | 提及次数（空值回退为 `0`） |
+| `total` | `int` | 总量（不受分页影响） |
+| `has_more` | `bool` | 是否还有下一页 |
+| `next_cursor` | `string` | 仅 `has_more=true` 时返回 |
+
+#### 5.22.2 话题发现（GET `/memory/v1/topics`）
+
+- Purpose：分页浏览话题概览（topic_path、事件数、最近提及状态）
+- Auth：需要 `memory.read`
+- Query 参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `user_tokens` | `string[]` / `csv string` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `query` | `string` | 否 | `topic_path` 模糊搜索 |
+| `parent_path` | `string` | 否 | 父路径过滤 |
+| `min_events` | `int` | 否 | 最少事件数过滤 |
+| `limit` | `int` | 否 | 每页条数，默认 `20`，服务端 clamp 到 `1..100` |
+| `cursor` | `string` | 否 | 分页游标；接受 `c:<offset>` / `o:<offset>` / 纯数字 |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `topics` | `array<object>` | 话题列表 |
+| `topics[].topic_path` | `string \| null` | 话题路径 |
+| `topics[].display_name` | `null` | 当前实现固定为 `null`（预留显示名） |
+| `topics[].event_count` | `int` | 关联事件数 |
+| `topics[].first_mentioned` | `string \| null` | 首次提及时间（ISO） |
+| `topics[].last_mentioned` | `string \| null` | 最近提及时间（ISO） |
+| `topics[].status` | `string` | 当前实现为 `ongoing` 或 `paused`（由最近提及时间判断） |
+| `total` | `int` | 总量 |
+| `has_more` | `bool` | 是否还有下一页 |
+| `next_cursor` | `string` | 仅 `has_more=true` 时返回 |
+| `status_thresholds` | `object` | 状态阈值配置回显 |
+| `status_thresholds.ongoing_days` | `int` | ongoing 判断阈值天数 |
+| `status_thresholds.paused_days` | `int` | paused 阈值天数（当前实现长期缺少明确 done 信号时仍返回 paused） |
+
+#### 5.22.3 实体解析（POST `/memory/v1/resolve-entity`）
+
+- Purpose：将实体名称解析为图谱实体 ID（含歧义候选）
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `name` | `string` | 是 | 待解析实体名称 |
+| `type` | `string` | 否 | 实体类型提示 |
+| `user_tokens` | `string[]` | 否 | 当前实现会解析该字段，但 **未参与** resolver 过滤（保留字段） |
+| `limit` | `int` | 否 | 候选上限，默认 `5`，服务端 clamp 到 `1..20` |
+| `debug` | `bool` | 否 | 当前实现未输出 `trace`，保留字段 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `found` | `bool` | 是否成功解析出主结果 |
+| `resolved_entity` | `object \| null` | 主解析结果（取候选第一项） |
+| `resolved_entity.id` | `string` | 实体 ID |
+| `resolved_entity.name` | `string \| null` | 实体名称 |
+| `resolved_entity.type` | `string \| null` | 实体类型 |
+| `resolved_entity.confidence` | `number \| null` | 归一化置信度（由内部 score 映射） |
+| `resolved_entity.match_source` | `string \| null` | `exact/alias/fuzzy` |
+| `candidates` | `array<object>` | 判定为歧义时返回候选列表（通常为非空）；非歧义时通常省略该字段。空白 `name` 特例返回空数组 |
+
+- 行为说明（当前实现）：
+  - `name` 为空白：返回 `200` + `{"found": false, "resolved_entity": null, "candidates": []}`
+  - 歧义判定条件包括：低置信度、Top1/Top2 差距过小、多个 exact/alias 命中
+
+#### 5.22.4 状态属性词表（GET `/memory/v1/state/properties`）
+
+- Purpose：返回状态记忆属性词表（供前端/ADK 构造状态查询与展示）
+- Auth：需要 `memory.read`
+- Query 参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `user_tokens` | `string[]` / `csv string` | 否 | 当前实现会解析该字段，但结果不参与过滤 |
+| `limit` | `int` | 否 | 返回属性上限，默认 `50`，服务端 clamp 到 `1..200` |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `vocab_version` | `string \| null` | 词表版本号（来自 `state_properties.yaml`） |
+| `properties` | `array<object>` | 属性列表 |
+| `properties[].name` | `string \| null` | 属性名 |
+| `properties[].description` | `string \| null` | 属性说明 |
+| `properties[].value_type` | `string \| null` | 值类型 |
+| `properties[].allowed_values` | `array \| null` | 可选值集合 |
+| `properties[].allow_raw_value` | `bool` | 是否允许自由值 |
+
+#### 5.22.5 主题时间线（POST `/memory/v1/topic-timeline`）
+
+- Purpose：查询指定话题（或关键词）的事件时间线；优先图过滤，必要时回退 retrieval 候选 + 图查询
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | 否 | 话题文本（会尝试 `normalize_topic_text()`） |
+| `topic_id` | `string` | 否 | 明确的 topic_id |
+| `topic_path` | `string` | 否 | 明确的 topic_path |
+| `keywords` | `string[]` | 否 | 关键词；当未提供 topic/topic_id/topic_path 时可作为入口 |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（支持 `start/end/gte/lte/from/to`） |
+| `session_id` | `string` | 否 | 透传到 retrieval 的 `run_id`（仅 retrieval 分支使用） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 返回事件上限，默认 `50`，服务端 clamp 到 `1..SEARCH_TOPK_HARD_LIMIT` |
+| `with_quotes` | `bool` | 否 | 若为 `true`，为每个时间线事件追加 `quotes`（调用 explain） |
+| `with_entities` | `bool` | 否 | 若为 `true`，为每个时间线事件追加 `entities`（调用 explain） |
+| `debug` | `bool` | 否 | 是否返回 trace |
+
+- 核心校验与错误（当前实现）：
+  - 至少提供一项：`topic / topic_id / topic_path / keywords`
+  - 缺少核心条件时返回 `400`：
+    - `{"code":"missing_core_requirements","missing":[...]}`
+  - 高成本熔断短路：`503` 纯文本 `temporarily unavailable`
+  - retrieval / 图查询超时：`504`，`detail="timeline_timeout"`
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `topic` | `string \| null` | 回显输入 topic（原始文本） |
+| `topic_id` | `string \| null` | 归一化或显式 topic_id |
+| `topic_path` | `string \| null` | 归一化或显式 topic_path |
+| `status` | `string` | `ongoing / paused / done`（由时间线最近事件推导） |
+| `timeline` | `array<object>` | 时间线事件列表 |
+| `timeline[].event_id` | `string \| null` | 事件 ID |
+| `timeline[].logical_event_id` | `string \| null` | 逻辑事件 ID |
+| `timeline[].when` | `string \| null` | 事件时间（优先 `t_abs_start`，否则 `t_abs_end`） |
+| `timeline[].summary` | `string` | 事件摘要（回退 `desc`） |
+| `timeline[].confidence` | `number \| null` | `event_confidence` 或 `importance` |
+| `timeline[].evidence_count` | `int \| null` | 证据数；若缺失回退 `source_turn_ids` 长度 |
+| `timeline[].quotes` | `array<object>` | 仅 `with_quotes=true` 时存在；结构见 `5.22.7` 的 quote item |
+| `timeline[].entities` | `array<object>` | 仅 `with_entities=true` 时存在；元素含 `id/name/type` |
+| `total` | `int` | 时间线条目数（即 `timeline.length`） |
+| `trace` | `object` | 仅 `debug=true` 时返回；常见字段：`source/retrieval_evidence/count/normalized_*` |
+
+#### 5.22.6 实体画像（POST `/memory/v1/entity-profile`）
+
+- Purpose：聚合实体 facts / relations / recent_events，并可选追加 quotes / states
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（未给 `entity_id` 时会尝试 resolve） |
+| `entity_id` | `string` | 否 | 明确实体 ID（优先） |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `memory_domain` | `string` | 否 | recent_events / quotes 路径的业务域过滤 |
+| `facts_limit` | `int` | 否 | facts 上限，默认 `20`，clamp 到 `0..200` |
+| `relations_limit` | `int` | 否 | relations 上限，默认 `20`，clamp 到 `0..200` |
+| `events_limit` | `int` | 否 | recent_events 上限，默认 `20`，clamp 到 `0..200` |
+| `include_quotes` | `bool` | 否 | 是否返回 `quotes`（默认 `false`） |
+| `include_relations` | `bool` | 否 | 是否返回 `relations`（默认 `true`） |
+| `include_events` | `bool` | 否 | 是否返回 `recent_events`（默认 `true`） |
+| `include_states` | `bool` | 否 | 是否返回 `states`（默认 `false`） |
+| `quotes_limit` | `int` | 否 | `quotes` 上限，默认 `20`，clamp 到 `0..200` |
+| `debug` | `bool` | 否 | 是否返回 trace |
+
+- 核心校验与错误（当前实现）：
+  - 必须至少提供 `entity` 或 `entity_id`
+  - 缺少核心条件时返回 `400`：`missing_core_requirements`
+  - 高成本熔断短路：`503` 纯文本 `temporarily unavailable`
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `found` | `bool` | 是否找到/解析到实体 |
+| `resolved_entity` | `object \| null` | 解析结果（若直接传 `entity_id` 且未 resolve，则为最小回显对象） |
+| `entity` | `object \| null` | 画像主实体（含 `id/name/type/aliases`） |
+| `facts` | `array<object>` | 来自 `graph_svc.entity_facts()` 的结果（透传） |
+| `relations` | `array<object>` | 关系列表（当前统一封装为 `co_occurs_with` 推断关系） |
+| `relations[].entity_id` | `string \| null` | 对端实体 ID |
+| `relations[].name` | `string \| null` | 对端实体名 |
+| `relations[].type` | `string \| null` | 对端实体类型 |
+| `relations[].relation_type` | `string` | 当前固定 `co_occurs_with` |
+| `relations[].relation_source` | `string` | 当前固定 `inferred` |
+| `relations[].relation_semantics` | `string` | 中文解释文案（基于共同事件数） |
+| `relations[].strength` | `int` | 强度（共同事件数） |
+| `recent_events` | `array<object>` | 近期事件列表（字段：`event_id/summary/t_abs_start/t_abs_end`） |
+| `quotes` | `array<object>` | 仅 `include_quotes=true` 且 `quotes_limit>0` 时返回 |
+| `states` | `array<object>` | 仅 `include_states=true` 时返回（基于状态词表逐项查询当前状态） |
+| `trace` | `object` | 仅 `debug=true` 时返回（计数与解析诊断） |
+
+- 未命中行为（当前实现）：
+  - 解析不到实体时返回：
+    - `{"found": false, "entity": null, "facts": [], "relations": [], "recent_events": []}`
+  - 注意：此分支不会返回 `resolved_entity` 与 `trace`
+
+#### 5.22.7 原话引用（POST `/memory/v1/quotes`）
+
+- Purpose：按实体和/或话题检索原话片段（UtteranceEvidence）；底层通过 explain bundle 提取 quote item
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确实体 ID（优先） |
+| `topic` | `string` | 否 | 话题文本（会尝试归一化） |
+| `topic_id` | `string` | 否 | 明确 topic_id |
+| `topic_path` | `string` | 否 | 明确 topic_path |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围（支持 `start/end/gte/lte/from/to`） |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 返回 quote 上限，默认 `50`，clamp 到 `1..SEARCH_TOPK_HARD_LIMIT` |
+| `debug` | `bool` | 否 | 是否返回 trace |
+
+- 核心校验与错误（当前实现）：
+  - 必须至少提供一个入口：`entity/entity_id/topic/topic_id/topic_path`
+  - 缺少核心条件时返回 `400`：`missing_core_requirements`
+  - 高成本熔断短路：`503` 纯文本 `temporarily unavailable`
+  - retrieval / 图查询超时：`504`，`detail="quotes_timeout"`
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `resolved_entity` | `object \| null` | 解析出的实体（若有） |
+| `entity_id` | `string \| null` | 生效的实体 ID |
+| `topic_id` | `string \| null` | 生效的 topic_id |
+| `topic_path` | `string \| null` | 生效的 topic_path |
+| `quotes` | `array<object>` | quote 列表（按 `when/t_media_start` 倒序） |
+| `total` | `int` | quote 数量（即 `quotes.length`） |
+| `candidates` | `array<object>` | 仅实体解析歧义时返回 |
+| `trace` | `object` | 仅 `debug=true` 时返回 |
+
+- `quotes[]` 元素字段（当前 `_quotes_from_bundle()` 实现）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `utterance_id` | `string` | 语句 ID |
+| `text` | `string` | 原话文本（`raw_text/text`） |
+| `event_id` | `string \| null` | 来源事件 ID |
+| `when` | `string \| null` | 来源事件时间（优先 `t_abs_start`） |
+| `t_media_start` | `number \| null` | 媒体片段起始时间 |
+| `t_media_end` | `number \| null` | 媒体片段结束时间 |
+| `speaker_id` | `string \| null` | 说话人实体 ID |
+| `speaker_name` | `string \| null` | 说话人名称（由 `utterance_speakers + entities` 映射） |
+| `speaker_track_id` | `string \| null` | 说话人轨道 ID |
+| `topic_path` | `string \| null` | 来源事件 topic_path |
+
+#### 5.22.8 实体关系（POST `/memory/v1/relations`）
+
+- Purpose：查询实体与其他实体的共现关系（基于共同参与事件）
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确实体 ID（优先） |
+| `relation_type` | `string` | 否 | 当前仅支持 `co_occurs_with` / `co-occurs-with`；其它值返回空结果 |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围过滤 |
+| `memory_domain` | `string` | 否 | 当前 handler 接受但未下推到 `entity_relations_by_events()`（保留字段） |
+| `limit` | `int` | 否 | 返回上限，默认 `50`，clamp 到 `1..SEARCH_TOPK_HARD_LIMIT` |
+| `debug` | `bool` | 否 | 是否返回 trace |
+
+- 核心校验与错误（当前实现）：
+  - 必须提供 `entity` 或 `entity_id`
+  - 缺少核心条件时返回 `400`：`missing_core_requirements`
+  - 高成本熔断短路：`503` 纯文本 `temporarily unavailable`
+  - 超时：`504`，`detail="relations_timeout"`
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `found` | `bool` | 是否存在可用的主实体 ID（不是“是否有关系数据”） |
+| `resolved_entity` | `object \| null` | 解析出的实体（若有） |
+| `entity_id` | `string \| null` | 主实体 ID |
+| `relations` | `array<object>` | 关系结果列表 |
+| `relations[].entity_id` | `string \| null` | 对端实体 ID |
+| `relations[].name` | `string \| null` | 对端实体名 |
+| `relations[].type` | `string \| null` | 对端实体类型 |
+| `relations[].relation_type` | `string` | 当前固定 `co_occurs_with` |
+| `relations[].relation_source` | `string` | 当前固定 `inferred` |
+| `relations[].relation_semantics` | `string` | 中文解释文案 |
+| `relations[].strength` | `int` | 共同事件数 |
+| `relations[].first_mentioned` | `string \| null` | 最早共现时间 |
+| `relations[].last_mentioned` | `string \| null` | 最近共现时间 |
+| `relations[].evidence_event_ids` | `string[]` | 证据事件 ID 列表 |
+| `total` | `int` | 关系条数 |
+| `candidates` | `array<object>` | 仅实体解析歧义时返回 |
+| `trace` | `object` | 仅 `debug=true` 时返回 |
+
+- 特殊行为（当前实现）：
+  - 实体未解析成功：`{"found": false, "entity_id": null, "relations": []}`
+  - `relation_type` 非支持值：`{"found": true, "entity_id": "...", "relations": [], "total": 0}`
+
+#### 5.22.9 时间间隔（POST `/memory/v1/time-since`）
+
+- Purpose：查询某话题和/或某实体最近一次出现时间及距今天数
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | 否 | 话题文本（会尝试归一化） |
+| `topic_id` | `string` | 否 | 明确 topic_id |
+| `topic_path` | `string` | 否 | 明确 topic_path |
+| `entity` | `string` | 否 | 实体名称（会 resolve） |
+| `entity_id` | `string` | 否 | 明确实体 ID |
+| `user_tokens` | `string[]` | 否 | 用户隔离 token；未传时使用 `u:{tenant}` |
+| `time_range` | `object` | 否 | 时间范围过滤 |
+| `memory_domain` | `string` | 否 | 业务域过滤 |
+| `limit` | `int` | 否 | 检索事件上限，默认 `50`，clamp 到 `1..SEARCH_TOPK_HARD_LIMIT` |
+| `debug` | `bool` | 否 | 是否返回 trace |
+
+- 核心校验与错误（当前实现）：
+  - 至少提供一个入口：`topic/topic_id/topic_path/entity/entity_id`
+  - 缺少核心条件时返回 `400`：`missing_core_requirements`
+  - 高成本熔断短路：`503` 纯文本 `temporarily unavailable`
+  - 超时：`504`，`detail="time_since_timeout"`
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `resolved_entity` | `object \| null` | 解析出的实体（若有） |
+| `resolved_topic` | `object \| null` | 解析/归一化出的话题信息（若有） |
+| `resolved_topic.topic_path` | `string \| null` | 解析 topic_path |
+| `resolved_topic.topic_id` | `string \| null` | 解析 topic_id |
+| `resolved_topic.confidence` | `number \| null` | 显式 topic 时为 `1.0`；normalizer 路径当前为 `null` |
+| `resolved_topic.source` | `string \| null` | `explicit` 或 `normalizer` |
+| `topic_id` | `string \| null` | 生效 topic_id |
+| `topic_path` | `string \| null` | 生效 topic_path |
+| `entity_id` | `string \| null` | 生效 entity_id |
+| `last_mentioned` | `string \| null` | 最近命中事件时间（ISO） |
+| `days_ago` | `number \| null` | 距今天数（浮点） |
+| `summary` | `string \| null` | 最近命中事件摘要 |
+| `candidates` | `array<object>` | 仅实体解析歧义时返回 |
+| `trace` | `object` | 仅 `debug=true` 时返回（常见字段：`source/events_count/retrieval_evidence`） |
+
+- 行为说明（当前实现）：
+  - 当同时提供实体与话题条件时，采用 **AND 语义**：先取话题事件集，再与实体事件集做交集。
+  - 无命中事件时不会返回 `found=false`；而是 `last_mentioned/days_ago/summary` 均为 `null`。
+
+#### 5.22.10 事件证据链解释（POST `/memory/v1/explain`）
+
+- Purpose：给定明确 `event_id`，返回该事件的结构化证据链（事件本体、证据、原话、关联知识等），用于 ADK 溯源解释和前端详情展开
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `event_id` | `string` | 是 | 事件 ID（逻辑上要求非空字符串；Pydantic 层要求字段存在） |
+| `user_tokens` | `array<string>` | 否 | 可选用户作用域过滤；未提供时服务端会按 `tenant_id` 派生稳定值（`u:{tenant_id}`）用于事件级过滤 |
+| `memory_domain` | `string` | 否 | 可选 memory domain 过滤（事件级过滤） |
+| `debug` | `bool` | 否 | 是否返回 trace（默认 `false`） |
+
+> 当前实现为确定性图遍历接口，不支持 `max_evidence`、`include_knowledge` 等裁剪参数（如需裁剪请在调用方处理）。
+> 当前作用域过滤在事件根节点生效（`Event` 级 `user_tokens/memory_domain`）；命中事件后返回其证据链。
+
+> 本端点为轻量级图遍历接口，当前实现不经过高成本熔断（不调用 `_gate_high_cost(...)`）。
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `found` | `bool` | 是否找到事件（依据 `event` 是否存在） |
+| `event_id` | `string \| null` | 回显请求 ID；若找到则优先使用 `event.id` |
+| `event` | `object \| null` | 事件本体（explain bundle 透传） |
+| `entities` | `array<object>` | 关联实体列表（透传） |
+| `places` | `array<object>` | 关联地点列表（透传） |
+| `timeslices` | `array<object>` | 关联时间片列表（透传） |
+| `evidences` | `array<object>` | 证据节点列表（透传） |
+| `utterances` | `array<object>` | 原话列表（透传） |
+| `utterance_speakers` | `array<object>` | utterance 与 speaker 的映射关系（透传） |
+| `knowledge` | `array<object>` | 关联知识节点列表（透传） |
+| `trace` | `object` | 仅 `debug=true` 时返回（当前仅 `{"source":"graph_svc.explain_event_evidence"}`） |
+
+- 未命中 / 空输入行为（当前实现）：
+  - `event_id` 为空白字符串：返回 `200`，`found=false`，`event_id=null`，其余字段为空结构。
+  - `event_id` 不存在：返回 `200`，`found=false`，`event_id` 回显原值，`event=null`，其余字段为空数组。
+
+> 说明：该接口不负责自然语言事件解析（例如“上周聊的那件事”）。自然语言到 `event_id` 的解析建议放在 Agentic ADK 层。
+
+#### 5.22.11 清除当前租户记忆（POST `/memory/v1/clear`）
+
+- Purpose：按当前请求上下文中的 tenant 清除记忆数据，覆盖向量库、Neo4j 图数据与 ingest job 元数据；默认先 dry run 预估。
+- Auth：需要 `memory.clear` 或 `memory.admin`；**当前实现固定要求签名**
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `scope` | `string` | 否 | 当前仅支持 `"tenant"`；传 `"apikey"` 会返回 `400 scope_not_supported_yet` |
+| `api_key_id` | `string \| null` | 否 | 预留给 Phase 2；当前不会驱动按 key 粒度删除 |
+| `confirm` | `bool` | 否 | 默认 `false`；`false` 表示 dry run，仅返回预计删除数量 |
+| `reason` | `string` | 是 | 审计必填；空白值返回 `400 reason_required` |
+
+- 行为说明（当前实现）：
+  - 直连 Memory 服务时路径为 `POST /memory/v1/clear`；若经 SaaS 网关对外暴露，通常为 `POST /api/v1/memory/v1/clear`。
+  - 租户以服务端鉴权上下文为准，不从 body 中接收 tenant 参数。
+  - `confirm=false` 时不会执行删除，返回 `dry_run=true` 与各存储层预估数量。
+  - `confirm=true` 时执行真实删除；当前顺序为 vectors → ingest_jobs → graph。
+  - 同一 tenant 同时只能有一个 clear 在执行中；并发请求返回 `409 tenant_clear_in_progress`。
+  - 返回 `status="partial_failure"` 表示至少一个存储层的 count/delete 失败，但其它存储层可能已经成功。
+  - Neo4j 清理同时覆盖两类数据：
+    - 正常带 `tenant_id` 的图节点；
+    - 历史 legacy `MemoryNode.tenant_id IS NULL` 节点，此时会通过向量 payload 中的业务 `entry.id` 回查并删除。
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tenant_id` | `string` | 实际生效的 tenant |
+| `scope` | `string` | 当前固定返回 `tenant` |
+| `api_key_id` | `string \| null` | 从请求头/JWT `sub` 推导出的 api key 标识（若存在） |
+| `dry_run` | `bool` | 是否为预估模式 |
+| `status` | `string` | `completed` 或 `partial_failure` |
+| `estimated_vectors` | `int` | 预计删除的向量数 |
+| `estimated_graph_nodes` | `int` | 预计删除的图节点数（含 legacy `MemoryNode`） |
+| `estimated_ingest_jobs` | `int` | 预计删除的 ingest job 记录数 |
+| `cleared_vectors` | `int` | 实际删除的向量数；dry run 时为 `0` |
+| `cleared_graph_nodes` | `int` | 实际删除的图节点数；dry run 时为 `0` |
+| `cleared_ingest_jobs` | `int` | 实际删除的 ingest job 记录数；dry run 时为 `0` |
+| `warnings` | `string[]` | best-effort 告警列表 |
+| `stores` | `object` | 按存储层展开的执行结果 |
+| `stores.<name>.status` | `string` | `estimated` / `cleared` / `error` |
+| `stores.<name>.count` | `int` | 该存储层的计数结果 |
+| `stores.<name>.detail` | `string \| null` | 失败详情（若有） |
+
+- 示例：dry run（下例省略签名，仅适用于未启用签名校验的开发环境）
+
+```bash
+curl -sS "http://127.0.0.1:8000/memory/v1/clear" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
+  -d '{
+    "scope": "tenant",
+    "reason": "preview user initiated clear"
+  }'
+```
+
+```json
+{
+  "tenant_id": "t1",
+  "scope": "tenant",
+  "api_key_id": "key_123",
+  "dry_run": true,
+  "status": "completed",
+  "estimated_vectors": 42,
+  "estimated_graph_nodes": 17,
+  "estimated_ingest_jobs": 3,
+  "cleared_vectors": 0,
+  "cleared_graph_nodes": 0,
+  "cleared_ingest_jobs": 0,
+  "warnings": [],
+  "stores": {
+    "vectors": { "status": "estimated", "count": 42, "detail": null },
+    "ingest_jobs": { "status": "estimated", "count": 3, "detail": null },
+    "graph": { "status": "estimated", "count": 17, "detail": null }
+  }
+}
+```
+
+- 示例：真实执行（下例同样省略签名；生产环境需补 `X-Signature-*` 头）
+
+```bash
+curl -sS "http://127.0.0.1:8000/memory/v1/clear" \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: t1" \
+  -H "Authorization: Bearer <token>" \
+  -d '{
+    "scope": "tenant",
+    "confirm": true,
+    "reason": "user requested full memory wipe"
+  }'
+```
+
+- 常见错误（当前实现）：
+  - `400 reason_required`
+  - `400 scope_not_supported_yet`
+  - `403 insufficient_scope`
+  - `409 tenant_clear_in_progress`
+  - `401 unauthorized`（tenant 解析失败）
+
+---
+
+### 5.23 状态记忆（Phase 3 / Beta）
+
+> 说明：以下接口为 Phase 3 的最小查询面，用于验证 **State 更新链** 是否可查询。  
+> 稳定性：Beta；对外需白名单或内网使用。
+>
+> 通用约定（以当前 `modules/memory/api/server.py` 实现为准）：
+> - 所有端点均从请求头上下文获取 `tenant_id`（不在 body 中显式传入）。
+> - `subject_id` 为实体 ID（当前接口不支持实体名称；语义解析建议放在 ADK 层）。
+> - `property` 为状态属性 canonical key（建议先通过 `GET /memory/v1/state/properties` 做属性映射）。
+> - `changes/what-changed/time-since` 的 `start_iso/end_iso` 当前通过 `_parse_iso_datetime()` 解析；解析失败时不会报错，而是按 `null` 处理（即忽略该边界）。
+> - `State` / `PendingState` 节点返回体为图节点属性透传：字段可能随写入链版本扩展。文档表格列出“当前实现常见字段”和服务端显式保证的字段转换行为。
+
+#### 5.23.1 当前状态（POST `/memory/state/current`）
+
+- Purpose：获取某个实体的 **当前状态**（CURRENT 指针）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名（如 `job_status`） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `object` | 当前状态项（`State` 节点属性透传） |
+| `item.id` | `string \| null` | 状态节点 ID |
+| `item.subject_id` | `string \| null` | 实体 ID |
+| `item.property` | `string \| null` | 状态属性 canonical key |
+| `item.value` | `string \| null` | 归一化状态值 |
+| `item.raw_value` | `any` | 原始值（若写入链有提供） |
+| `item.confidence` | `number \| null` | 提取置信度（若有） |
+| `item.valid_from` | `string \| null` | 生效起点（服务端显式转 ISO） |
+| `item.valid_to` | `string \| null` | 生效终点（服务端显式转 ISO） |
+| `item.last_seen_at` | `string \| null` | 最近观测时间（服务端显式转 ISO） |
+| `item.source_event_id` | `string \| null` | 来源事件 ID（若有） |
+| `item.extractor_version` | `string \| null` | 写入抽取器版本（若有） |
+| `item.status` | `string \| null` | 状态写入状态（若有） |
+| `item.user_id` | `string \| array \| null` | 用户标识（写入链透传） |
+| `item.memory_domain` | `string \| null` | 业务域（写入链透传） |
+
+- Errors（当前实现）：
+  - `404 state_not_found`：未找到当前状态
+
+- 示例：
+```json
+{
+  "item": {
+    "id": "state-1",
+    "subject_id": "entity-123",
+    "property": "job_status",
+    "value": "employed",
+    "valid_from": "2026-01-01T10:00:00Z",
+    "valid_to": null
+  }
+}
+```
+
+#### 5.23.2 指定时间的状态（POST `/memory/state/at_time`）
+
+- Purpose：获取某个时间点的状态快照
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `t_iso` | `string` | 是 | ISO 时间（支持 `Z`） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `object` | 指定时刻命中的状态项（结构与 `5.23.1` 的 `item` 同构） |
+
+- Errors：
+  - `400 invalid_time`：时间格式错误
+  - `404 state_not_found`：该时间点无命中状态
+
+#### 5.23.3 状态变化序列（POST `/memory/state/changes`）
+
+- Purpose：查询某个时间范围内的状态变化序列（what‑changed）
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `start_iso` | `string \| null` | 否 | 起始时间 |
+| `end_iso` | `string \| null` | 否 | 结束时间 |
+| `limit` | `int` | 否 | 默认 `200`（当前未显式 clamp） |
+| `order` | `string` | 否 | `asc/desc`（当前实现：以 `desc` 开头则降序，否则按升序处理） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | `array<object>` | 状态变更序列（`State` 节点属性透传） |
+| `items[].id` | `string \| null` | 状态节点 ID |
+| `items[].subject_id` | `string \| null` | 实体 ID |
+| `items[].property` | `string \| null` | 状态属性 canonical key |
+| `items[].value` | `string \| null` | 归一化状态值 |
+| `items[].raw_value` | `any` | 原始值（若有） |
+| `items[].confidence` | `number \| null` | 提取置信度（若有） |
+| `items[].valid_from` | `string \| null` | 生效起点（服务端显式转 ISO） |
+| `items[].valid_to` | `string \| null` | 生效终点（服务端显式转 ISO） |
+| `items[].last_seen_at` | `string \| null` | 最近观测时间（服务端显式转 ISO） |
+| `items[].source_event_id` | `string \| null` | 来源事件 ID（若有） |
+| `items[].status` | `string \| null` | 写入状态（若有） |
+| `items[].memory_domain` | `string \| null` | 业务域（若有） |
+
+- 行为说明（当前实现）：
+  - 无命中时返回 `200` + `{"items": []}`
+  - `start_iso/end_iso` 解析失败时按 `null` 处理（不报错）
+
+#### 5.23.3.1 what‑changed（POST `/memory/state/what-changed`）
+
+- Purpose：`/memory/state/changes` 的语义别名（更贴合“发生了什么变化”）
+- Auth：需要 `memory.read`
+- Request：与 `/memory/state/changes` 相同
+- Response：与 `/memory/state/changes` 相同（`{"items": [...]}`）
+- 行为说明：与 `/memory/state/changes` 相同（包含空结果 / 时间解析容错）
+
+#### 5.23.3.2 time‑since（POST `/memory/state/time-since`）
+
+- Purpose：返回最近一次状态变更距今时间
+- Auth：需要 `memory.read`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string` | 是 | 实体 ID |
+| `property` | `string` | 是 | 状态属性名 |
+| `start_iso` | `string \| null` | 否 | 时间范围起点 |
+| `end_iso` | `string \| null` | 否 | 时间范围终点 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `subject_id` | `string` | 实体 ID（回显请求值） |
+| `property` | `string` | 状态属性名（回显请求值） |
+| `last_changed_at` | `string \| null` | 最近一次变更的 `valid_from`（ISO） |
+| `value` | `string \| null` | 最近一次状态值 |
+| `seconds_ago` | `int \| null` | 距今秒数（按服务端当前时间计算） |
+
+- Errors（当前实现）：
+  - `404 state_not_found`：指定范围内无任何状态变更
+
+- 行为说明（当前实现）：
+  - 内部通过 `/changes` 等价查询（`limit=1, order=desc`）取最近一条
+  - `start_iso/end_iso` 解析失败时按 `null` 处理（不报错）
+
+#### 5.23.4 Pending 状态列表（POST `/memory/state/pending/list`）
+
+- Purpose：列出待确认的 PendingState（低置信度或乱序写入）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `subject_id` | `string \| null` | 否 | 过滤某实体 |
+| `property` | `string \| null` | 否 | 过滤某状态属性 |
+| `status` | `string \| null` | 否 | `pending/approved/rejected` |
+| `limit` | `int` | 否 | 默认 `200`（当前未显式 clamp） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | `array<object>` | `PendingState` 列表（节点属性透传） |
+| `items[].id` | `string \| null` | PendingState ID |
+| `items[].subject_id` | `string \| null` | 实体 ID |
+| `items[].property` | `string \| null` | 状态属性 canonical key |
+| `items[].value` | `string \| null` | 候选状态值 |
+| `items[].raw_value` | `any` | 原始值（若有） |
+| `items[].confidence` | `number \| null` | 提取置信度（若有） |
+| `items[].valid_from` | `string \| null` | 建议生效时间（服务端显式转 ISO） |
+| `items[].status` | `string \| null` | `pending/approved/rejected` |
+| `items[].pending_reason` | `string \| null` | 待审核原因（如 `out_of_order`） |
+| `items[].source_event_id` | `string \| null` | 来源事件 ID（若有） |
+| `items[].extractor_version` | `string \| null` | 抽取器版本（若有） |
+| `items[].user_id` | `string \| array \| null` | 用户标识（若有） |
+| `items[].memory_domain` | `string \| null` | 业务域（若有） |
+| `items[].resolution_note` | `string \| null` | 审批备注（已处理项可能存在） |
+| `items[].resolved_at` | `string \| any \| null` | 审批时间（当前未显式 ISO 转换，序列化行为依赖驱动/框架） |
+
+- 行为说明（当前实现）：
+  - 无命中时返回 `200` + `{"items": []}`
+
+#### 5.23.5 Pending 确认（POST `/memory/state/pending/approve`）
+
+- Purpose：人工确认某条 PendingState；默认尝试写入主状态链（乱序除外）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pending_id` | `string` | 是 | PendingState ID |
+| `apply` | `boolean` | 否 | 是否尝试写入主链（默认 true） |
+| `note` | `string \| null` | 否 | 备注 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `pending` | `object` | 更新状态后的 `PendingState`（节点属性透传） |
+| `applied` | `bool` | 是否成功尝试写入主状态链 |
+| `apply_result` | `object \| null` | 仅执行主链写入时可能返回；透传 `apply_state_update()` 结果 |
+| `apply_result.status` | `string \| null` | 常见值：`created/updated/touched/pending/error` |
+| `apply_result.applied` | `bool \| null` | 主链写入是否生效 |
+| `apply_result.state_id` | `string \| null` | 生成/触达的状态 ID（若有） |
+| `apply_result.previous_state_id` | `string \| null` | 被替换的旧状态 ID（若有） |
+| `apply_result.pending_id` | `string \| null` | 转入 pending 时的 ID（若有） |
+| `apply_result.reason` | `string \| null` | pending 原因（若有） |
+| `apply_result.error` | `string \| null` | 错误信息（若有） |
+
+- Errors（当前实现）：
+  - `404 pending_state_not_found`：指定 `pending_id` 不存在
+
+#### 5.23.6 Pending 作废（POST `/memory/state/pending/reject`）
+
+- Purpose：拒绝/作废 PendingState（不进入主链）
+- Auth：需要 `memory.admin`
+- Request：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pending_id` | `string` | 是 | PendingState ID |
+| `note` | `string \| null` | 否 | 备注 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `pending` | `object` | 更新状态后的 `PendingState`（节点属性透传；通常 `status=rejected`） |
+
+- Errors（当前实现）：
+  - `404 pending_state_not_found`：指定 `pending_id` 不存在
+
+---
+
+### 5.24 Agentic 语义路由（Memory Agentic / Beta）
+
+> 说明：本节为 Layer 2 单工具路由入口。  
+> 设计边界：`/memory/agentic/query` 只做“选 1 个工具并执行”，不生成自然语言答案。
+
+#### 5.24.1 工具定义导出（GET `/memory/agentic/tools`）
+
+- Purpose：导出工具 schema，供外部 Agent/网关注册 function tools
+- Auth：需要 `memory.read`
+- Query 参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `format` | `string` | 否 | `openai`（默认）或 `mcp` |
+| `tool_whitelist` | `string[]` | 否 | 指定要导出的工具名列表（重复 query key 形式） |
+| `include_disabled_default` | `bool` | 否 | 未传 `tool_whitelist` 时，是否包含默认禁用工具 |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `format` | `string` | 实际导出格式（`openai/mcp`） |
+| `tool_names` | `string[]` | 工具名列表（按返回顺序） |
+| `tools` | `array<object>` | 工具定义（OpenAI 或 MCP 结构） |
+| `count` | `int` | 工具数量 |
+
+- Errors（当前实现）：
+  - `400 invalid_tools_format`
+  - `400 empty_tool_whitelist`
+  - `400 unknown_tools:<name1,name2,...>`
+
+#### 5.24.2 直接执行工具（POST `/memory/agentic/execute`）
+
+- Purpose：执行指定工具（不做语义路由）
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `tool_name` | `string` | 是 | 要执行的工具名 |
+| `args` | `object` | 否 | 工具参数（默认 `{}`） |
+| `include_debug` | `bool` | 否 | 是否在 `result` 中包含 `debug` |
+| `request_id` | `string` | 否 | 请求追踪 ID（未传时服务端按请求头推导） |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tool_used` | `string` | 实际执行工具名（回显） |
+| `tool_args` | `object` | 生效参数（通过 schema 校验后的参数） |
+| `result` | `object` | `ToolResult`（四字段；`include_debug=true` 时追加 `debug`） |
+| `meta.router_mode` | `string` | 固定 `direct_execute_v1` |
+| `meta.request_id` | `string \| null` | 请求 ID |
+| `meta.latency_ms` | `int` | 总耗时毫秒 |
+| `meta.tool_found` | `bool` | 工具是否存在于当前定义 |
+
+- 参数校验错误（当前实现）：
+  - `400 missing_tool_name`
+  - `400 tool_args_must_be_object`
+  - `400 unknown_tool_arg:<arg_name>`
+  - `400 missing_required_args:<field1,field2,...>`
+
+- 工具不存在（当前实现）：
+  - 返回 `200` + `result.matched=false`，`message="unknown tool: <tool_name>"`
+
+#### 5.24.3 自然语言单工具路由（POST `/memory/agentic/query`）
+
+- Purpose：自然语言输入 -> LLM 选 1 个工具 -> 执行工具 -> 返回结构化结果
+- Auth：需要 `memory.read`
+- Request Body：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `query` | `string` | 是 | 用户自然语言问题 |
+| `tool_whitelist` | `string[]` | 否 | 限制可路由工具集合；未传时使用默认核心工具集 |
+| `include_debug` | `bool` | 否 | 是否输出路由调试元信息 |
+| `request_id` | `string` | 否 | 请求追踪 ID |
+
+- Response（字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tool_used` | `string \| null` | 被路由并执行的工具名（无 tool_call 时为 `null`） |
+| `tool_args` | `object` | 实际执行参数（schema 校验后） |
+| `result` | `object` | `ToolResult`（四字段；`include_debug=true` 时追加 `debug`） |
+| `meta.router_mode` | `string` | 固定 `single_tool_v1` |
+| `meta.request_id` | `string \| null` | 请求 ID |
+| `meta.latency_ms` | `int` | 总耗时毫秒 |
+| `meta.provider` | `string \| null` | 路由模型 provider（如 `openrouter/openai/sglang`） |
+| `meta.model` | `string \| null` | 路由模型名 |
+| `meta.finish_reason` | `string \| null` | LLM 返回 finish_reason |
+| `meta.has_tool_call` | `bool` | 本次是否产生 tool_call |
+| `meta.tool_whitelist` | `string[]` | 仅 `include_debug=true` 时返回 |
+| `meta.selected_tool` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_call_id` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_args_raw` | `string \| null` | 仅 `include_debug=true` 时返回 |
+| `meta.tool_args_invalid` | `bool` | 仅 `include_debug=true` 时返回 |
+
+- 关键行为（当前实现）：
+  - 无工具调用：返回 `200`，`result.matched=false`，`message="未识别到可执行的记忆工具"`
+  - Router 选中未知工具：返回 `200`，`message="router_selected_unknown_tool"`
+  - Router 返回无效参数：返回 `200`，`message="router_returned_invalid_tool_args"`
+  - 路由模型选择优先级：`memory.llm.agentic_router`（`modules/memory/config/memory.config.yaml`） -> `memory.llm.text` 回退；环境变量 `MEMORY_AGENTIC_ROUTER_PROVIDER/MEMORY_AGENTIC_ROUTER_MODEL/MEMORY_AGENTIC_ROUTER_BASE_URL` 可覆盖
+  - `query` 空白：返回 `400 missing_query`
+  - Router 不可用（未配置可用模型凭据或调用失败）：返回 `503 agentic_router_unavailable`
 
 ---
 
@@ -1157,9 +2048,9 @@ curl -sS "http://127.0.0.1:8000/retrieval/dialog/v2" \
 | 400 | 参数/缺 header | 修参数；开发环境缺 `X-Tenant-ID` 直接补上 |
 | 401 | 鉴权/签名失败 | 检查 token、tenant、签名 ts/secret、时钟偏移 |
 | 402 | 配额超限 | 降低请求频率/缩小 topk，或升级套餐 |
-| 403 | 权限不足 | 检查 JWT scopes 是否具备 `memory.read/write/admin` |
+| 403 | 权限不足 | 检查 JWT scopes 是否具备 `memory.read/write/clear/admin` |
 | 404 | 资源不存在 | 检查 id 是否属于当前 tenant |
-| 409 | 安全策略冲突 | 需要 `confirm=true` 或调整操作（避免误删/误写） |
+| 409 | 安全策略冲突 | 需要 `confirm=true`、避免重复 clear，或调整操作（如 `tenant_clear_in_progress`） |
 | 413 | 请求体过大 | 减小 payload（对话建议按 turn 分批） |
 | 422 | schema 校验失败 | 对齐字段类型/枚举值（常见于 graph upsert） |
 | 429 | 限流 | 按 `Retry-After` 退避重试 |

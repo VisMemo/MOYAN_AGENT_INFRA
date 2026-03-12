@@ -193,3 +193,68 @@ def test_session_write_publishes_graph_vector_ids() -> None:
         assert str(ev_vec_id) in [str(x) for x in entry_ids]
 
     asyncio.run(_run())
+
+
+def test_session_write_consumes_llm_participants_and_mentions_in_mainline() -> None:
+    async def _run() -> None:
+        vec = InMemVectorStore()
+        graph = InMemGraphStore()
+        audit = AuditStore()
+        svc = MemoryService(vec, graph, audit)
+        store = _GraphServiceCapturingStore(svc)
+
+        turns = [
+            {"dia_id": "D1:1", "speaker": "Alice", "text": "I met Bob today at lunch.", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
+            {"dia_id": "D1:2", "speaker": "Assistant", "text": "Okay.", "timestamp_iso": "2025-01-01T00:01:00+00:00"},
+        ]
+
+        def _extractor(_turns: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+            return {
+                "events": [
+                    {
+                        "summary": "Alice met Bob at lunch.",
+                        "source_turn_ids": ["D1:1"],
+                        "event_confidence": 0.9,
+                        "evidence_confidence": 0.9,
+                        "participants": ["Alice", "Bob"],
+                    }
+                ],
+                "knowledge": [
+                    {
+                        "op": "ADD",
+                        "type": "fact",
+                        "statement": "Bob asked Alice to share updates with Carol.",
+                        "source_sample_id": "sess-mention-mainline",
+                        "source_turn_ids": ["D1:1"],
+                        "mentions": ["Bob", "Carol"],
+                    }
+                ],
+            }
+
+        r = await session_write(
+            store,
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            session_id="sess-mention-mainline",
+            turns=turns,
+            extract=True,
+            tkg_extractor=_extractor,
+            graph_policy="require",
+        )
+
+        assert r["status"] == "ok"
+        assert store.graph_reqs
+        req = store.graph_reqs[-1]
+        bob_entities = [ent for ent in req.entities if getattr(ent, "name", None) == "Bob"]
+        carol_entities = [ent for ent in req.entities if getattr(ent, "name", None) == "Carol"]
+        assert bob_entities, "expected participant/mention entity for Bob"
+        assert carol_entities, "expected fact mention entity for Carol"
+        bob_id = str(bob_entities[0].id)
+        carol_id = str(carol_entities[0].id)
+
+        assert any(e.rel_type == "INVOLVES" and str(e.dst_id) == bob_id and str(e.src_type) == "Event" for e in req.edges)
+        assert any(e.rel_type == "MENTIONS" and str(e.src_type) == "Knowledge" and str(e.dst_id) == bob_id for e in req.edges)
+        assert any(e.rel_type == "MENTIONS" and str(e.src_type) == "Knowledge" and str(e.dst_id) == carol_id for e in req.edges)
+        assert "mention_entity" not in dict(r.get("trace") or {})
+
+    asyncio.run(_run())

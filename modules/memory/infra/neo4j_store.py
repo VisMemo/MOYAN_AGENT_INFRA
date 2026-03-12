@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Callable, Iterable
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from modules.memory.contracts.memory_models import MemoryEntry, Edge
 from modules.memory.contracts.graph_models import (
     MediaSegment,
@@ -126,9 +126,16 @@ class Neo4jStore:
                     "CREATE CONSTRAINT utterance_id IF NOT EXISTS FOR (n:UtteranceEvidence) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT region_id IF NOT EXISTS FOR (n:SpatioTemporalRegion) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT state_id IF NOT EXISTS FOR (n:State) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
+                    "CREATE CONSTRAINT pending_state_id IF NOT EXISTS FOR (n:PendingState) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT knowledge_id IF NOT EXISTS FOR (n:Knowledge) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE CONSTRAINT pending_equiv_id IF NOT EXISTS FOR (n:PendingEquiv) REQUIRE (n.tenant_id, n.id) IS UNIQUE",
                     "CREATE INDEX media_segment_tenant_time IF NOT EXISTS FOR (n:MediaSegment) ON (n.tenant_id, n.source_id, n.t_media_start, n.t_media_end)",
+                    "CREATE INDEX state_subject_property IF NOT EXISTS FOR (n:State) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE INDEX pending_state_subject_property IF NOT EXISTS FOR (n:PendingState) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE CONSTRAINT state_key_unique IF NOT EXISTS FOR (n:StateKey) REQUIRE (n.tenant_id, n.subject_id, n.property) IS UNIQUE",
+                    "CREATE INDEX state_key_subject_property IF NOT EXISTS FOR (n:StateKey) ON (n.tenant_id, n.subject_id, n.property)",
+                    "CREATE INDEX event_topic_id IF NOT EXISTS FOR (n:Event) ON (n.tenant_id, n.topic_id)",
+                    "CREATE INDEX event_topic_path IF NOT EXISTS FOR (n:Event) ON (n.tenant_id, n.topic_path)",
                     f"CREATE CONSTRAINT memory_node_id IF NOT EXISTS FOR (n:{MEMORY_NODE_LABEL}) REQUIRE n.id IS UNIQUE",
                     # P0: Graph-first retrieval wants fast text lookup. Best-effort fulltext indexes (Neo4j 5 syntax).
                     "CREATE FULLTEXT INDEX tkg_event_summary_v1 IF NOT EXISTS FOR (n:Event) ON EACH [n.summary]",
@@ -453,6 +460,7 @@ class Neo4jStore:
                         "TEMPORALLY_CONTAINS": ("TimeSlice", "Event"),
                         "SPATIALLY_CONTAINS": ("SpatioTemporalRegion", "Entity"),
                         "HAS_STATE": ("Entity", "State"),
+                        "TRANSITIONS_TO": ("State", "State"),
                         "DERIVED_FROM": ("Knowledge", "Event"),
                         "EQUIV": ("Entity", "Entity"),
                     }
@@ -529,7 +537,6 @@ class Neo4jStore:
             return []
         if not self._driver:
             return []
-
         filters = ["s.tenant_id = $tenant"]
         params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
         if source_id:
@@ -562,6 +569,647 @@ class Neo4jStore:
         except Exception:
             return []
 
+    async def apply_state_update(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        value: str,
+        valid_from: Optional[datetime] = None,
+        raw_value: Optional[str] = None,
+        confidence: Optional[float] = None,
+        source_event_id: Optional[str] = None,
+        user_id: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        status: Optional[str] = None,
+        pending_reason: Optional[str] = None,
+        extractor_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._apply_state_update_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            value=value,
+            valid_from=valid_from,
+            raw_value=raw_value,
+            confidence=confidence,
+            source_event_id=source_event_id,
+            user_id=user_id,
+            memory_domain=memory_domain,
+            status=status,
+            pending_reason=pending_reason,
+            extractor_version=extractor_version,
+        )
+
+    def _apply_state_update_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        value: str,
+        valid_from: Optional[datetime] = None,
+        raw_value: Optional[str] = None,
+        confidence: Optional[float] = None,
+        source_event_id: Optional[str] = None,
+        user_id: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        status: Optional[str] = None,
+        pending_reason: Optional[str] = None,
+        extractor_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        import uuid
+
+        if not self._driver:
+            return {"status": "skipped", "applied": False}
+
+        def _coerce_dt(dt: Optional[datetime]) -> datetime:
+            if dt is None:
+                return datetime.now(self._tz_utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=self._tz_utc)
+            return dt.astimezone(self._tz_utc)
+
+        t = _coerce_dt(valid_from)
+        t_minus = t - timedelta(milliseconds=1)
+        now = datetime.now(self._tz_utc)
+        state_id = f"state::{subject_id}::{property}::{int(t.timestamp()*1000)}::{uuid.uuid4().hex[:6]}"
+        pending_id = f"pstate::{subject_id}::{property}::{int(t.timestamp()*1000)}::{uuid.uuid4().hex[:6]}"
+
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                tx = sess.begin_transaction()
+                if status == "pending" or pending_reason:
+                    tx.run(
+                        "MERGE (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "SET k.updated_at = $now, k.lock = coalesce(k.lock, 0) + 1 ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        now=now,
+                    )
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (p:PendingState {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, source_event_id: $source_event_id, "
+                        "extractor_version: $extractor_version, status: $status, pending_reason: $pending_reason, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=pending_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status=status or "pending",
+                        pending_reason=pending_reason or "manual",
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_PENDING_STATE]->(p) "
+                        "MERGE (k)-[:PENDING]->(p) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=pending_id,
+                    )
+                    tx.commit()
+                    return {"status": "pending", "pending": True, "pending_id": pending_id, "applied": False}
+                tx.run(
+                    "MERGE (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "SET k.updated_at = $now, k.lock = coalesce(k.lock, 0) + 1 ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    now=now,
+                )
+                cur = tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "RETURN cur.id AS id, cur.value AS value, cur.valid_from AS valid_from",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                ).single()
+
+                if not cur:
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (s:State {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, valid_to: null, last_seen_at: $t, "
+                        "source_event_id: $source_event_id, extractor_version: $extractor_version, status: $status, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=state_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status=status,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_STATE]->(s) "
+                        "MERGE (k)-[:HAS_STATE]->(s) "
+                        "MERGE (k)-[:CURRENT]->(s) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=state_id,
+                    )
+                    tx.commit()
+                    return {"status": "created", "state_id": state_id, "applied": True}
+
+                cur_valid_from = cur.get("valid_from")
+                if cur_valid_from and t < cur_valid_from:
+                    tx.run(
+                        "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                    )
+                    tx.run(
+                        "CREATE (p:PendingState {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                        "raw_value: $raw_value, confidence: $confidence, valid_from: $t, source_event_id: $source_event_id, "
+                        "extractor_version: $extractor_version, status: $status, pending_reason: $pending_reason, "
+                        "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                        id=pending_id,
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        value=value,
+                        raw_value=raw_value,
+                        confidence=confidence,
+                        t=t,
+                        source_event_id=source_event_id,
+                        extractor_version=extractor_version,
+                        status="pending",
+                        pending_reason="out_of_order",
+                        user_id=user_id,
+                        memory_domain=memory_domain,
+                        now=now,
+                    )
+                    tx.run(
+                        "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                        "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                        "MERGE (e)-[:HAS_PENDING_STATE]->(p) "
+                        "MERGE (k)-[:PENDING]->(p) ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        id=pending_id,
+                    )
+                    tx.commit()
+                    return {
+                        "status": "pending",
+                        "pending": True,
+                        "pending_id": pending_id,
+                        "reason": "out_of_order",
+                        "applied": False,
+                    }
+
+                if str(cur.get("value")) == str(value):
+                    tx.run(
+                        "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                        "SET cur.last_seen_at = $t, cur.updated_at = $now ",
+                        tenant=tenant_id,
+                        subject=subject_id,
+                        prop=property,
+                        t=t,
+                        now=now,
+                    )
+                    tx.commit()
+                    return {"status": "touched", "state_id": cur.get("id"), "applied": True}
+
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "SET cur.valid_to = $t_minus, cur.updated_at = $now ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    t_minus=t_minus,
+                    now=now,
+                )
+                tx.run(
+                    "CREATE (s:State {id: $id, tenant_id: $tenant, subject_id: $subject, property: $prop, value: $value, "
+                    "raw_value: $raw_value, confidence: $confidence, valid_from: $t, valid_to: null, last_seen_at: $t, "
+                    "source_event_id: $source_event_id, extractor_version: $extractor_version, status: $status, "
+                    "user_id: $user_id, memory_domain: $memory_domain, created_at: $now, updated_at: $now}) ",
+                    id=state_id,
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    value=value,
+                    raw_value=raw_value,
+                    confidence=confidence,
+                    t=t,
+                    source_event_id=source_event_id,
+                    extractor_version=extractor_version,
+                    status=status,
+                    user_id=user_id,
+                    memory_domain=memory_domain,
+                    now=now,
+                )
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(cur:State) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "MERGE (cur)-[r:TRANSITIONS_TO]->(s) "
+                    "SET r.at = $t "
+                    "SET r.by_event_id = coalesce($source_event_id, r.by_event_id) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                    t=t,
+                    source_event_id=source_event_id,
+                )
+                tx.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[r:CURRENT]->(cur:State) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "DELETE r "
+                    "MERGE (k)-[:CURRENT]->(s) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                )
+                tx.run(
+                    "MERGE (e:Entity {tenant_id: $tenant, id: $subject}) "
+                    "SET e.user_id = coalesce(e.user_id, $user_id), e.memory_domain = coalesce(e.memory_domain, $memory_domain) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    user_id=user_id,
+                    memory_domain=memory_domain,
+                )
+                tx.run(
+                    "MATCH (e:Entity {tenant_id: $tenant, id: $subject}) "
+                    "MATCH (s:State {tenant_id: $tenant, id: $id}) "
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "MERGE (e)-[:HAS_STATE]->(s) "
+                    "MERGE (k)-[:HAS_STATE]->(s) ",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    id=state_id,
+                )
+                tx.commit()
+                return {"status": "updated", "state_id": state_id, "previous_state_id": cur.get("id"), "applied": True}
+        except Exception as exc:
+            try:
+                self._logger.error("neo4j.apply_state_update.failed", extra={"status": "error", "reason": str(exc)})
+            except Exception:
+                pass
+            return {"status": "error", "applied": False, "error": str(exc)}
+
+    async def get_current_state(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_current_state_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+        )
+
+    def _get_current_state_sync(self, *, tenant_id: str, subject_id: str, property: str) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (k:StateKey {tenant_id: $tenant, subject_id: $subject, property: $prop})-[:CURRENT]->(s:State) "
+                    "RETURN s AS state LIMIT 1",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("state")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                return props
+        except Exception:
+            return None
+
+    async def get_state_at_time(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        t: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_state_at_time_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            t=t,
+        )
+
+    def _get_state_at_time_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        t: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            tt = t
+            if tt.tzinfo is None:
+                tt = tt.replace(tzinfo=self._tz_utc)
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (s:State {tenant_id: $tenant, subject_id: $subject, property: $prop}) "
+                    "WHERE s.valid_from <= $t AND (s.valid_to IS NULL OR s.valid_to > $t) "
+                    "RETURN s AS state ORDER BY s.valid_from DESC LIMIT 1",
+                    tenant=tenant_id,
+                    subject=subject_id,
+                    prop=property,
+                    t=tt,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("state")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                return props
+        except Exception:
+            return None
+
+    async def get_state_changes(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 200,
+        order: str = "asc",
+    ) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_state_changes_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            start=start,
+            end=end,
+            limit=limit,
+            order=order,
+        )
+
+    def _get_state_changes_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: str,
+        property: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 200,
+        order: str = "asc",
+    ) -> List[Dict[str, Any]]:
+        if not self._driver:
+            return []
+        try:
+            st = start
+            if st and st.tzinfo is None:
+                st = st.replace(tzinfo=self._tz_utc)
+            ed = end
+            if ed and ed.tzinfo is None:
+                ed = ed.replace(tzinfo=self._tz_utc)
+            filters = [
+                "s.tenant_id = $tenant",
+                "s.subject_id = $subject",
+                "s.property = $prop",
+            ]
+            params: Dict[str, Any] = {
+                "tenant": tenant_id,
+                "subject": subject_id,
+                "prop": property,
+                "limit": int(limit),
+            }
+            if st is not None:
+                filters.append("s.valid_from >= $start")
+                params["start"] = st
+            if ed is not None:
+                filters.append("s.valid_from <= $end")
+                params["end"] = ed
+            order_dir = "DESC" if str(order).lower().startswith("desc") else "ASC"
+            cypher = (
+                "MATCH (s:State) WHERE " + " AND ".join(filters) +
+                f" RETURN s AS state ORDER BY s.valid_from {order_dir} LIMIT $limit"
+            )
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, **params)
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    node = row.get("state")
+                    if not node:
+                        continue
+                    props = dict(node)
+                    props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                    props["valid_to"] = self._dt_to_iso(props.get("valid_to"))
+                    props["last_seen_at"] = self._dt_to_iso(props.get("last_seen_at"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def get_pending_state(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._get_pending_state_sync,
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+        )
+
+    def _get_pending_state_sync(self, *, tenant_id: str, pending_id: str) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) RETURN p AS pending LIMIT 1",
+                    tenant=tenant_id,
+                    id=pending_id,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("pending")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                return props
+        except Exception:
+            return None
+
+    async def list_pending_states(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: Optional[str] = None,
+        property: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._list_pending_states_sync,
+            tenant_id=tenant_id,
+            subject_id=subject_id,
+            property=property,
+            status=status,
+            limit=limit,
+        )
+
+    def _list_pending_states_sync(
+        self,
+        *,
+        tenant_id: str,
+        subject_id: Optional[str] = None,
+        property: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        if not self._driver:
+            return []
+        try:
+            filters = ["p.tenant_id = $tenant"]
+            params: Dict[str, Any] = {"tenant": tenant_id, "limit": int(limit)}
+            if subject_id:
+                filters.append("p.subject_id = $subject")
+                params["subject"] = subject_id
+            if property:
+                filters.append("p.property = $prop")
+                params["prop"] = property
+            if status:
+                filters.append("p.status = $status")
+                params["status"] = status
+            cypher = (
+                "MATCH (p:PendingState) WHERE " + " AND ".join(filters) +
+                " RETURN p AS pending ORDER BY p.created_at DESC LIMIT $limit"
+            )
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, **params)
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    node = row.get("pending")
+                    if not node:
+                        continue
+                    props = dict(node)
+                    props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def update_pending_state_status(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        status: str,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._update_pending_state_status_sync,
+            tenant_id=tenant_id,
+            pending_id=pending_id,
+            status=status,
+            note=note,
+        )
+
+    def _update_pending_state_status_sync(
+        self,
+        *,
+        tenant_id: str,
+        pending_id: str,
+        status: str,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._driver:
+            return None
+        try:
+            now = datetime.now(self._tz_utc)
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    "MATCH (p:PendingState {tenant_id: $tenant, id: $id}) "
+                    "SET p.status = $status, p.resolution_note = $note, p.resolved_at = $now, p.updated_at = $now "
+                    "RETURN p AS pending",
+                    tenant=tenant_id,
+                    id=pending_id,
+                    status=status,
+                    note=note,
+                    now=now,
+                ).single()
+                if not row:
+                    return None
+                node = row.get("pending")
+                if not node:
+                    return None
+                props = dict(node)
+                props["valid_from"] = self._dt_to_iso(props.get("valid_from"))
+                return props
+        except Exception:
+            return None
+
 
     def _dt_to_iso(self, val: Any) -> Optional[str]:
         try:
@@ -591,6 +1239,8 @@ class Neo4jStore:
         relation: Optional[str] = None,
         layer: Optional[str] = None,
         status: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         import time as _t
@@ -600,10 +1250,17 @@ class Neo4jStore:
         if not self._driver:
             return []
 
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
         cypher = """
 MATCH (ev:Event {tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
 OPTIONAL MATCH (ev)-[:SUMMARIZES]->(seg:MediaSegment {tenant_id: $tenant})
   WHERE (seg.expires_at IS NULL OR seg.expires_at > datetime())
     AND (seg.published IS NULL OR seg.published = true)
@@ -652,6 +1309,8 @@ LIMIT $limit
                     relation=relation,
                     layer=layer,
                     status=status,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
                     limit=int(limit),
                 )
                 rows_list = list(rows)
@@ -709,6 +1368,189 @@ LIMIT $limit
         except Exception as e:
             self._logger.error(f"query_events failed: {e}", exc_info=True)
             return []
+
+    async def query_events_by_topic(
+        self,
+        *,
+        tenant_id: str,
+        topic_id: Optional[str] = None,
+        topic_path: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        keywords: Optional[List[str]] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        topic_id = str(topic_id or "").strip() or None
+        topic_path = str(topic_path or "").strip() or None
+        if not topic_id and not topic_path and not tags and not keywords:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($topic_id IS NULL OR ev.topic_id = $topic_id)
+  AND ($topic_path IS NULL OR (ev.topic_path IS NOT NULL AND ev.topic_path STARTS WITH $topic_path))
+  AND ($tags IS NULL OR ANY(t IN coalesce(ev.tags, []) WHERE t IN $tags))
+  AND ($keywords IS NULL OR ANY(k IN coalesce(ev.keywords, []) WHERE k IN $keywords))
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+RETURN ev AS event
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    topic_id=topic_id,
+                    topic_path=topic_path,
+                    tags=list(tags) if tags else None,
+                    keywords=list(keywords) if keywords else None,
+                    start=start_iso,
+                    end=end_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    limit=int(limit),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ev = row.get("event")
+                    if not ev:
+                        continue
+                    props = dict(ev)
+                    props["t_abs_start"] = self._dt_to_iso(props.get("t_abs_start"))
+                    props["t_abs_end"] = self._dt_to_iso(props.get("t_abs_end"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def query_events_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        event_ids: List[str],
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        ids = [str(x) for x in (event_ids or []) if str(x).strip()]
+        if not ids:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE ev.id IN $event_ids
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+RETURN ev AS event
+ORDER BY coalesce(ev.t_abs_start, datetime({epochMillis: 0})) ASC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    event_ids=ids,
+                    start=start_iso,
+                    end=end_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    limit=int(limit),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ev = row.get("event")
+                    if not ev:
+                        continue
+                    props = dict(ev)
+                    props["t_abs_start"] = self._dt_to_iso(props.get("t_abs_start"))
+                    props["t_abs_end"] = self._dt_to_iso(props.get("t_abs_end"))
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def query_event_id_by_logical_id(
+        self,
+        *,
+        tenant_id: str,
+        logical_event_id: str,
+    ) -> Optional[str]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return None
+        if not self._driver:
+            return None
+
+        logical_id = str(logical_event_id or "").strip()
+        if not logical_id:
+            return None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant, logical_event_id: $logical_event_id})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+RETURN ev.id AS event_id
+ORDER BY coalesce(ev.updated_at, ev.created_at, datetime({epochMillis: 0})) DESC
+LIMIT 1
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    logical_event_id=logical_id,
+                ).single()
+                if not row:
+                    return None
+                event_id = str(row.get("event_id") or "").strip()
+                return event_id or None
+        except Exception:
+            return None
 
     async def search_event_candidates(
         self,
@@ -982,6 +1824,8 @@ LIMIT $limit
         tenant_id: str,
         name: str,
         entity_type: Optional[str] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
         """Resolve entities by name/alias using fulltext (preferred) with CONTAINS fallback."""
@@ -997,6 +1841,10 @@ LIMIT $limit
             return []
         bounded_limit = max(1, min(int(limit), 200))
         etype = str(entity_type).strip() if entity_type is not None else None
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
 
         def _rows_to_hits(rows: Iterable[Any], *, matched: str) -> List[Dict[str, Any]]:
             hits: List[Dict[str, Any]] = []
@@ -1026,11 +1874,21 @@ WITH node AS ent, score
 WHERE ent.tenant_id = $tenant
   AND (ent.published IS NULL OR ent.published = true)
   AND ($etype IS NULL OR toLower(ent.type) = toLower($etype))
+  AND ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN coalesce(ent.user_id, []) WHERE u IN $uids))
 RETURN ent AS entity, score AS score
 ORDER BY score DESC
 LIMIT $limit
 """
-            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            rows = sess.run(
+                cypher,
+                tenant=tenant_id,
+                q=q,
+                etype=etype,
+                domain=memory_domain,
+                uids=user_ids_norm,
+                limit=bounded_limit,
+            )
             return _rows_to_hits(rows, matched="fulltext")
 
         def _query_contains(sess) -> List[Dict[str, Any]]:  # type: ignore[no-untyped-def]
@@ -1038,12 +1896,22 @@ LIMIT $limit
 MATCH (ent:Entity {tenant_id: $tenant})
 WHERE ($etype IS NULL OR toLower(ent.type) = toLower($etype))
   AND (ent.published IS NULL OR ent.published = true)
+  AND ($domain IS NULL OR ent.memory_domain = $domain)
+  AND ($uids IS NULL OR ANY(u IN coalesce(ent.user_id, []) WHERE u IN $uids))
   AND toLower(coalesce(ent.name, ent.manual_name, ent.cluster_label, "")) CONTAINS toLower($q)
 RETURN ent AS entity, 1.0 AS score
 ORDER BY coalesce(ent.updated_at, ent.created_at, datetime({epochMillis: 0})) DESC
 LIMIT $limit
 """
-            rows = sess.run(cypher, tenant=tenant_id, q=q, etype=etype, limit=bounded_limit)
+            rows = sess.run(
+                cypher,
+                tenant=tenant_id,
+                q=q,
+                etype=etype,
+                domain=memory_domain,
+                uids=user_ids_norm,
+                limit=bounded_limit,
+            )
             return _rows_to_hits(rows, matched="contains")
 
         try:
@@ -1055,6 +1923,564 @@ LIMIT $limit
                 except Exception:
                     pass
                 return _query_contains(sess)
+        except Exception:
+            return []
+
+    async def query_entities_by_ids(
+        self,
+        *,
+        tenant_id: str,
+        entity_ids: List[str],
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        ids = [str(x).strip() for x in (entity_ids or []) if str(x).strip()]
+        if not ids:
+            return []
+        bounded_limit = max(1, min(int(limit), 500))
+        user_ids_norm = [str(x).strip() for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE ent.id IN $ids
+  AND (ent.published IS NULL OR ent.published = true)
+  AND ($memory_domain IS NULL OR ent.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(u IN coalesce(ent.user_id, []) WHERE u IN $user_ids))
+RETURN ent AS entity
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    ids=ids,
+                    user_ids=user_ids_norm,
+                    memory_domain=domain,
+                    limit=bounded_limit,
+                )
+                hits: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    ent_id = props.get("id")
+                    if not ent_id:
+                        continue
+                    if not props.get("name"):
+                        props["name"] = props.get("manual_name") or props.get("cluster_label")
+                    hits.append(props)
+
+                by_id: Dict[str, Dict[str, Any]] = {}
+                for item in hits:
+                    eid = str(item.get("id") or "").strip()
+                    if eid:
+                        by_id.setdefault(eid, item)
+                ordered: List[Dict[str, Any]] = []
+                for cid in ids:
+                    item = by_id.get(cid)
+                    if item and item not in ordered:
+                        ordered.append(item)
+                return ordered[:bounded_limit]
+        except Exception:
+            return []
+
+    async def query_entities_overview(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = str(query or "").strip().lower() or None
+        etype = str(entity_type or "").strip() or None
+        start_iso = self._dt_to_iso(mentioned_since)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE (ent.published IS NULL OR ent.published = true)
+  AND ($type IS NULL OR ent.type = $type)
+  AND (
+    $q IS NULL OR
+    toLower(coalesce(ent.name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.manual_name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.cluster_label, '')) CONTAINS $q
+  )
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ent,
+     count(DISTINCT ev) AS mention_count,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE mention_count > 0
+RETURN ent AS entity, mention_count, first_ts, last_ts
+ORDER BY last_ts DESC, mention_count DESC
+SKIP $offset
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    type=etype,
+                    q=q,
+                    start=start_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    offset=max(0, int(offset)),
+                    limit=max(1, int(limit)),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    out.append(
+                        {
+                            "entity": props,
+                            "mention_count": int(row.get("mention_count") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_entities_overview_count(
+        self,
+        *,
+        tenant_id: str,
+        entity_type: Optional[str] = None,
+        query: Optional[str] = None,
+        mentioned_since: Optional[datetime] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return 0
+        if not self._driver:
+            return 0
+
+        q = str(query or "").strip().lower() or None
+        etype = str(entity_type or "").strip() or None
+        start_iso = self._dt_to_iso(mentioned_since)
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+
+        cypher = """
+MATCH (ent:Entity {tenant_id: $tenant})
+WHERE (ent.published IS NULL OR ent.published = true)
+  AND ($type IS NULL OR ent.type = $type)
+  AND (
+    $q IS NULL OR
+    toLower(coalesce(ent.name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.manual_name, '')) CONTAINS $q OR
+    toLower(coalesce(ent.cluster_label, '')) CONTAINS $q
+  )
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ent, count(DISTINCT ev) AS mention_count
+WHERE mention_count > 0
+RETURN count(DISTINCT ent) AS total
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    type=etype,
+                    q=q,
+                    start=start_iso,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                )
+                row = rows.single()
+                return int(row.get("total") or 0) if row else 0
+        except Exception:
+            return 0
+
+    async def query_topics_overview(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        q = str(query or "").strip().lower() or None
+        parent = str(parent_path or "").strip() or None
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+        min_events_val = int(min_events) if min_events is not None else None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (ev.topic_path IS NOT NULL AND ev.topic_path <> '')
+  AND ($q IS NULL OR toLower(ev.topic_path) CONTAINS $q)
+  AND ($parent IS NULL OR ev.topic_path STARTS WITH $parent)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ev.topic_path AS topic_path,
+     count(DISTINCT ev) AS event_count,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE ($min_events IS NULL OR event_count >= $min_events)
+RETURN topic_path, event_count, first_ts, last_ts
+ORDER BY last_ts DESC, event_count DESC
+SKIP $offset
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    q=q,
+                    parent=parent,
+                    min_events=min_events_val,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                    offset=max(0, int(offset)),
+                    limit=max(1, int(limit)),
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    out.append(
+                        {
+                            "topic_path": row.get("topic_path"),
+                            "event_count": int(row.get("event_count") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_topics_overview_count(
+        self,
+        *,
+        tenant_id: str,
+        query: Optional[str] = None,
+        parent_path: Optional[str] = None,
+        min_events: Optional[int] = None,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
+    ) -> int:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return 0
+        if not self._driver:
+            return 0
+
+        q = str(query or "").strip().lower() or None
+        parent = str(parent_path or "").strip() or None
+        user_ids_norm = [str(x) for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
+        min_events_val = int(min_events) if min_events is not None else None
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (ev.topic_path IS NOT NULL AND ev.topic_path <> '')
+  AND ($q IS NULL OR toLower(ev.topic_path) CONTAINS $q)
+  AND ($parent IS NULL OR ev.topic_path STARTS WITH $parent)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
+WITH ev.topic_path AS topic_path,
+     count(DISTINCT ev) AS event_count
+WHERE ($min_events IS NULL OR event_count >= $min_events)
+RETURN count(DISTINCT topic_path) AS total
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=str(tenant_id),
+                    q=q,
+                    parent=parent,
+                    min_events=min_events_val,
+                    user_ids=list(user_ids_norm) if user_ids_norm else None,
+                    memory_domain=memory_domain,
+                )
+                row = rows.single()
+                return int(row.get("total") or 0) if row else 0
+        except Exception:
+            return 0
+
+    async def query_entity_detail(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+    ) -> Dict[str, Any]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {}
+        if not self._driver:
+            return {}
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return {}
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+WHERE (ent.expires_at IS NULL OR ent.expires_at > datetime())
+  AND (ent.published IS NULL OR ent.published = true)
+RETURN ent AS entity
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, entity_id=eid).single()
+                if not row:
+                    return {}
+                ent = row.get("entity")
+                if not ent:
+                    return {}
+                props = dict(ent)
+                for key in ("created_at", "updated_at", "expires_at"):
+                    if key in props:
+                        props[key] = self._dt_to_iso(props.get(key))
+                return props
+        except Exception:
+            return {}
+
+    async def query_entity_knowledge(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (k:Knowledge {tenant_id: $tenant})-[:STATED_BY]->(ent)
+WHERE (k.expires_at IS NULL OR k.expires_at > datetime())
+  AND (k.published IS NULL OR k.published = true)
+OPTIONAL MATCH (k)-[:DERIVED_FROM]->(ev:Event {tenant_id: $tenant})
+  WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+    AND (ev.published IS NULL OR ev.published = true)
+RETURN k AS knowledge,
+       collect(DISTINCT ev.id) AS event_ids
+ORDER BY coalesce(k.updated_at, k.created_at, datetime({epochMillis: 0})) DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, tenant=tenant_id, entity_id=eid, limit=int(limit))
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    k = row.get("knowledge")
+                    if not k:
+                        continue
+                    props = dict(k)
+                    for key in ("created_at", "updated_at", "expires_at"):
+                        if key in props:
+                            props[key] = self._dt_to_iso(props.get(key))
+                    props["event_ids"] = list(row.get("event_ids") or [])
+                    out.append(props)
+                return out
+        except Exception:
+            return []
+
+    async def query_entity_relations(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (ent)-[r:CO_OCCURS_WITH]-(other:Entity {tenant_id: $tenant})
+WHERE (other.published IS NULL OR other.published = true)
+RETURN other AS entity, r AS rel
+ORDER BY coalesce(r.weight, 0.0) DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(cypher, tenant=tenant_id, entity_id=eid, limit=int(limit))
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    rel = row.get("rel")
+                    props = dict(ent)
+                    out.append(
+                        {
+                            "entity_id": props.get("id"),
+                            "name": props.get("name") or props.get("manual_name") or props.get("cluster_label"),
+                            "type": props.get("type"),
+                            "weight": float(rel.get("weight") or 0.0) if hasattr(rel, "get") else 0.0,
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def query_entity_relations_by_events(
+        self,
+        *,
+        tenant_id: str,
+        entity_id: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return []
+        if not self._driver:
+            return []
+
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return []
+
+        start_iso = self._dt_to_iso(start)
+        end_iso = self._dt_to_iso(end)
+        bounded_limit = max(1, min(int(limit), 200))
+
+        cypher = """
+MATCH (ent:Entity {id: $entity_id, tenant_id: $tenant})
+MATCH (ent)<-[:INVOLVES]-(ev:Event {tenant_id: $tenant})-[:INVOLVES]->(other:Entity {tenant_id: $tenant})
+WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+  AND (other.published IS NULL OR other.published = true)
+  AND other.id <> ent.id
+  AND ($start IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start >= datetime($start)))
+  AND ($end IS NULL OR (ev.t_abs_start IS NOT NULL AND ev.t_abs_start <= datetime($end)))
+WITH other,
+     collect(DISTINCT ev.id) AS event_ids,
+     count(DISTINCT ev) AS strength,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+RETURN other AS entity,
+       event_ids,
+       strength,
+       first_ts,
+       last_ts
+ORDER BY strength DESC
+LIMIT $limit
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                rows = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    entity_id=eid,
+                    start=start_iso,
+                    end=end_iso,
+                    limit=bounded_limit,
+                )
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    ent = row.get("entity")
+                    if not ent:
+                        continue
+                    props = dict(ent)
+                    event_ids = list(row.get("event_ids") or [])
+                    out.append(
+                        {
+                            "entity_id": props.get("id"),
+                            "name": props.get("name") or props.get("manual_name") or props.get("cluster_label"),
+                            "type": props.get("type"),
+                            "strength": int(row.get("strength") or 0),
+                            "first_mentioned": self._dt_to_iso(row.get("first_ts")),
+                            "last_mentioned": self._dt_to_iso(row.get("last_ts")),
+                            "evidence_event_ids": event_ids[:10],
+                        }
+                    )
+                return out
         except Exception:
             return []
 
@@ -1387,6 +2813,8 @@ RETURN ev AS event,
         *,
         tenant_id: str,
         event_id: str,
+        user_ids: Optional[List[str]] = None,
+        memory_domain: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return a structured evidence chain for a given event."""
         import time as _t
@@ -1395,11 +2823,17 @@ RETURN ev AS event,
             return {}
         if not self._driver:
             return {}
+        user_ids_norm = [str(x).strip() for x in (user_ids or []) if str(x).strip()]
+        if not user_ids_norm:
+            user_ids_norm = None
+        memory_domain = str(memory_domain or "").strip() or None
 
         cypher = """
 MATCH (ev:Event {id: $event_id, tenant_id: $tenant})
 WHERE (ev.expires_at IS NULL OR ev.expires_at > datetime())
   AND (ev.published IS NULL OR ev.published = true)
+  AND ($memory_domain IS NULL OR ev.memory_domain = $memory_domain)
+  AND ($user_ids IS NULL OR ANY(x IN coalesce(ev.user_id, []) WHERE x IN $user_ids))
 OPTIONAL MATCH (ev)-[:INVOLVES]->(ent:Entity {tenant_id: $tenant})
   WHERE (ent.published IS NULL OR ent.published = true)
 OPTIONAL MATCH (ev)-[:OCCURS_AT]->(pl:Place {tenant_id: $tenant})
@@ -1440,7 +2874,13 @@ RETURN ev AS event,
 """
         try:
             with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
-                row = sess.run(cypher, tenant=tenant_id, event_id=event_id).single()
+                row = sess.run(
+                    cypher,
+                    tenant=tenant_id,
+                    event_id=event_id,
+                    user_ids=(list(user_ids_norm) if user_ids_norm else None),
+                    memory_domain=memory_domain,
+                ).single()
                 if not row:
                     return {}
                 ev = row.get("event")
@@ -2230,6 +3670,54 @@ RETURN count(*) AS updated
             )
             raise
 
+    async def build_cooccurs_from_events(
+        self,
+        *,
+        tenant_id: str,
+        min_weight: float = 1.0,
+    ) -> Dict[str, int]:
+        """Aggregate CO_OCCURS_WITH weights based on Event co-involvement."""
+
+        import time as _t
+
+        if self._cb_open_until and _t.time() < self._cb_open_until:
+            return {"co_occurs": 0}
+        if not self._driver:
+            return {"co_occurs": 0}
+
+        cypher = """
+MATCH (ev:Event {tenant_id: $tenant})-[:INVOLVES]->(a:Entity {tenant_id: $tenant})
+MATCH (ev)-[:INVOLVES]->(b:Entity {tenant_id: $tenant})
+WHERE a.id < b.id
+  AND (ev.expires_at IS NULL OR ev.expires_at > datetime())
+  AND (ev.published IS NULL OR ev.published = true)
+WITH a, b,
+     count(DISTINCT ev) AS w,
+     min(ev.t_abs_start) AS first_ts,
+     max(ev.t_abs_start) AS last_ts
+WHERE w >= $min_weight
+MERGE (a)-[r:CO_OCCURS_WITH]->(b)
+SET r.tenant_id = $tenant
+SET r.weight = w
+SET r.layer = coalesce(r.layer, 'semantic')
+SET r.kind = 'event'
+SET r.first_seen_at = coalesce(r.first_seen_at, first_ts)
+SET r.last_seen_at = last_ts
+RETURN count(*) AS updated
+"""
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(cypher, tenant=tenant_id, min_weight=float(min_weight)).single()
+                val = row.get("updated") if row else 0
+                return {"co_occurs": int(val or 0)}
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.build_cooccurs.event.error",
+                extra={"event": "neo4j.build_cooccurs.event", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
     async def build_first_meetings(
         self,
         *,
@@ -2345,6 +3833,126 @@ RETURN count(*) AS created
                 exc_info=True,
             )
             return {"nodes": 0, "edges": 0, "dry_run": dry_run}
+
+    async def count_tenant_nodes(self, tenant_id: str) -> int:
+        if not self._driver:
+            return 0
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                row = sess.run(
+                    """
+                    MATCH (n {tenant_id: $tenant})
+                    RETURN count(n) AS total
+                    """,
+                    tenant=tid,
+                ).single()
+                return int((row or {}).get("total", 0) or 0)
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.count_tenant_nodes.error",
+                extra={"event": "neo4j.count_tenant_nodes", "tenant_id": tid, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def count_legacy_memory_nodes_by_ids(self, ids: List[str], *, chunk_size: int = 512) -> int:
+        if not self._driver:
+            return 0
+        item_ids = [str(item).strip() for item in (ids or []) if str(item).strip()]
+        if not item_ids:
+            return 0
+        total = 0
+        chunk = max(1, int(chunk_size))
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                for start in range(0, len(item_ids), chunk):
+                    row = sess.run(
+                        f"""
+                        MATCH (n:{MEMORY_NODE_LABEL})
+                        WHERE n.id IN $ids AND n.tenant_id IS NULL
+                        RETURN count(n) AS total
+                        """,
+                        ids=item_ids[start : start + chunk],
+                    ).single()
+                    total += int((row or {}).get("total", 0) or 0)
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.count_legacy_memory_nodes_by_ids.error",
+                extra={"event": "neo4j.count_legacy_memory_nodes_by_ids", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def purge_legacy_memory_nodes_by_ids(self, ids: List[str], *, chunk_size: int = 512) -> int:
+        if not self._driver:
+            return 0
+        item_ids = [str(item).strip() for item in (ids or []) if str(item).strip()]
+        if not item_ids:
+            return 0
+        total = 0
+        chunk = max(1, int(chunk_size))
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                for start in range(0, len(item_ids), chunk):
+                    row = sess.run(
+                        f"""
+                        MATCH (n:{MEMORY_NODE_LABEL})
+                        WHERE n.id IN $ids AND n.tenant_id IS NULL
+                        WITH collect(n) AS nodes
+                        UNWIND nodes AS n
+                        DETACH DELETE n
+                        RETURN count(n) AS deleted
+                        """,
+                        ids=item_ids[start : start + chunk],
+                    ).single()
+                    total += int((row or {}).get("deleted", 0) or 0)
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_legacy_memory_nodes_by_ids.error",
+                extra={"event": "neo4j.purge_legacy_memory_nodes_by_ids", "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
+
+    async def purge_tenant(self, tenant_id: str, *, batch_size: int = 10_000) -> int:
+        if not self._driver:
+            return 0
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        batch = max(1, int(batch_size))
+        total = 0
+        try:
+            with self._driver.session(database=self._database) as sess:  # type: ignore[attr-defined]
+                while True:
+                    row = sess.run(
+                        """
+                        MATCH (n {tenant_id: $tenant})
+                        WITH collect(n)[0..$batch_size] AS nodes
+                        UNWIND nodes AS n
+                        DETACH DELETE n
+                        RETURN count(n) AS deleted
+                        """,
+                        tenant=tid,
+                        batch_size=batch,
+                    ).single()
+                    deleted = int((row or {}).get("deleted", 0) or 0)
+                    total += deleted
+                    if deleted < batch:
+                        break
+            return total
+        except Exception as exc:
+            self._logger.error(
+                "neo4j.purge_tenant.error",
+                extra={"event": "neo4j.purge_tenant", "tenant_id": tid, "status": "error", "reason": str(exc)},
+                exc_info=True,
+            )
+            raise
 
     async def purge_source(self, *, tenant_id: str, source_id: str, delete_orphan_entities: bool = False) -> Dict[str, int]:
         """Delete all graph nodes related to a specific source_id (demo/testing helper)."""
@@ -2644,6 +4252,7 @@ RETURN count(ev) AS deleted
                     # Merge MemoryEntry projection node (separate from typed TKG graph :Entity label).
                     sess.run(
                         f"MERGE (n:{MEMORY_NODE_LABEL} {{id: $id}}) SET n.kind=$kind, n.modality=$modality, n.text=$text, n.source=$source, n.timestamp=$ts, n.clip_id=$clip, "
+                        "n.tenant_id=CASE WHEN n.tenant_id IS NULL THEN $tenant ELSE n.tenant_id END, "
                         "n.memory_domain=$domain, n.run_id=$run, n.user_id=$uids, n.memory_scope=$scope "
                         # label backfill for node
                         "FOREACH (_ IN CASE WHEN $kind = 'episodic' THEN [1] ELSE [] END | SET n:Episodic) "
@@ -2658,6 +4267,7 @@ RETURN count(ev) AS deleted
                         source=md.get("source"),
                         ts=md.get("timestamp"),
                         clip=md.get("clip_id"),
+                        tenant=md.get("tenant_id"),
                         domain=md.get("memory_domain"),
                         run=md.get("run_id"),
                         uids=md.get("user_id"),
@@ -3204,6 +4814,7 @@ RETURN count(ev) AS deleted
                 "source": md.get("source"),
                 "ts": md.get("timestamp"),
                 "clip": md.get("clip_id"),
+                "tenant": md.get("tenant_id"),
                 "domain": md.get("memory_domain"),
                 "run": md.get("run_id"),
                 "uids": md.get("user_id"),
@@ -3214,7 +4825,8 @@ RETURN count(ev) AS deleted
                 "UNWIND $nodes AS n "
                 f"MERGE (e:{MEMORY_NODE_LABEL} {{id:n.id}}) "
                 "SET e.kind=n.kind, e.modality=n.modality, e.text=n.text, e.source=n.source, "
-                "e.timestamp=n.ts, e.clip_id=n.clip, e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
+                "e.timestamp=n.ts, e.clip_id=n.clip, e.tenant_id=CASE WHEN e.tenant_id IS NULL THEN n.tenant ELSE e.tenant_id END, "
+                "e.memory_domain=n.domain, e.run_id=n.run, e.user_id=n.uids, e.memory_scope=n.scope "
                 # label backfill for each node
                 "FOREACH (_ IN CASE WHEN n.kind = 'episodic' THEN [1] ELSE [] END | SET e:Episodic) "
                 "FOREACH (_ IN CASE WHEN n.kind = 'semantic' AND n.modality = 'image' THEN [1] ELSE [] END | SET e:Image) "

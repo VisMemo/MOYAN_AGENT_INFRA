@@ -447,6 +447,39 @@ class PgIngestJobStore:
                 "cursor_committed": row["cursor_committed"],
             }
 
+    async def count_by_tenant(self, tenant_id: str) -> int:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT COUNT(*) AS count FROM ingest_jobs WHERE tenant_id = $1",
+                str(tenant_id),
+            )
+            return int(row["count"] or 0) if row is not None else 0
+
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            return 0
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                result = await conn.execute(
+                    "DELETE FROM ingest_jobs WHERE tenant_id = $1",
+                    tid,
+                )
+                deleted = int(str(result).split()[-1])
+                await conn.execute(
+                    "DELETE FROM ingest_commit_index_v2 WHERE tenant_id = $1",
+                    tid,
+                )
+                await conn.execute(
+                    """
+                    DELETE FROM ingest_session_state
+                    WHERE session_id NOT IN (SELECT DISTINCT session_id FROM ingest_jobs)
+                    """
+                )
+                return int(deleted)
+
     async def list_jobs_by_status(self, statuses: List[str]) -> List[IngestJobRecord]:
         """List jobs by status."""
         if not statuses:

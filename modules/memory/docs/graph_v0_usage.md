@@ -88,8 +88,10 @@ curl -H "Content-Type: application/json" -H "X-Tenant-ID: t1" \
 
 - 共现聚合  
   `POST /graph/v0/admin/build_cooccurs`  
-  Body: `{"min_weight": 1.0}`  
-  效果：基于 TimeSlice 覆盖聚合 CO_OCCURS_WITH（weight 累加，layer=semantic, kind=timeslice）。
+  Body: `{"min_weight": 1.0, "mode": "timeslice" | "event"}`  
+  效果：  
+  - `mode=timeslice`：基于 TimeSlice 覆盖聚合 CO_OCCURS_WITH（weight 累加，layer=semantic, kind=timeslice）。  
+  - `mode=event`：基于 Event 共现聚合 CO_OCCURS_WITH（weight=事件共现次数，layer=semantic, kind=event）。  
 
 - 身份治理（v0.4 起步）  
   - `POST /graph/v0/admin/equiv/pending`：写入待审等价候选（仅租户注入，需 auth）。

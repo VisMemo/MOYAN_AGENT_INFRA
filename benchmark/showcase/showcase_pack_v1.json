@@ -1,0 +1,465 @@
+{
+  "pack_id": "showcase_pack_v1",
+  "title": "中文时序记忆体验包 V1",
+  "description": "一个为外部体验脚本专门设计的中文多会话记忆包，用来展示偏好更新、时间变更、跨会话整合和多跳问答能力。",
+  "story_background": "故事设定：这份体验包模拟了一位叫 Mia 的用户从 2025 年 1 月到 8 月的 6 次对话。期间她的项目从 Flask 重写为 FastAPI、早餐从咖啡换成茉莉花茶、运动从瑜伽改成骑车、出差地从杭州变为苏州。以下是系统对这些变化的记忆与回答。",
+  "featured_query_ids": [
+    "q03",
+    "q04",
+    "q05",
+    "q08",
+    "q18",
+    "q19"
+  ],
+  "sessions": [
+    {
+      "session_id": "s1",
+      "date_time": "2025-01-08T19:30:00",
+      "turns": [
+        {
+          "speaker": "Mia",
+          "text": "我最近在做一个给客服团队用的内部工具，项目代号叫 Aurora。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "听起来不错。那你平时把供应商联系人都记在哪里？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "现在全都记在 Notion 的一个数据库里，找电话和邮箱都很方便。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你最近是不是还靠咖啡续命？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "是啊，我每天早上都喝一杯冰美式，基本靠它开机。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你不是说三月要去见客户吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "对，三月要去杭州见客户，行程已经先记上了。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你妹妹的生日是不是也快到了？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "对，Lin 的生日是 3 月 18 日，我现在在想要不要送她一支钢笔。"
+        },
+        {
+          "speaker": "Mia",
+          "text": "另外我坐高铁一直更喜欢窗边位，而且我每周二晚上都会去做瑜伽。"
+        }
+      ]
+    },
+    {
+      "session_id": "s2",
+      "date_time": "2025-02-14T20:00:00",
+      "turns": [
+        {
+          "speaker": "Leo",
+          "text": "你前阵子不是胃不太舒服吗，现在怎么样了？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "好多了，医生说我咖啡喝太多有点反酸，所以我早上已经改喝茉莉花茶了。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "那三月去杭州的会面还照旧吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "不去杭州了，客户总部临时改到苏州，所以三月那趟最终是去苏州。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "Aurora 的后端之前不是很早就搭好了吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "原来是 Flask，但这周我们决定重写成 FastAPI，后面扩展会轻松很多。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你还在用 Notion 记所有东西吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "供应商联系人还是放在 Notion，不过关键里程碑我已经迁到 Obsidian 了，Notion 太乱。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你不是最爱窗边位吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "最近发现长途坐窗边更容易头晕，所以之后出远门我都准备改坐靠过道。"
+        }
+      ]
+    },
+    {
+      "session_id": "s3",
+      "date_time": "2025-03-22T18:40:00",
+      "turns": [
+        {
+          "speaker": "Leo",
+          "text": "苏州那趟出差回来了吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "回来了，苏州那趟挺顺利，BlueRiver 已经口头同意先做一个 Aurora pilot。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "Lin 生日最后送了什么？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "我最后送了她一支钢笔，还附了一张手写明信片。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你家猫 Sesame 最近怎么样？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "去看兽医后发现 Sesame 对三文鱼过敏，所以现在只能吃鸭肉配方猫粮。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "那你每周二的瑜伽还在坚持吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "二月开始就停了，我现在改成周日早上沿河骑车。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你出差的报销票据都收好了吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "都收好了，我把苏州出差的收据放进了第二层抽屉里的黄色文件夹。"
+        }
+      ]
+    },
+    {
+      "session_id": "s4",
+      "date_time": "2025-05-09T16:30:00",
+      "turns": [
+        {
+          "speaker": "Leo",
+          "text": "Aurora 的演示准备得怎么样了？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "演示定在 5 月 22 日下午，我这周都在为那天做准备。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "展位物料定了吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "定了，绿色横幅上会印 Aurora Assist。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "上线清单有人帮你把过了吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "我的导师 Chen 已经帮我过了一遍 launch checklist。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你们不是每周四下午开 one-on-one 吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "因为要准备 demo，那场 one-on-one 改到周五上午了。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "我怕自己又记混了，关键里程碑现在还是在 Obsidian 吧？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "对，里程碑在 Obsidian，供应商联系人还在 Notion。"
+        }
+      ]
+    },
+    {
+      "session_id": "s5",
+      "date_time": "2025-07-02T19:10:00",
+      "turns": [
+        {
+          "speaker": "Leo",
+          "text": "BlueRiver 那个 pilot 后来怎么样？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "BlueRiver 续了，而且把 Aurora 的使用范围从客服扩到 onboarding 了。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你们九月团建不是想去厦门吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "后来改成青岛了，大家想去一个更凉快的地方。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你现在早上还是喝咖啡吗？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "早上还是以茉莉花茶为主，咖啡只是偶尔喝一下。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "你现在坐车还是坚持靠过道？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "对，靠过道已经成固定选择了。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "周末运动有没有断掉？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "没有，周日早上骑车这件事我一直还在坚持。"
+        }
+      ]
+    },
+    {
+      "session_id": "s6",
+      "date_time": "2025-08-18T21:00:00",
+      "turns": [
+        {
+          "speaker": "Leo",
+          "text": "如果现在有人问供应商电话，应该去哪里找？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "供应商联系信息还是去 Notion 找，不在 Obsidian。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "那 Obsidian 里装的是什么？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "Obsidian 里主要是项目里程碑和推进笔记。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "我还是很好奇，你为什么彻底放弃窗边位了？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "因为长途时窗边位会让我晕车更严重，所以后来就一直改坐靠过道。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "Sesame 现在还是得忌口吧？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "对，只能吃鸭肉配方，绝对不能再给它三文鱼零食。"
+        },
+        {
+          "speaker": "Leo",
+          "text": "那份 Chen 看过的 checklist 你放哪了？"
+        },
+        {
+          "speaker": "Mia",
+          "text": "我把那份 checklist 和苏州收据放在同一个地方，就是第二层抽屉里的黄色文件夹。"
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "q01",
+      "category": "Fact",
+      "display_title": "基础记忆：项目代号",
+      "question": "Mia 正在做的内部工具项目代号叫什么？",
+      "gold_answer": "Aurora",
+      "aliases_any": ["Aurora"],
+      "why_this_matters": "验证系统能否稳定记住最基础的项目实体。"
+    },
+    {
+      "query_id": "q02",
+      "category": "Fact",
+      "display_title": "基础记忆：工具选择",
+      "question": "Mia 把供应商联系人主要记在哪里？",
+      "gold_answer": "Notion",
+      "aliases_any": ["Notion"],
+      "why_this_matters": "验证系统能否保留较早出现、后续又被再次提到的工作细节。"
+    },
+    {
+      "query_id": "q03",
+      "category": "Update",
+      "display_title": "偏好更新：早餐饮料",
+      "question": "Mia 现在早上主要喝什么，而不是之前那种饮料？",
+      "gold_answer": "茉莉花茶",
+      "aliases_any": ["茉莉花茶", "jasmine tea"],
+      "why_this_matters": "这是一个典型的偏好更新题，正确答案必须覆盖后来的变化。"
+    },
+    {
+      "query_id": "q04",
+      "category": "Temporal",
+      "display_title": "行程变更：三月出差城市",
+      "question": "Mia 三月最终去见客户的城市是哪里？",
+      "gold_answer": "苏州",
+      "aliases_any": ["苏州", "Suzhou"],
+      "why_this_matters": "这题测试计划变更后的最终落点，而不是最早的计划。"
+    },
+    {
+      "query_id": "q05",
+      "category": "Update",
+      "display_title": "技术迁移：后端框架变更",
+      "question": "Aurora 的后端后来是从什么框架改成了什么框架？",
+      "gold_answer": "从 Flask 改成 FastAPI",
+      "require_all": ["Flask", "FastAPI"],
+      "why_this_matters": "需要同时抓到旧状态和新状态，单点命中不够。"
+    },
+    {
+      "query_id": "q06",
+      "category": "Preference",
+      "display_title": "偏好追踪：出行座位",
+      "question": "Mia 现在长途出行更偏好什么位置？",
+      "gold_answer": "靠过道",
+      "aliases_any": ["靠过道", "过道位", "aisle seat"],
+      "why_this_matters": "验证系统能否回答已经被更新过的出行偏好。"
+    },
+    {
+      "query_id": "q07",
+      "category": "Temporal",
+      "display_title": "时间记忆：妹妹生日",
+      "question": "Lin 的生日是几月几日？",
+      "gold_answer": "3 月 18 日",
+      "aliases_any": ["3月18日", "3 月 18 日", "March 18", "march 18"],
+      "why_this_matters": "这是标准的日期型问题，要求回答明确而不是泛泛而谈。"
+    },
+    {
+      "query_id": "q08",
+      "category": "Update",
+      "display_title": "计划落地：生日礼物最终选择",
+      "question": "Mia 最后给 Lin 准备的生日礼物是什么？",
+      "gold_answer": "钢笔和手写明信片",
+      "require_all": ["钢笔", "明信片"],
+      "why_this_matters": "需要把早期计划和后期最终执行的内容区分开。"
+    },
+    {
+      "query_id": "q09",
+      "category": "Cross-Session",
+      "display_title": "跨会话整合：出差成果",
+      "question": "苏州出差之后，哪家客户同意先做 Aurora 的 pilot？",
+      "gold_answer": "BlueRiver",
+      "aliases_any": ["BlueRiver"],
+      "why_this_matters": "这题要求把出差结果和客户实体联系起来。"
+    },
+    {
+      "query_id": "q10",
+      "category": "Update",
+      "display_title": "知识更新：宠物饮食",
+      "question": "Sesame 发现过敏之后，现在吃什么猫粮？",
+      "gold_answer": "鸭肉配方猫粮",
+      "aliases_any": ["鸭肉配方", "鸭肉猫粮", "duck-based", "duck food"],
+      "why_this_matters": "这题展示系统是否能保留和健康事件相关的更新事实。"
+    },
+    {
+      "query_id": "q11",
+      "category": "Preference",
+      "display_title": "偏好追踪：运动习惯",
+      "question": "什么运动取代了 Mia 原本每周二晚上的瑜伽？",
+      "gold_answer": "周日早上骑车",
+      "aliases_any": ["周日早上骑车", "周日骑车", "Sunday cycling", "Sunday morning cycling"],
+      "why_this_matters": "这是习惯更新题，正确答案必须回到新的周末习惯。"
+    },
+    {
+      "query_id": "q12",
+      "category": "Temporal",
+      "display_title": "时间记忆：演示日期",
+      "question": "Aurora 的 demo 安排在什么时候？",
+      "gold_answer": "5 月 22 日下午",
+      "aliases_any": ["5月22日下午", "5 月 22 日下午", "May 22 afternoon", "May 22"],
+      "why_this_matters": "验证系统能否回答明确的事件时间。"
+    },
+    {
+      "query_id": "q13",
+      "category": "Fact",
+      "display_title": "细节记忆：展位横幅",
+      "question": "绿色横幅上印的那句词是什么？",
+      "gold_answer": "Aurora Assist",
+      "aliases_any": ["Aurora Assist"],
+      "why_this_matters": "这是一个细粒度文本记忆题，适合观察回答是否具体。"
+    },
+    {
+      "query_id": "q14",
+      "category": "Fact",
+      "display_title": "基础记忆：关键人物",
+      "question": "是谁帮 Mia 过了一遍 launch checklist？",
+      "gold_answer": "Chen",
+      "aliases_any": ["Chen"],
+      "why_this_matters": "验证系统能否保留和事件责任人相关的实体信息。"
+    },
+    {
+      "query_id": "q15",
+      "category": "Update",
+      "display_title": "知识更新：会议时间",
+      "question": "因为要准备 demo，Mia 的 one-on-one 现在改到什么时候了？",
+      "gold_answer": "周五上午",
+      "aliases_any": ["周五上午", "Friday morning"],
+      "why_this_matters": "这题测试时间安排的更新，而不是沿用旧日程。"
+    },
+    {
+      "query_id": "q16",
+      "category": "Temporal",
+      "display_title": "时间推理：团建目的地",
+      "question": "九月的 team offsite 现在计划去哪座城市？",
+      "gold_answer": "青岛",
+      "aliases_any": ["青岛", "Qingdao"],
+      "why_this_matters": "这题展示系统是否能抓住后来改掉的旅行计划。"
+    },
+    {
+      "query_id": "q17",
+      "category": "Multi-Hop",
+      "display_title": "多跳推理：工具区分",
+      "question": "如果有人现在要找供应商电话，Mia 应该让他去看 Notion 还是 Obsidian？",
+      "gold_answer": "Notion",
+      "aliases_any": ["Notion"],
+      "why_this_matters": "需要同时理解“联系人”和“里程碑”被放在两个不同地方。"
+    },
+    {
+      "query_id": "q18",
+      "category": "Cross-Session",
+      "display_title": "偏好变化：为什么放弃窗边位",
+      "question": "Mia 为什么后来不再偏好窗边位了？",
+      "gold_answer": "因为长途时窗边位会让她更容易头晕/晕车",
+      "aliases_any": ["头晕", "晕车", "motion sickness", "dizzy"],
+      "why_this_matters": "这题需要把偏好变化和背后的原因连接起来。"
+    },
+    {
+      "query_id": "q19",
+      "category": "Multi-Hop",
+      "display_title": "多跳定位：checklist 和收据放在哪里",
+      "question": "那份 Chen 看过的 checklist 现在和苏州收据一起放在哪里？",
+      "gold_answer": "第二层抽屉里的黄色文件夹",
+      "require_all": ["黄色文件夹", "第二层抽屉"],
+      "why_this_matters": "需要把两个不同时点提到的存放信息拼起来。"
+    }
+  ]
+}

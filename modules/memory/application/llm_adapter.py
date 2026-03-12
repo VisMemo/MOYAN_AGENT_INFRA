@@ -1170,3 +1170,152 @@ def build_llm_from_byok(
 
     # Default: let LiteLLM infer provider from model.
     return _litellm_adapter(model=mdl, api_base=base_url, api_key=key)
+
+
+def _norm_opt_str(value: Optional[str]) -> Optional[str]:
+    raw = str(value or "").strip()
+    return raw or None
+
+
+def _normalize_sglang_base_url(base_url: Optional[str]) -> Optional[str]:
+    base = _norm_opt_str(base_url)
+    if not base:
+        return None
+    trimmed = base.rstrip("/")
+    if trimmed.endswith("/v1"):
+        return trimmed
+    return f"{trimmed}/v1"
+
+
+def resolve_openai_compatible_chat_target(
+    *,
+    kind: str = "agentic_router",
+    provider_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+    base_url_override: Optional[str] = None,
+) -> Optional[Dict[str, Optional[str]]]:
+    """Resolve provider/model/api_key/base_url for OpenAI-compatible chat calls.
+
+    - Primary source: memory.config.yaml `memory.llm.<kind>`
+    - Fallback source: `memory.llm.text`
+    - Optional env/runtime overrides:
+      - provider_override
+      - model_override
+      - base_url_override
+    """
+
+    try:
+        from modules.memory.application.config import get_llm_selection, load_memory_config
+    except Exception:
+        return None
+
+    cfg = load_memory_config()
+    selected = get_llm_selection(cfg, kind)
+    fallback = get_llm_selection(cfg, "text")
+
+    provider = (
+        _norm_opt_str(provider_override)
+        or _norm_opt_str(selected.get("provider"))
+        or _norm_opt_str(fallback.get("provider"))
+        or _norm_opt_str(os.getenv("LLM_PROVIDER"))
+        or "openai"
+    ).lower()
+    model = (
+        _norm_opt_str(model_override)
+        or _norm_opt_str(selected.get("model"))
+        or _norm_opt_str(fallback.get("model"))
+        or _norm_opt_str(os.getenv("LLM_MODEL"))
+    )
+    if not model:
+        if provider == "openai":
+            model = _norm_opt_str(os.getenv("OPENAI_MODEL"))
+        elif provider == "openrouter":
+            model = _norm_opt_str(os.getenv("OPENROUTER_MODEL"))
+        elif provider in {"qwen", "dashscope", "aliyun"}:
+            model = _norm_opt_str(os.getenv("QWEN_MODEL"))
+        elif provider in {"glm", "zhipuai"}:
+            model = _norm_opt_str(os.getenv("GLM_MODEL"))
+        elif provider == "deepseek":
+            model = _norm_opt_str(os.getenv("DEEPSEEK_MODEL"))
+        elif provider in {"moonshot", "kimi"}:
+            model = _norm_opt_str(os.getenv("MOONSHOT_MODEL"))
+        elif provider in {"gemini", "google"}:
+            model = _norm_opt_str(os.getenv("GEMINI_MODEL"))
+    if not model:
+        return None
+
+    base_override = _norm_opt_str(base_url_override)
+    api_key = ""
+    base_url: Optional[str] = None
+
+    if provider == "openrouter":
+        api_key = str(os.getenv("OPENROUTER_API_KEY") or "").strip()
+        base_url = base_override or str(os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip()
+        if model.startswith("openrouter/"):
+            model = model[len("openrouter/") :]
+    elif provider in {"qwen", "dashscope", "aliyun"}:
+        api_key = str(os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY") or "").strip()
+        base_url = (
+            base_override
+            or str(os.getenv("DASHSCOPE_BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip()
+        )
+    elif provider in {"glm", "zhipuai"}:
+        api_key = str(os.getenv("ZHIPUAI_API_KEY") or os.getenv("GLM_API_KEY") or "").strip()
+        base_url = base_override or str(os.getenv("GLM_API_BASE") or "https://open.bigmodel.cn/api/coding/paas/v4").strip()
+    elif provider == "deepseek":
+        api_key = str(os.getenv("DEEPSEEK_API_KEY") or "").strip()
+        base_url = base_override or str(os.getenv("DEEPSEEK_API_BASE") or "https://api.deepseek.com/v1").strip()
+    elif provider in {"moonshot", "kimi"}:
+        api_key = str(os.getenv("MOONSHOT_API_KEY") or "").strip()
+        base_url = base_override or str(os.getenv("MOONSHOT_API_BASE") or "https://api.moonshot.cn/v1").strip()
+    elif provider in {"sglang"}:
+        api_key = str(os.getenv("SGLANG_API_KEY") or os.getenv("LLM_API_KEY") or "").strip()
+        base_url = _normalize_sglang_base_url(base_override or os.getenv("SGLANG_BASE_URL") or "http://localhost:30000")
+    elif provider in {"openai_compat", "openai-compatible", "openai_compatible"}:
+        api_key = str(os.getenv("LLM_API_KEY") or "").strip()
+        base_url = base_override or _norm_opt_str(os.getenv("LLM_BASE_URL"))
+    elif provider in {"gemini", "google"}:
+        # Gemini native SDK path is not OpenAI-compatible by default.
+        api_key = str(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        base_url = base_override or _norm_opt_str(os.getenv("GEMINI_BASE_URL"))
+    elif provider in {"openai", ""}:
+        api_key = str(os.getenv("OPENAI_API_KEY") or "").strip()
+        base_url = base_override
+    else:
+        # Unknown provider: treat as OpenAI-compatible custom endpoint.
+        api_key = str(os.getenv("LLM_API_KEY") or "").strip()
+        base_url = base_override or _norm_opt_str(os.getenv("LLM_BASE_URL"))
+
+    base_url = _norm_opt_str(base_url)
+
+    key_required = provider in {
+        "openrouter",
+        "qwen",
+        "dashscope",
+        "aliyun",
+        "glm",
+        "zhipuai",
+        "deepseek",
+        "moonshot",
+        "kimi",
+        "gemini",
+        "google",
+    }
+    if key_required and not api_key:
+        return None
+    if provider in {"openai_compat", "openai-compatible", "openai_compatible", "gemini", "google"} and not base_url:
+        return None
+    if provider in {"openai", ""} and not api_key and not base_url:
+        return None
+    if not api_key and base_url:
+        # Allow keyless local/self-hosted OpenAI-compatible endpoints
+        # (e.g. sglang/vllm/ollama proxy) while still rejecting missing-key
+        # provider SaaS paths above.
+        api_key = "EMPTY"
+
+    return {
+        "provider": provider or "openai",
+        "model": model,
+        "api_key": api_key or None,
+        "base_url": base_url,
+    }

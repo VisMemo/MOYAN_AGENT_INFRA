@@ -9,8 +9,12 @@ from typing import Any, Dict, List
 from modules.memory.application.knowledge_extractor_dialog_tkg_v1 import build_dialogue_context
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
 def _load_sample(sample_id: str) -> Dict[str, Any]:
-    path = Path("benchmark/data/locomo/raw/locomo10.json")
+    path = _repo_root() / "benchmark" / "data" / "locomo" / "raw" / "locomo10.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(data, list)
     for it in data:
@@ -145,4 +149,3 @@ def test_dialog_tkg_context_matches_benchmark_v2_for_two_sessions() -> None:
     turns = _build_turns_from_sample(sample, [1, 2])
     got = build_dialogue_context(session_id="conv-26", turns=turns, reference_time_iso=None)
     assert got == expected
-

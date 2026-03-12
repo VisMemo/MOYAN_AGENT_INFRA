@@ -35,6 +35,9 @@ _ann_override: Dict[str, Any] = {}
 # 覆盖的写入行为（如去重开关）
 _write_override: Dict[str, Any] = {}
 
+# 覆盖 lexical hybrid 搜索参数
+_lexical_hybrid_override: Dict[str, Any] = {}
+
 
 def set_rerank_weights(weights: Dict[str, float]) -> None:
     """设置重排权重，包含验证。
@@ -210,6 +213,40 @@ def clear_ann_override() -> None:
         _ann_override.clear()
 
 
+def set_lexical_hybrid_params(
+    *,
+    enabled: Optional[bool] = None,
+    corpus_limit: Optional[int] = None,
+    lexical_topn: Optional[int] = None,
+    normalize_scores: Optional[bool] = None,
+) -> None:
+    with _lock:
+        if enabled is not None:
+            _lexical_hybrid_override["enabled"] = bool(enabled)
+        if corpus_limit is not None:
+            try:
+                _lexical_hybrid_override["corpus_limit"] = max(1, int(corpus_limit))
+            except Exception:
+                pass
+        if lexical_topn is not None:
+            try:
+                _lexical_hybrid_override["lexical_topn"] = max(1, int(lexical_topn))
+            except Exception:
+                pass
+        if normalize_scores is not None:
+            _lexical_hybrid_override["normalize_scores"] = bool(normalize_scores)
+
+
+def get_lexical_hybrid_override() -> Dict[str, Any]:
+    with _lock:
+        return dict(_lexical_hybrid_override)
+
+
+def clear_lexical_hybrid_override() -> None:
+    with _lock:
+        _lexical_hybrid_override.clear()
+
+
 # ---- Write params (e.g., dedup toggle) ----
 def set_write_params(*, dedup_enabled: Optional[bool] = None) -> None:
     with _lock:
@@ -246,6 +283,7 @@ def save_overrides() -> None:
             "graph": dict(_graph_params_override),
             "scoping": dict(_scoping_override),
             "ann": dict(_ann_override),
+            "lexical_hybrid": dict(_lexical_hybrid_override),
             "write": dict(_write_override),
         }
     try:
@@ -263,6 +301,7 @@ def load_overrides() -> None:
     clear_graph_params_override()
     clear_scoping_override()
     clear_ann_override()
+    clear_lexical_hybrid_override()
     clear_write_override()
     try:
         with open(_path(), "r", encoding="utf-8") as f:
@@ -288,6 +327,13 @@ def load_overrides() -> None:
         )
         a = data.get("ann") or {}
         set_ann_params(default_modalities=a.get("default_modalities"), default_all_modalities=a.get("default_all_modalities"))
+        lex = data.get("lexical_hybrid") or {}
+        set_lexical_hybrid_params(
+            enabled=lex.get("enabled"),
+            corpus_limit=lex.get("corpus_limit"),
+            lexical_topn=lex.get("lexical_topn"),
+            normalize_scores=lex.get("normalize_scores"),
+        )
         w = data.get("write") or {}
         set_write_params(dedup_enabled=w.get("dedup_enabled"))
     except Exception:

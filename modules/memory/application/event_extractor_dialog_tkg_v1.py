@@ -10,6 +10,7 @@ import threading
 from modules.memory.application.config import load_memory_config, get_dialog_event_settings
 from modules.memory.application.embedding_adapter import build_embedding_from_settings
 from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
+from modules.memory.application.topic_normalizer import normalize_events
 
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "dialog_tkg_event_extractor_system_prompt_v1.txt"
@@ -104,6 +105,21 @@ def _clamp01_or_none(value: Any) -> Optional[float]:
     return v
 
 
+def _normalize_str_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else [value]
+    seen: set[str] = set()
+    out: List[str] = []
+    for it in items:
+        s = str(it).strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
 def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Optional[Dict[str, Any]]:
     summary = str(event.get("summary") or "").strip()
     if not summary:
@@ -124,6 +140,11 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
     evd_conf = _clamp01_or_none(event.get("evidence_confidence"))
     participants = [str(x).strip() for x in (event.get("participants") or []) if str(x).strip()]
     topic_id = str(event.get("topic_id") or "").strip() or None
+    topic_path = str(event.get("topic_path") or "").strip() or None
+    tags = _normalize_str_list(event.get("tags"))
+    keywords = _normalize_str_list(event.get("keywords"))
+    time_bucket = _normalize_str_list(event.get("time_bucket"))
+    tags_vocab_version = str(event.get("tags_vocab_version") or "").strip() or None
     time_hint = str(event.get("time_hint") or "").strip() or None
     return {
         "summary": summary,
@@ -137,6 +158,11 @@ def _normalize_event(event: Dict[str, Any], *, allowed_turn_ids: set[str]) -> Op
         "participants": participants,
         "time_hint": time_hint,
         "topic_id": topic_id,
+        "topic_path": topic_path,
+        "tags": tags or None,
+        "keywords": keywords or None,
+        "time_bucket": time_bucket or None,
+        "tags_vocab_version": tags_vocab_version,
     }
 
 
@@ -326,6 +352,10 @@ def build_dialog_tkg_event_extractor_v1_from_env(
             min_score=float(settings.get("alignment_min_score", 0.35)),
             top_k=int(settings.get("alignment_top_k", 3)),
         )
+        try:
+            aligned = normalize_events(aligned)
+        except Exception:
+            pass
         return sess_idx, aligned
 
     def _extract(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

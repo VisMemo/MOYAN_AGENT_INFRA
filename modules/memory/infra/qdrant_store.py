@@ -274,6 +274,39 @@ class QdrantStore:
         if about and isinstance(about, list):
             should.extend([{"key": "metadata.memory_about", "match": {"value": a}} for a in about])
 
+        # topic_path (list or str)
+        topic_paths = filters.get("topic_path")
+        if isinstance(topic_paths, list) and topic_paths:
+            must.append({"key": "metadata.topic_path", "match": {"any": topic_paths}})
+        elif isinstance(topic_paths, str) and topic_paths.strip():
+            must.append({"key": "metadata.topic_path", "match": {"value": topic_paths}})
+
+        # tags (list or str, OR logic)
+        tags = filters.get("tags")
+        if isinstance(tags, list) and tags:
+            must.append({"key": "metadata.tags", "match": {"any": tags}})
+        elif isinstance(tags, str) and tags.strip():
+            must.append({"key": "metadata.tags", "match": {"value": tags}})
+
+        # keywords (list or str, OR logic)
+        keywords = filters.get("keywords")
+        if isinstance(keywords, list) and keywords:
+            must.append({"key": "metadata.keywords", "match": {"any": keywords}})
+        elif isinstance(keywords, str) and keywords.strip():
+            must.append({"key": "metadata.keywords", "match": {"value": keywords}})
+
+        # time_bucket (list or str, OR logic)
+        time_bucket = filters.get("time_bucket")
+        if isinstance(time_bucket, list) and time_bucket:
+            must.append({"key": "metadata.time_bucket", "match": {"any": time_bucket}})
+        elif isinstance(time_bucket, str) and time_bucket.strip():
+            must.append({"key": "metadata.time_bucket", "match": {"value": time_bucket}})
+
+        # tags_vocab_version (str)
+        tags_vocab_version = filters.get("tags_vocab_version")
+        if isinstance(tags_vocab_version, str) and tags_vocab_version.strip():
+            must.append({"key": "metadata.tags_vocab_version", "match": {"value": tags_vocab_version}})
+
         # fold into filter（Qdrant Filter 仅支持 must/should/must_not）
         out: Dict[str, Any] = {}
         if must:
@@ -864,9 +897,7 @@ class QdrantStore:
             built_filter = self._build_filter({"tenant_id": tid})
             if not built_filter:
                 return None
-            cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
-            if not cols:
-                cols = ["memory_text", "memory_image", "memory_audio"]
+            cols = self._collection_names()
             for col in cols:
                 url = f"{self.base}/collections/{col}/points/count"
                 payload = {"filter": built_filter, "exact": True}
@@ -880,6 +911,145 @@ class QdrantStore:
             return False
         except Exception:
             return None
+
+    def _collection_names(self) -> List[str]:
+        cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+        if not cols:
+            cols = ["memory_text", "memory_image", "memory_audio"]
+        # Deduplicate while preserving order to avoid double counting when aliases point to the same collection.
+        return list(dict.fromkeys(str(col) for col in cols if str(col or "").strip()))
+
+    async def count_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        built_filter = self._build_filter({"tenant_id": tenant_id})
+        if not built_filter:
+            return 0
+        if api_key_id is not None:
+            must = list(built_filter.get("must") or [])
+            must.append({"key": "metadata.api_key_id", "match": {"value": str(api_key_id)}})
+            built_filter = dict(built_filter)
+            built_filter["must"] = must
+        total = 0
+        for col in self._collection_names():
+            url = f"{self.base}/collections/{col}/points/count"
+            resp = await self._request("POST", url, json={"filter": built_filter, "exact": True}, timeout=10)
+            if resp.status_code == 404:
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"qdrant_count_failed:{col}:{resp.status_code}:{resp.text[:200]}")
+            data = resp.json() or {}
+            total += int(((data.get("result") or {}).get("count") or 0))
+        return total
+
+    async def list_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        built_filter = self._build_filter({"tenant_id": tenant_id})
+        if not built_filter:
+            return []
+        if api_key_id is not None:
+            must = list(built_filter.get("must") or [])
+            must.append({"key": "metadata.api_key_id", "match": {"value": str(api_key_id)}})
+            built_filter = dict(built_filter)
+            built_filter["must"] = must
+        out: List[str] = []
+        seen: set[str] = set()
+        for col in self._collection_names():
+            url = f"{self.base}/collections/{col}/points/scroll"
+            next_page = None
+            while True:
+                payload: Dict[str, Any] = {
+                    "filter": built_filter,
+                    "with_payload": False,
+                    "with_vector": False,
+                    "limit": 256,
+                }
+                if next_page is not None:
+                    payload["offset"] = next_page
+                resp = await self._request("POST", url, json=payload, timeout=10)
+                if resp.status_code == 404:
+                    break
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"qdrant_scroll_failed:{col}:{resp.status_code}:{resp.text[:200]}")
+                data = resp.json() or {}
+                points = list(((data.get("result") or {}).get("points") or []))
+                for point in points:
+                    pid = str(point.get("id") or "").strip()
+                    if pid and pid not in seen:
+                        seen.add(pid)
+                        out.append(pid)
+                next_page = (data.get("result") or {}).get("next_page_offset")
+                if not points or next_page is None:
+                    break
+        return out
+
+    async def list_entry_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        built_filter = self._build_filter({"tenant_id": tenant_id})
+        if not built_filter:
+            return []
+        if api_key_id is not None:
+            must = list(built_filter.get("must") or [])
+            must.append({"key": "metadata.api_key_id", "match": {"value": str(api_key_id)}})
+            built_filter = dict(built_filter)
+            built_filter["must"] = must
+        out: List[str] = []
+        seen: set[str] = set()
+        for col in self._collection_names():
+            url = f"{self.base}/collections/{col}/points/scroll"
+            next_page = None
+            while True:
+                payload: Dict[str, Any] = {
+                    "filter": built_filter,
+                    "with_payload": True,
+                    "with_vector": False,
+                    "limit": 256,
+                }
+                if next_page is not None:
+                    payload["offset"] = next_page
+                resp = await self._request("POST", url, json=payload, timeout=10)
+                if resp.status_code == 404:
+                    break
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"qdrant_scroll_failed:{col}:{resp.status_code}:{resp.text[:200]}")
+                data = resp.json() or {}
+                points = list(((data.get("result") or {}).get("points") or []))
+                for point in points:
+                    payload_data = point.get("payload") or {}
+                    entry_id = str(payload_data.get("id") or "").strip()
+                    if not entry_id:
+                        entry_id = str(point.get("id") or "").strip()
+                    if entry_id and entry_id not in seen:
+                        seen.add(entry_id)
+                        out.append(entry_id)
+                next_page = (data.get("result") or {}).get("next_page_offset")
+                if not points or next_page is None:
+                    break
+        return out
+
+    async def delete_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        built_filter = self._build_filter({"tenant_id": tenant_id})
+        if not built_filter:
+            return 0
+        if api_key_id is not None:
+            must = list(built_filter.get("must") or [])
+            must.append({"key": "metadata.api_key_id", "match": {"value": str(api_key_id)}})
+            built_filter = dict(built_filter)
+            built_filter["must"] = must
+        total = 0
+        for col in self._collection_names():
+            count_url = f"{self.base}/collections/{col}/points/count"
+            count_resp = await self._request("POST", count_url, json={"filter": built_filter, "exact": True}, timeout=10)
+            if count_resp.status_code == 404:
+                continue
+            if count_resp.status_code >= 400:
+                raise RuntimeError(f"qdrant_count_failed:{col}:{count_resp.status_code}:{count_resp.text[:200]}")
+            count_data = count_resp.json() or {}
+            count = int(((count_data.get("result") or {}).get("count") or 0))
+            if count <= 0:
+                continue
+            delete_url = f"{self.base}/collections/{col}/points/delete"
+            delete_resp = await self._request("POST", delete_url, json={"filter": built_filter}, timeout=20)
+            if delete_resp.status_code >= 400:
+                raise RuntimeError(f"qdrant_delete_failed:{col}:{delete_resp.status_code}:{delete_resp.text[:200]}")
+            total += count
+        return total
 
     async def set_published(self, ids: List[str], published: bool) -> int:
         if not ids:
@@ -908,6 +1078,41 @@ class QdrantStore:
                 except Exception as e:
                     self._logger.warning("qdrant.set_published error: %s", str(e)[:200])
         return updated
+
+    async def set_payload_by_filter(self, payload: Dict[str, Any], filters: Dict[str, Any]) -> int:
+        if not payload:
+            return 0
+        if not filters:
+            return 0
+        updated = 0
+        cols = list(self.collections.values()) if isinstance(self.collections, dict) else []
+        if not cols:
+            cols = ["memory_text", "memory_image", "memory_audio"]
+        for col in cols:
+            url = f"{self.base}/collections/{col}/points/payload"
+            body = {"payload": payload, "filter": filters}
+            try:
+                resp = await self._request("POST", url, json=body, timeout=10)
+                if resp.ok:
+                    updated += 1
+                else:
+                    self._logger.warning("qdrant.set_payload_by_filter failed: %s %s", resp.status_code, resp.text[:200])
+            except Exception as e:
+                self._logger.warning("qdrant.set_payload_by_filter error: %s", str(e)[:200])
+        return updated
+
+    async def set_payload_by_node(self, *, tenant_id: str, node_id: str, payload: Dict[str, Any]) -> int:
+        tid = str(tenant_id or "").strip()
+        nid = str(node_id or "").strip()
+        if not tid or not nid:
+            return 0
+        filters = {
+            "must": [
+                {"key": "metadata.tenant_id", "match": {"value": tid}},
+                {"key": "metadata.node_id", "match": {"value": nid}},
+            ]
+        }
+        return await self.set_payload_by_filter(payload, filters)
 
     async def get(self, entry_id: str) -> MemoryEntry | None:
         try:

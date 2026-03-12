@@ -185,3 +185,31 @@ def test_explain_event_evidence_uses_cache():
     )
     assert stub.event_evidence_calls == 1
     assert res1 == res2
+
+
+def test_explain_event_evidence_cache_key_includes_scope_filters():
+    base_store = Neo4jStore({})
+    svc = GraphService(base_store)
+    stub = _StoreStub()
+    svc.store = stub  # type: ignore[assignment]
+    svc._explain_cache_enabled = True  # type: ignore[attr-defined]
+    svc._explain_cache_ttl_s = 60.0  # type: ignore[attr-defined]
+    svc._explain_cache_max = 8  # type: ignore[attr-defined]
+
+    asyncio.run(
+        svc.explain_event_evidence(
+            tenant_id="tenant-cache",
+            event_id="ev-1",
+            user_ids=["u:a"],
+            memory_domain="work",
+        )
+    )
+    asyncio.run(
+        svc.explain_event_evidence(
+            tenant_id="tenant-cache",
+            event_id="ev-1",
+            user_ids=["u:b"],
+            memory_domain="work",
+        )
+    )
+    assert stub.event_evidence_calls == 2

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 import os
+import math
+import re
 
 from modules.memory.contracts.memory_models import (
     MemoryEntry,
@@ -21,14 +23,13 @@ from modules.memory.application.config import (
     load_memory_config,
     get_search_weights,
     get_graph_settings,
+    resolve_lexical_hybrid_settings,
     SEARCH_TOPK_HARD_LIMIT,
 )
 from modules.memory.application import runtime_config as rtconf
-from typing import Callable, Optional, Dict, Any
 from modules.memory.application.metrics import inc, add_latency_ms
 from datetime import datetime, timezone
 import time
-from typing import Any
 import asyncio
 import threading
 try:
@@ -109,6 +110,50 @@ class _SimpleBM25:
                 score += idf * (tf * (self._k1 + 1)) / (tf + denom_base)
             scores.append(score)
         return scores
+
+
+_BM25_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", flags=re.UNICODE)
+
+
+def _bm25_tokenize(text: str) -> list[str]:
+    """Tokenize mixed Chinese/English text for lexical retrieval.
+
+    - English/digits/underscores are kept as whole words (lower-cased).
+    - Chinese spans are split into character bigrams, with single-char fallback.
+    """
+    s = str(text or "").strip()
+    if not s:
+        return []
+    out: list[str] = []
+    for match in _BM25_TOKEN_RE.finditer(s):
+        seg = match.group(0)
+        if not seg:
+            continue
+        if seg.isascii():
+            out.append(seg.lower())
+            continue
+        if len(seg) == 1:
+            out.append(seg)
+            continue
+        out.extend(seg[i : i + 2] for i in range(len(seg) - 1))
+    return out
+
+
+def _minmax_normalize_score_map(scores: Dict[str, float], *, log1p: bool = False) -> Dict[str, float]:
+    if not scores:
+        return {}
+    transformed: Dict[str, float] = {}
+    for key, value in scores.items():
+        val = max(0.0, float(value or 0.0))
+        transformed[str(key)] = math.log1p(val) if log1p else val
+    vals = list(transformed.values())
+    lo = min(vals)
+    hi = max(vals)
+    if hi <= 0.0:
+        return {key: 0.0 for key in transformed}
+    if hi == lo:
+        return {key: (1.0 if value > 0.0 else 0.0) for key, value in transformed.items()}
+    return {key: (value - lo) / (hi - lo) for key, value in transformed.items()}
 
 
 
@@ -763,8 +808,18 @@ class MemoryService:
             self._w_user_boost = w.get("user_boost", getattr(self, "_w_user_boost", 0.0))
             self._w_domain_boost = w.get("domain_boost", getattr(self, "_w_domain_boost", 0.0))
             self._w_session_boost = w.get("session_boost", getattr(self, "_w_session_boost", 0.0))
+            lex = resolve_lexical_hybrid_settings(
+                cfg,
+                rtconf.get_lexical_hybrid_override(),
+            )
+            lexical_sig = (
+                f"{int(bool(lex.get('enabled', False)))}_"
+                f"{int(lex.get('corpus_limit', 500) or 500)}_"
+                f"{int(lex.get('lexical_topn', 50) or 50)}_"
+                f"{int(bool(lex.get('normalize_scores', True)))}"
+            )
         except Exception:
-            pass
+            lexical_sig = "na"
         # 先使用 filters.threshold（如果提供），否则回落到显式参数/配置默认值
         try:
             if threshold is None and isinstance(filters, SearchFilters):
@@ -795,7 +850,7 @@ class MemoryService:
             # keep threshold as None on any error
             pass
         # Build a stable weight signature for cache key differentiation
-        weight_sig = f"{self._w_alpha:.4f}_{self._w_beta:.4f}_{self._w_gamma:.4f}_{self._w_delta:.4f}"
+        weight_sig = f"{self._w_alpha:.4f}_{self._w_beta:.4f}_{self._w_gamma:.4f}_{self._w_delta:.4f}|lex={lexical_sig}"
 
         # Build scoping attempts and fallback (session -> domain -> user by default)
         base_filters: Dict[str, Any] = filters.model_dump(exclude_none=True) if isinstance(filters, SearchFilters) else {}
@@ -1084,27 +1139,58 @@ class MemoryService:
         except Exception:
             pass
 
-        # Prepare BM25 corpus from vector hits
-        def _tok(text: str) -> list[str]:
-            s = (text or "").strip()
-            if not s:
-                return []
-            if " " in s:
-                return s.split()
-            # char bigrams
-            if len(s) == 1:
-                return [s]
-            return [s[i : i + 2] for i in range(len(s) - 1)]
+        lexical_cfg = resolve_lexical_hybrid_settings(
+            cfg,
+            rtconf.get_lexical_hybrid_override(),
+        )
 
-        corpus: list[list[str]] = []
+        lexical_enabled = bool(lexical_cfg.get("enabled", False))
+        lexical_corpus_limit = max(1, int(lexical_cfg.get("corpus_limit", 500) or 500))
+        lexical_topn = max(1, int(lexical_cfg.get("lexical_topn", 50) or 50))
+        normalize_scores = bool(lexical_cfg.get("normalize_scores", True))
+
         id_to_entry: Dict[str, MemoryEntry] = {}
+        raw_vec_scores: Dict[str, float] = {}
         for r in vec_results:
-            me: MemoryEntry = r.get("payload")
-            rid = r.get("id")
-            id_to_entry[str(rid)] = me
+            me = r.get("payload")
+            rid = str(r.get("id"))
+            if not me or not rid:
+                continue
+            id_to_entry[rid] = me
+            raw_vec_scores[rid] = float(r.get("score", 0.0))
+
+        query_tokens = _bm25_tokenize(q)
+        bm25_source = "vector_hits"
+        bm25_raw_scores: Dict[str, float] = {}
+        lexical_hits_added = 0
+        lexical_pool_size = 0
+        lexical_positive_hits = 0
+        lexical_pool_map: Dict[str, MemoryEntry] = dict(id_to_entry)
+
+        if lexical_enabled:
+            fetch_text_corpus = getattr(self.vectors, "fetch_text_corpus", None)
+            if callable(fetch_text_corpus):
+                try:
+                    lexical_pool = await fetch_text_corpus(fdict, limit=lexical_corpus_limit)
+                except Exception:
+                    lexical_pool = []
+                lexical_pool_size = len(lexical_pool)
+                if lexical_pool:
+                    bm25_source = "hybrid_corpus"
+                    for item in lexical_pool:
+                        rid = str(item.get("id"))
+                        me = item.get("payload")
+                        if not rid or not me:
+                            continue
+                        lexical_pool_map.setdefault(rid, me)
+
+        corpus_ids = list(lexical_pool_map.keys())
+        corpus = []
+        for rid in corpus_ids:
+            me = lexical_pool_map[rid]
             txt = " ".join(me.contents) if me.contents else ""
-            corpus.append(_tok(txt))
-        query_tokens = _tok(q)
+            corpus.append(_bm25_tokenize(txt))
+
         if corpus:
             if BM25Okapi is not None:
                 try:
@@ -1135,11 +1221,46 @@ class MemoryService:
                     self._bm25_warned = True
                 bm25 = _SimpleBM25(corpus)
             try:
-                bm25_scores = bm25.get_scores(query_tokens)
+                score_list = bm25.get_scores(query_tokens)
             except Exception:
-                bm25_scores = [0.0 for _ in corpus]
-        else:
-            bm25_scores = [0.0 for _ in corpus]
+                score_list = [0.0 for _ in corpus]
+            for rid, score in zip(corpus_ids, score_list):
+                bm25_raw_scores[rid] = float(score or 0.0)
+        if lexical_enabled and bm25_source == "hybrid_corpus":
+            ranked_lexical = sorted(
+                (
+                    (rid, score)
+                    for rid, score in bm25_raw_scores.items()
+                    if abs(float(score)) > 1e-12
+                ),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+            lexical_positive_hits = len(ranked_lexical)
+            for rid, _score in ranked_lexical[:lexical_topn]:
+                me = lexical_pool_map.get(rid)
+                if me is None:
+                    continue
+                if rid not in id_to_entry:
+                    lexical_hits_added += 1
+                id_to_entry[rid] = me
+
+        vec_scores_for_rank = dict(raw_vec_scores)
+        bm25_scores_for_rank = dict(bm25_raw_scores)
+        if lexical_enabled and normalize_scores:
+            vec_scores_for_rank = _minmax_normalize_score_map(raw_vec_scores)
+            bm25_scores_for_rank = _minmax_normalize_score_map(bm25_raw_scores, log1p=True)
+        lexical_trace = {
+            "enabled": lexical_enabled,
+            "bm25_source": bm25_source,
+            "query_tokens": query_tokens[:12],
+            "corpus_size": len(corpus_ids),
+            "lexical_corpus_limit": lexical_corpus_limit,
+            "lexical_topn": lexical_topn,
+            "lexical_positive_hits": lexical_positive_hits,
+            "lexical_candidates_added": lexical_hits_added,
+            "normalize_scores": normalize_scores,
+        }
 
         # Graph expansion (neighbors summary)
         neighbors: Dict[str, Any] = {}
@@ -1148,9 +1269,9 @@ class MemoryService:
             gb_requested = "memory"
         gb_used = gb_requested
         tkg_expand_trace: Dict[str, Any] = {}
+        gcfg: Dict[str, Any] = {}
         if id_to_entry:
             # resolve graph expansion settings: config -> runtime overrides -> request flag
-            cfg = self._get_cached_config()  # 使用缓存的配置
             gcfg = get_graph_settings(cfg)
             govr = rtconf.get_graph_params_override()
             if govr.get("rel_whitelist") is not None:
@@ -1293,19 +1414,19 @@ class MemoryService:
                     except Exception:
                         neighbors = {"neighbors": {}}
 
-        # Combine scores
+        # Combine scores over the merged dense + lexical candidate pool.
         hits_combined = []
-        for idx, r in enumerate(vec_results):
-            rid = str(r.get("id"))
-            me: MemoryEntry = r.get("payload")
-            vscore = float(r.get("score", 0.0))
-            bscore = float(bm25_scores[idx]) if idx < len(bm25_scores) else 0.0
+        for rid, me in id_to_entry.items():
+            vscore = float(vec_scores_for_rank.get(rid, 0.0))
+            bscore = float(bm25_scores_for_rank.get(rid, 0.0))
+            vraw = float(raw_vec_scores.get(rid, 0.0))
+            braw = float(bm25_raw_scores.get(rid, 0.0))
             # graph contribution: sum of neighbor weights with path-aware boosts
             gscore = 0.0
             try:
                 # path-aware weighting: hop1_boost, hop2_boost from config
-                hop1_boost = float(gcfg.get("hop1_boost", 1.0)) if 'gcfg' in locals() else 1.0
-                hop2_boost = float(gcfg.get("hop2_boost", 0.5)) if 'gcfg' in locals() else 0.5
+                hop1_boost = float(gcfg.get("hop1_boost", 1.0)) if gcfg else 1.0
+                hop2_boost = float(gcfg.get("hop2_boost", 0.5)) if gcfg else 0.5
                 for nbr in (neighbors.get("neighbors", {}).get(rid, []) or []):
                     w = float(nbr.get("weight", 0.0))
                     # apply relation-type base weight
@@ -1370,7 +1491,19 @@ class MemoryService:
                     score += float(getattr(self, "_w_session_boost", 0.0))
             except Exception:
                 pass
-            hits_combined.append({"id": rid, "score": score, "entry": me, "v": vscore, "b": bscore, "g": gscore, "rec": rec_score})
+            hits_combined.append(
+                {
+                    "id": rid,
+                    "score": score,
+                    "entry": me,
+                    "v": vscore,
+                    "b": bscore,
+                    "g": gscore,
+                    "rec": rec_score,
+                    "v_raw": vraw,
+                    "b_raw": braw,
+                }
+            )
 
         hits_combined.sort(key=lambda x: x["score"], reverse=True)
         hits = hits_combined[:topk]
@@ -1416,6 +1549,7 @@ class MemoryService:
                 "gamma_graph": self._w_gamma,
                 "delta_recency": self._w_delta,
             },
+            "lexical_hybrid": lexical_trace,
             "attempts": trace_attempts,
         }
         result = SearchResult(hits=hits, neighbors=neighbors or {}, hints=hints, trace=trace)

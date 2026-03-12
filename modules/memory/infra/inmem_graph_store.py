@@ -79,6 +79,25 @@ class InMemGraphStore:
         for k in to_del:
             self._edges.pop(k, None)
 
+    async def count_tenant_nodes(self, tenant_id: str) -> int:
+        total = 0
+        for node in self._nodes.values():
+            metadata = dict(node.metadata or {})
+            if str(metadata.get("tenant_id") or "") == str(tenant_id):
+                total += 1
+        return total
+
+    async def purge_tenant(self, tenant_id: str) -> int:
+        tenant = str(tenant_id or "")
+        to_delete = [
+            node_id
+            for node_id, node in self._nodes.items()
+            if str((node.metadata or {}).get("tenant_id") or "") == tenant
+        ]
+        for node_id in to_delete:
+            await self.delete_node(node_id)
+        return len(to_delete)
+
     async def purge_source_except_events(
         self,
         *,

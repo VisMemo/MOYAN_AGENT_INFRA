@@ -76,11 +76,13 @@ class VectorStoreRouter:
             cached = self._route_table.get(tid)
         if cached:
             return cached
-        route = "milvus"
         try:
             exists = await self._qdrant.tenant_exists(tid)
         except Exception:
-            exists = None
+            # Probe failures are non-authoritative; fall back to Milvus for this
+            # request, but do not persist a sticky route choice.
+            return "milvus"
+        route = "milvus"
         if exists is True:
             route = "qdrant"
         elif exists is False:
@@ -211,6 +213,45 @@ class VectorStoreRouter:
             return None
         await self._milvus.delete_ids(ids)
         return None
+
+    async def count_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        backend = self._qdrant if route == "qdrant" else self._milvus
+        fn = getattr(backend, "count_by_filter", None)
+        if not callable(fn):
+            raise NotImplementedError(f"{route}_count_by_filter_not_supported")
+        return await fn(tenant_id=tenant_id, api_key_id=api_key_id)
+
+    async def list_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        backend = self._qdrant if route == "qdrant" else self._milvus
+        fn = getattr(backend, "list_ids_by_filter", None)
+        if not callable(fn):
+            raise NotImplementedError(f"{route}_list_ids_by_filter_not_supported")
+        return await fn(tenant_id=tenant_id, api_key_id=api_key_id)
+
+    async def list_entry_ids_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> List[str]:
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        backend = self._qdrant if route == "qdrant" else self._milvus
+        fn = getattr(backend, "list_entry_ids_by_filter", None)
+        if callable(fn):
+            return await fn(tenant_id=tenant_id, api_key_id=api_key_id)
+        fn = getattr(backend, "list_ids_by_filter", None)
+        if not callable(fn):
+            raise NotImplementedError(f"{route}_list_entry_ids_by_filter_not_supported")
+        return await fn(tenant_id=tenant_id, api_key_id=api_key_id)
+
+    async def delete_by_filter(self, *, tenant_id: str, api_key_id: str | None = None) -> int:
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        backend = self._qdrant if route == "qdrant" else self._milvus
+        fn = getattr(backend, "delete_by_filter", None)
+        if not callable(fn):
+            raise NotImplementedError(f"{route}_delete_by_filter_not_supported")
+        return await fn(tenant_id=tenant_id, api_key_id=api_key_id)
 
     async def health(self) -> Dict[str, Any]:
         status = {"qdrant": await self._qdrant.health()}
