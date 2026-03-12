@@ -41,6 +41,7 @@ from modules.memory.application.config import (
     get_ann_settings,
     get_api_topk_defaults,
     get_ingest_executor_settings,
+    resolve_lexical_hybrid_settings,
     get_graph_settings,
     get_search_weights,
 )
@@ -3313,6 +3314,7 @@ def _hot_update_paths() -> List[Dict[str, Any]]:
         {"path": "memory.search.graph", "endpoint": "/config/graph", "supported": True},
         {"path": "memory.search.scoping", "endpoint": "/config/search/scoping", "supported": True},
         {"path": "memory.search.ann", "endpoint": "/config/search/ann", "supported": True},
+        {"path": "memory.search.lexical_hybrid", "endpoint": "/config/search/lexical_hybrid", "supported": True},
         {
             "path": "memory.vector_store.search.modality_weights",
             "endpoint": "/config/search/modality_weights",
@@ -3346,6 +3348,9 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if ann_override:
         ann_effective.update(ann_override)
 
+    lexical_override = rtconf.get_lexical_hybrid_override()
+    lexical_effective = resolve_lexical_hybrid_settings(cfg, lexical_override)
+
     modality_effective = _effective_modality_weights(cfg)
 
     return {
@@ -3354,6 +3359,7 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "graph": graph_override,
             "scoping": scoping_override,
             "ann": ann_override,
+            "lexical_hybrid": lexical_override,
             "modality_weights": _current_modality_weights(),
         },
         "effective": {
@@ -3361,6 +3367,7 @@ def _hot_update_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "rerank": rerank_effective,
                 "scoping": scoping_effective,
                 "ann": ann_effective,
+                "lexical_hybrid": lexical_effective,
             },
             "graph": graph_effective,
             "vector_store": {"search": {"modality_weights": modality_effective}},
@@ -3490,6 +3497,32 @@ async def set_ann_params(body: AnnParamsBody, request: Request):
     rtconf.set_ann_params(default_modalities=body.default_modalities, default_all_modalities=body.default_all_modalities)
     rtconf.save_overrides()
     return {"ok": True, "override": rtconf.get_ann_override()}
+
+
+class LexicalHybridParamsBody(BaseModel):
+    enabled: Optional[bool] = None
+    corpus_limit: Optional[int] = None
+    lexical_topn: Optional[int] = None
+    normalize_scores: Optional[bool] = None
+
+
+@app.get("/config/search/lexical_hybrid")
+async def get_lexical_hybrid_params(request: Request):
+    await _enforce_security(request)
+    return rtconf.get_lexical_hybrid_override()
+
+
+@app.post("/config/search/lexical_hybrid")
+async def set_lexical_hybrid_params(body: LexicalHybridParamsBody, request: Request):
+    await _enforce_security(request, require_signature=True)
+    rtconf.set_lexical_hybrid_params(
+        enabled=body.enabled,
+        corpus_limit=body.corpus_limit,
+        lexical_topn=body.lexical_topn,
+        normalize_scores=body.normalize_scores,
+    )
+    rtconf.save_overrides()
+    return {"ok": True, "override": rtconf.get_lexical_hybrid_override()}
 
 
 # ---- Graph v0.1 endpoints ----
@@ -5836,6 +5869,7 @@ class ConfigSearchPatch(BaseModel):
     rerank: Optional[RerankWeightsBody] = None
     scoping: Optional[ScopingParamsBody] = None
     ann: Optional[AnnParamsBody] = None
+    lexical_hybrid: Optional[LexicalHybridParamsBody] = None
     model_config = ConfigDict(extra="forbid")
 
 
@@ -5896,6 +5930,16 @@ async def patch_config(body: ConfigPatchBody, request: Request):
             default_all_modalities=body.search.ann.default_all_modalities,
         )
         applied["memory.search.ann"] = body.search.ann.model_dump(exclude_none=True)
+        persist = True
+
+    if body.search and body.search.lexical_hybrid:
+        rtconf.set_lexical_hybrid_params(
+            enabled=body.search.lexical_hybrid.enabled,
+            corpus_limit=body.search.lexical_hybrid.corpus_limit,
+            lexical_topn=body.search.lexical_hybrid.lexical_topn,
+            normalize_scores=body.search.lexical_hybrid.normalize_scores,
+        )
+        applied["memory.search.lexical_hybrid"] = body.search.lexical_hybrid.model_dump(exclude_none=True)
         persist = True
 
     if body.vector_store and body.vector_store.modality_weights is not None:

@@ -227,6 +227,19 @@ class InMemVectorStore:
         candidates.sort(key=lambda x: x["score"], reverse=True)
         return candidates[: max(1, topk)]
 
+    async def fetch_text_corpus(self, filters: Dict[str, Any], *, limit: int = 500) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for entry_id in sorted(self._entries.keys()):
+            e = self._entries[entry_id]
+            if e.metadata.get("is_deleted") is True:
+                continue
+            if not self._passes_filters(e, filters or {}):
+                continue
+            out.append({"id": e.id, "payload": e.model_copy(deep=True)})
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
     async def health(self) -> Dict[str, Any]:
         return {"status": "ok", "entries": len(self._entries)}
 

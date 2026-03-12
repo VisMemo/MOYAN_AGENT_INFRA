@@ -52,6 +52,7 @@ logs/
 .env.local
 .env.*.local
 config.local.*
+modules/memory/config/runtime_overrides.json
 
 # Claude Code
 .claude/

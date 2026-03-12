@@ -34,6 +34,23 @@ cd showcase
 python memory_showcase.py --api-token <YOUR_TOKEN>
 ```
 
+fresh run 默认会自动生成一个唯一 tenant，并通过 `X-Tenant-ID` 传给服务端做硬隔离。
+
+如果你希望手动固定 tenant，或者多人共享同一个隔离池，再显式指定 `--tenant`：
+
+```bash
+cd showcase
+python memory_showcase.py \
+  --api-token <YOUR_TOKEN> \
+  --tenant showcase_local_20260312
+```
+
+说明：
+
+- fresh run 不传 `--tenant` 时，脚本会自动生成一个不重复的 tenant；
+- `--tenant` 会通过 `X-Tenant-ID` 透传给服务端，隔离向量检索和图检索范围；
+- 如果使用 `--state-file` 复用已有记忆，脚本会优先复用 state 里记录的 tenant。
+
 脚本会自动：
 
 1. 加载内置中文多会话记忆包；

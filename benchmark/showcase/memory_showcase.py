@@ -55,7 +55,7 @@ DEFAULT_BASE_URL = (
     or "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory"
 )
 DEFAULT_API_TOKEN_HEADER = os.getenv("MEMORY_SHOWCASE_API_TOKEN_HEADER", "X-API-Token")
-DEFAULT_TENANT_ID = os.getenv("MEMORY_SHOWCASE_TENANT", "")
+ENV_TENANT_ID = os.getenv("MEMORY_SHOWCASE_TENANT", "")
 DEFAULT_PACK_PATH = Path(__file__).resolve().with_name("showcase_pack_v1.json")
 DEFAULT_SHOWCASE_DIR = Path(__file__).resolve().parent
 _NORM_RE = re.compile(r"[^\w\u4e00-\u9fff]+", flags=re.UNICODE)
@@ -314,6 +314,19 @@ def _build_turns(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _score_answer(query: QuerySpec, answer: str) -> QueryScore:
+    raw_answer = str(answer or "").strip().lower()
+    abstain_markers = (
+        "insufficient information",
+        "not enough information",
+        "无法确定",
+        "无法判断",
+        "信息不足",
+        "不确定",
+        "无法回答",
+    )
+    if any(marker in raw_answer for marker in abstain_markers):
+        return QueryScore(False, tuple(), tuple(query.require_all))
+
     norm_answer = _normalize_text(answer)
     matched_aliases: List[str] = []
     missing_required: List[str] = []
@@ -764,6 +777,11 @@ def _default_output_dir(pack_id: str) -> Path:
     return DEFAULT_OUTPUT_ROOT / f"showcase_{ts}_{pack_id}"
 
 
+def _generate_default_tenant() -> str:
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"showcase_{ts}_{uuid.uuid4().hex[:8]}"
+
+
 async def _run(args: argparse.Namespace) -> int:
     pack = _load_pack(Path(args.pack))
     queries = _load_queries(pack)
@@ -790,7 +808,14 @@ async def _run(args: argparse.Namespace) -> int:
     user_tokens = [user_id]
 
     api_token_header = _resolve_api_token_header(args.api_token, getattr(args, "api_token_header", None))
-    tenant_id = str(args.tenant or state_data.get("tenant_id") or DEFAULT_TENANT_ID or "")
+
+    explicit_tenant = str(getattr(args, "tenant", "") or "").strip()
+    state_tenant = str(state_data.get("tenant_id") or "").strip()
+    env_tenant = str(ENV_TENANT_ID or "").strip()
+    auto_tenant = ""
+    if not bool(getattr(args, "skip_ingest", False)) and not explicit_tenant and not state_tenant and not env_tenant:
+        auto_tenant = _generate_default_tenant()
+    tenant_id = explicit_tenant or state_tenant or env_tenant or auto_tenant
 
     client_meta = {
         "memory_policy": "user",
@@ -808,6 +833,11 @@ async def _run(args: argparse.Namespace) -> int:
     )
 
     print(f"-> Memory showcase target: {args.base_url}")
+    if tenant_id:
+        tenant_note = " (auto-generated)" if auto_tenant and tenant_id == auto_tenant else ""
+        print(f"-> Isolation tenant: {tenant_id}{tenant_note}")
+    else:
+        print("-> Isolation tenant: <empty> (token-mapped on server; use --tenant for local hard isolation)")
     print(f"-> Pack: {pack.get('pack_id')} ({len(turns)} turns / {len(queries)} questions)")
     print(f"-> Output: {report_path}")
 
@@ -992,8 +1022,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--tenant",
-        default=str(DEFAULT_TENANT_ID),
-        help=argparse.SUPPRESS,
+        default="",
+        help="Optional tenant id for hard isolation. If omitted on a fresh run, the script auto-generates a unique tenant.",
     )
     parser.add_argument(
         "--api-token-header",

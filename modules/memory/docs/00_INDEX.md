@@ -12,6 +12,11 @@
   - 如何启动 Memory API
   - `/write` `/search` 的最小正确调用（包含租户与隔离键）
   - 高层编排 API：`memory.session_write(...)` / `memory.retrieval(...)`（客户端库，无新端口）
+- `modules/memory/docs/API Key 级别记忆清除（0313_open）.md`
+  - API Key / tenant 级记忆清除的落地方案
+  - 已按当前 `modules/memory` 代码对齐：鉴权、scope、Qdrant 多 collection、Neo4j、ingest store、gateway header/JWT 合同
+  - 已补充并发边界、`dry_run`、恢复策略、Milvus / Router 注意事项、结构化审计与测试矩阵
+  - 适合作为 Phase 1 / Phase 2 的施工说明
 - `modules/memory/docs/架构演化方向.md`
   - 当前双内核现状：Legacy kernel vs TKG kernel
   - 两套内核在图、向量、检索编排层的耦合关系
@@ -52,7 +57,7 @@
 - **生产模式（推荐）**：`memory.api.auth.enabled=true`
   - tenant 由 token/JWT 解析得到（不再依赖 `X-Tenant-ID`）；
   - 你仍可以额外传 `X-Tenant-ID` 做显式标注，但不应依赖它作为唯一来源。
-  - 注意：当前实现读取的鉴权 header 默认是 `X-API-Token`，不会解析 `Authorization: Bearer ...`。
+  - 注意：当前实现默认读取 `X-API-Token`（或配置指定的 header），同时也支持回退解析 `Authorization: Bearer ...`；内网网关仍建议统一转发为 `X-API-Token`。
 
 ### 2.2 强隔离主轴：`metadata.user_id: list[str]`
 

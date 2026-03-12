@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 import os
 from pathlib import Path
 import yaml
@@ -214,6 +214,90 @@ def get_ann_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         return {"default_modalities": dm, "default_all_modalities": all_flag}
     except Exception:
         return {"default_modalities": None, "default_all_modalities": False}
+
+
+def get_lexical_hybrid_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract lexical-hybrid search settings.
+
+    YAML keys under memory.search.lexical_hybrid:
+      - enabled: bool
+      - corpus_limit: int
+      - lexical_topn: int
+      - normalize_scores: bool
+
+    Environment overrides are supported for local experiments:
+      - MEMORY_SEARCH_LEXICAL_HYBRID_ENABLED
+      - MEMORY_SEARCH_LEXICAL_CORPUS_LIMIT
+      - MEMORY_SEARCH_LEXICAL_TOPN
+      - MEMORY_SEARCH_LEXICAL_NORMALIZE
+    """
+    try:
+        hybrid = cfg.get("memory", {}).get("search", {}).get("lexical_hybrid", {}) or {}
+    except Exception:
+        hybrid = {}
+
+    enabled = bool(hybrid.get("enabled", False))
+    corpus_limit = int(hybrid.get("corpus_limit", 500) or 500)
+    lexical_topn = int(hybrid.get("lexical_topn", 50) or 50)
+    normalize_scores = bool(hybrid.get("normalize_scores", True))
+
+    raw_enabled = os.getenv("MEMORY_SEARCH_LEXICAL_HYBRID_ENABLED")
+    raw_limit = os.getenv("MEMORY_SEARCH_LEXICAL_CORPUS_LIMIT")
+    raw_topn = os.getenv("MEMORY_SEARCH_LEXICAL_TOPN")
+    raw_norm = os.getenv("MEMORY_SEARCH_LEXICAL_NORMALIZE")
+
+    if raw_enabled not in (None, "", "${MEMORY_SEARCH_LEXICAL_HYBRID_ENABLED}"):
+        enabled = str(raw_enabled).strip().lower() in {"1", "true", "yes", "on"}
+    if raw_limit not in (None, "", "${MEMORY_SEARCH_LEXICAL_CORPUS_LIMIT}"):
+        try:
+            corpus_limit = int(raw_limit)
+        except Exception:
+            pass
+    if raw_topn not in (None, "", "${MEMORY_SEARCH_LEXICAL_TOPN}"):
+        try:
+            lexical_topn = int(raw_topn)
+        except Exception:
+            pass
+    if raw_norm not in (None, "", "${MEMORY_SEARCH_LEXICAL_NORMALIZE}"):
+        normalize_scores = str(raw_norm).strip().lower() in {"1", "true", "yes", "on"}
+
+    return {
+        "enabled": enabled,
+        "corpus_limit": max(1, corpus_limit),
+        "lexical_topn": max(1, lexical_topn),
+        "normalize_scores": normalize_scores,
+    }
+
+
+def resolve_lexical_hybrid_settings(
+    cfg: Dict[str, Any],
+    override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve lexical-hybrid settings after applying runtime overrides.
+
+    This keeps the merge and type-normalization logic in one place so the search
+    path and config snapshot path cannot silently drift apart.
+    """
+
+    lexical = get_lexical_hybrid_settings(cfg)
+    ov = dict(override or {})
+
+    if ov.get("enabled") is not None:
+        lexical["enabled"] = bool(ov.get("enabled"))
+    if ov.get("corpus_limit") is not None:
+        try:
+            lexical["corpus_limit"] = max(1, int(ov.get("corpus_limit")))
+        except Exception:
+            pass
+    if ov.get("lexical_topn") is not None:
+        try:
+            lexical["lexical_topn"] = max(1, int(ov.get("lexical_topn")))
+        except Exception:
+            pass
+    if ov.get("normalize_scores") is not None:
+        lexical["normalize_scores"] = bool(ov.get("normalize_scores"))
+
+    return lexical
 
 
 def get_dialog_event_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
