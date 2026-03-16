@@ -1796,7 +1796,7 @@ async def _retrieval_dialog_v2(
             "engine": "native",
             "llm_kind": "reranker",
             "stage": "preselect",
-            "score_mode": "fused",
+            "score_mode": "rerank_only",
             "rerank_pool_size": 80,
             "weight_base": 0.25,
             "weight_rerank": 0.75,
@@ -2326,7 +2326,7 @@ async def _retrieval_dialog_v2(
     reranker_engine = str(reranker_cfg.get("engine") or "noop").strip().lower()
     reranker_llm_kind = str(reranker_cfg.get("llm_kind") or "reranker").strip() or "reranker"
     reranker_stage = str(reranker_cfg.get("stage") or "preselect").strip().lower() or "preselect"
-    reranker_score_mode = str(reranker_cfg.get("score_mode") or "fused").strip().lower() or "fused"
+    reranker_score_mode = str(reranker_cfg.get("score_mode") or "rerank_only").strip().lower() or "rerank_only"
     reranker_pool_size = max(1, min(len(base_sorted_all), int(reranker_cfg.get("rerank_pool_size") or len(base_sorted_all) or 1)))
     reranker_model_provider: Optional[str] = None
     reranker_model_name: Optional[str] = None

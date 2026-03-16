@@ -65,8 +65,8 @@
       provider: openrouter
       model: openai/gpt-4o-mini
     reranker:
-      provider: openrouter
-      model: openai/gpt-4o-mini
+      provider: dashscope
+      model: qwen3-rerank
     agentic_router:
       provider: glm
       model: glm-4.6
