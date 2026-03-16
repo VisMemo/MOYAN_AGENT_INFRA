@@ -83,6 +83,8 @@ benchmark = [
   "matplotlib>=3.7.0",
   "seaborn>=0.12.0",
   "psutil>=5.9.0",
+  "nltk>=3.9",
+  "regex>=2024.9.11",
 ]
 
 # 文档生成

@@ -87,15 +87,19 @@ memory:
     # 知识抽取 LLM（用于 TKG 知识抽取）
     extract:
       provider: openrouter
-      model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
+      model: google/gemini-2.5-flash
     # QA 回答生成 LLM
     qa:
-      provider: dashscope
-      model: qwen-plus
+      provider: openrouter
+      model: openai/gpt-4o-mini
     # Judge 评测 LLM
     judge:
       provider: openrouter
       model: openai/gpt-4o-mini
+    # Reranker LLM（可选；用于 retrieval dialog_v2 的模型重排）
+    reranker:
+      provider: dashscope
+      model: qwen3-rerank
     # Agentic 路由 LLM（Layer 2：工具路由，不生成自然语言答案）
     agentic_router:
       provider: openrouter
@@ -219,6 +223,23 @@ memory:
       domain_boost: 0.15                 # memory_domain 加分（保持）
       session_boost: 0.0                 # run_id 加分（保持）
       # 说明：如需长期调整，请以此处为唯一正式配置来源；实验参数请记录到 config/experiments/
+    dialog_v2:
+      reranker:
+        enabled: false                 # dialog_v2 是否启用 reranker（默认关闭，按实验显式开启）
+        engine: native                   # noop | native | llm
+        llm_kind: reranker               # 选择 memory.llm.<kind> 作为 reranker 模型来源
+        stage: preselect                 # 推荐在 union 粗排后、selected50 截断前介入
+        score_mode: rerank_only          # base_only | rerank_only | fused
+        rerank_pool_size: 80             # 从 union 粗排中送入 reranker 的候选数
+        weight_base: 0.25                # 原始粗排分数权重
+        weight_rerank: 0.75              # 原生 reranker 分数权重
+        instruct: "Given a user query, rank the passages by how directly they help answer the query."
+        weight_type: 0.1                 # 证据类型偏置权重
+        type_bias:
+          fact: 0.15
+          reference: 0.10
+          event: 0.0
+          unknown: 0.0
 
   # ---- Events ----
   # 说明：是否在写入后发布 memory_ready 事件

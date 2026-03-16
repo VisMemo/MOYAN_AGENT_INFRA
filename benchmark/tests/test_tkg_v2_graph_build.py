@@ -66,11 +66,11 @@ def test_v2_builds_tkg_graph_and_utterance_index_rows() -> None:
 
     assert len(graphs) == 1
     g0 = graphs[0]
-    assert len(g0.get("events") or []) == 2
+    # Step1 原始 turn 在 TKG request 里落到 utterances；events 只承载抽象事件节点。
+    assert len(g0.get("events") or []) == 0
     assert len(g0.get("utterances") or []) == 2
     assert len(g0.get("knowledge") or []) == 1
 
     # Utterance index entries should be generated for each turn.
     assert len(idx_entries) == 2
     assert all((e.get("metadata") or {}).get("source") == "tkg_dialog_utterance_index_v1" for e in idx_entries)
-

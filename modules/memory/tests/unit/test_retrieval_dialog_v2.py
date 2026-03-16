@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
 
 from modules.memory.contracts.memory_models import Hit, MemoryEntry, SearchFilters, SearchResult
 from modules.memory.retrieval import retrieval
@@ -141,6 +142,28 @@ def test_retrieval_dialog_v2_dynamic_fill_keeps_graph_hits_and_fills_with_vec() 
         apis = [c.get("api") for c in dbg.get("executed_calls", [])]
         assert "event_search_event_vec" in apis
         assert "event_search_utterance_vec" in apis
+        stats = dbg.get("candidate_stats") or {}
+        assert stats.get("candidate_k") == 5
+        assert stats.get("selected_count") == 5
+        assert stats.get("selection_mode") == "score_order"
+        assert stats.get("union_count", 0) >= 5
+        candidates = dbg.get("candidate_details") or []
+        assert candidates
+        first = candidates[0]
+        assert "route_scores" in first
+        assert "route_ranks" in first
+        assert "route_support_score" in first
+        assert "match_fidelity_score" in first
+        assert "match_details" in first
+        assert "preselect_score" in first
+        assert "selection_reason" in first
+        assert "base_rank" in first
+        e1_dbg = next(item for item in candidates if item.get("logical_event_id") == "conv-1_D1_1")
+        assert e1_dbg.get("same_dialog_key") == "D1"
+        assert e1_dbg.get("mapping_status") == "mapped_logical"
+        assert e1_dbg.get("selected") is True
+        assert e1_dbg.get("selection_reason") == "score_order"
+        assert float(e1_dbg.get("final_score") or 0.0) == pytest.approx(float(e1_dbg.get("preselect_score") or 0.0))
 
     asyncio.run(_run())
 
@@ -378,5 +401,279 @@ def test_retrieval_dialog_v2_returns_unmapped_utterance_evidence() -> None:
 
         evidence_details = res.get("evidence_details") or []
         assert any(item.get("unmapped_to_event") is True for item in evidence_details)
+        dbg = res.get("debug", {})
+        stats = dbg.get("candidate_stats") or {}
+        assert stats.get("unmapped_count") == 1
+        unmapped = dbg.get("unmapped_evidence_details") or []
+        assert len(unmapped) == 1
+        assert unmapped[0].get("utterance_id") == "utt-1"
+        assert unmapped[0].get("unmapped_to_event") is True
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_preselect_score_promotes_question_fidelity() -> None:
+    async def _run() -> None:
+        class _MatchSensitiveStore:
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if set(src) == {"tkg_dialog_event_index_v1", "dialog_session_write_v1"} or set(src) == {"tkg_dialog_event_index_v1"}:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="e-generic",
+                                score=0.95,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Adoption agency interviews completed successfully."],
+                                    metadata={"tkg_event_id": "e-generic", "event_id": "conv-1_D2_1"},
+                                ),
+                            )
+                        ]
+                    )
+                if src == ["locomo_text_pipeline"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="fact-1",
+                                score=0.9,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Adoption paperwork was approved."],
+                                    metadata={"source_turn_ids": ["D2:1"], "source_sample_id": "conv-1"},
+                                ),
+                            )
+                        ]
+                    )
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="u-status",
+                                score=0.85,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Caroline: It'll be tough as a single parent, but I'm up for the challenge!"],
+                                    metadata={"tkg_event_id": "e-status", "event_id": "conv-1_D2_14"},
+                                ),
+                            )
+                        ]
+                    )
+                return SearchResult(hits=[])
+
+            async def graph_explain_event_evidence(self, *, tenant_id: str, event_id: str) -> dict:  # type: ignore[override]
+                return {}
+
+            async def graph_list_events(self, *, tenant_id: str, entity_id: str | None = None, limit: int = 100, **kwargs) -> list[dict]:  # type: ignore[override]
+                return []
+
+            async def graph_resolve_entities(self, *, tenant_id: str, name: str, entity_type: str | None = None, limit: int = 20) -> list[dict]:  # type: ignore[override]
+                return []
+
+            async def graph_list_timeslices_range(self, *, tenant_id: str, start_iso: str | None, end_iso: str | None, kind: str | None = None, limit: int = 200) -> list[dict]:  # type: ignore[override]
+                return []
+
+        store = _MatchSensitiveStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="What is Caroline's relationship status?",
+            strategy="dialog_v2",
+            candidate_k=1,
+            topk=1,
+            graph_cap=1,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+        )
+
+        evidence = res.get("evidence") or []
+        assert evidence == ["conv-1_D2_14"]
+
+        dbg = res.get("debug", {})
+        candidates = dbg.get("candidate_details") or []
+        exact = next(item for item in candidates if item.get("logical_event_id") == "conv-1_D2_14")
+        generic = next(item for item in candidates if item.get("logical_event_id") == "conv-1_D2_1")
+        assert exact.get("match_fidelity_score", 0.0) > generic.get("match_fidelity_score", 0.0)
+        assert exact.get("preselect_score", 0.0) > generic.get("preselect_score", 0.0)
+        assert exact.get("selection_reason") == "score_order"
+        assert float(exact.get("final_score") or 0.0) == pytest.approx(float(exact.get("preselect_score") or 0.0))
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_optional_reranker_can_reorder_final_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _run() -> None:
+        class _FakeAdapter:
+            kind = "fake_reranker"
+
+            def generate(self, messages, response_format=None):  # noqa: ANN001
+                return "{\"1\": 0.1, \"2\": 0.9}"
+
+        class _FakeResult:
+            def __init__(self, candidate, rerank_score: float, final_score: float, rank: int) -> None:
+                self.candidate = candidate
+                self.rerank_score = rerank_score
+                self.final_score = final_score
+                self.rank = rank
+
+            @property
+            def event_id(self) -> str:
+                return self.candidate.event_id
+
+        class _FakeService:
+            def rerank(self, query, candidates):  # noqa: ANN001
+                assert query == "Ask about Caroline"
+                ordered = sorted(candidates, key=lambda c: 0 if c.event_id == "conv-1_D1_2" else 1)
+                out = []
+                for idx, candidate in enumerate(ordered, start=1):
+                    rerank_score = 0.9 if candidate.event_id == "conv-1_D1_2" else 0.1
+                    out.append(_FakeResult(candidate, rerank_score, 1.0 - idx * 0.01, idx))
+                return out
+
+        monkeypatch.setattr(
+            "modules.memory.application.llm_adapter.build_llm_from_config",
+            lambda kind="text": _FakeAdapter() if kind == "reranker" else None,
+        )
+        monkeypatch.setattr(
+            "modules.memory.application.rerank_dialog_v1.create_rerank_service",
+            lambda config, llm_client=None: _FakeService(),
+        )
+
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_reranker={
+                "enabled": True,
+                "engine": "llm",
+                "stage": "final_only",
+                "llm_kind": "reranker",
+                "rerank_pool_size": 5,
+            },
+        )
+
+        evidence = res.get("evidence") or []
+        assert evidence[0] == "conv-1_D1_2"
+
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        reranker = plan.get("reranker") or {}
+        assert reranker.get("enabled") is True
+        assert reranker.get("applied") is True
+        assert reranker.get("llm_kind") == "reranker"
+
+        calls = dbg.get("executed_calls") or []
+        rerank_calls = [item for item in calls if item.get("api") == "dialog_v2_rerank"]
+        assert rerank_calls
+        assert rerank_calls[0].get("applied") is True
+
+        candidate_details = dbg.get("candidate_details") or []
+        reranked = next(item for item in candidate_details if item.get("logical_event_id") == "conv-1_D1_2")
+        assert reranked.get("rerank_score") is not None
+        assert reranked.get("final_rank") == 1
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_native_reranker_preselect_can_reorder_topk(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _run() -> None:
+        class _FakeNativeResult:
+            def __init__(self, document_id: str, relevance_score: float, rank: int) -> None:
+                self.document_id = document_id
+                self.relevance_score = relevance_score
+                self.rank = rank
+
+        class _FakeNativeResponse:
+            def __init__(self, results) -> None:  # noqa: ANN001
+                self.results = results
+                self.request_id = "req_native_1"
+                self.usage_total_tokens = 42
+                self.model = "fake-reranker"
+
+        class _FakeNativeClient:
+            def rerank(self, *, query, documents, top_n=None, instruct=None):  # noqa: ANN001
+                assert query == "Ask about Caroline"
+                assert top_n == len(documents)
+                assert instruct
+                ordered = sorted(documents, key=lambda d: 0 if d.document_id == "conv-1_D1_2" else 1)
+                return _FakeNativeResponse(
+                    [
+                        _FakeNativeResult(doc.document_id, 1.0 - idx * 0.1, idx)
+                        for idx, doc in enumerate(ordered, start=1)
+                    ]
+                )
+
+        monkeypatch.setattr(
+            "modules.memory.application.reranker_adapter.build_reranker_from_config",
+            lambda kind="reranker": _FakeNativeClient(),
+        )
+
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_reranker={
+                "enabled": True,
+                "engine": "native",
+                "stage": "preselect",
+                "score_mode": "rerank_only",
+                "llm_kind": "reranker",
+                "rerank_pool_size": 5,
+            },
+        )
+
+        evidence = res.get("evidence") or []
+        assert evidence[0] == "conv-1_D1_2"
+
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        reranker = plan.get("reranker") or {}
+        assert reranker.get("enabled") is True
+        assert reranker.get("applied") is True
+        assert reranker.get("engine") == "native"
+        assert reranker.get("stage") == "preselect"
+        assert reranker.get("score_mode") == "rerank_only"
+        assert reranker.get("request_id") == "req_native_1"
+        assert reranker.get("usage_total_tokens") == 42
+
+        stats = dbg.get("candidate_stats") or {}
+        assert stats.get("selection_mode") == "rerank_preselect"
+        assert stats.get("rerank_pool_count") == 5
+
+        calls = dbg.get("executed_calls") or []
+        rerank_calls = [item for item in calls if item.get("api") == "dialog_v2_rerank"]
+        assert rerank_calls
+        assert rerank_calls[0].get("applied") is True
+        assert rerank_calls[0].get("score_mode") == "rerank_only"
+
+        candidate_details = dbg.get("candidate_details") or []
+        reranked = next(item for item in candidate_details if item.get("logical_event_id") == "conv-1_D1_2")
+        assert reranked.get("in_rerank_pool") is True
+        assert reranked.get("rerank_score") is not None
+        assert reranked.get("rerank_rank") == 1
+        assert reranked.get("selection_score") == pytest.approx(reranked.get("rerank_score"))
+        assert reranked.get("selection_reason") == "rerank_preselect"
+        assert reranked.get("final_rank") == 1
 
     asyncio.run(_run())

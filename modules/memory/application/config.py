@@ -148,6 +148,120 @@ def get_search_weights(cfg: Dict[str, Any]) -> Dict[str, float]:
         }
 
 
+def get_dialog_v2_reranker_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract dialog_v2 reranker settings.
+
+    YAML keys under memory.search.dialog_v2.reranker:
+      - enabled: bool
+      - engine: noop | native | llm
+      - llm_kind: config key under memory.llm.<kind>
+      - stage: preselect | final_only
+      - score_mode: rerank_only | fused
+      - rerank_pool_size: int
+      - weight_base: float
+      - weight_rerank: float
+      - instruct: optional reranker instruction
+    """
+    default = {
+        "enabled": False,
+        "engine": "native",
+        "llm_kind": "reranker",
+        "stage": "preselect",
+        "score_mode": "fused",
+        "rerank_pool_size": 80,
+        "weight_base": 0.25,
+        "weight_rerank": 0.75,
+        "instruct": "Given a user query, rank the passages by how directly they help answer the query.",
+        "weight_type": 0.1,
+        "type_bias": {
+            "fact": 0.15,
+            "reference": 0.10,
+            "event": 0.0,
+            "unknown": 0.0,
+        },
+    }
+    try:
+        node = cfg.get("memory", {}).get("search", {}).get("dialog_v2", {}).get("reranker", {}) or {}
+        out = dict(default)
+        out["enabled"] = bool(node.get("enabled", default["enabled"]))
+        out["engine"] = str(node.get("engine", default["engine"]) or default["engine"]).strip().lower() or "native"
+        out["llm_kind"] = str(node.get("llm_kind", default["llm_kind"]) or default["llm_kind"]).strip() or "reranker"
+        out["stage"] = str(node.get("stage", default["stage"]) or default["stage"]).strip().lower() or "preselect"
+        raw_score_mode = str(node.get("score_mode", default["score_mode"]) or default["score_mode"]).strip().lower()
+        out["score_mode"] = raw_score_mode if raw_score_mode in {"base_only", "rerank_only", "fused"} else str(default["score_mode"])
+        try:
+            out["rerank_pool_size"] = max(1, int(node.get("rerank_pool_size", default["rerank_pool_size"]) or default["rerank_pool_size"]))
+        except Exception:
+            out["rerank_pool_size"] = int(default["rerank_pool_size"])
+        raw_instruct = str(node.get("instruct", default["instruct"]) or default["instruct"]).strip()
+        out["instruct"] = raw_instruct or str(default["instruct"])
+        for key in ("weight_base", "weight_rerank", "weight_type"):
+            try:
+                out[key] = float(node.get(key, default[key]))
+            except Exception:
+                out[key] = float(default[key])
+        type_bias = node.get("type_bias")
+        if isinstance(type_bias, dict):
+            merged_bias = dict(default["type_bias"])
+            for k, v in type_bias.items():
+                try:
+                    merged_bias[str(k)] = float(v)
+                except Exception:
+                    continue
+            out["type_bias"] = merged_bias
+        return out
+    except Exception:
+        return dict(default)
+
+
+def resolve_dialog_v2_reranker_settings(
+    cfg: Dict[str, Any],
+    override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Merge runtime override on top of config-backed dialog_v2 reranker settings."""
+    base = get_dialog_v2_reranker_settings(cfg)
+    if not isinstance(override, dict):
+        return base
+    out = dict(base)
+    for key in ("enabled", "engine", "llm_kind", "stage", "score_mode", "rerank_pool_size", "weight_base", "weight_rerank", "weight_type", "instruct"):
+        if key not in override:
+            continue
+        value = override.get(key)
+        if key == "enabled":
+            out[key] = bool(value)
+        elif key == "instruct":
+            raw = str(value or "").strip()
+            if raw:
+                out[key] = raw
+        elif key in {"rerank_pool_size"}:
+            try:
+                out[key] = max(1, int(value))
+            except Exception:
+                continue
+        elif key == "score_mode":
+            raw = str(value or "").strip().lower()
+            if raw in {"base_only", "rerank_only", "fused"}:
+                out[key] = raw
+        elif key in {"weight_base", "weight_rerank", "weight_type"}:
+            try:
+                out[key] = float(value)
+            except Exception:
+                continue
+        else:
+            raw = str(value or "").strip()
+            if raw:
+                out[key] = raw.lower() if key in {"engine", "stage"} else raw
+    if isinstance(override.get("type_bias"), dict):
+        merged_bias = dict(out.get("type_bias") or {})
+        for k, v in dict(override.get("type_bias") or {}).items():
+            try:
+                merged_bias[str(k)] = float(v)
+            except Exception:
+                continue
+        out["type_bias"] = merged_bias
+    return out
+
+
 def get_graph_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Extract graph expansion defaults from config.
 

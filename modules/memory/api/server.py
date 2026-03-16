@@ -2463,6 +2463,7 @@ class RetrievalDialogBody(BaseModel):
     enable_entity_route: Optional[bool] = None
     enable_time_route: Optional[bool] = None
     dialog_v2_weights: Optional[Dict[str, float]] = None
+    dialog_v2_reranker: Optional[Dict[str, Any]] = None
 
 
 class TopicTimelineBody(BaseModel):
@@ -2881,6 +2882,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval_kwargs["enable_time_route"] = bool(body.enable_time_route)
         if isinstance(body.dialog_v2_weights, dict):
             retrieval_kwargs["dialog_v2_weights"] = dict(body.dialog_v2_weights)
+        if isinstance(body.dialog_v2_reranker, dict):
+            retrieval_kwargs["dialog_v2_reranker"] = dict(body.dialog_v2_reranker)
 
         res = await asyncio.wait_for(
             retrieval(

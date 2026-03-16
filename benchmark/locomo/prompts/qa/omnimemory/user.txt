@@ -1,0 +1,7 @@
+Question: {question}
+Task type: {task}
+
+Evidence from memory (ranked with strongest evidence first):
+{evidence_block}
+
+Based on the evidence above, provide the best answer. Focus on facts and details explicitly supported by the evidence entries.

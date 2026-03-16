@@ -70,6 +70,7 @@ modules/memory/config/runtime_overrides.json
 modules/memory/outputs/ingest_jobs.db
 modules/memory/outputs/
 benchmark/outputs/
+benchmark/locomo/outputs/
 
 # pytest
 .pytest_cache/
@@ -89,6 +90,8 @@ dmypy.json
 *.pickle
 data/
 !benchmark/data/
+!benchmark/locomo/data/
+!benchmark/locomo/data/**
 
 
 # Local scripts that shouldn't be committed

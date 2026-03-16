@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from datetime import timezone, datetime
+from dataclasses import dataclass
 import asyncio
 import time
 import hashlib
+import re
 
 from modules.memory.contracts.memory_models import SearchFilters
 from modules.memory.domain.dialog_tkg_vector_index_v1 import TKG_DIALOG_EVENT_INDEX_SOURCE_V1
@@ -187,10 +189,274 @@ _DIALOG_V2_DEFAULT_WEIGHTS: Dict[str, float] = {
     "knowledge": 0.6,
     "entity": 0.3,
     "time": 0.3,
+    "match": 1.0,
     "recency": 0.35,
     "signal": 0.0,
     "multi": 0.03,
 }
+
+
+def _dialog_v2_rerank_evidence_type(source: str):
+    from modules.memory.application.rerank_dialog_v1 import EvidenceType
+
+    raw = str(source or "").strip()
+    if raw in {"K_vec", "fact_search"}:
+        return EvidenceType.FACT
+    if raw in {"reference_trace"}:
+        return EvidenceType.REFERENCE
+    if raw in {"E_event_vec", "E_vec", "event_search"}:
+        return EvidenceType.EVENT
+    return EvidenceType.UNKNOWN
+
+
+_MATCH_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
+_MATCH_NAME_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*\b")
+_TIME_TEXT_RE = re.compile(
+    r"\b("
+    r"\d{4}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|"
+    r"today|yesterday|tomorrow|last|next|ago|year|years|month|months|week|weeks|day|days|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december"
+    r")\b",
+    flags=re.I,
+)
+_LIST_TEXT_RE = re.compile(r",|(?:\band\b)|(?:\bor\b)", flags=re.I)
+_STATUS_TERMS = {
+    "single",
+    "married",
+    "dating",
+    "divorced",
+    "engaged",
+    "partner",
+    "husband",
+    "wife",
+    "boyfriend",
+    "girlfriend",
+    "single parent",
+}
+_MATCH_STOPWORDS = {
+    "a",
+    "about",
+    "an",
+    "and",
+    "are",
+    "at",
+    "be",
+    "been",
+    "bookshelf",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "her",
+    "hers",
+    "him",
+    "his",
+    "in",
+    "is",
+    "it",
+    "its",
+    "likely",
+    "many",
+    "of",
+    "on",
+    "she",
+    "their",
+    "them",
+    "they",
+    "this",
+    "to",
+    "was",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "would",
+}
+_QUESTION_WORDS = {"what", "when", "where", "who", "why", "would", "how"}
+_MATCH_CONFLICT_PAIRS = {
+    "sunrise": "sunset",
+    "sunset": "sunrise",
+    "husband": "wife",
+    "wife": "husband",
+    "boyfriend": "girlfriend",
+    "girlfriend": "boyfriend",
+}
+
+
+def _tokenize_match_text(text: str) -> Tuple[str, ...]:
+    return tuple(tok.lower() for tok in _MATCH_TOKEN_RE.findall(str(text or "")))
+
+
+def _extract_match_names(text: str) -> Tuple[str, ...]:
+    names: List[str] = []
+    for item in _MATCH_NAME_RE.findall(str(text or "")):
+        val = str(item or "").strip()
+        if not val:
+            continue
+        lower = val.lower()
+        if lower in _QUESTION_WORDS:
+            continue
+        names.append(val)
+    return tuple(dict.fromkeys(names))
+
+
+def _classify_question_slot(lowered_query: str) -> str:
+    q = str(lowered_query or "").strip()
+    if q.startswith("when ") or "what date" in q or "how long" in q or "how many years" in q:
+        return "time"
+    if "relationship status" in q or ("status" in q and "relationship" in q):
+        return "status"
+    if q.startswith("what ") and any(tok in q for tok in ("books", "activities", "events", "types", "kinds")):
+        return "list"
+    return "general"
+
+
+@dataclass(frozen=True)
+class _QueryMatchProfile:
+    raw_query: str
+    lowered_query: str
+    tokens: Tuple[str, ...]
+    token_set: frozenset[str]
+    entity_names: Tuple[str, ...]
+    entity_name_set: frozenset[str]
+    anchor_tokens: Tuple[str, ...]
+    rare_anchor_tokens: Tuple[str, ...]
+    anchor_phrases: Tuple[str, ...]
+    slot_type: str
+
+
+@dataclass(frozen=True)
+class _CandidateMatchProfile:
+    text: str
+    lowered_text: str
+    tokens: Tuple[str, ...]
+    token_set: frozenset[str]
+    entity_names: Tuple[str, ...]
+    entity_name_set: frozenset[str]
+    has_time_marker: bool
+    has_status_marker: bool
+    has_list_marker: bool
+
+
+class _DialogV2MatchEvaluator:
+    """Lightweight, testable query-candidate fidelity matcher for dialog_v2.
+
+    Design goals:
+    - Keep query parsing and candidate scoring separate.
+    - Expose stable sub-scores for debug/ablation.
+    - Reward exact-answer fidelity without replacing route-support entirely.
+    """
+
+    def __init__(self, query: str) -> None:
+        self.query_profile = self._build_query_profile(query)
+
+    def _build_query_profile(self, query: str) -> _QueryMatchProfile:
+        raw = str(query or "").strip()
+        lowered = raw.lower()
+        tokens = _tokenize_match_text(raw)
+        token_set = frozenset(tokens)
+        entity_names = _extract_match_names(raw)
+        entity_name_set = frozenset(name.lower() for name in entity_names)
+
+        anchor_tokens: List[str] = []
+        for tok in tokens:
+            if tok in _MATCH_STOPWORDS or tok in entity_name_set:
+                continue
+            if tok.isdigit():
+                continue
+            anchor_tokens.append(tok)
+        anchor_tokens = list(dict.fromkeys(anchor_tokens))
+
+        rare_anchor_tokens = [tok for tok in anchor_tokens if len(tok) >= 5]
+        anchor_phrases: List[str] = []
+        for left, right in zip(tokens, tokens[1:]):
+            if left in _MATCH_STOPWORDS or right in _MATCH_STOPWORDS:
+                continue
+            if left in entity_name_set or right in entity_name_set:
+                continue
+            anchor_phrases.append(f"{left} {right}")
+        anchor_phrases = list(dict.fromkeys(anchor_phrases))
+
+        return _QueryMatchProfile(
+            raw_query=raw,
+            lowered_query=lowered,
+            tokens=tokens,
+            token_set=token_set,
+            entity_names=entity_names,
+            entity_name_set=entity_name_set,
+            anchor_tokens=tuple(anchor_tokens),
+            rare_anchor_tokens=tuple(rare_anchor_tokens),
+            anchor_phrases=tuple(anchor_phrases),
+            slot_type=_classify_question_slot(lowered),
+        )
+
+    def build_candidate_profile(self, text: str) -> _CandidateMatchProfile:
+        raw = str(text or "").strip()
+        lowered = raw.lower()
+        tokens = _tokenize_match_text(raw)
+        token_set = frozenset(tokens)
+        entity_names = _extract_match_names(raw)
+        entity_name_set = frozenset(name.lower() for name in entity_names)
+        return _CandidateMatchProfile(
+            text=raw,
+            lowered_text=lowered,
+            tokens=tokens,
+            token_set=token_set,
+            entity_names=entity_names,
+            entity_name_set=entity_name_set,
+            has_time_marker=bool(_TIME_TEXT_RE.search(raw)),
+            has_status_marker=any(term in lowered for term in _STATUS_TERMS),
+            has_list_marker=bool(_LIST_TEXT_RE.search(raw)),
+        )
+
+    def score_candidate(self, *, text: str) -> Tuple[float, Dict[str, float]]:
+        candidate = self.build_candidate_profile(text)
+        qp = self.query_profile
+
+        entity_overlap = qp.entity_name_set & candidate.entity_name_set
+        entity_match = 0.0
+        if entity_overlap:
+            entity_match = min(len(entity_overlap), 2) * 0.004
+
+        anchor_overlap = set(qp.anchor_tokens) & candidate.token_set
+        phrase_overlap = [phrase for phrase in qp.anchor_phrases if phrase and phrase in candidate.lowered_text]
+        attribute_match = min(len(anchor_overlap), 3) * 0.0015 + min(len(phrase_overlap), 2) * 0.002
+
+        rare_overlap = set(qp.rare_anchor_tokens) & candidate.token_set
+        rare_anchor_match = min(len(rare_overlap), 2) * 0.0015
+
+        slot_match = 0.0
+        if qp.slot_type == "time" and candidate.has_time_marker:
+            slot_match += 0.004
+        elif qp.slot_type == "status" and candidate.has_status_marker:
+            slot_match += 0.005
+        elif qp.slot_type == "list" and candidate.has_list_marker:
+            slot_match += 0.003
+
+        conflict_penalty = 0.0
+        if qp.entity_name_set and candidate.entity_name_set and not entity_overlap:
+            conflict_penalty += 0.004
+        for left, right in _MATCH_CONFLICT_PAIRS.items():
+            if left in qp.token_set and right in candidate.token_set:
+                conflict_penalty += 0.002
+
+        total = entity_match + attribute_match + rare_anchor_match + slot_match - conflict_penalty
+        details = {
+            "entity_match": float(entity_match),
+            "attribute_match": float(attribute_match),
+            "rare_anchor_match": float(rare_anchor_match),
+            "slot_match": float(slot_match),
+            "conflict_penalty": float(conflict_penalty),
+        }
+        return float(total), details
 
 
 def _parse_time_window(
@@ -273,6 +539,94 @@ def _recency_score_from_iso(ts_iso: Optional[str]) -> float:
         return 0.0
 
 
+def _same_dialog_key_from_event_id(event_id: Optional[str]) -> Optional[str]:
+    raw = str(event_id or "").strip()
+    if not raw:
+        return None
+    raw = raw.replace(":", "_")
+    for part in raw.split("_"):
+        if len(part) >= 2 and part[0] == "D" and part[1:].isdigit():
+            return part
+    return None
+
+
+def _dialog_v2_candidate_kind(source: Optional[str]) -> str:
+    raw = str(source or "").strip()
+    if raw == "E_vec":
+        return "Original dialogue"
+    if raw == "E_event_vec":
+        return "Event summary"
+    if raw in {"K_vec", "fact_search"}:
+        return "Fact"
+    if raw == "EN":
+        return "Entity-linked event"
+    if raw == "T":
+        return "Time-linked event"
+    return "Candidate evidence"
+
+
+def _extract_speaker_and_body(text: Optional[str]) -> Tuple[Optional[str], str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None, ""
+    match = re.match(r"^([A-Za-z][A-Za-z0-9' .-]{0,40}):\s+(.*)$", raw)
+    if not match:
+        return None, raw
+    speaker = str(match.group(1) or "").strip() or None
+    body = str(match.group(2) or "").strip() or raw
+    return speaker, body
+
+
+def _conversation_date_from_timestamp(timestamp: Optional[str]) -> Optional[str]:
+    raw = str(timestamp or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).date().isoformat()
+    except Exception:
+        return raw[:10] if len(raw) >= 10 else raw
+
+
+def _rank_to_unit_interval(rank: int, total: int) -> float:
+    if total <= 1:
+        return 1.0
+    safe_rank = max(1, min(int(rank), int(total)))
+    return max(0.0, 1.0 - float(safe_rank - 1) / float(total - 1))
+
+
+def _normalize_scores(values: Dict[str, float]) -> Dict[str, float]:
+    if not values:
+        return {}
+    nums = [float(v) for v in values.values()]
+    lo = min(nums)
+    hi = max(nums)
+    if hi - lo <= 1e-9:
+        return {k: 1.0 for k in values}
+    return {k: max(0.0, min(1.0, (float(v) - lo) / (hi - lo))) for k, v in values.items()}
+
+
+def _build_dialog_v2_rerank_text(candidate: Dict[str, Any], *, candidate_id: str) -> str:
+    speaker, body = _extract_speaker_and_body(candidate.get("text"))
+    logical_event_id = str(candidate.get("logical_event_id") or "").strip() or None
+    same_dialog_key = _same_dialog_key_from_event_id(logical_event_id or candidate_id)
+    conversation_date = _conversation_date_from_timestamp(candidate.get("timestamp"))
+    lines: List[str] = [
+        f"Evidence ID: {logical_event_id or candidate_id}",
+        f"Type: {_dialog_v2_candidate_kind(candidate.get('primary_source'))}",
+    ]
+    if same_dialog_key:
+        lines.append(f"Dialogue block: {same_dialog_key}")
+    if speaker:
+        lines.append(f"Speaker: {speaker}")
+    if conversation_date:
+        lines.append(f"Conversation date: {conversation_date}")
+    if candidate.get("primary_source"):
+        lines.append(f"Source route: {str(candidate.get('primary_source'))}")
+    content = body or str(candidate.get("text") or "").strip()
+    lines.append(f"Content: {content}")
+    return "\n".join(lines)
+
+
 async def retrieval(
     store: MemoryPort,
     *,
@@ -306,6 +660,7 @@ async def retrieval(
     entity_hints: Optional[Sequence[str]] = None,
     time_hints: Optional[Dict[str, Any]] = None,
     dialog_v2_weights: Optional[Dict[str, float]] = None,
+    dialog_v2_reranker: Optional[Dict[str, Any]] = None,
     request_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     byok_route: Optional[str] = None,
@@ -374,6 +729,7 @@ async def retrieval(
                 entity_hints=list(entity_hints) if entity_hints else None,
                 time_hints=dict(time_hints) if isinstance(time_hints, dict) else None,
                 dialog_v2_weights=dict(dialog_v2_weights) if isinstance(dialog_v2_weights, dict) else None,
+                dialog_v2_reranker=dict(dialog_v2_reranker) if isinstance(dialog_v2_reranker, dict) else None,
             )
         else:
             result = await _retrieval_dialog_v1(
@@ -1395,6 +1751,7 @@ async def _retrieval_dialog_v2(
     entity_hints: Optional[List[str]],
     time_hints: Optional[Dict[str, Any]],
     dialog_v2_weights: Optional[Dict[str, float]],
+    dialog_v2_reranker: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     total_start = time.perf_counter()
     q = str(query or "").strip()
@@ -1425,7 +1782,31 @@ async def _retrieval_dialog_v2(
             pass
     weights.pop("graph", None)
 
+    try:
+        from modules.memory.application.config import load_memory_config, resolve_dialog_v2_reranker_settings
+
+        _cfg = load_memory_config()
+        reranker_cfg = resolve_dialog_v2_reranker_settings(
+            _cfg,
+            override=(dict(dialog_v2_reranker) if isinstance(dialog_v2_reranker, dict) else None),
+        )
+    except Exception:
+        reranker_cfg = {
+            "enabled": False,
+            "engine": "native",
+            "llm_kind": "reranker",
+            "stage": "preselect",
+            "score_mode": "fused",
+            "rerank_pool_size": 80,
+            "weight_base": 0.25,
+            "weight_rerank": 0.75,
+            "instruct": "Given a user query, rank the passages by how directly they help answer the query.",
+            "weight_type": 0.1,
+            "type_bias": {"fact": 0.15, "reference": 0.10, "event": 0.0, "unknown": 0.0},
+        }
+
     executed_calls: List[Dict[str, Any]] = []
+    match_evaluator = _DialogV2MatchEvaluator(q)
 
     candidates: Dict[str, Dict[str, Any]] = {}
     unmapped_evidence: List[Dict[str, Any]] = []
@@ -1896,7 +2277,7 @@ async def _retrieval_dialog_v2(
         }
     )
 
-    # --- Candidate scoring (RRF + recency) ---
+    # --- Candidate scoring (route support + match fidelity + recency) ---
     def _ranked(score_key: str) -> List[str]:
         items = [eid for eid, c in candidates.items() if float(c.get(score_key) or 0.0) > 0.0]
         items.sort(key=lambda eid: float(candidates[eid].get(score_key) or 0.0), reverse=True)
@@ -1909,60 +2290,158 @@ async def _retrieval_dialog_v2(
         "entity": _ranked("score_en"),
         "time": _ranked("score_t"),
     }
+    route_rank_maps = {
+        route: {eid: rank for rank, eid in enumerate(items, start=1)} for route, items in route_lists.items()
+    }
 
     for c in candidates.values():
         c["_rrf_score"] = 0.0
+        c["_route_support_score"] = 0.0
 
     for route, items in route_lists.items():
         weight = float(weights.get(route, 1.0))
         for rank, eid in enumerate(items, start=1):
-            candidates[eid]["_rrf_score"] = float(candidates[eid].get("_rrf_score") or 0.0) + weight * (1.0 / (float(rrf_k) + rank))
+            delta = weight * (1.0 / (float(rrf_k) + rank))
+            candidates[eid]["_rrf_score"] = float(candidates[eid].get("_rrf_score") or 0.0) + delta
+            candidates[eid]["_route_support_score"] = float(candidates[eid].get("_route_support_score") or 0.0) + delta
 
     for c in candidates.values():
+        match_score, match_details = match_evaluator.score_candidate(text=str(c.get("text") or ""))
         rec = _recency_score_from_iso(c.get("timestamp"))
+        c["_match_fidelity_score"] = float(match_score)
+        c["_match_details"] = dict(match_details)
         c["_recency_score"] = rec
-        c["_base_score"] = float(c.get("_rrf_score") or 0.0) + float(weights.get("recency", 0.0)) * float(rec)
+        c["_preselect_score"] = (
+            float(c.get("_route_support_score") or 0.0)
+            + float(weights.get("match", 1.0)) * float(match_score)
+            + float(weights.get("recency", 0.0)) * float(rec)
+        )
+        # Keep backward-compatible alias for existing debug consumers.
+        c["_base_score"] = float(c.get("_preselect_score") or 0.0)
+        c["_selection_score"] = float(c.get("_preselect_score") or 0.0)
+    base_sorted_all = sorted(candidates.keys(), key=lambda eid: float(candidates[eid].get("_preselect_score") or 0.0), reverse=True)
+    base_rank_map = {eid: rank for rank, eid in enumerate(base_sorted_all, start=1)}
 
-    # --- Candidate selection (E_event_vec cap + dynamic fill) ---
-    e_event_vec_unique = []
-    if e_event_vec_ids:
-        seen_event_vec = set()
-        # order by score_event_vec desc
-        event_sorted = sorted(
-            [canonical_by_tkg.get(eid, eid) for eid in e_event_vec_ids if canonical_by_tkg.get(eid, eid) in candidates],
-            key=lambda eid: float(candidates[str(eid)].get("score_event_vec") or 0.0),
+    reranker_applied = False
+    reranker_engine = str(reranker_cfg.get("engine") or "noop").strip().lower()
+    reranker_llm_kind = str(reranker_cfg.get("llm_kind") or "reranker").strip() or "reranker"
+    reranker_stage = str(reranker_cfg.get("stage") or "preselect").strip().lower() or "preselect"
+    reranker_score_mode = str(reranker_cfg.get("score_mode") or "fused").strip().lower() or "fused"
+    reranker_pool_size = max(1, min(len(base_sorted_all), int(reranker_cfg.get("rerank_pool_size") or len(base_sorted_all) or 1)))
+    reranker_model_provider: Optional[str] = None
+    reranker_model_name: Optional[str] = None
+    reranker_error: Optional[str] = None
+    rerank_latency_ms = 0.0
+    reranker_request_id: Optional[str] = None
+    reranker_usage_total_tokens: Optional[int] = None
+    reranker_input_ids: List[str] = []
+    reranker_rank_map: Dict[str, int] = {}
+    reranker_input_set: set[str] = set()
+
+    if bool(reranker_cfg.get("enabled")) and reranker_engine == "native" and base_sorted_all and reranker_stage == "preselect":
+        try:
+            from modules.memory.application.config import get_llm_selection, load_memory_config
+            from modules.memory.application.reranker_adapter import RerankDocument, build_reranker_from_config
+
+            cfg = load_memory_config()
+            llm_sel = get_llm_selection(cfg, reranker_llm_kind)
+            reranker_model_provider = str(llm_sel.get("provider") or "").strip() or None
+            reranker_model_name = str(llm_sel.get("model") or "").strip() or None
+            client = build_reranker_from_config(reranker_llm_kind)
+            if client is None:
+                reranker_error = f"native_reranker_unavailable:{reranker_llm_kind}"
+            else:
+                reranker_input_ids = list(base_sorted_all[: int(reranker_pool_size)])
+                reranker_input_set = set(reranker_input_ids)
+                rerank_documents = [
+                    RerankDocument(
+                        document_id=str(eid),
+                        text=_build_dialog_v2_rerank_text(candidates[eid], candidate_id=str(eid)),
+                        metadata={
+                            "logical_event_id": candidates[eid].get("logical_event_id"),
+                            "tkg_event_id": candidates[eid].get("tkg_event_id"),
+                            "source": candidates[eid].get("primary_source"),
+                        },
+                    )
+                    for eid in reranker_input_ids
+                ]
+                started = time.perf_counter()
+                rerank_response = await asyncio.to_thread(
+                    client.rerank,
+                    query=q,
+                    documents=rerank_documents,
+                    top_n=len(rerank_documents),
+                    instruct=str(reranker_cfg.get("instruct") or "").strip() or None,
+                )
+                rerank_latency_ms = (time.perf_counter() - started) * 1000
+                reranker_request_id = rerank_response.request_id
+                reranker_usage_total_tokens = rerank_response.usage_total_tokens
+                raw_scores: Dict[str, float] = {}
+                for result in rerank_response.results:
+                    eid = str(result.document_id or "").strip()
+                    if not eid or eid not in reranker_input_set:
+                        continue
+                    reranker_rank_map[eid] = int(result.rank)
+                    raw_scores[eid] = float(result.relevance_score or 0.0)
+                    candidates[eid]["_rerank_raw_score"] = float(result.relevance_score or 0.0)
+                normalized_scores = _normalize_scores(raw_scores)
+                unique_raw = {round(v, 8) for v in raw_scores.values()}
+                base_pool_scores = {eid: float(candidates[eid].get("_preselect_score") or 0.0) for eid in reranker_input_ids}
+                normalized_base_scores = _normalize_scores(base_pool_scores)
+                for eid in reranker_input_ids:
+                    rerank_rank = reranker_rank_map.get(eid)
+                    rank_score = _rank_to_unit_interval(rerank_rank or len(reranker_input_ids), len(reranker_input_ids))
+                    if len(unique_raw) <= 1:
+                        rerank_score = rank_score
+                    else:
+                        rerank_score = float(normalized_scores.get(eid, rank_score))
+                    candidates[eid]["_rerank_score"] = float(rerank_score)
+                    base_score = float(normalized_base_scores.get(eid, 0.0))
+                    candidates[eid]["_base_norm_score"] = base_score
+                    if reranker_score_mode == "rerank_only":
+                        selection_score = float(rerank_score)
+                    elif reranker_score_mode == "base_only":
+                        selection_score = float(base_score)
+                    else:
+                        selection_score = (
+                            float(reranker_cfg.get("weight_base") or 0.25) * float(base_score)
+                            + float(reranker_cfg.get("weight_rerank") or 0.75) * float(rerank_score)
+                        )
+                    candidates[eid]["_selection_score"] = float(selection_score)
+                if reranker_input_ids:
+                    reranker_applied = True
+        except Exception as exc:
+            reranker_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+
+    selection_sorted_all = list(base_sorted_all)
+    if reranker_applied and reranker_stage == "preselect" and reranker_input_ids:
+        reranked_pool = sorted(
+            reranker_input_ids,
+            key=lambda eid: float(candidates[eid].get("_selection_score") or 0.0),
             reverse=True,
         )
-        for eid in event_sorted:
-            if eid in seen_event_vec:
-                continue
-            seen_event_vec.add(eid)
-            e_event_vec_unique.append(str(eid))
+        selection_sorted_all = reranked_pool + [eid for eid in base_sorted_all if eid not in reranker_input_set]
 
-    selected: List[str] = []
-    selected_set: set[str] = set()
+    # --- Candidate selection (score-ordered; no hard route reservation) ---
     graph_cap = max(0, min(int(graph_cap), K))
-    if e_event_vec_unique and graph_cap > 0:
-        for eid in e_event_vec_unique[:graph_cap]:
-            if eid in selected_set:
-                continue
-            selected.append(eid)
-            selected_set.add(eid)
-
-    if len(selected) < K:
-        remaining = [eid for eid in candidates.keys() if eid not in selected_set]
-        remaining.sort(key=lambda eid: float(candidates[eid].get("_base_score") or 0.0), reverse=True)
-        selected.extend(remaining[: max(0, K - len(selected))])
-
-    # If graph route unavailable, fall back to top base scores directly.
-    if not selected and candidates:
-        selected = sorted(candidates.keys(), key=lambda eid: float(candidates[eid].get("_base_score") or 0.0), reverse=True)[:K]
+    selected = list(selection_sorted_all[:K])
+    selected_set: set[str] = set(selected)
+    selection_reason_map: Dict[str, str] = {
+        eid: ("rerank_preselect" if reranker_applied and eid in reranker_input_set else "score_order")
+        for eid in selected
+    }
+    selected_before_final = sorted(
+        selected,
+        key=lambda eid: float(candidates[eid].get("_selection_score") or candidates[eid].get("_preselect_score") or 0.0),
+        reverse=True,
+    )
+    selected_rank_before_final_map = {eid: rank for rank, eid in enumerate(selected_before_final, start=1)}
 
     # --- Explain expansion (single-hop evidence) ---
     explain_fn = getattr(store, "graph_explain_event_evidence", None)
     explain_count = 0
     if tkg_explain and callable(explain_fn) and selected:
-        seeds = sorted(selected, key=lambda eid: float(candidates[eid].get("_base_score") or 0.0), reverse=True)[:seed_k]
+        seeds = selected_before_final[:seed_k]
         started = time.perf_counter()
         for eid in seeds:
             explain_event_id = str((candidates.get(eid) or {}).get("tkg_event_id") or "").strip()
@@ -1974,7 +2453,6 @@ async def _retrieval_dialog_v2(
                 continue
             candidates[eid]["tkg_explain"] = ex
             explain_count += 1
-            # light-weight graph signal
             try:
                 sig = 0.0
                 sig += 0.3 * min(len(ex.get("utterances") or []), 3)
@@ -1995,7 +2473,7 @@ async def _retrieval_dialog_v2(
     # --- Final scoring ---
     for eid in selected:
         c = candidates[eid]
-        base = float(c.get("_base_score") or 0.0)
+        base = float(c.get("_selection_score") or c.get("_preselect_score") or 0.0)
         sig = float(c.get("_graph_signal") or 0.0)
         try:
             multi_routes = len(set(c.get("sources") or []))
@@ -2003,14 +2481,112 @@ async def _retrieval_dialog_v2(
             multi_routes = 0
         multi_bonus = max(0, min(int(multi_routes) - 1, 4))
         c["_multi_bonus"] = float(multi_bonus)
-        c["_final_score"] = (
-            base
-            + float(weights.get("signal", 0.0)) * sig
-            + float(weights.get("multi", 0.03)) * float(multi_bonus)
+        c["_final_score"] = base + float(weights.get("signal", 0.0)) * sig
+
+    if bool(reranker_cfg.get("enabled")) and reranker_engine == "llm" and selected and reranker_stage == "final_only":
+        try:
+            from modules.memory.application.config import get_llm_selection, load_memory_config
+            from modules.memory.application.llm_adapter import build_llm_from_config
+            from modules.memory.application.rerank_dialog_v1 import (
+                RerankConfig,
+                RetrievalCandidate,
+                build_llm_client_from_fn,
+                create_rerank_service,
+            )
+
+            cfg = load_memory_config()
+            llm_sel = get_llm_selection(cfg, reranker_llm_kind)
+            reranker_model_provider = str(llm_sel.get("provider") or "").strip() or None
+            reranker_model_name = str(llm_sel.get("model") or "").strip() or None
+            adapter = build_llm_from_config(reranker_llm_kind)
+            if adapter is None:
+                reranker_error = f"llm_adapter_unavailable:{reranker_llm_kind}"
+            else:
+                def _rerank_generate(system_prompt: str, user_prompt: str) -> str:
+                    return adapter.generate(
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ]
+                    )
+
+                rerank_candidates: List[RetrievalCandidate] = []
+                selected_before_rerank = sorted(
+                    selected,
+                    key=lambda eid: float(candidates[eid].get("_final_score") or 0.0),
+                    reverse=True,
+                )
+                reranker_pool_size = max(1, min(len(selected_before_rerank), int(reranker_cfg.get("rerank_pool_size") or len(selected_before_rerank) or 1)))
+                for eid in selected_before_rerank:
+                    c = candidates[eid]
+                    rerank_candidates.append(
+                        RetrievalCandidate(
+                            query_text=q,
+                            evidence_text=str(c.get("text") or ""),
+                            evidence_type=_dialog_v2_rerank_evidence_type(c.get("primary_source") or ""),
+                            event_id=str(eid),
+                            base_score=float(c.get("_final_score") or 0.0),
+                            timestamp=(str(c.get("timestamp")) if c.get("timestamp") else None),
+                            metadata={"candidate_id": eid},
+                        )
+                    )
+
+                rerank_service = create_rerank_service(
+                    RerankConfig(
+                        enabled=True,
+                        model="llm",
+                        top_n=int(reranker_pool_size),
+                        weight_base=float(reranker_cfg.get("weight_base") or 0.4),
+                        weight_rerank=float(reranker_cfg.get("weight_rerank") or 0.5),
+                        weight_type=float(reranker_cfg.get("weight_type") or 0.1),
+                        type_bias=dict(reranker_cfg.get("type_bias") or {}),
+                    ),
+                    llm_client=build_llm_client_from_fn(_rerank_generate),
+                )
+                started = time.perf_counter()
+                rerank_results = rerank_service.rerank(q, rerank_candidates)
+                rerank_latency_ms = (time.perf_counter() - started) * 1000
+                reranked_selected: List[str] = []
+                for result in rerank_results:
+                    eid = str(result.event_id or "").strip()
+                    if not eid or eid not in candidates:
+                        continue
+                    candidates[eid]["_rerank_score"] = float(result.rerank_score)
+                    candidates[eid]["_selection_score"] = float(result.final_score)
+                    candidates[eid]["_final_score"] = float(result.final_score) + float(weights.get("signal", 0.0)) * float(candidates[eid].get("_graph_signal") or 0.0)
+                    reranked_selected.append(eid)
+                    reranker_rank_map[eid] = int(result.rank)
+                if reranked_selected:
+                    selected = reranked_selected
+                    selected_set = set(selected)
+                    reranker_applied = True
+        except Exception as exc:
+            reranker_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+
+    if bool(reranker_cfg.get("enabled")):
+        executed_calls.append(
+            {
+                "api": "dialog_v2_rerank",
+                "enabled": bool(reranker_cfg.get("enabled")),
+                "applied": bool(reranker_applied),
+                "engine": reranker_engine,
+                "llm_kind": reranker_llm_kind,
+                "provider": reranker_model_provider,
+                "model": reranker_model_name,
+                "stage": reranker_stage,
+                "score_mode": reranker_score_mode,
+                "pool_size": int(reranker_pool_size),
+                "input_count": int(len(reranker_input_ids)),
+                "latency_ms": rerank_latency_ms,
+                **({"request_id": reranker_request_id} if reranker_request_id else {}),
+                **({"usage_total_tokens": reranker_usage_total_tokens} if reranker_usage_total_tokens is not None else {}),
+                **({"error": reranker_error} if reranker_error else {}),
+            }
         )
 
     # sort selected by final score
     selected.sort(key=lambda eid: float(candidates[eid].get("_final_score") or 0.0), reverse=True)
+    final_rank_map = {eid: rank for rank, eid in enumerate(selected, start=1)}
 
     evidence_items: List[Dict[str, Any]] = []
     for eid in selected[: int(topk)]:
@@ -2024,7 +2600,11 @@ async def _retrieval_dialog_v2(
             "text": c.get("text") or "",
             "timestamp": c.get("timestamp"),
             "_base_score": c.get("_base_score"),
+            "_preselect_score": c.get("_preselect_score"),
+            "_route_support_score": c.get("_route_support_score"),
+            "_match_fidelity_score": c.get("_match_fidelity_score"),
             "_recency_score": c.get("_recency_score"),
+            "_rerank_score": c.get("_rerank_score"),
             "_multi_bonus": c.get("_multi_bonus"),
             "sources": sorted(list(c.get("sources") or [])),
             "route_scores": {
@@ -2125,14 +2705,117 @@ async def _retrieval_dialog_v2(
             "latency_ms": retrieval_latency_ms,
             "retrieval_latency_ms": retrieval_latency_ms,
         }
+        if bool(reranker_cfg.get("enabled")):
+            plan["reranker"] = {
+                "enabled": bool(reranker_cfg.get("enabled")),
+                "applied": bool(reranker_applied),
+                "engine": reranker_engine,
+                "llm_kind": reranker_llm_kind,
+                "provider": reranker_model_provider,
+                "model": reranker_model_name,
+                "stage": reranker_stage,
+                "score_mode": reranker_score_mode,
+                "pool_size": int(reranker_pool_size),
+                "input_count": int(len(reranker_input_ids)),
+                "latency_ms": rerank_latency_ms,
+                "request_id": reranker_request_id,
+                "usage_total_tokens": reranker_usage_total_tokens,
+                "error": reranker_error,
+            }
         if with_answer:
             total_latency_ms = (time.perf_counter() - total_start) * 1000
             plan["qa_latency_ms"] = qa_latency_ms
             plan["total_latency_ms"] = total_latency_ms
+        candidate_details: List[Dict[str, Any]] = []
+        for eid in base_sorted_all:
+            c = candidates[eid]
+            logical_event_id = str(c.get("logical_event_id") or "").strip() or None
+            tkg_event_id = str(c.get("tkg_event_id") or "").strip() or None
+            candidate_details.append(
+                {
+                    "candidate_id": str(eid),
+                    "logical_event_id": logical_event_id,
+                    "tkg_event_id": tkg_event_id,
+                    "utterance_id": (c.get("route_meta") or {}).get("utterance_id"),
+                    "mapping_status": (
+                        "mapped_logical"
+                        if logical_event_id
+                        else ("mapped_tkg" if tkg_event_id else "unmapped")
+                    ),
+                    "same_dialog_key": _same_dialog_key_from_event_id(logical_event_id or str(eid)),
+                    "primary_source": c.get("primary_source") or "event_search",
+                    "sources": sorted(list(c.get("sources") or [])),
+                    "text_preview": str(c.get("text") or "")[:240],
+                    "timestamp": c.get("timestamp"),
+                    "route_scores": {
+                        "event_vec": float(c.get("score_event_vec") or 0.0),
+                        "vec": float(c.get("score_vec") or 0.0),
+                        "knowledge": float(c.get("score_k") or 0.0),
+                        "entity": float(c.get("score_en") or 0.0),
+                        "time": float(c.get("score_t") or 0.0),
+                    },
+                    "route_ranks": {
+                        "event_vec_rank": route_rank_maps["event_vec"].get(eid),
+                        "vec_rank": route_rank_maps["vec"].get(eid),
+                        "knowledge_rank": route_rank_maps["knowledge"].get(eid),
+                        "entity_rank": route_rank_maps["entity"].get(eid),
+                        "time_rank": route_rank_maps["time"].get(eid),
+                    },
+                    "rrf_score": float(c.get("_rrf_score") or 0.0),
+                    "route_support_score": float(c.get("_route_support_score") or 0.0),
+                    "match_fidelity_score": float(c.get("_match_fidelity_score") or 0.0),
+                    "match_details": dict(c.get("_match_details") or {}),
+                    "recency_score": float(c.get("_recency_score") or 0.0),
+                    "preselect_score": float(c.get("_preselect_score") or 0.0),
+                    "selection_score": float(c.get("_selection_score") or 0.0),
+                    "base_score": float(c.get("_base_score") or 0.0),
+                    "graph_signal": (float(c.get("_graph_signal")) if c.get("_graph_signal") is not None else None),
+                    "rerank_raw_score": (float(c.get("_rerank_raw_score")) if c.get("_rerank_raw_score") is not None else None),
+                    "rerank_score": (float(c.get("_rerank_score")) if c.get("_rerank_score") is not None else None),
+                    "rerank_rank": reranker_rank_map.get(eid),
+                    "in_rerank_pool": eid in reranker_input_set,
+                    "multi_bonus": (float(c.get("_multi_bonus")) if c.get("_multi_bonus") is not None else None),
+                    "final_score": (float(c.get("_final_score")) if c.get("_final_score") is not None else None),
+                    "base_rank": base_rank_map.get(eid),
+                    "selected": eid in selected_set,
+                    "selection_reason": selection_reason_map.get(eid, "dropped_before_selection"),
+                    "selected_rank_before_final": selected_rank_before_final_map.get(eid),
+                    "final_rank": final_rank_map.get(eid),
+                    "in_final_topk": bool(final_rank_map.get(eid) and final_rank_map.get(eid) <= int(topk)),
+                    "reasons": list(c.get("reasons") or []),
+                }
+            )
+        unmapped_sorted = sorted(unmapped_evidence, key=lambda x: float(x.get("score") or 0.0), reverse=True)
         out["debug"] = {
             "plan": plan,
             "executed_calls": executed_calls,
             "evidence_count": len(evidence_items[: int(topk)]),
+            "candidate_stats": {
+                "candidate_k": K,
+                "seed_topn": seed_k,
+                "graph_cap": graph_cap,
+                "selection_mode": ("rerank_preselect" if reranker_applied and reranker_stage == "preselect" else "score_order"),
+                "reranker_enabled": bool(reranker_cfg.get("enabled")),
+                "reranker_applied": bool(reranker_applied),
+                "union_count": len(candidates),
+                "selected_count": len(selected),
+                "final_topk_count": len(evidence_items[: int(topk)]),
+                "unmapped_count": len(unmapped_evidence),
+                "rerank_pool_count": len(reranker_input_ids),
+            },
+            "candidate_details": candidate_details,
+            "unmapped_evidence_details": [
+                {
+                    "evidence_id": item.get("evidence_id"),
+                    "utterance_id": item.get("utterance_id"),
+                    "score": float(item.get("score") or 0.0),
+                    "source": item.get("source"),
+                    "text_preview": str(item.get("text") or "")[:240],
+                    "timestamp": item.get("timestamp"),
+                    "unmapped_to_event": bool(item.get("unmapped_to_event")),
+                }
+                for item in unmapped_sorted
+            ],
         }
 
     return out

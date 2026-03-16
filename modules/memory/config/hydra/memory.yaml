@@ -52,13 +52,19 @@
     fallback: heuristic
 
   llm:
+    extract:
+      provider: openrouter
+      model: google/gemini-2.5-flash
     text:
       provider: glm
       model: glm-4.6
     qa:
-      provider: dashscope
-      model: qwen-plus
+      provider: openrouter
+      model: openai/gpt-4o-mini
     judge:
+      provider: openrouter
+      model: openai/gpt-4o-mini
+    reranker:
       provider: openrouter
       model: openai/gpt-4o-mini
     agentic_router:
@@ -165,6 +171,23 @@
       user_boost: 0.0
       domain_boost: 0.15
       session_boost: 0.0
+    dialog_v2:
+      reranker:
+        enabled: false
+        engine: native
+        llm_kind: reranker
+        stage: preselect
+        score_mode: rerank_only
+        rerank_pool_size: 80
+        weight_base: 0.25
+        weight_rerank: 0.75
+        instruct: "Given a user query, rank the passages by how directly they help answer the query."
+        weight_type: 0.1
+        type_bias:
+          fact: 0.15
+          reference: 0.10
+          event: 0.0
+          unknown: 0.0
 
   events:
     publish_memory_ready: true
