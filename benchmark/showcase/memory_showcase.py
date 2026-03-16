@@ -386,6 +386,11 @@ def _story_background(pack: Dict[str, Any]) -> str:
     )
 
 
+def _subject_name(pack: Dict[str, Any]) -> str:
+    name = str(pack.get("subject_name") or "").strip()
+    return name or "该角色"
+
+
 def _display_title(query: QuerySpec) -> str:
     if query.display_title:
         return query.display_title
@@ -541,7 +546,10 @@ def _render_report(
     lines.append("")
     mean_ms = latency.get("mean_ms")
     latency_str = f"{mean_ms:.2f} ms" if mean_ms else "N/A"
-    lines.append(f"系统处理了 {sum(len(s.get('turns') or []) for s in (pack.get('sessions') or []))} 条对话记录，然后回答了 {total} 个关于 Mia 的问题。")
+    lines.append(
+        f"系统处理了 {sum(len(s.get('turns') or []) for s in (pack.get('sessions') or []))} 条对话记录，"
+        f"然后回答了 {total} 个关于 {_subject_name(pack)} 的问题。"
+    )
     lines.append("")
     lines.append("| 指标 | 值 |")
     lines.append("| --- | --- |")
