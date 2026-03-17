@@ -30,13 +30,13 @@ from pathlib import Path
 for key in ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY']:
     os.environ.pop(key, None)
 
-# 添加 benchmark 根目录到路径
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# 添加 repo 根目录到路径
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from adapters.base import Query
-from adapters.moyan_memory_qa_adapter import build_adapter
-from evaluation.metrics import compute_metrics, aggregate_metrics
-from evaluation.llm_judge import LLMJudge, JudgeConfig
+from benchmark.shared.adapters.base import Query
+from benchmark.shared.adapters.moyan_memory_qa_adapter import build_adapter
+from benchmark.shared.evaluation.llm_judge import JudgeConfig, LLMJudge
+from benchmark.shared.evaluation.metrics import aggregate_metrics, compute_metrics
 
 
 def log(msg: str, level: str = "INFO"):

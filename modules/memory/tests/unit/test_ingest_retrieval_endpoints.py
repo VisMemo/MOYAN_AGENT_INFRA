@@ -80,21 +80,43 @@ def test_retrieval_dialog_v2_calls_retrieval(monkeypatch) -> None:
         "user_tokens": ["u:1"],
         "memory_domain": "dialog",
         "run_id": "sess-1",
-        "strategy": "dialog_v2",
+        "strategy": "dialog_v2_test",
         "topk": 12,
         "debug": True,
         "with_answer": False,
         "task": "L1",
         "backend": "tkg",
         "tkg_explain": True,
+        "enable_event_route": False,
+        "enable_evidence_route": False,
+        "enable_knowledge_route": False,
+        "enable_entity_route": False,
+        "enable_time_route": False,
+        "dialog_v2_test_ablation": {
+            "disabled_routes": ["event", "time"],
+            "disabled_backlinks": ["event"],
+            "disabled_signals": ["event", "timestamp", "recency"],
+            "source_native_only": True,
+        },
         "client_meta": {"memory_policy": "user", "user_id": "u:1", "llm_mode": "platform"},
     }
     res = client.post("/retrieval/dialog/v2", headers={"X-Tenant-ID": "t1"}, json=body)
     assert res.status_code == 200
-    assert called["strategy"] == "dialog_v2"
+    assert called["strategy"] == "dialog_v2_test"
     assert called["topk"] == 12
     assert called["run_id"] == "sess-1"
     assert called["task"] == "L1"
+    assert called["enable_event_route"] is False
+    assert called["enable_evidence_route"] is False
+    assert called["enable_knowledge_route"] is False
+    assert called["enable_entity_route"] is False
+    assert called["enable_time_route"] is False
+    assert called["dialog_v2_test_ablation"] == {
+        "disabled_routes": ["event", "time"],
+        "disabled_backlinks": ["event"],
+        "disabled_signals": ["event", "timestamp", "recency"],
+        "source_native_only": True,
+    }
 
 
 def test_retrieval_dialog_v2_default_topk_comes_from_config(monkeypatch) -> None:

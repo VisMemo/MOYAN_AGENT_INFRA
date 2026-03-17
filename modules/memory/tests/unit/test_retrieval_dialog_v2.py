@@ -168,6 +168,308 @@ def test_retrieval_dialog_v2_dynamic_fill_keeps_graph_hits_and_fills_with_vec() 
     asyncio.run(_run())
 
 
+def test_retrieval_dialog_v2_test_supports_route_ablation_switches() -> None:
+    async def _run() -> None:
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            enable_event_route=False,
+            enable_evidence_route=False,
+            enable_knowledge_route=False,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_test_ablation={
+                "disabled_routes": ["event", "evidence", "knowledge", "entity", "time"],
+                "disabled_backlinks": ["event"],
+                "disabled_signals": ["event", "evidence", "time", "timestamp", "recency", "graph_signal"],
+                "source_native_only": True,
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        assert res["evidence"] == []
+
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        assert plan.get("strategy") == "dialog_v2_test"
+        assert plan.get("route_toggles") == {
+            "event": False,
+            "evidence": False,
+            "knowledge": False,
+            "entity": False,
+            "time": False,
+        }
+        assert plan.get("test_ablation") == {
+            "disabled_routes": ["entity", "event", "evidence", "knowledge", "time"],
+            "disabled_backlinks": ["event"],
+            "disabled_signals": ["event", "evidence", "graph_signal", "recency", "time", "timestamp"],
+            "source_native_only": True,
+        }
+
+        calls_by_api = {call.get("api"): call for call in dbg.get("executed_calls", []) if isinstance(call, dict)}
+        assert calls_by_api["event_search_event_vec"]["error"] == "event_route_disabled"
+        assert calls_by_api["event_search_utterance_vec"]["error"] == "evidence_route_disabled"
+        assert calls_by_api["fact_search"]["error"] == "knowledge_route_disabled"
+        assert calls_by_api["entity_route"]["error"] == "entity_route_disabled"
+        assert calls_by_api["time_route"]["error"] == "time_route_disabled"
+
+        assert not any(call.get("api") == "search" for call in store.calls)
+        assert not any(call.get("api") == "graph_resolve_entities" for call in store.calls)
+        assert not any(call.get("api") == "graph_list_timeslices_range" for call in store.calls)
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_test_strict_event_ablation_keeps_source_native_candidates() -> None:
+    async def _run() -> None:
+        class _SourceNativeStore(_StubStoreV2):
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="u1",
+                                score=0.9,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Alice: booked the sunrise tour"],
+                                    metadata={
+                                        "tkg_utterance_id": "utt_1",
+                                        "event_id": "conv-1_D1_1",
+                                        "timestamp_iso": "2025-01-01T09:00:00+00:00",
+                                    },
+                                ),
+                            ),
+                            Hit(
+                                id="u2",
+                                score=0.8,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Bob: packed the red backpack"],
+                                    metadata={
+                                        "tkg_utterance_id": "utt_2",
+                                        "event_id": "conv-1_D1_1",
+                                        "timestamp_iso": "2025-01-01T09:05:00+00:00",
+                                    },
+                                ),
+                            ),
+                        ]
+                    )
+                return await super().search(query, topk=topk, filters=filters, expand_graph=expand_graph, threshold=threshold, scope=scope)
+
+        store = _SourceNativeStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="sunrise tour",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            enable_event_route=False,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_test_ablation={
+                "disabled_routes": ["event"],
+                "disabled_backlinks": ["event"],
+                "disabled_signals": ["event", "graph_signal"],
+                "source_native_only": True,
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        assert res["evidence"][:2] == ["utterance::utt_1", "utterance::utt_2"]
+        assert res["evaluation_evidence"] == ["conv-1_D1_1"]
+        first = res["evidence_details"][0]
+        assert first["event_id"] == "utterance::utt_1"
+        assert first["evaluation_event_ids"] == ["conv-1_D1_1"]
+        assert first["source"] == "E_vec"
+
+        dbg = res.get("debug", {})
+        candidates = dbg.get("candidate_details") or []
+        assert len(candidates) >= 2
+        assert all(item.get("source_native") is True for item in candidates[:2])
+        assert all(item.get("mapping_status") == "source_native" for item in candidates[:2])
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_test_event_backlink_ablation_keeps_canonical_outputs() -> None:
+    async def _run() -> None:
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_test_ablation={
+                "disabled_backlinks": ["event"],
+                "source_native_only": False,
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        assert res["evidence"]
+        assert not any(str(item).startswith("utterance::") for item in res["evidence"])
+        assert not any(str(item).startswith("fact::") for item in res["evidence"])
+        assert "conv-1_D1_1" in res["evidence"] or "e1" in res["evidence"]
+
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        assert plan.get("route_toggles") == {
+            "event": True,
+            "evidence": True,
+            "knowledge": True,
+            "entity": False,
+            "time": False,
+        }
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_test_no_event_route_keeps_entity_and_time_routes_enabled() -> None:
+    async def _run() -> None:
+        class _RouteAwareStore(_StubStoreV2):
+            async def graph_resolve_entities(self, *, tenant_id: str, name: str, entity_type: str | None = None, limit: int = 20) -> list[dict]:  # type: ignore[override]
+                self.calls.append({"api": "graph_resolve_entities", "name": name, "limit": limit})
+                return [{"entity_id": "ent:caroline", "score": 0.9}]
+
+            async def graph_list_events(self, *, tenant_id: str, entity_id: str | None = None, limit: int = 100, **kwargs) -> list[dict]:  # type: ignore[override]
+                self.calls.append({"api": "graph_list_events", "entity_id": entity_id, "limit": limit})
+                return [{"id": "e9"}]
+
+            async def graph_list_timeslices_range(self, *, tenant_id: str, start_iso: str | None, end_iso: str | None, kind: str | None = None, limit: int = 200) -> list[dict]:  # type: ignore[override]
+                self.calls.append({"api": "graph_list_timeslices_range", "start": start_iso, "end": end_iso})
+                return [{"id": "ts1", "event_ids": ["e8"]}]
+
+        store = _RouteAwareStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="What happened on 2025-01-02 with Caroline?",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            entity_hints=["Caroline"],
+            time_hints={
+                "start_iso": "2025-01-02T00:00:00+00:00",
+                "end_iso": "2025-01-02T23:59:59+00:00",
+            },
+            dialog_v2_test_ablation={
+                "disabled_routes": ["event"],
+                "disabled_backlinks": ["event"],
+                "disabled_signals": ["event", "graph_signal"],
+                "source_native_only": True,
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        assert plan.get("route_toggles") == {
+            "event": False,
+            "evidence": True,
+            "knowledge": True,
+            "entity": True,
+            "time": True,
+        }
+        calls_by_api = {call.get("api"): call for call in dbg.get("executed_calls", []) if isinstance(call, dict)}
+        assert calls_by_api["event_search_event_vec"]["error"] == "event_route_disabled"
+        assert "error" not in calls_by_api["entity_route"]
+        assert "error" not in calls_by_api["time_route"]
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_test_source_native_only_does_not_disable_explain() -> None:
+    async def _run() -> None:
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+            tkg_explain=True,
+            dialog_v2_test_ablation={
+                "source_native_only": True,
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        dbg = res.get("debug", {})
+        calls_by_api = {call.get("api"): call for call in dbg.get("executed_calls", []) if isinstance(call, dict)}
+        explain_call = calls_by_api.get("tkg_explain_event_evidence")
+        assert explain_call is not None
+        assert int(explain_call.get("count") or 0) > 0
+        assert any(call.get("api") == "graph_explain_event_evidence" for call in store.calls)
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_test_no_time_signal_strips_timestamp_and_recency() -> None:
+    async def _run() -> None:
+        store = _StubStoreV2()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="What happened on Jan 2?",
+            strategy="dialog_v2_test",
+            candidate_k=5,
+            topk=3,
+            debug=True,
+            enable_entity_route=False,
+            dialog_v2_test_ablation={
+                "disabled_routes": ["time"],
+                "disabled_signals": ["time", "timestamp", "recency", "graph_signal"],
+            },
+        )
+
+        assert res["strategy"] == "dialog_v2_test"
+        assert all(item.get("timestamp") is None for item in res.get("evidence_details") or [])
+        dbg = res.get("debug", {})
+        plan = dbg.get("plan") or {}
+        assert plan.get("test_ablation") == {
+            "disabled_routes": ["time"],
+            "disabled_backlinks": [],
+            "disabled_signals": ["graph_signal", "recency", "time", "timestamp"],
+            "source_native_only": False,
+        }
+        calls_by_api = {call.get("api"): call for call in dbg.get("executed_calls", []) if isinstance(call, dict)}
+        assert calls_by_api["time_route"]["error"] == "time_route_disabled"
+        candidate_details = dbg.get("candidate_details") or []
+        assert candidate_details
+        assert all(float(item.get("recency_score") or 0.0) == pytest.approx(0.0) for item in candidate_details)
+        assert all(item.get("timestamp") is None for item in candidate_details)
+
+    asyncio.run(_run())
+
+
 def test_retrieval_dialog_v2_vec_supports_multi_event_ids() -> None:
     async def _run() -> None:
         class _StubStore:

@@ -1,3 +1,7 @@
-"""Benchmark package for reproducible MOYAN vs baseline evaluations."""
+"""Benchmark package for reproducible MOYAN evaluations."""
 
-__all__ = ["adapters"]
+__all__ = [
+    "archive",
+    "shared",
+    "suites",
+]

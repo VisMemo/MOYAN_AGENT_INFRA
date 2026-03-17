@@ -130,7 +130,7 @@ def _normalize_user_tokens(user_tokens: Sequence[str], tenant_id: str = None) ->
 
 
 def _extract_fact_hits_v2(hits) -> List[Dict[str, Any]]:
-    """Match benchmark/adapters/moyan_memory_qa_adapter.py::_extract_fact_hits_v2 behavior."""
+    """Match benchmark/shared/adapters/moyan_memory_qa_adapter.py::_extract_fact_hits_v2 behavior."""
     results: List[Dict[str, Any]] = []
     for hit in hits or []:
         entry = hit.entry
@@ -161,7 +161,7 @@ def _extract_fact_hits_v2(hits) -> List[Dict[str, Any]]:
 
 
 def _extract_event_hits_v2(hits) -> List[Dict[str, Any]]:
-    """Match benchmark/adapters/moyan_memory_qa_adapter.py::_extract_event_hits_v2 behavior."""
+    """Match benchmark/shared/adapters/moyan_memory_qa_adapter.py::_extract_event_hits_v2 behavior."""
     results: List[Dict[str, Any]] = []
     for hit in hits or []:
         entry = hit.entry
@@ -605,6 +605,88 @@ def _normalize_scores(values: Dict[str, float]) -> Dict[str, float]:
     return {k: max(0.0, min(1.0, (float(v) - lo) / (hi - lo))) for k, v in values.items()}
 
 
+_DIALOG_V2_TEST_ALLOWED_ROUTE_NAMES = frozenset({"event", "evidence", "knowledge", "entity", "time"})
+_DIALOG_V2_TEST_ALLOWED_SIGNAL_NAMES = frozenset(
+    {"event", "evidence", "knowledge", "entity", "time", "timestamp", "recency", "graph_signal"}
+)
+
+
+def _parse_dialog_v2_test_name_set(value: Any, *, allowed: frozenset[str], field_name: str) -> frozenset[str]:
+    raw_items: List[str] = []
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        raw_items = [part.strip().lower() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = [str(part or "").strip().lower() for part in value if str(part or "").strip()]
+    else:
+        raise ValueError(f"{field_name} must be a string or sequence")
+    invalid = sorted({item for item in raw_items if item not in allowed})
+    if invalid:
+        raise ValueError(f"unsupported {field_name}: {invalid}")
+    return frozenset(raw_items)
+
+
+@dataclass(frozen=True)
+class _DialogV2TestAblationContract:
+    disabled_routes: frozenset[str] = frozenset()
+    disabled_backlinks: frozenset[str] = frozenset()
+    disabled_signals: frozenset[str] = frozenset()
+    source_native_only: bool = False
+
+    @classmethod
+    def from_payload(cls, payload: Optional[Dict[str, Any]]) -> "_DialogV2TestAblationContract":
+        if not isinstance(payload, dict):
+            return cls()
+        return cls(
+            disabled_routes=_parse_dialog_v2_test_name_set(
+                payload.get("disabled_routes"),
+                allowed=_DIALOG_V2_TEST_ALLOWED_ROUTE_NAMES,
+                field_name="disabled_routes",
+            ),
+            disabled_backlinks=_parse_dialog_v2_test_name_set(
+                payload.get("disabled_backlinks"),
+                allowed=_DIALOG_V2_TEST_ALLOWED_ROUTE_NAMES,
+                field_name="disabled_backlinks",
+            ),
+            disabled_signals=_parse_dialog_v2_test_name_set(
+                payload.get("disabled_signals"),
+                allowed=_DIALOG_V2_TEST_ALLOWED_SIGNAL_NAMES,
+                field_name="disabled_signals",
+            ),
+            source_native_only=bool(payload.get("source_native_only")),
+        )
+
+    def is_active(self) -> bool:
+        return bool(self.disabled_routes or self.disabled_backlinks or self.disabled_signals or self.source_native_only)
+
+    def route_enabled(self, name: str, enabled: bool) -> bool:
+        return bool(enabled) and str(name or "").strip().lower() not in self.disabled_routes
+
+    def backlink_disabled(self, name: str) -> bool:
+        return str(name or "").strip().lower() in self.disabled_backlinks
+
+    def signal_enabled(self, name: str) -> bool:
+        return str(name or "").strip().lower() not in self.disabled_signals
+
+    def blocks_event_backlink(self) -> bool:
+        return self.backlink_disabled("event")
+
+    def should_use_source_native_candidates(self) -> bool:
+        return bool(self.source_native_only)
+
+    def should_disable_explain(self) -> bool:
+        return self.blocks_event_backlink() or not self.signal_enabled("graph_signal")
+
+    def model_dump(self) -> Dict[str, Any]:
+        return {
+            "disabled_routes": sorted(self.disabled_routes),
+            "disabled_backlinks": sorted(self.disabled_backlinks),
+            "disabled_signals": sorted(self.disabled_signals),
+            "source_native_only": bool(self.source_native_only),
+        }
+
+
 def _build_dialog_v2_rerank_text(candidate: Dict[str, Any], *, candidate_id: str) -> str:
     speaker, body = _extract_speaker_and_body(candidate.get("text"))
     logical_event_id = str(candidate.get("logical_event_id") or "").strip() or None
@@ -655,12 +737,16 @@ async def retrieval(
     rrf_k: int = 90,
     qa_evidence_cap_l2: int = 12,
     qa_evidence_cap_l4: int = 12,
+    enable_event_route: bool = True,
+    enable_evidence_route: bool = True,
+    enable_knowledge_route: bool = True,
     enable_entity_route: bool = True,
     enable_time_route: bool = True,
     entity_hints: Optional[Sequence[str]] = None,
     time_hints: Optional[Dict[str, Any]] = None,
     dialog_v2_weights: Optional[Dict[str, float]] = None,
     dialog_v2_reranker: Optional[Dict[str, Any]] = None,
+    dialog_v2_test_ablation: Optional[Dict[str, Any]] = None,
     request_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     byok_route: Optional[str] = None,
@@ -670,10 +756,11 @@ async def retrieval(
     Strategies:
     - `dialog_v1`: benchmark-aligned fixed 3-way search + fusion
     - `dialog_v2`: Event-first parallel recall (event_vec + utterance index + entity/time routes) with dynamic fill
+    - `dialog_v2_test`: Experimental dialog_v2 variant for route ablation and benchmark testing
     """
     total_start = time.perf_counter()
     strategy_norm = str(strategy or "").strip().lower()
-    if strategy_norm not in ("dialog_v1", "dialog_v2"):
+    if strategy_norm not in ("dialog_v1", "dialog_v2", "dialog_v2_test"):
         raise ValueError(f"unsupported strategy: {strategy}")
     backend_norm = str(backend or "memory").strip().lower()
     if backend_norm not in ("memory", "tkg"):
@@ -684,6 +771,11 @@ async def retrieval(
 
     user_tokens_norm = _normalize_user_tokens(user_tokens, tenant_id=str(tenant_id))
     user_match_norm = "all" if str(user_match or "all").lower() != "any" else "any"
+    test_ablation = (
+        _DialogV2TestAblationContract.from_payload(dialog_v2_test_ablation)
+        if strategy_norm == "dialog_v2_test"
+        else _DialogV2TestAblationContract()
+    )
 
     executed_calls: List[Dict[str, Any]] = []
     llm_events: List[Dict[str, Any]] = []
@@ -724,12 +816,50 @@ async def retrieval(
                 rrf_k=int(rrf_k),
                 qa_evidence_cap_l2=int(qa_evidence_cap_l2),
                 qa_evidence_cap_l4=int(qa_evidence_cap_l4),
+                enable_event_route=bool(enable_event_route),
+                enable_evidence_route=bool(enable_evidence_route),
+                enable_knowledge_route=bool(enable_knowledge_route),
                 enable_entity_route=bool(enable_entity_route),
                 enable_time_route=bool(enable_time_route),
                 entity_hints=list(entity_hints) if entity_hints else None,
                 time_hints=dict(time_hints) if isinstance(time_hints, dict) else None,
                 dialog_v2_weights=dict(dialog_v2_weights) if isinstance(dialog_v2_weights, dict) else None,
                 dialog_v2_reranker=dict(dialog_v2_reranker) if isinstance(dialog_v2_reranker, dict) else None,
+                test_ablation=_DialogV2TestAblationContract(),
+            )
+        elif strategy_norm == "dialog_v2_test":
+            result = await _retrieval_dialog_v2_test(
+                store=store,
+                tenant_id=str(tenant_id),
+                user_tokens_norm=list(user_tokens_norm),
+                user_match_norm=str(user_match_norm),
+                query=q,
+                topk=int(topk),
+                memory_domain=str(memory_domain),
+                run_id=(str(run_id) if run_id else None),
+                debug=bool(debug),
+                with_answer=bool(with_answer),
+                task=str(task or "GENERAL"),
+                llm_policy=str(llm_policy or "best_effort"),
+                qa_generate=qa_generate,
+                tkg_explain=bool(tkg_explain),
+                candidate_k=int(candidate_k),
+                seed_topn=int(seed_topn),
+                e_vec_oversample=int(e_vec_oversample),
+                graph_cap=int(graph_cap),
+                rrf_k=int(rrf_k),
+                qa_evidence_cap_l2=int(qa_evidence_cap_l2),
+                qa_evidence_cap_l4=int(qa_evidence_cap_l4),
+                enable_event_route=bool(enable_event_route),
+                enable_evidence_route=bool(enable_evidence_route),
+                enable_knowledge_route=bool(enable_knowledge_route),
+                enable_entity_route=bool(enable_entity_route),
+                enable_time_route=bool(enable_time_route),
+                entity_hints=list(entity_hints) if entity_hints else None,
+                time_hints=dict(time_hints) if isinstance(time_hints, dict) else None,
+                dialog_v2_weights=dict(dialog_v2_weights) if isinstance(dialog_v2_weights, dict) else None,
+                dialog_v2_reranker=dict(dialog_v2_reranker) if isinstance(dialog_v2_reranker, dict) else None,
+                test_ablation=test_ablation,
             )
         else:
             result = await _retrieval_dialog_v1(
@@ -1746,12 +1876,17 @@ async def _retrieval_dialog_v2(
     rrf_k: int,
     qa_evidence_cap_l2: int,
     qa_evidence_cap_l4: int,
+    enable_event_route: bool,
+    enable_evidence_route: bool,
+    enable_knowledge_route: bool,
     enable_entity_route: bool,
     enable_time_route: bool,
     entity_hints: Optional[List[str]],
     time_hints: Optional[Dict[str, Any]],
     dialog_v2_weights: Optional[Dict[str, float]],
     dialog_v2_reranker: Optional[Dict[str, Any]],
+    test_ablation: _DialogV2TestAblationContract,
+    output_strategy: str = "dialog_v2",
 ) -> Dict[str, Any]:
     total_start = time.perf_counter()
     q = str(query or "").strip()
@@ -1805,6 +1940,27 @@ async def _retrieval_dialog_v2(
             "type_bias": {"fact": 0.15, "reference": 0.10, "event": 0.0, "unknown": 0.0},
         }
 
+    ablation = test_ablation if isinstance(test_ablation, _DialogV2TestAblationContract) else _DialogV2TestAblationContract()
+    effective_enable_event_route = ablation.route_enabled("event", enable_event_route)
+    effective_enable_evidence_route = ablation.route_enabled("evidence", enable_evidence_route)
+    effective_enable_knowledge_route = ablation.route_enabled("knowledge", enable_knowledge_route)
+    effective_enable_entity_route = ablation.route_enabled("entity", enable_entity_route)
+    effective_enable_time_route = ablation.route_enabled("time", enable_time_route)
+    if not ablation.signal_enabled("timestamp"):
+        weights["recency"] = 0.0
+    if not ablation.signal_enabled("recency"):
+        weights["recency"] = 0.0
+    if not ablation.signal_enabled("event"):
+        weights["event_vec"] = 0.0
+    if not ablation.signal_enabled("evidence"):
+        weights["vec"] = 0.0
+    if not ablation.signal_enabled("knowledge"):
+        weights["knowledge"] = 0.0
+    if not ablation.signal_enabled("entity"):
+        weights["entity"] = 0.0
+    if not ablation.signal_enabled("time"):
+        weights["time"] = 0.0
+
     executed_calls: List[Dict[str, Any]] = []
     match_evaluator = _DialogV2MatchEvaluator(q)
 
@@ -1824,6 +1980,14 @@ async def _retrieval_dialog_v2(
     }
     ROUTE_PRIORITY = {"E_event_vec": 5, "E_vec": 4, "K_vec": 3, "EN": 2, "T": 1}
 
+    def _source_candidate_id(prefix: str, *parts: Any) -> str:
+        cleaned: List[str] = [str(prefix or "").strip() or "candidate"]
+        for part in parts:
+            value = str(part or "").strip()
+            if value:
+                cleaned.append(value)
+        return "::".join(cleaned)
+
     def _touch_candidate(
         event_id: str,
         *,
@@ -1835,15 +1999,22 @@ async def _retrieval_dialog_v2(
         extras: Optional[Dict[str, Any]] = None,
         logical_event_id: Optional[str] = None,
         tkg_event_id: Optional[str] = None,
+        evaluation_event_ids: Optional[Sequence[str]] = None,
+        force_raw_key: bool = False,
     ) -> None:
         raw_event_id = str(event_id or "").strip()
         logical_id = str(logical_event_id or "").strip() or None
         tkg_id = str(tkg_event_id or "").strip() or None
         if not raw_event_id and not logical_id and not tkg_id:
             return
+        eval_ids = [str(item or "").strip() for item in list(evaluation_event_ids or []) if str(item or "").strip()]
+        if logical_id and logical_id not in eval_ids:
+            eval_ids.append(logical_id)
 
         # Choose canonical id deterministically to maximize merge opportunities.
-        if logical_id and logical_id in canonical_by_logical:
+        if force_raw_key:
+            canonical_id = raw_event_id
+        elif logical_id and logical_id in canonical_by_logical:
             canonical_id = canonical_by_logical[logical_id]
         elif tkg_id and tkg_id in canonical_by_tkg:
             canonical_id = canonical_by_tkg[tkg_id]
@@ -1875,6 +2046,12 @@ async def _retrieval_dialog_v2(
                 dst["logical_event_id"] = src.get("logical_event_id")
             if not dst.get("tkg_event_id") and src.get("tkg_event_id"):
                 dst["tkg_event_id"] = src.get("tkg_event_id")
+            try:
+                dst["evaluation_event_ids"] |= set(src.get("evaluation_event_ids") or set())
+            except Exception:
+                pass
+            if bool(src.get("source_native")):
+                dst["source_native"] = True
             try:
                 cur = dst.get("primary_source")
                 inc = src.get("primary_source")
@@ -1908,18 +2085,21 @@ async def _retrieval_dialog_v2(
                 "timestamp": None,
                 "primary_source": None,
                 "route_meta": {},
+                "evaluation_event_ids": set(),
+                "source_native": bool(force_raw_key),
             }
             candidates[canonical_id] = c
 
         # Merge any existing candidates keyed by alternative ids into canonical.
-        for alt in (tkg_id, logical_id, raw_event_id):
-            if not alt or alt == canonical_id:
-                continue
-            existing = candidates.get(alt)
-            if existing is None:
-                continue
-            _merge_into(c, existing)
-            candidates.pop(alt, None)
+        if not force_raw_key:
+            for alt in (tkg_id, logical_id, raw_event_id):
+                if not alt or alt == canonical_id:
+                    continue
+                existing = candidates.get(alt)
+                if existing is None:
+                    continue
+                _merge_into(c, existing)
+                candidates.pop(alt, None)
         c["sources"].add(route)
         if reason:
             c["reasons"].append(reason)
@@ -1949,54 +2129,64 @@ async def _retrieval_dialog_v2(
                 c["route_meta"].update(extras)
             except Exception:
                 pass
+        try:
+            c["evaluation_event_ids"] |= set(eval_ids)
+        except Exception:
+            pass
+        if force_raw_key:
+            c["source_native"] = True
 
         # Record ids + keep canonicalization maps fresh.
         if logical_id and not c.get("logical_event_id"):
             c["logical_event_id"] = logical_id
         if tkg_id and not c.get("tkg_event_id"):
             c["tkg_event_id"] = tkg_id
-        if tkg_id:
+        if tkg_id and not force_raw_key:
             canonical_by_tkg[tkg_id] = canonical_id
-        if logical_id:
+        if logical_id and not force_raw_key:
             canonical_by_logical[logical_id] = canonical_id
 
     # --- Route_E: Event vector index (replaces graph fulltext search) ---
     e_event_vec_ids: List[str] = []
     e_event_vec_error: Optional[str] = None
     start_event_vec = time.perf_counter()
-    try:
-        # Backward compat: include legacy event index source so historical vectors remain visible.
-        f_ev = SearchFilters(
-            tenant_id=str(tenant_id),
-            user_id=list(user_tokens_norm),
-            user_match=user_match_norm,  # type: ignore[arg-type]
-            memory_domain=str(memory_domain),
-            modality=["text"],
-            memory_type=["semantic"],
-            source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1, "dialog_session_write_v1"],
-        )
-        res_ev = await store.search(q, topk=int(K), filters=f_ev, expand_graph=False)
-        for hit in res_ev.hits:
-            md = dict(hit.entry.metadata or {})
-            tkg_eid = str(md.get("tkg_event_id") or md.get("node_id") or "").strip() or None
-            logical_eid = str(md.get("event_id") or md.get("logical_event_id") or "").strip() or None
-            if not tkg_eid and not logical_eid:
-                continue
-            text = hit.entry.contents[0] if hit.entry.contents else None
-            ts = md.get("timestamp_iso") or md.get("t_start") or md.get("t_abs_start") or md.get("created_at")
-            _touch_candidate(
-                tkg_eid or logical_eid or "",
-                route="E_event_vec",
-                score=float(hit.score or 0.0),
-                text=str(text) if text else None,
-                timestamp=str(ts) if ts else None,
-                reason="event_index",
-                tkg_event_id=tkg_eid,
-                logical_event_id=logical_eid,
+    if effective_enable_event_route:
+        try:
+            # Backward compat: include legacy event index source so historical vectors remain visible.
+            f_ev = SearchFilters(
+                tenant_id=str(tenant_id),
+                user_id=list(user_tokens_norm),
+                user_match=user_match_norm,  # type: ignore[arg-type]
+                memory_domain=str(memory_domain),
+                modality=["text"],
+                memory_type=["semantic"],
+                source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1, "dialog_session_write_v1"],
             )
-            e_event_vec_ids.append(str(tkg_eid or logical_eid))
-    except Exception as exc:
-        e_event_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            res_ev = await store.search(q, topk=int(K), filters=f_ev, expand_graph=False)
+            for hit in res_ev.hits:
+                md = dict(hit.entry.metadata or {})
+                tkg_eid = str(md.get("tkg_event_id") or md.get("node_id") or "").strip() or None
+                logical_eid = str(md.get("event_id") or md.get("logical_event_id") or "").strip() or None
+                if not tkg_eid and not logical_eid:
+                    continue
+                text = hit.entry.contents[0] if hit.entry.contents else None
+                ts = md.get("timestamp_iso") or md.get("t_start") or md.get("t_abs_start") or md.get("created_at")
+                _touch_candidate(
+                    tkg_eid or logical_eid or "",
+                    route="E_event_vec",
+                    score=float(hit.score or 0.0),
+                    text=str(text) if text else None,
+                    timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                    reason="event_index",
+                    tkg_event_id=tkg_eid,
+                    logical_event_id=logical_eid,
+                    evaluation_event_ids=([logical_eid] if logical_eid else []),
+                )
+                e_event_vec_ids.append(str(tkg_eid or logical_eid))
+        except Exception as exc:
+            e_event_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    else:
+        e_event_vec_error = "event_route_disabled"
     executed_calls.append(
         {
             "api": "event_search_event_vec",
@@ -2011,80 +2201,101 @@ async def _retrieval_dialog_v2(
     e_vec_unique: set[str] = set()
     vec_hits = 0
     start_vec = time.perf_counter()
-    try:
-        f_vec = SearchFilters(
-            tenant_id=str(tenant_id),
-            user_id=list(user_tokens_norm),
-            user_match=user_match_norm,  # type: ignore[arg-type]
-            memory_domain=str(memory_domain),
-            run_id=(str(run_id) if run_id else None),
-            modality=["text"],
-            memory_type=["semantic"],
-            source=["tkg_dialog_utterance_index_v1"],
-        )
-        vec_topk = max(1, K * oversample)
-        res_vec = await store.search(q, topk=int(vec_topk), filters=f_vec, expand_graph=False)
-        for hit in res_vec.hits:
-            vec_hits += 1
-            md = dict(hit.entry.metadata or {})
-            tkg_eid = str(md.get("tkg_event_id") or "").strip() or None
-            logical_eid = str(md.get("event_id") or "").strip() or None
-            extra_ids = md.get("tkg_event_ids")
-            tkg_ids: List[str] = []
-            if tkg_eid:
-                tkg_ids.append(tkg_eid)
-            if isinstance(extra_ids, (list, tuple)):
-                for item in extra_ids:
-                    val = str(item or "").strip()
-                    if val:
-                        tkg_ids.append(val)
-            if tkg_ids:
-                tkg_ids = list(dict.fromkeys(tkg_ids))
-            text = hit.entry.contents[0] if hit.entry.contents else None
-            ts = md.get("timestamp") or md.get("timestamp_iso") or md.get("created_at")
-            if not tkg_ids and not logical_eid:
-                unmapped_evidence.append(
-                    {
-                        "event_id": None,
-                        "tkg_event_id": None,
-                        "score": float(hit.score or 0.0),
-                        "source": "utterance_search_unmapped",
-                        "text": str(text) if text else "",
-                        "timestamp": str(ts) if ts else None,
-                        "unmapped_to_event": True,
-                        "evidence_id": md.get("tkg_utterance_id") or getattr(hit, "id", None),
-                        "utterance_id": md.get("tkg_utterance_id"),
-                    }
-                )
-                continue
-            if tkg_ids:
-                for tid in tkg_ids:
-                    e_vec_unique.add(tid)
+    if effective_enable_evidence_route:
+        try:
+            f_vec = SearchFilters(
+                tenant_id=str(tenant_id),
+                user_id=list(user_tokens_norm),
+                user_match=user_match_norm,  # type: ignore[arg-type]
+                memory_domain=str(memory_domain),
+                run_id=(str(run_id) if run_id else None),
+                modality=["text"],
+                memory_type=["semantic"],
+                source=["tkg_dialog_utterance_index_v1"],
+            )
+            vec_topk = max(1, K * oversample)
+            res_vec = await store.search(q, topk=int(vec_topk), filters=f_vec, expand_graph=False)
+            for hit in res_vec.hits:
+                vec_hits += 1
+                md = dict(hit.entry.metadata or {})
+                tkg_eid = str(md.get("tkg_event_id") or "").strip() or None
+                logical_eid = str(md.get("event_id") or "").strip() or None
+                extra_ids = md.get("tkg_event_ids")
+                tkg_ids: List[str] = []
+                if tkg_eid:
+                    tkg_ids.append(tkg_eid)
+                if isinstance(extra_ids, (list, tuple)):
+                    for item in extra_ids:
+                        val = str(item or "").strip()
+                        if val:
+                            tkg_ids.append(val)
+                if tkg_ids:
+                    tkg_ids = list(dict.fromkeys(tkg_ids))
+                text = hit.entry.contents[0] if hit.entry.contents else None
+                ts = md.get("timestamp") or md.get("timestamp_iso") or md.get("created_at")
+                utterance_id = str(md.get("tkg_utterance_id") or getattr(hit, "id", None) or "").strip() or None
+                eval_ids = [logical_eid] if logical_eid else []
+                if ablation.should_use_source_native_candidates():
+                    source_candidate_id = _source_candidate_id("utterance", utterance_id or f"vec_{vec_hits}")
                     _touch_candidate(
-                        tid if (len(tkg_ids) > 1 or not logical_eid) else (logical_eid or tid),
+                        source_candidate_id,
                         route="E_vec",
                         score=float(hit.score or 0.0),
                         text=str(text) if text else None,
-                        timestamp=str(ts) if ts else None,
+                        timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                        reason="utterance_index",
+                        extras={"utterance_id": utterance_id or getattr(hit, "id", None)},
+                        evaluation_event_ids=eval_ids,
+                        force_raw_key=True,
+                    )
+                    continue
+                if not tkg_ids and not logical_eid:
+                    unmapped_evidence.append(
+                        {
+                            "event_id": None,
+                            "tkg_event_id": None,
+                            "score": float(hit.score or 0.0),
+                            "source": "utterance_search_unmapped",
+                            "text": str(text) if text else "",
+                            "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                            "unmapped_to_event": True,
+                            "evidence_id": md.get("tkg_utterance_id") or getattr(hit, "id", None),
+                            "utterance_id": md.get("tkg_utterance_id"),
+                        }
+                    )
+                    continue
+                if tkg_ids:
+                    for tid in tkg_ids:
+                        e_vec_unique.add(tid)
+                        _touch_candidate(
+                            tid if (len(tkg_ids) > 1 or not logical_eid) else (logical_eid or tid),
+                            route="E_vec",
+                            score=float(hit.score or 0.0),
+                            text=str(text) if text else None,
+                            timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                            reason="utterance_index",
+                            extras={"utterance_id": getattr(hit, "id", None)},
+                            logical_event_id=(logical_eid if len(tkg_ids) == 1 else None),
+                            tkg_event_id=tid,
+                            evaluation_event_ids=eval_ids,
+                        )
+                else:
+                    _touch_candidate(
+                        logical_eid or "",
+                        route="E_vec",
+                        score=float(hit.score or 0.0),
+                        text=str(text) if text else None,
+                        timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
                         reason="utterance_index",
                         extras={"utterance_id": getattr(hit, "id", None)},
-                        logical_event_id=(logical_eid if len(tkg_ids) == 1 else None),
-                        tkg_event_id=tid,
+                        logical_event_id=logical_eid,
+                        tkg_event_id=None,
+                        evaluation_event_ids=eval_ids,
                     )
-            else:
-                _touch_candidate(
-                    logical_eid or "",
-                    route="E_vec",
-                    score=float(hit.score or 0.0),
-                    text=str(text) if text else None,
-                    timestamp=str(ts) if ts else None,
-                    reason="utterance_index",
-                    extras={"utterance_id": getattr(hit, "id", None)},
-                    logical_event_id=logical_eid,
-                    tkg_event_id=None,
-                )
-    except Exception as exc:
-        e_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        except Exception as exc:
+            e_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    else:
+        e_vec_error = "evidence_route_disabled"
     executed_calls.append(
         {
             "api": "event_search_utterance_vec",
@@ -2099,36 +2310,54 @@ async def _retrieval_dialog_v2(
     k_error: Optional[str] = None
     k_hits = 0
     start_k = time.perf_counter()
-    try:
-        f_k = SearchFilters(
-            tenant_id=str(tenant_id),
-            user_id=list(user_tokens_norm),
-            user_match=user_match_norm,  # type: ignore[arg-type]
-            memory_domain=str(memory_domain),
-            run_id=(str(run_id) if run_id else None),
-            modality=["text"],
-            memory_type=["semantic"],
-            source=["locomo_text_pipeline"],
-        )
-        res_k = await store.search(q, topk=int(K), filters=f_k, expand_graph=False)
-        facts = _extract_fact_hits_v2(res_k.hits)
-        for fact in facts:
-            k_hits += 1
-            for eid in fact.get("event_ids") or []:
-                ev_id = str(eid or "").strip()
-                if not ev_id:
+    if effective_enable_knowledge_route:
+        try:
+            f_k = SearchFilters(
+                tenant_id=str(tenant_id),
+                user_id=list(user_tokens_norm),
+                user_match=user_match_norm,  # type: ignore[arg-type]
+                memory_domain=str(memory_domain),
+                run_id=(str(run_id) if run_id else None),
+                modality=["text"],
+                memory_type=["semantic"],
+                source=["locomo_text_pipeline"],
+            )
+            res_k = await store.search(q, topk=int(K), filters=f_k, expand_graph=False)
+            facts = _extract_fact_hits_v2(res_k.hits)
+            for fact in facts:
+                k_hits += 1
+                fact_id = str(fact.get("fact_id") or f"fact_{k_hits}").strip()
+                fact_event_ids = [str(eid or "").strip() for eid in list(fact.get("event_ids") or []) if str(eid or "").strip()]
+                if ablation.should_use_source_native_candidates():
+                    _touch_candidate(
+                        _source_candidate_id("fact", fact_id),
+                        route="K_vec",
+                        score=float(fact.get("score") or 0.0),
+                        text=str(fact.get("text") or "") if fact.get("text") else None,
+                        reason="fact_search",
+                        extras={"fact_id": fact.get("fact_id")},
+                        evaluation_event_ids=fact_event_ids,
+                        force_raw_key=True,
+                    )
                     continue
-                _touch_candidate(
-                    ev_id,
-                    route="K_vec",
-                    score=float(fact.get("score") or 0.0),
-                    text=str(fact.get("text") or "") if fact.get("text") else None,
-                    reason="fact_search",
-                    extras={"fact_id": fact.get("fact_id")},
-                    logical_event_id=ev_id,
-                )
-    except Exception as exc:
-        k_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                for eid in fact.get("event_ids") or []:
+                    ev_id = str(eid or "").strip()
+                    if not ev_id:
+                        continue
+                    _touch_candidate(
+                        ev_id,
+                        route="K_vec",
+                        score=float(fact.get("score") or 0.0),
+                        text=str(fact.get("text") or "") if fact.get("text") else None,
+                        reason="fact_search",
+                        extras={"fact_id": fact.get("fact_id")},
+                        logical_event_id=ev_id,
+                        evaluation_event_ids=fact_event_ids,
+                    )
+        except Exception as exc:
+            k_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    else:
+        k_error = "knowledge_route_disabled"
     executed_calls.append(
         {
             "api": "fact_search",
@@ -2143,7 +2372,7 @@ async def _retrieval_dialog_v2(
     en_labels: List[str] = []
     en_events: int = 0
     start_en = time.perf_counter()
-    if enable_entity_route:
+    if effective_enable_entity_route:
         import re
 
         labels: List[str] = []
@@ -2231,7 +2460,7 @@ async def _retrieval_dialog_v2(
     start_iso: Optional[str] = None
     end_iso: Optional[str] = None
     start_t = time.perf_counter()
-    if enable_time_route:
+    if effective_enable_time_route:
         start_iso, end_iso, t_reason = _parse_time_window(q, time_hints=time_hints)
         if start_iso or end_iso:
             list_ts_fn = getattr(store, "graph_list_timeslices_range", None)
@@ -2256,6 +2485,7 @@ async def _retrieval_dialog_v2(
                                 score=0.7,
                                 reason=f"timeslice:{ts.get('id')}",
                                 tkg_event_id=ev_id,
+                                evaluation_event_ids=[],
                             )
                 except Exception as exc:
                     t_error = f"{type(exc).__name__}: {str(exc)[:160]}"
@@ -2307,7 +2537,7 @@ async def _retrieval_dialog_v2(
 
     for c in candidates.values():
         match_score, match_details = match_evaluator.score_candidate(text=str(c.get("text") or ""))
-        rec = _recency_score_from_iso(c.get("timestamp"))
+        rec = (_recency_score_from_iso(c.get("timestamp")) if ablation.signal_enabled("recency") else 0.0)
         c["_match_fidelity_score"] = float(match_score)
         c["_match_details"] = dict(match_details)
         c["_recency_score"] = rec
@@ -2440,7 +2670,7 @@ async def _retrieval_dialog_v2(
     # --- Explain expansion (single-hop evidence) ---
     explain_fn = getattr(store, "graph_explain_event_evidence", None)
     explain_count = 0
-    if tkg_explain and callable(explain_fn) and selected:
+    if tkg_explain and not ablation.should_disable_explain() and callable(explain_fn) and selected:
         seeds = selected_before_final[:seed_k]
         started = time.perf_counter()
         for eid in seeds:
@@ -2458,7 +2688,8 @@ async def _retrieval_dialog_v2(
                 sig += 0.3 * min(len(ex.get("utterances") or []), 3)
                 sig += 0.4 * min(len(ex.get("knowledge") or []), 3)
                 sig += 0.2 * min(len(ex.get("entities") or []), 3)
-                sig += 0.1 * min(len(ex.get("timeslices") or []), 2)
+                if ablation.signal_enabled("time") and ablation.signal_enabled("timestamp"):
+                    sig += 0.1 * min(len(ex.get("timeslices") or []), 2)
                 candidates[eid]["_graph_signal"] = sig
             except Exception:
                 candidates[eid]["_graph_signal"] = 0.0
@@ -2591,14 +2822,15 @@ async def _retrieval_dialog_v2(
     evidence_items: List[Dict[str, Any]] = []
     for eid in selected[: int(topk)]:
         c = candidates[eid]
-        out_event_id = str(c.get("logical_event_id") or eid)
+        out_event_id = str(eid if ablation.should_use_source_native_candidates() else (c.get("logical_event_id") or eid))
+        evaluation_ids = [str(item or "").strip() for item in sorted(list(c.get("evaluation_event_ids") or [])) if str(item or "").strip()]
         item = {
             "event_id": out_event_id,
             "tkg_event_id": c.get("tkg_event_id"),
             "score": float(c.get("_final_score") or 0.0),
             "source": c.get("primary_source") or "event_search",
             "text": c.get("text") or "",
-            "timestamp": c.get("timestamp"),
+            "timestamp": (c.get("timestamp") if ablation.signal_enabled("timestamp") else None),
             "_base_score": c.get("_base_score"),
             "_preselect_score": c.get("_preselect_score"),
             "_route_support_score": c.get("_route_support_score"),
@@ -2614,6 +2846,7 @@ async def _retrieval_dialog_v2(
                 "entity": c.get("score_en", 0.0),
                 "time": c.get("score_t", 0.0),
             },
+            "evaluation_event_ids": evaluation_ids,
         }
         if "tkg_explain" in c:
             item["tkg_explain"] = c.get("tkg_explain")
@@ -2625,10 +2858,19 @@ async def _retrieval_dialog_v2(
         evidence_items.extend(unmapped_sorted[:remaining])
 
     evidence_ids = [h.get("event_id") for h in evidence_items if h.get("event_id")]
+    evaluation_evidence_ids: List[str] = []
+    evaluation_seen: set[str] = set()
+    for item in evidence_items[: int(topk)]:
+        for ev_id in list(item.get("evaluation_event_ids") or []):
+            normalized = str(ev_id or "").strip()
+            if normalized and normalized not in evaluation_seen:
+                evaluation_seen.add(normalized)
+                evaluation_evidence_ids.append(normalized)
     out: Dict[str, Any] = {
-        "strategy": "dialog_v2",
+        "strategy": str(output_strategy or "dialog_v2"),
         "query": q,
         "evidence": evidence_ids[: int(topk)],
+        "evaluation_evidence": evaluation_evidence_ids,
         "evidence_details": evidence_items[: int(topk)],
     }
 
@@ -2698,13 +2940,23 @@ async def _retrieval_dialog_v2(
         retrieval_latency_ms = (time.perf_counter() - total_start) * 1000
         plan = {
             "api": "dialog_v2_parallel",
+            "strategy": str(output_strategy or "dialog_v2"),
             "candidate_k": K,
             "seed_topn": seed_k,
             "graph_cap": max(0, min(int(graph_cap), K)),
             "rrf_k": int(rrf_k),
+            "route_toggles": {
+                "event": bool(effective_enable_event_route),
+                "evidence": bool(effective_enable_evidence_route),
+                "knowledge": bool(effective_enable_knowledge_route),
+                "entity": bool(effective_enable_entity_route),
+                "time": bool(effective_enable_time_route),
+            },
             "latency_ms": retrieval_latency_ms,
             "retrieval_latency_ms": retrieval_latency_ms,
         }
+        if ablation.is_active():
+            plan["test_ablation"] = ablation.model_dump()
         if bool(reranker_cfg.get("enabled")):
             plan["reranker"] = {
                 "enabled": bool(reranker_cfg.get("enabled")),
@@ -2731,22 +2983,26 @@ async def _retrieval_dialog_v2(
             c = candidates[eid]
             logical_event_id = str(c.get("logical_event_id") or "").strip() or None
             tkg_event_id = str(c.get("tkg_event_id") or "").strip() or None
+            source_native = bool(c.get("source_native"))
+            evaluation_event_ids = [str(item or "").strip() for item in sorted(list(c.get("evaluation_event_ids") or [])) if str(item or "").strip()]
             candidate_details.append(
                 {
                     "candidate_id": str(eid),
                     "logical_event_id": logical_event_id,
                     "tkg_event_id": tkg_event_id,
+                    "evaluation_event_ids": evaluation_event_ids,
                     "utterance_id": (c.get("route_meta") or {}).get("utterance_id"),
                     "mapping_status": (
-                        "mapped_logical"
-                        if logical_event_id
-                        else ("mapped_tkg" if tkg_event_id else "unmapped")
+                        "source_native"
+                        if source_native
+                        else ("mapped_logical" if logical_event_id else ("mapped_tkg" if tkg_event_id else "unmapped"))
                     ),
                     "same_dialog_key": _same_dialog_key_from_event_id(logical_event_id or str(eid)),
                     "primary_source": c.get("primary_source") or "event_search",
                     "sources": sorted(list(c.get("sources") or [])),
                     "text_preview": str(c.get("text") or "")[:240],
-                    "timestamp": c.get("timestamp"),
+                    "timestamp": (c.get("timestamp") if ablation.signal_enabled("timestamp") else None),
+                    "source_native": source_native,
                     "route_scores": {
                         "event_vec": float(c.get("score_event_vec") or 0.0),
                         "vec": float(c.get("score_vec") or 0.0),
@@ -2819,3 +3075,73 @@ async def _retrieval_dialog_v2(
         }
 
     return out
+
+
+async def _retrieval_dialog_v2_test(
+    *,
+    store: MemoryPort,
+    tenant_id: str,
+    user_tokens_norm: List[str],
+    user_match_norm: str,
+    query: str,
+    topk: int,
+    memory_domain: str,
+    run_id: Optional[str],
+    debug: bool,
+    with_answer: bool,
+    task: str,
+    llm_policy: str,
+    qa_generate: Optional[Callable[[str, str], str]],
+    tkg_explain: bool,
+    candidate_k: int,
+    seed_topn: int,
+    e_vec_oversample: int,
+    graph_cap: int,
+    rrf_k: int,
+    qa_evidence_cap_l2: int,
+    qa_evidence_cap_l4: int,
+    enable_event_route: bool,
+    enable_evidence_route: bool,
+    enable_knowledge_route: bool,
+    enable_entity_route: bool,
+    enable_time_route: bool,
+    entity_hints: Optional[List[str]],
+    time_hints: Optional[Dict[str, Any]],
+    dialog_v2_weights: Optional[Dict[str, float]],
+    dialog_v2_reranker: Optional[Dict[str, Any]],
+    test_ablation: _DialogV2TestAblationContract,
+) -> Dict[str, Any]:
+    return await _retrieval_dialog_v2(
+        store=store,
+        tenant_id=tenant_id,
+        user_tokens_norm=user_tokens_norm,
+        user_match_norm=user_match_norm,
+        query=query,
+        topk=topk,
+        memory_domain=memory_domain,
+        run_id=run_id,
+        debug=debug,
+        with_answer=with_answer,
+        task=task,
+        llm_policy=llm_policy,
+        qa_generate=qa_generate,
+        tkg_explain=tkg_explain,
+        candidate_k=candidate_k,
+        seed_topn=seed_topn,
+        e_vec_oversample=e_vec_oversample,
+        graph_cap=graph_cap,
+        rrf_k=rrf_k,
+        qa_evidence_cap_l2=qa_evidence_cap_l2,
+        qa_evidence_cap_l4=qa_evidence_cap_l4,
+        enable_event_route=enable_event_route,
+        enable_evidence_route=enable_evidence_route,
+        enable_knowledge_route=enable_knowledge_route,
+        enable_entity_route=enable_entity_route,
+        enable_time_route=enable_time_route,
+        entity_hints=entity_hints,
+        time_hints=time_hints,
+        dialog_v2_weights=dialog_v2_weights,
+        dialog_v2_reranker=dialog_v2_reranker,
+        test_ablation=test_ablation,
+        output_strategy="dialog_v2_test",
+    )

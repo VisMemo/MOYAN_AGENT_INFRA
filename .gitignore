@@ -66,11 +66,16 @@ modules/memory/config/runtime_overrides.json
 # Jupyter Notebook
 .ipynb_checkpoints
 
-# Ingest outputs
+# Runtime outputs and benchmark artifacts
 modules/memory/outputs/ingest_jobs.db
 modules/memory/outputs/
 benchmark/outputs/
-benchmark/locomo/outputs/
+benchmark/**/outputs/
+benchmark/**/outputs/**
+benchmark/archive/outputs_legacy_archive/
+benchmark/archive/outputs_legacy_archive/**
+benchmark/archive/**/outputs_old/
+benchmark/archive/**/outputs_old/**
 
 # pytest
 .pytest_cache/

@@ -84,7 +84,7 @@ def _get_sorted_sessions(sample: Dict[str, Any]) -> List[tuple[int, str, List[Di
 
 
 def _expected_benchmark_v2_build_context(sample: Dict[str, Any], session_indices: List[int]) -> str:
-    # Mirror benchmark/v2/step2_extract_knowledge_tkg_v1.py::_build_context (no import).
+    # Mirror benchmark/archive/v2/step2_extract_knowledge_tkg_v1.py::_build_context (no import).
     sample_id = sample.get("sample_id", "conv-0")
     conv = sample.get("conversation", {})
     assert isinstance(conv, dict)

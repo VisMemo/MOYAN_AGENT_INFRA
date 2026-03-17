@@ -2460,10 +2460,14 @@ class RetrievalDialogBody(BaseModel):
     rrf_k: Optional[int] = None
     qa_evidence_cap_l2: Optional[int] = None
     qa_evidence_cap_l4: Optional[int] = None
+    enable_event_route: Optional[bool] = None
+    enable_evidence_route: Optional[bool] = None
+    enable_knowledge_route: Optional[bool] = None
     enable_entity_route: Optional[bool] = None
     enable_time_route: Optional[bool] = None
     dialog_v2_weights: Optional[Dict[str, float]] = None
     dialog_v2_reranker: Optional[Dict[str, Any]] = None
+    dialog_v2_test_ablation: Optional[Dict[str, Any]] = None
 
 
 class TopicTimelineBody(BaseModel):
@@ -2876,6 +2880,12 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval_kwargs["qa_evidence_cap_l2"] = int(body.qa_evidence_cap_l2)
         if body.qa_evidence_cap_l4 is not None:
             retrieval_kwargs["qa_evidence_cap_l4"] = int(body.qa_evidence_cap_l4)
+        if body.enable_event_route is not None:
+            retrieval_kwargs["enable_event_route"] = bool(body.enable_event_route)
+        if body.enable_evidence_route is not None:
+            retrieval_kwargs["enable_evidence_route"] = bool(body.enable_evidence_route)
+        if body.enable_knowledge_route is not None:
+            retrieval_kwargs["enable_knowledge_route"] = bool(body.enable_knowledge_route)
         if body.enable_entity_route is not None:
             retrieval_kwargs["enable_entity_route"] = bool(body.enable_entity_route)
         if body.enable_time_route is not None:
@@ -2884,6 +2894,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval_kwargs["dialog_v2_weights"] = dict(body.dialog_v2_weights)
         if isinstance(body.dialog_v2_reranker, dict):
             retrieval_kwargs["dialog_v2_reranker"] = dict(body.dialog_v2_reranker)
+        if isinstance(body.dialog_v2_test_ablation, dict):
+            retrieval_kwargs["dialog_v2_test_ablation"] = dict(body.dialog_v2_test_ablation)
 
         res = await asyncio.wait_for(
             retrieval(
