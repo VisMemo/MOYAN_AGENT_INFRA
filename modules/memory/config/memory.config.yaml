@@ -39,6 +39,8 @@ memory:
       modality_weights:
         text: 1.0
         clip_image: 0.85
+    transport:
+      use_async_http: false  # 默认关闭，按灰度/压测结果显式开启
 
   # ---- Graph store (Neo4j) ----
   # 说明：图数据库配置，用于实体/事件/关系查询与邻域展开。
@@ -90,8 +92,8 @@ memory:
       model: google/gemini-2.5-flash
     # QA 回答生成 LLM
     qa:
-      provider: openrouter
-      model: openai/gpt-4o-mini
+      provider: dashscope
+      model: qwen-plus
     # Judge 评测 LLM
     judge:
       provider: openrouter
@@ -176,8 +178,8 @@ memory:
       aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
     ann:
       default_topk: 10               # ANN 召回候选数量（seed topk），不是高层 API 的返回 topk
-      threshold: 0.1                  # 向量召回阈值（混合库粗筛后最佳）
-      relax_threshold_on_empty: true # 阈值导致空命中时允许回退无阈值
+      threshold: null                 # 向量召回阈值（null 表示不启用阈值过滤）
+      relax_threshold_on_empty: false # 阈值导致空命中时是否回退无阈值
       # 默认模态（未在 filters.modality 指定时生效）
       # - 设置 default_modalities: [text, image, audio] 显式指定
       # - 或设置 default_all_modalities: true 使用全部模态
@@ -190,10 +192,10 @@ memory:
       lexical_topn: 50
       normalize_scores: true
     scoping:
-      default_scope: domain            # 默认作用域：session|domain|user
+      default_scope: global            # 默认作用域：session|domain|user|global
       user_match_mode: any             # user_id 匹配模式：any|all
       require_user: false              # 是否强制需要 user_id（true 时无 user 直接空结果）
-      fallback_order: [session, domain, user]         # 回退顺序，可按需调整
+      fallback_order: []               # 回退顺序（空表示不做 scope 回退）
     graph:
       expand: true                      # 是否进行图邻域展开
       max_hops: 2                       # 展开跳数（可按需求调整）

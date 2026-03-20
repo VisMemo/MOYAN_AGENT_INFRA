@@ -163,7 +163,24 @@ class VectorStoreRouter:
         await self._milvus.upsert_vectors(entries)
         return None
 
-    async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:
+    async def search_vectors(
+        self,
+        query: str,
+        filters: Dict[str, Any],
+        topk: int,
+        threshold: float | None = None,
+        query_vector: Optional[List[float]] = None,
+    ) -> List[Dict[str, Any]]:
+        async def _search_with_optional_query_vector(store: Any) -> List[Dict[str, Any]]:
+            if query_vector is not None:
+                try:
+                    return await store.search_vectors(query, filters, topk, threshold, query_vector=query_vector)
+                except TypeError as exc:
+                    # Backward compatibility for legacy fakes/custom stores that still use the old signature.
+                    if "query_vector" not in str(exc):
+                        raise
+            return await store.search_vectors(query, filters, topk, threshold)
+
         tenant_id = self._tenant_from_filters(filters or {})
         if tenant_id is None:
             ctx = _get_request_context() or {}
@@ -171,8 +188,8 @@ class VectorStoreRouter:
         route = await self._select_backend_async(tenant_id)
         self._log_route(tenant_id, route)
         if route == "qdrant":
-            return await self._qdrant.search_vectors(query, filters, topk, threshold)
-        return await self._milvus.search_vectors(query, filters, topk, threshold)
+            return await _search_with_optional_query_vector(self._qdrant)
+        return await _search_with_optional_query_vector(self._milvus)
 
     async def fetch_text_corpus(self, filters: Dict[str, Any], *, limit: int = 500) -> List[Dict[str, Any]]:
         tenant_id = self._tenant_from_filters(filters or {})

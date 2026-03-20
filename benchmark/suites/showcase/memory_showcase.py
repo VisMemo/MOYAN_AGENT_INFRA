@@ -296,7 +296,11 @@ def _build_turns(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
             text = str(turn.get("text") or "").strip()
             if not text:
                 continue
-            ts = base_dt.timestamp() + (turn_idx - 1) * 60
+            turn_ts_raw = str(turn.get("timestamp_iso") or turn.get("timestamp") or "").strip()
+            if turn_ts_raw:
+                ts = datetime.fromisoformat(turn_ts_raw).timestamp()
+            else:
+                ts = base_dt.timestamp() + (turn_idx - 1) * 60
             turns.append(
                 {
                     "turn_id": f"{session_key}_t{turn_idx:03d}",

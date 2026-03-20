@@ -2240,20 +2240,27 @@ async def lifespan(app: FastAPI):
     - Never fail startup if this step errors; keep service responsive.
     """
     try:
-        svc_local: Optional[MemoryService] = _svc
-        override = _resolve_override("svc")
-        if svc_local is None and isinstance(override, MemoryService):
-            svc_local = override
-        if svc_local is not None and hasattr(svc_local, "vectors") and hasattr(svc_local.vectors, "ensure_collections"):
-            # QdrantStore.ensure_collections() uses blocking HTTP calls; never block the event loop on startup.
-            timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "2.0") or 2.0)
-
+        enable_startup_ensure = str(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS", "false")).strip().lower()
+        if enable_startup_ensure in ("1", "true", "yes", "on"):
             async def _ensure_in_background() -> None:
                 try:
-                    await asyncio.wait_for(svc_local.vectors.ensure_collections(), timeout=timeout_s)  # type: ignore[attr-defined]
+                    svc_local: Optional[MemoryService] = _svc
+                    override = _resolve_override("svc")
+                    if svc_local is None and isinstance(override, MemoryService):
+                        svc_local = override
+                    if svc_local is None:
+                        svc_local = await asyncio.to_thread(_get_svc)
+                    vectors = getattr(svc_local, "vectors", None)
+                    if vectors is None or not hasattr(vectors, "ensure_collections"):
+                        return
+                    timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "120.0") or 120.0)
+                    ensure_coro = vectors.ensure_collections()  # type: ignore[attr-defined]
+                    if timeout_s > 0:
+                        await asyncio.wait_for(ensure_coro, timeout=timeout_s)
+                    else:
+                        await ensure_coro
                 except Exception:
-                    # Best-effort; keep startup responsive.
-                    return
+                    logger.warning("memory.startup.ensure_collections failed", exc_info=True)
 
             asyncio.create_task(_ensure_in_background())
     except Exception:

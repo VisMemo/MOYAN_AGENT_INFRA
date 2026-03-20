@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import pytest
 
 from modules.memory.contracts.memory_models import Hit, MemoryEntry, SearchFilters, SearchResult
@@ -396,6 +397,102 @@ def test_retrieval_dialog_v2_test_no_event_route_keeps_entity_and_time_routes_en
         assert calls_by_api["event_search_event_vec"]["error"] == "event_route_disabled"
         assert "error" not in calls_by_api["entity_route"]
         assert "error" not in calls_by_api["time_route"]
+
+    asyncio.run(_run())
+
+
+def test_retrieval_dialog_v2_runs_routes_concurrently() -> None:
+    async def _run() -> None:
+        class _SlowParallelStore(_StubStoreV2):
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                await asyncio.sleep(0.05)
+                src = list((filters.source or []) if filters else [])
+                if set(src) == {"tkg_dialog_event_index_v1", "dialog_session_write_v1"}:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="ev-1",
+                                score=0.9,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Alice booked the tickets"],
+                                    metadata={"tkg_event_id": "ev-1", "event_id": "conv-1_D1_1", "timestamp_iso": "2025-01-01T09:00:00+00:00"},
+                                ),
+                            )
+                        ]
+                    )
+                if src == ["tkg_dialog_utterance_index_v1"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="utt-1",
+                                score=0.8,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Alice: booked the tickets"],
+                                    metadata={"tkg_event_id": "ev-1", "event_id": "conv-1_D1_1", "timestamp_iso": "2025-01-01T09:00:00+00:00"},
+                                ),
+                            )
+                        ]
+                    )
+                if src == ["locomo_text_pipeline"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="fact-1",
+                                score=0.7,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Alice booked the tickets for the show."],
+                                    metadata={"event_ids": ["conv-1_D1_1"], "fact_id": "fact-1"},
+                                ),
+                            )
+                        ]
+                    )
+                return SearchResult(hits=[])
+
+            async def graph_resolve_entities(self, *, tenant_id: str, name: str, entity_type: str | None = None, limit: int = 20) -> list[dict]:  # type: ignore[override]
+                await asyncio.sleep(0.05)
+                return [{"entity_id": "person-1", "score": 0.95}]
+
+            async def graph_list_events(self, *, tenant_id: str, entity_id: str | None = None, limit: int = 100, **kwargs) -> list[dict]:  # type: ignore[override]
+                await asyncio.sleep(0.05)
+                return [{"id": "ev-1"}]
+
+            async def graph_list_timeslices_range(self, *, tenant_id: str, start_iso: str | None, end_iso: str | None, kind: str | None = None, limit: int = 200) -> list[dict]:  # type: ignore[override]
+                await asyncio.sleep(0.05)
+                return [{"id": "ts-1", "event_ids": ["ev-1"]}]
+
+        store = _SlowParallelStore()
+        started = time.perf_counter()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="What did Alice do on 2025-01-01?",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            entity_hints=["Alice"],
+        )
+        elapsed = time.perf_counter() - started
+
+        assert elapsed < 0.18
+        calls_by_api = {call.get("api"): call for call in res.get("debug", {}).get("executed_calls", []) if isinstance(call, dict)}
+        assert set(calls_by_api) >= {
+            "event_search_event_vec",
+            "event_search_utterance_vec",
+            "fact_search",
+            "entity_route",
+            "time_route",
+        }
+        assert calls_by_api["entity_route"]["events"] == 1
+        assert calls_by_api["time_route"]["events"] == 1
+        assert "conv-1_D1_1" in res["evidence"]
 
     asyncio.run(_run())
 

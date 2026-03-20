@@ -129,6 +129,74 @@ def _normalize_user_tokens(user_tokens: Sequence[str], tenant_id: str = None) ->
     return list(sorted(dict.fromkeys(out)))
 
 
+async def _compute_shared_query_vector(
+    *,
+    store: MemoryPort,
+    query: str,
+    tenant_id: Optional[str] = None,
+) -> Optional[List[float]]:
+    """Compute one text query embedding for dialog_v2 and reuse across vector routes."""
+    vectors = getattr(store, "vectors", None)
+    if vectors is None:
+        return None
+
+    embed_fn: Optional[Callable[[str], List[float]]] = None
+
+    if callable(getattr(vectors, "embed_text", None)):
+        embed_fn = getattr(vectors, "embed_text")
+    else:
+        backend = None
+        select_backend = getattr(vectors, "_select_backend_async", None)
+        if callable(select_backend):
+            try:
+                route = await select_backend(str(tenant_id or "").strip() or None)
+                if route == "qdrant":
+                    backend = getattr(vectors, "_qdrant", None)
+                elif route == "milvus":
+                    backend = getattr(vectors, "_milvus", None)
+            except Exception:
+                backend = None
+        if backend is None:
+            backend = getattr(vectors, "_qdrant", None) or getattr(vectors, "_milvus", None)
+        if backend is not None and callable(getattr(backend, "embed_text", None)):
+            embed_fn = getattr(backend, "embed_text")
+
+    if not callable(embed_fn):
+        return None
+    try:
+        vec = await asyncio.to_thread(embed_fn, str(query or ""))
+        if isinstance(vec, list) and vec:
+            return list(vec)
+    except Exception:
+        return None
+    return None
+
+
+async def _store_search_with_optional_query_vector(
+    store: MemoryPort,
+    query: str,
+    *,
+    topk: int,
+    filters: SearchFilters,
+    expand_graph: bool,
+    query_vector: Optional[List[float]] = None,
+):
+    """Call store.search with query_vector when supported; degrade gracefully for stubs/fakes."""
+    if query_vector is not None:
+        try:
+            return await store.search(
+                query,
+                topk=int(topk),
+                filters=filters,
+                expand_graph=expand_graph,
+                query_vector=query_vector,
+            )
+        except TypeError as exc:
+            if "query_vector" not in str(exc):
+                raise
+    return await store.search(query, topk=int(topk), filters=filters, expand_graph=expand_graph)
+
+
 def _extract_fact_hits_v2(hits) -> List[Dict[str, Any]]:
     """Match benchmark/shared/adapters/moyan_memory_qa_adapter.py::_extract_fact_hits_v2 behavior."""
     results: List[Dict[str, Any]] = []
@@ -1963,6 +2031,13 @@ async def _retrieval_dialog_v2(
 
     executed_calls: List[Dict[str, Any]] = []
     match_evaluator = _DialogV2MatchEvaluator(q)
+    shared_query_vector: Optional[List[float]] = None
+    if effective_enable_event_route or effective_enable_evidence_route or effective_enable_knowledge_route:
+        shared_query_vector = await _compute_shared_query_vector(
+            store=store,
+            query=q,
+            tenant_id=tenant_id,
+        )
 
     candidates: Dict[str, Dict[str, Any]] = {}
     unmapped_evidence: List[Dict[str, Any]] = []
@@ -2146,251 +2221,299 @@ async def _retrieval_dialog_v2(
         if logical_id and not force_raw_key:
             canonical_by_logical[logical_id] = canonical_id
 
-    # --- Route_E: Event vector index (replaces graph fulltext search) ---
-    e_event_vec_ids: List[str] = []
-    e_event_vec_error: Optional[str] = None
-    start_event_vec = time.perf_counter()
-    if effective_enable_event_route:
-        try:
-            # Backward compat: include legacy event index source so historical vectors remain visible.
-            f_ev = SearchFilters(
-                tenant_id=str(tenant_id),
-                user_id=list(user_tokens_norm),
-                user_match=user_match_norm,  # type: ignore[arg-type]
-                memory_domain=str(memory_domain),
-                modality=["text"],
-                memory_type=["semantic"],
-                source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1, "dialog_session_write_v1"],
-            )
-            res_ev = await store.search(q, topk=int(K), filters=f_ev, expand_graph=False)
-            for hit in res_ev.hits:
-                md = dict(hit.entry.metadata or {})
-                tkg_eid = str(md.get("tkg_event_id") or md.get("node_id") or "").strip() or None
-                logical_eid = str(md.get("event_id") or md.get("logical_event_id") or "").strip() or None
-                if not tkg_eid and not logical_eid:
-                    continue
-                text = hit.entry.contents[0] if hit.entry.contents else None
-                ts = md.get("timestamp_iso") or md.get("t_start") or md.get("t_abs_start") or md.get("created_at")
-                _touch_candidate(
-                    tkg_eid or logical_eid or "",
-                    route="E_event_vec",
-                    score=float(hit.score or 0.0),
-                    text=str(text) if text else None,
-                    timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
-                    reason="event_index",
-                    tkg_event_id=tkg_eid,
-                    logical_event_id=logical_eid,
-                    evaluation_event_ids=([logical_eid] if logical_eid else []),
+    async def _route_event_vec() -> Dict[str, Any]:
+        e_event_vec_ids: List[str] = []
+        candidate_ops: List[Dict[str, Any]] = []
+        e_event_vec_error: Optional[str] = None
+        start_event_vec = time.perf_counter()
+        if effective_enable_event_route:
+            try:
+                # Backward compat: include legacy event index source so historical vectors remain visible.
+                f_ev = SearchFilters(
+                    tenant_id=str(tenant_id),
+                    user_id=list(user_tokens_norm),
+                    user_match=user_match_norm,  # type: ignore[arg-type]
+                    memory_domain=str(memory_domain),
+                    modality=["text"],
+                    memory_type=["semantic"],
+                    source=[TKG_DIALOG_EVENT_INDEX_SOURCE_V1, "dialog_session_write_v1"],
                 )
-                e_event_vec_ids.append(str(tkg_eid or logical_eid))
-        except Exception as exc:
-            e_event_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-    else:
-        e_event_vec_error = "event_route_disabled"
-    executed_calls.append(
-        {
-            "api": "event_search_event_vec",
-            "count": len(list(dict.fromkeys(e_event_vec_ids))),
-            "latency_ms": (time.perf_counter() - start_event_vec) * 1000,
-            **({"error": e_event_vec_error} if e_event_vec_error else {}),
-        }
-    )
-
-    # --- Route_E: Utterance vector index ---
-    e_vec_error: Optional[str] = None
-    e_vec_unique: set[str] = set()
-    vec_hits = 0
-    start_vec = time.perf_counter()
-    if effective_enable_evidence_route:
-        try:
-            f_vec = SearchFilters(
-                tenant_id=str(tenant_id),
-                user_id=list(user_tokens_norm),
-                user_match=user_match_norm,  # type: ignore[arg-type]
-                memory_domain=str(memory_domain),
-                run_id=(str(run_id) if run_id else None),
-                modality=["text"],
-                memory_type=["semantic"],
-                source=["tkg_dialog_utterance_index_v1"],
-            )
-            vec_topk = max(1, K * oversample)
-            res_vec = await store.search(q, topk=int(vec_topk), filters=f_vec, expand_graph=False)
-            for hit in res_vec.hits:
-                vec_hits += 1
-                md = dict(hit.entry.metadata or {})
-                tkg_eid = str(md.get("tkg_event_id") or "").strip() or None
-                logical_eid = str(md.get("event_id") or "").strip() or None
-                extra_ids = md.get("tkg_event_ids")
-                tkg_ids: List[str] = []
-                if tkg_eid:
-                    tkg_ids.append(tkg_eid)
-                if isinstance(extra_ids, (list, tuple)):
-                    for item in extra_ids:
-                        val = str(item or "").strip()
-                        if val:
-                            tkg_ids.append(val)
-                if tkg_ids:
-                    tkg_ids = list(dict.fromkeys(tkg_ids))
-                text = hit.entry.contents[0] if hit.entry.contents else None
-                ts = md.get("timestamp") or md.get("timestamp_iso") or md.get("created_at")
-                utterance_id = str(md.get("tkg_utterance_id") or getattr(hit, "id", None) or "").strip() or None
-                eval_ids = [logical_eid] if logical_eid else []
-                if ablation.should_use_source_native_candidates():
-                    source_candidate_id = _source_candidate_id("utterance", utterance_id or f"vec_{vec_hits}")
-                    _touch_candidate(
-                        source_candidate_id,
-                        route="E_vec",
-                        score=float(hit.score or 0.0),
-                        text=str(text) if text else None,
-                        timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
-                        reason="utterance_index",
-                        extras={"utterance_id": utterance_id or getattr(hit, "id", None)},
-                        evaluation_event_ids=eval_ids,
-                        force_raw_key=True,
-                    )
-                    continue
-                if not tkg_ids and not logical_eid:
-                    unmapped_evidence.append(
+                res_ev = await _store_search_with_optional_query_vector(
+                    store,
+                    q,
+                    topk=int(K),
+                    filters=f_ev,
+                    expand_graph=False,
+                    query_vector=shared_query_vector,
+                )
+                for hit in res_ev.hits:
+                    md = dict(hit.entry.metadata or {})
+                    tkg_eid = str(md.get("tkg_event_id") or md.get("node_id") or "").strip() or None
+                    logical_eid = str(md.get("event_id") or md.get("logical_event_id") or "").strip() or None
+                    if not tkg_eid and not logical_eid:
+                        continue
+                    text = hit.entry.contents[0] if hit.entry.contents else None
+                    ts = md.get("timestamp_iso") or md.get("t_start") or md.get("t_abs_start") or md.get("created_at")
+                    candidate_ops.append(
                         {
-                            "event_id": None,
-                            "tkg_event_id": None,
+                            "event_id": tkg_eid or logical_eid or "",
+                            "route": "E_event_vec",
                             "score": float(hit.score or 0.0),
-                            "source": "utterance_search_unmapped",
-                            "text": str(text) if text else "",
+                            "text": str(text) if text else None,
                             "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
-                            "unmapped_to_event": True,
-                            "evidence_id": md.get("tkg_utterance_id") or getattr(hit, "id", None),
-                            "utterance_id": md.get("tkg_utterance_id"),
+                            "reason": "event_index",
+                            "tkg_event_id": tkg_eid,
+                            "logical_event_id": logical_eid,
+                            "evaluation_event_ids": ([logical_eid] if logical_eid else []),
                         }
                     )
-                    continue
-                if tkg_ids:
-                    for tid in tkg_ids:
-                        e_vec_unique.add(tid)
-                        _touch_candidate(
-                            tid if (len(tkg_ids) > 1 or not logical_eid) else (logical_eid or tid),
-                            route="E_vec",
-                            score=float(hit.score or 0.0),
-                            text=str(text) if text else None,
-                            timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
-                            reason="utterance_index",
-                            extras={"utterance_id": getattr(hit, "id", None)},
-                            logical_event_id=(logical_eid if len(tkg_ids) == 1 else None),
-                            tkg_event_id=tid,
-                            evaluation_event_ids=eval_ids,
+                    e_event_vec_ids.append(str(tkg_eid or logical_eid))
+            except Exception as exc:
+                e_event_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        else:
+            e_event_vec_error = "event_route_disabled"
+        return {
+            "ops": candidate_ops,
+            "unmapped_evidence": [],
+            "executed_call": {
+                "api": "event_search_event_vec",
+                "count": len(list(dict.fromkeys(e_event_vec_ids))),
+                "latency_ms": (time.perf_counter() - start_event_vec) * 1000,
+                **({"error": e_event_vec_error} if e_event_vec_error else {}),
+            },
+        }
+
+    async def _route_utterance_vec() -> Dict[str, Any]:
+        e_vec_error: Optional[str] = None
+        e_vec_unique: set[str] = set()
+        vec_hits = 0
+        candidate_ops: List[Dict[str, Any]] = []
+        local_unmapped: List[Dict[str, Any]] = []
+        start_vec = time.perf_counter()
+        if effective_enable_evidence_route:
+            try:
+                f_vec = SearchFilters(
+                    tenant_id=str(tenant_id),
+                    user_id=list(user_tokens_norm),
+                    user_match=user_match_norm,  # type: ignore[arg-type]
+                    memory_domain=str(memory_domain),
+                    run_id=(str(run_id) if run_id else None),
+                    modality=["text"],
+                    memory_type=["semantic"],
+                    source=["tkg_dialog_utterance_index_v1"],
+                )
+                vec_topk = max(1, K * oversample)
+                res_vec = await _store_search_with_optional_query_vector(
+                    store,
+                    q,
+                    topk=int(vec_topk),
+                    filters=f_vec,
+                    expand_graph=False,
+                    query_vector=shared_query_vector,
+                )
+                for hit in res_vec.hits:
+                    vec_hits += 1
+                    md = dict(hit.entry.metadata or {})
+                    tkg_eid = str(md.get("tkg_event_id") or "").strip() or None
+                    logical_eid = str(md.get("event_id") or "").strip() or None
+                    extra_ids = md.get("tkg_event_ids")
+                    tkg_ids: List[str] = []
+                    if tkg_eid:
+                        tkg_ids.append(tkg_eid)
+                    if isinstance(extra_ids, (list, tuple)):
+                        for item in extra_ids:
+                            val = str(item or "").strip()
+                            if val:
+                                tkg_ids.append(val)
+                    if tkg_ids:
+                        tkg_ids = list(dict.fromkeys(tkg_ids))
+                    text = hit.entry.contents[0] if hit.entry.contents else None
+                    ts = md.get("timestamp") or md.get("timestamp_iso") or md.get("created_at")
+                    utterance_id = str(md.get("tkg_utterance_id") or getattr(hit, "id", None) or "").strip() or None
+                    eval_ids = [logical_eid] if logical_eid else []
+                    if ablation.should_use_source_native_candidates():
+                        source_candidate_id = _source_candidate_id("utterance", utterance_id or f"vec_{vec_hits}")
+                        candidate_ops.append(
+                            {
+                                "event_id": source_candidate_id,
+                                "route": "E_vec",
+                                "score": float(hit.score or 0.0),
+                                "text": str(text) if text else None,
+                                "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                                "reason": "utterance_index",
+                                "extras": {"utterance_id": utterance_id or getattr(hit, "id", None)},
+                                "evaluation_event_ids": eval_ids,
+                                "force_raw_key": True,
+                            }
                         )
-                else:
-                    _touch_candidate(
-                        logical_eid or "",
-                        route="E_vec",
-                        score=float(hit.score or 0.0),
-                        text=str(text) if text else None,
-                        timestamp=(str(ts) if ts and ablation.signal_enabled("timestamp") else None),
-                        reason="utterance_index",
-                        extras={"utterance_id": getattr(hit, "id", None)},
-                        logical_event_id=logical_eid,
-                        tkg_event_id=None,
-                        evaluation_event_ids=eval_ids,
-                    )
-        except Exception as exc:
-            e_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-    else:
-        e_vec_error = "evidence_route_disabled"
-    executed_calls.append(
-        {
-            "api": "event_search_utterance_vec",
-            "hits": vec_hits,
-            "unique_events": len(e_vec_unique),
-            "latency_ms": (time.perf_counter() - start_vec) * 1000,
-            **({"error": e_vec_error} if e_vec_error else {}),
-        }
-    )
-
-    # --- Route_K: Knowledge/fact vector index (best-effort) ---
-    k_error: Optional[str] = None
-    k_hits = 0
-    start_k = time.perf_counter()
-    if effective_enable_knowledge_route:
-        try:
-            f_k = SearchFilters(
-                tenant_id=str(tenant_id),
-                user_id=list(user_tokens_norm),
-                user_match=user_match_norm,  # type: ignore[arg-type]
-                memory_domain=str(memory_domain),
-                run_id=(str(run_id) if run_id else None),
-                modality=["text"],
-                memory_type=["semantic"],
-                source=["locomo_text_pipeline"],
-            )
-            res_k = await store.search(q, topk=int(K), filters=f_k, expand_graph=False)
-            facts = _extract_fact_hits_v2(res_k.hits)
-            for fact in facts:
-                k_hits += 1
-                fact_id = str(fact.get("fact_id") or f"fact_{k_hits}").strip()
-                fact_event_ids = [str(eid or "").strip() for eid in list(fact.get("event_ids") or []) if str(eid or "").strip()]
-                if ablation.should_use_source_native_candidates():
-                    _touch_candidate(
-                        _source_candidate_id("fact", fact_id),
-                        route="K_vec",
-                        score=float(fact.get("score") or 0.0),
-                        text=str(fact.get("text") or "") if fact.get("text") else None,
-                        reason="fact_search",
-                        extras={"fact_id": fact.get("fact_id")},
-                        evaluation_event_ids=fact_event_ids,
-                        force_raw_key=True,
-                    )
-                    continue
-                for eid in fact.get("event_ids") or []:
-                    ev_id = str(eid or "").strip()
-                    if not ev_id:
                         continue
-                    _touch_candidate(
-                        ev_id,
-                        route="K_vec",
-                        score=float(fact.get("score") or 0.0),
-                        text=str(fact.get("text") or "") if fact.get("text") else None,
-                        reason="fact_search",
-                        extras={"fact_id": fact.get("fact_id")},
-                        logical_event_id=ev_id,
-                        evaluation_event_ids=fact_event_ids,
-                    )
-        except Exception as exc:
-            k_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-    else:
-        k_error = "knowledge_route_disabled"
-    executed_calls.append(
-        {
-            "api": "fact_search",
-            "count": int(k_hits),
-            "latency_ms": (time.perf_counter() - start_k) * 1000,
-            **({"error": k_error} if k_error else {}),
+                    if not tkg_ids and not logical_eid:
+                        local_unmapped.append(
+                            {
+                                "event_id": None,
+                                "tkg_event_id": None,
+                                "score": float(hit.score or 0.0),
+                                "source": "utterance_search_unmapped",
+                                "text": str(text) if text else "",
+                                "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                                "unmapped_to_event": True,
+                                "evidence_id": md.get("tkg_utterance_id") or getattr(hit, "id", None),
+                                "utterance_id": md.get("tkg_utterance_id"),
+                            }
+                        )
+                        continue
+                    if tkg_ids:
+                        for tid in tkg_ids:
+                            e_vec_unique.add(tid)
+                            candidate_ops.append(
+                                {
+                                    "event_id": tid if (len(tkg_ids) > 1 or not logical_eid) else (logical_eid or tid),
+                                    "route": "E_vec",
+                                    "score": float(hit.score or 0.0),
+                                    "text": str(text) if text else None,
+                                    "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                                    "reason": "utterance_index",
+                                    "extras": {"utterance_id": getattr(hit, "id", None)},
+                                    "logical_event_id": (logical_eid if len(tkg_ids) == 1 else None),
+                                    "tkg_event_id": tid,
+                                    "evaluation_event_ids": eval_ids,
+                                }
+                            )
+                    else:
+                        candidate_ops.append(
+                            {
+                                "event_id": logical_eid or "",
+                                "route": "E_vec",
+                                "score": float(hit.score or 0.0),
+                                "text": str(text) if text else None,
+                                "timestamp": (str(ts) if ts and ablation.signal_enabled("timestamp") else None),
+                                "reason": "utterance_index",
+                                "extras": {"utterance_id": getattr(hit, "id", None)},
+                                "logical_event_id": logical_eid,
+                                "tkg_event_id": None,
+                                "evaluation_event_ids": eval_ids,
+                            }
+                        )
+            except Exception as exc:
+                e_vec_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        else:
+            e_vec_error = "evidence_route_disabled"
+        return {
+            "ops": candidate_ops,
+            "unmapped_evidence": local_unmapped,
+            "executed_call": {
+                "api": "event_search_utterance_vec",
+                "hits": vec_hits,
+                "unique_events": len(e_vec_unique),
+                "latency_ms": (time.perf_counter() - start_vec) * 1000,
+                **({"error": e_vec_error} if e_vec_error else {}),
+            },
         }
-    )
 
-    # --- Route_EN: Entity view (best-effort) ---
-    en_error: Optional[str] = None
-    en_labels: List[str] = []
-    en_events: int = 0
-    start_en = time.perf_counter()
-    if effective_enable_entity_route:
-        import re
+    async def _route_knowledge() -> Dict[str, Any]:
+        k_error: Optional[str] = None
+        k_hits = 0
+        candidate_ops: List[Dict[str, Any]] = []
+        start_k = time.perf_counter()
+        if effective_enable_knowledge_route:
+            try:
+                f_k = SearchFilters(
+                    tenant_id=str(tenant_id),
+                    user_id=list(user_tokens_norm),
+                    user_match=user_match_norm,  # type: ignore[arg-type]
+                    memory_domain=str(memory_domain),
+                    run_id=(str(run_id) if run_id else None),
+                    modality=["text"],
+                    memory_type=["semantic"],
+                    source=["locomo_text_pipeline"],
+                )
+                res_k = await _store_search_with_optional_query_vector(
+                    store,
+                    q,
+                    topk=int(K),
+                    filters=f_k,
+                    expand_graph=False,
+                    query_vector=shared_query_vector,
+                )
+                facts = _extract_fact_hits_v2(res_k.hits)
+                for fact in facts:
+                    k_hits += 1
+                    fact_id = str(fact.get("fact_id") or f"fact_{k_hits}").strip()
+                    fact_event_ids = [str(eid or "").strip() for eid in list(fact.get("event_ids") or []) if str(eid or "").strip()]
+                    if ablation.should_use_source_native_candidates():
+                        candidate_ops.append(
+                            {
+                                "event_id": _source_candidate_id("fact", fact_id),
+                                "route": "K_vec",
+                                "score": float(fact.get("score") or 0.0),
+                                "text": str(fact.get("text") or "") if fact.get("text") else None,
+                                "reason": "fact_search",
+                                "extras": {"fact_id": fact.get("fact_id")},
+                                "evaluation_event_ids": fact_event_ids,
+                                "force_raw_key": True,
+                            }
+                        )
+                        continue
+                    for eid in fact.get("event_ids") or []:
+                        ev_id = str(eid or "").strip()
+                        if not ev_id:
+                            continue
+                        candidate_ops.append(
+                            {
+                                "event_id": ev_id,
+                                "route": "K_vec",
+                                "score": float(fact.get("score") or 0.0),
+                                "text": str(fact.get("text") or "") if fact.get("text") else None,
+                                "reason": "fact_search",
+                                "extras": {"fact_id": fact.get("fact_id")},
+                                "logical_event_id": ev_id,
+                                "evaluation_event_ids": fact_event_ids,
+                            }
+                        )
+            except Exception as exc:
+                k_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        else:
+            k_error = "knowledge_route_disabled"
+        return {
+            "ops": candidate_ops,
+            "unmapped_evidence": [],
+            "executed_call": {
+                "api": "fact_search",
+                "count": int(k_hits),
+                "latency_ms": (time.perf_counter() - start_k) * 1000,
+                **({"error": k_error} if k_error else {}),
+            },
+        }
 
-        labels: List[str] = []
-        if entity_hints:
-            labels.extend([str(x).strip() for x in entity_hints if str(x).strip()])
-        labels.extend([m for m in re.findall(r"\\bface\\d+\\b", q, flags=re.I)])
-        labels.extend([m for m in re.findall(r"\\b[A-Z][a-z]{2,}(?:\\s+[A-Z][a-z]{2,})*\\b", q)])
-        # normalize + dedup
-        en_labels = list(dict.fromkeys([x for x in labels if x]))
+    async def _route_entity() -> Dict[str, Any]:
+        en_error: Optional[str] = None
+        en_labels: List[str] = []
+        en_events: int = 0
+        candidate_ops: List[Dict[str, Any]] = []
+        start_en = time.perf_counter()
+        if effective_enable_entity_route:
+            import re
 
-        if en_labels:
-            resolve_fn = getattr(store, "graph_resolve_entities", None)
-            entity_ids: List[str] = []
-            entity_scores: Dict[str, float] = {}
-            if callable(resolve_fn):
-                for name in en_labels:
-                    try:
-                        hits = await resolve_fn(tenant_id=tenant_id, name=name, entity_type="PERSON", limit=5)
+            labels: List[str] = []
+            if entity_hints:
+                labels.extend([str(x).strip() for x in entity_hints if str(x).strip()])
+            labels.extend([m for m in re.findall(r"\\bface\\d+\\b", q, flags=re.I)])
+            labels.extend([m for m in re.findall(r"\\b[A-Z][a-z]{2,}(?:\\s+[A-Z][a-z]{2,})*\\b", q)])
+            en_labels = list(dict.fromkeys([x for x in labels if x]))
+
+            if en_labels:
+                resolve_fn = getattr(store, "graph_resolve_entities", None)
+                entity_ids: List[str] = []
+                entity_scores: Dict[str, float] = {}
+                if callable(resolve_fn):
+                    resolve_tasks = [
+                        asyncio.create_task(resolve_fn(tenant_id=tenant_id, name=name, entity_type="PERSON", limit=5))
+                        for name in en_labels
+                    ]
+                    resolve_results = await asyncio.gather(*resolve_tasks, return_exceptions=True)
+                    for hits in resolve_results:
+                        if isinstance(hits, Exception):
+                            continue
                         for h in hits or []:
                             ent_id = str(h.get("entity_id") or "").strip()
                             if not ent_id:
@@ -2400,112 +2523,134 @@ async def _retrieval_dialog_v2(
                                 entity_scores[ent_id] = max(float(entity_scores.get(ent_id, 0.0)), float(h.get("score") or 0.0))
                             except Exception:
                                 entity_scores.setdefault(ent_id, 0.0)
+                if not entity_ids:
+                    try:
+                        from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+
+                        def _stable_entity_id(label: str) -> str:
+                            key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens_norm])}|speaker={label}"
+                            return generate_uuid("tkg.dialog.entity", key)
+
+                        for name in en_labels:
+                            entity_ids.append(_stable_entity_id(name))
+                            entity_scores.setdefault(entity_ids[-1], 1.0)
                     except Exception:
-                        continue
-            if not entity_ids:
-                try:
-                    from modules.memory.domain.dialog_text_pipeline_v1 import generate_uuid
+                        entity_ids = []
 
-                    def _stable_entity_id(label: str) -> str:
-                        key = f"tenant={tenant_id}|domain={memory_domain}|users={'|'.join([str(x) for x in user_tokens_norm])}|speaker={label}"
-                        return generate_uuid("tkg.dialog.entity", key)
-
-                    for name in en_labels:
-                        entity_ids.append(_stable_entity_id(name))
-                        entity_scores.setdefault(entity_ids[-1], 1.0)
-                except Exception:
-                    entity_ids = []
-
-            if entity_ids:
-                entity_ids = list(dict.fromkeys(entity_ids))
-                list_events_fn = getattr(store, "graph_list_events", None)
-                if callable(list_events_fn):
-                    for ent_id in entity_ids:
-                        try:
-                            evs = await list_events_fn(tenant_id=tenant_id, entity_id=ent_id, limit=K)
+                if entity_ids:
+                    entity_ids = list(dict.fromkeys(entity_ids))
+                    list_events_fn = getattr(store, "graph_list_events", None)
+                    if callable(list_events_fn):
+                        event_tasks = [
+                            asyncio.create_task(list_events_fn(tenant_id=tenant_id, entity_id=ent_id, limit=K))
+                            for ent_id in entity_ids
+                        ]
+                        event_results = await asyncio.gather(*event_tasks, return_exceptions=True)
+                        for ent_id, evs in zip(entity_ids, event_results):
+                            if isinstance(evs, Exception):
+                                continue
                             for ev in evs or []:
                                 eid = str(ev.get("id") or ev.get("event_id") or "").strip()
                                 if not eid:
                                     continue
                                 en_events += 1
                                 score = float(entity_scores.get(ent_id, 0.8) or 0.8)
-                                _touch_candidate(
-                                    eid,
-                                    route="EN",
-                                    score=score,
-                                    reason=f"entity:{ent_id}",
-                                    tkg_event_id=eid,
+                                candidate_ops.append(
+                                    {
+                                        "event_id": eid,
+                                        "route": "EN",
+                                        "score": score,
+                                        "reason": f"entity:{ent_id}",
+                                        "tkg_event_id": eid,
+                                    }
                                 )
-                        except Exception:
-                            continue
-                else:
-                    en_error = "graph_list_events_unavailable"
-    else:
-        en_error = "entity_route_disabled"
-
-    executed_calls.append(
-        {
-            "api": "entity_route",
-            "labels": en_labels,
-            "events": int(en_events),
-            "latency_ms": (time.perf_counter() - start_en) * 1000,
-            **({"error": en_error} if en_error else {}),
-        }
-    )
-
-    # --- Route_T: TimeSlice view (best-effort, absolute time only) ---
-    t_error: Optional[str] = None
-    t_events: int = 0
-    t_reason: Optional[str] = None
-    start_iso: Optional[str] = None
-    end_iso: Optional[str] = None
-    start_t = time.perf_counter()
-    if effective_enable_time_route:
-        start_iso, end_iso, t_reason = _parse_time_window(q, time_hints=time_hints)
-        if start_iso or end_iso:
-            list_ts_fn = getattr(store, "graph_list_timeslices_range", None)
-            if callable(list_ts_fn):
-                try:
-                    ts_items = await list_ts_fn(
-                        tenant_id=tenant_id,
-                        start_iso=start_iso,
-                        end_iso=end_iso,
-                        kind="dialog_session",
-                        limit=K,
-                    )
-                    for ts in ts_items or []:
-                        for eid in ts.get("event_ids") or []:
-                            ev_id = str(eid or "").strip()
-                            if not ev_id:
-                                continue
-                            t_events += 1
-                            _touch_candidate(
-                                ev_id,
-                                route="T",
-                                score=0.7,
-                                reason=f"timeslice:{ts.get('id')}",
-                                tkg_event_id=ev_id,
-                                evaluation_event_ids=[],
-                            )
-                except Exception as exc:
-                    t_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-            else:
-                t_error = "timeslice_range_unavailable"
+                    else:
+                        en_error = "graph_list_events_unavailable"
         else:
-            t_error = "no_time_hint"
-    else:
-        t_error = "time_route_disabled"
+            en_error = "entity_route_disabled"
 
-    executed_calls.append(
-        {
-            "api": "time_route",
-            "time_window": {"start": (start_iso if enable_time_route else None), "end": (end_iso if enable_time_route else None)},
-            "events": int(t_events),
-            "latency_ms": (time.perf_counter() - start_t) * 1000,
-            "reason": t_reason,
-            **({"error": t_error} if t_error else {}),
+        return {
+            "ops": candidate_ops,
+            "unmapped_evidence": [],
+            "executed_call": {
+                "api": "entity_route",
+                "labels": en_labels,
+                "events": int(en_events),
+                "latency_ms": (time.perf_counter() - start_en) * 1000,
+                **({"error": en_error} if en_error else {}),
+            },
         }
+
+    async def _route_time() -> Dict[str, Any]:
+        t_error: Optional[str] = None
+        t_events: int = 0
+        t_reason: Optional[str] = None
+        start_iso: Optional[str] = None
+        end_iso: Optional[str] = None
+        candidate_ops: List[Dict[str, Any]] = []
+        start_t = time.perf_counter()
+        if effective_enable_time_route:
+            start_iso, end_iso, t_reason = _parse_time_window(q, time_hints=time_hints)
+            if start_iso or end_iso:
+                list_ts_fn = getattr(store, "graph_list_timeslices_range", None)
+                if callable(list_ts_fn):
+                    try:
+                        ts_items = await list_ts_fn(
+                            tenant_id=tenant_id,
+                            start_iso=start_iso,
+                            end_iso=end_iso,
+                            kind="dialog_session",
+                            limit=K,
+                        )
+                        for ts in ts_items or []:
+                            for eid in ts.get("event_ids") or []:
+                                ev_id = str(eid or "").strip()
+                                if not ev_id:
+                                    continue
+                                t_events += 1
+                                candidate_ops.append(
+                                    {
+                                        "event_id": ev_id,
+                                        "route": "T",
+                                        "score": 0.7,
+                                        "reason": f"timeslice:{ts.get('id')}",
+                                        "tkg_event_id": ev_id,
+                                        "evaluation_event_ids": [],
+                                    }
+                                )
+                    except Exception as exc:
+                        t_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                else:
+                    t_error = "timeslice_range_unavailable"
+            else:
+                t_error = "no_time_hint"
+        else:
+            t_error = "time_route_disabled"
+        return {
+            "ops": candidate_ops,
+            "unmapped_evidence": [],
+            "executed_call": {
+                "api": "time_route",
+                "time_window": {"start": (start_iso if enable_time_route else None), "end": (end_iso if enable_time_route else None)},
+                "events": int(t_events),
+                "latency_ms": (time.perf_counter() - start_t) * 1000,
+                "reason": t_reason,
+                **({"error": t_error} if t_error else {}),
+            },
+        }
+
+    route_results = await asyncio.gather(
+        _route_event_vec(),
+        _route_utterance_vec(),
+        _route_knowledge(),
+        _route_entity(),
+        _route_time(),
     )
+    for route_result in route_results:
+        for op in route_result.get("ops") or []:
+            _touch_candidate(**op)
+        unmapped_evidence.extend(list(route_result.get("unmapped_evidence") or []))
+        executed_calls.append(dict(route_result.get("executed_call") or {}))
 
     # --- Candidate scoring (route support + match fidelity + recency) ---
     def _ranked(score_key: str) -> List[str]:
