@@ -178,8 +178,8 @@
         enabled: false
         engine: native
         llm_kind: reranker
-        stage: preselect
-        score_mode: rerank_only
+        stage: preselect  # preselect | final_only
+        score_mode: rerank_only  # only applies when stage=preselect
         rerank_pool_size: 80
         weight_base: 0.25
         weight_rerank: 0.75

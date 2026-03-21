@@ -169,6 +169,40 @@ def test_retrieval_dialog_v2_dynamic_fill_keeps_graph_hits_and_fills_with_vec() 
     asyncio.run(_run())
 
 
+def test_retrieval_dialog_v2_uses_public_store_embed_query_once() -> None:
+    async def _run() -> None:
+        class _EmbedAwareStore(_StubStoreV2):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_calls: list[dict[str, str | None]] = []
+
+            async def embed_query(self, query: str, *, tenant_id: str | None = None) -> list[float]:
+                self.embed_calls.append({"query": query, "tenant_id": tenant_id})
+                return [0.1, 0.2, 0.3]
+
+        store = _EmbedAwareStore()
+        res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about Caroline",
+            strategy="dialog_v2",
+            candidate_k=5,
+            topk=5,
+            debug=True,
+            enable_entity_route=False,
+            enable_time_route=False,
+        )
+
+        assert store.embed_calls == [{"query": "Ask about Caroline", "tenant_id": "t"}]
+        apis = [c.get("api") for c in (res.get("debug", {}) or {}).get("executed_calls", [])]
+        assert "event_search_event_vec" in apis
+        assert "event_search_utterance_vec" in apis
+        assert "fact_search" in apis
+
+    asyncio.run(_run())
+
+
 def test_retrieval_dialog_v2_test_supports_route_ablation_switches() -> None:
     async def _run() -> None:
         store = _StubStoreV2()

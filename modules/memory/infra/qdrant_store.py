@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import List, Any, Dict
 import asyncio
+import concurrent.futures
 import httpx
 import requests
 import hashlib
@@ -1304,14 +1305,46 @@ class QdrantStore:
             index_url = f"{self.base}/collections/{coll}/index"
             payload_schema = self._get_collection_payload_schema_sync(coll)
             index_timeout_s = max(30.0, float(self._http_timeout_s or 15.0))
-            created = 0
             skipped = 0
+            missing_fields: List[tuple[str, str]] = []
             for field_name, field_schema in field_schemas.items():
                 if self._payload_index_exists(payload_schema, field_name, field_schema):
                     skipped += 1
-                    continue
+                else:
+                    missing_fields.append((field_name, field_schema))
+
+            def _create_index(field_name: str, field_schema: str) -> tuple[str, str, requests.Response]:
                 body = {"field_name": field_name, "field_schema": field_schema}
-                r = self._request_sync("PUT", index_url, json=body, timeout=index_timeout_s)
+                if self._session_has_runtime_overrides():
+                    response = self._request_sync("PUT", index_url, json=body, timeout=index_timeout_s)
+                    return field_name, field_schema, response
+                with requests.Session() as session:
+                    try:
+                        session.trust_env = False
+                    except Exception:
+                        pass
+                    if self.api_key:
+                        session.headers.update({"api-key": self.api_key})
+                    response = session.put(index_url, json=body, timeout=index_timeout_s)
+                    return field_name, field_schema, response
+
+            created = 0
+            if self._session_has_runtime_overrides() or len(missing_fields) <= 1:
+                results = [_create_index(field_name, field_schema) for field_name, field_schema in missing_fields]
+            else:
+                try:
+                    max_workers = int(os.getenv("MEMORY_QDRANT_PAYLOAD_INDEX_CONCURRENCY", "4") or 4)
+                except Exception:
+                    max_workers = 4
+                max_workers = max(1, min(max_workers, len(missing_fields)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [
+                        executor.submit(_create_index, field_name, field_schema)
+                        for field_name, field_schema in missing_fields
+                    ]
+                    results = [future.result() for future in concurrent.futures.as_completed(futures)]
+
+            for field_name, field_schema, r in results:
                 if r.status_code >= 400 and r.status_code != 409:
                     raise RuntimeError(
                         f"qdrant create payload index failed: collection={coll} field={field_name} status={r.status_code}"

@@ -156,7 +156,7 @@ def get_dialog_v2_reranker_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
       - engine: noop | native | llm
       - llm_kind: config key under memory.llm.<kind>
       - stage: preselect | final_only
-      - score_mode: base_only | rerank_only | fused
+      - score_mode: base_only | rerank_only | fused  (only applies when stage=preselect)
       - rerank_pool_size: int
       - weight_base: float
       - weight_rerank: float

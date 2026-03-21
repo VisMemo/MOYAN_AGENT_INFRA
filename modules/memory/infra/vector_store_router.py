@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional
 import contextvars
 import logging
 import threading
 
+from modules.memory.application.metrics import inc
 from modules.memory.contracts.memory_models import MemoryEntry
 
 _REQUEST_CTX: contextvars.ContextVar[Dict[str, Any] | None] = contextvars.ContextVar(
@@ -179,6 +181,13 @@ class VectorStoreRouter:
                     # Backward compatibility for legacy fakes/custom stores that still use the old signature.
                     if "query_vector" not in str(exc):
                         raise
+                    inc("query_vector_fallback_total", 1)
+                    inc("query_vector_fallback_router_total", 1)
+                    self._logger.warning(
+                        "vector_store_router query_vector unsupported by backend=%s; falling back to plain search: %s",
+                        type(store).__name__,
+                        str(exc)[:200],
+                    )
             return await store.search_vectors(query, filters, topk, threshold)
 
         tenant_id = self._tenant_from_filters(filters or {})
@@ -190,6 +199,23 @@ class VectorStoreRouter:
         if route == "qdrant":
             return await _search_with_optional_query_vector(self._qdrant)
         return await _search_with_optional_query_vector(self._milvus)
+
+    async def embed_query(self, query: str, *, tenant_id: Optional[str] = None) -> Optional[List[float]]:
+        route = await self._select_backend_async(tenant_id)
+        self._log_route(tenant_id, route)
+        backend = self._qdrant if route == "qdrant" else self._milvus
+        if backend is None:
+            return None
+        embed_fn = getattr(backend, "embed_text", None)
+        if not callable(embed_fn):
+            return None
+        try:
+            vec = await asyncio.to_thread(embed_fn, str(query or ""))
+        except Exception:
+            return None
+        if isinstance(vec, list) and vec:
+            return list(vec)
+        return None
 
     async def fetch_text_corpus(self, filters: Dict[str, Any], *, limit: int = 500) -> List[Dict[str, Any]]:
         tenant_id = self._tenant_from_filters(filters or {})

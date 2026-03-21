@@ -289,6 +289,26 @@ class MemoryService:
             "co_occurs",
         }
 
+    async def embed_query(self, query: str, *, tenant_id: Optional[str] = None) -> Optional[List[float]]:
+        embed_query = getattr(self.vectors, "embed_query", None)
+        if callable(embed_query):
+            try:
+                vec = await embed_query(str(query or ""), tenant_id=tenant_id)
+                if isinstance(vec, list) and vec:
+                    return list(vec)
+            except Exception:
+                return None
+        embed_text = getattr(self.vectors, "embed_text", None)
+        if not callable(embed_text):
+            return None
+        try:
+            vec = await asyncio.to_thread(embed_text, str(query or ""))
+        except Exception:
+            return None
+        if isinstance(vec, list) and vec:
+            return list(vec)
+        return None
+
     async def graph_upsert_v0(self, body: "GraphUpsertRequest") -> None:
         """Best-effort local Graph upsert entry (same surface as HTTP /graph/v0/upsert).
 
@@ -1064,6 +1084,13 @@ class MemoryService:
                     # Backward compatibility for custom/fake vector stores used in tests.
                     if "query_vector" not in str(exc):
                         raise
+                    inc("query_vector_fallback_total", 1)
+                    inc("query_vector_fallback_service_total", 1)
+                    logging.getLogger(__name__).warning(
+                        "memory.search query_vector unsupported by vector store=%s; falling back to search without precomputed vector: %s",
+                        type(self.vectors).__name__,
+                        str(exc)[:200],
+                    )
             return await self.vectors.search_vectors(q_text, payload_filters, payload_topk, payload_threshold)
 
         for sc, f in attempts:
