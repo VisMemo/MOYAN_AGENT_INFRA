@@ -122,6 +122,10 @@ class QueryResult:
     matched_aliases: Tuple[str, ...]
     missing_required: Tuple[str, ...]
     error: Optional[str] = None
+    judge_label: Optional[str] = None
+    judge_reasoning: Optional[str] = None
+    judge_latency_ms: Optional[float] = None
+    judge_error: Optional[str] = None
 
 
 def _normalize_text(value: str) -> str:
@@ -247,6 +251,78 @@ def _effective_retrieval_latency(row: QueryResult) -> float:
     if row.retrieval_latency_ms is not None:
         return float(row.retrieval_latency_ms)
     return float(row.latency_ms)
+
+
+def _judge_is_correct(row: QueryResult) -> bool:
+    return str(row.judge_label or "").strip().upper() == "CORRECT"
+
+
+def _judge_enabled(rows: Sequence[QueryResult]) -> bool:
+    return any(
+        row.judge_label is not None
+        or row.judge_error is not None
+        or row.judge_latency_ms is not None
+        for row in rows
+    )
+
+
+def _display_is_correct(row: QueryResult, *, judge_enabled: bool) -> bool:
+    if judge_enabled:
+        return _judge_is_correct(row)
+    return bool(row.correct)
+
+
+def _build_judge_from_memory_config() -> Optional[Any]:
+    try:
+        from benchmark.shared.evaluation import JudgeConfig, LLMJudge
+        from modules.memory.application.config import get_llm_selection, load_memory_config
+    except Exception:
+        return None
+
+    try:
+        cfg = load_memory_config()
+        sel = get_llm_selection(cfg, "judge")
+        provider = str(sel.get("provider") or "").strip().lower()
+        model = str(sel.get("model") or "").strip()
+        if not provider or not model:
+            return None
+        backend = provider
+        if provider == "qwen":
+            backend = "dashscope"
+        if backend not in {"openai", "openrouter", "anthropic", "gemini", "dashscope"}:
+            return None
+        return LLMJudge(JudgeConfig(backend=backend, model=model))
+    except Exception:
+        return None
+
+
+def _query_result_to_dict(row: QueryResult) -> Dict[str, Any]:
+    return {
+        "query_id": row.query.query_id,
+        "category": row.query.category,
+        "display_title": row.query.display_title,
+        "question": row.query.question,
+        "gold_answer": row.query.gold_answer,
+        "answer": row.answer,
+        "rule_correct": bool(row.correct),
+        "judge_label": row.judge_label,
+        "judge_correct": _judge_is_correct(row) if row.judge_label is not None else None,
+        "judge_reasoning": row.judge_reasoning,
+        "judge_latency_ms": row.judge_latency_ms,
+        "judge_error": row.judge_error,
+        "latency_ms": row.latency_ms,
+        "retrieval_latency_ms": row.retrieval_latency_ms,
+        "qa_latency_ms": row.qa_latency_ms,
+        "remote_total_latency_ms": row.remote_total_latency_ms,
+        "prompt_tokens": row.prompt_tokens,
+        "completion_tokens": row.completion_tokens,
+        "total_cost_usd": row.total_cost_usd,
+        "matched_aliases": list(row.matched_aliases),
+        "missing_required": list(row.missing_required),
+        "commentary": row.commentary,
+        "error": row.error,
+        "evidence_details": list(row.evidence_details),
+    }
 
 
 def _load_pack(path: Path) -> Dict[str, Any]:
@@ -503,26 +579,39 @@ def _render_report(
 ) -> str:
     correct = sum(1 for row in rows if row.correct)
     total = len(rows)
-    accuracy = (correct / total) if total else 0.0
+    judge_enabled = _judge_enabled(rows)
+    judge_correct = sum(1 for row in rows if _judge_is_correct(row))
+    display_correct = judge_correct if judge_enabled else correct
+    display_accuracy = (display_correct / total) if total else 0.0
     latency = _latency_stats([_effective_retrieval_latency(row) for row in rows if row.error is None])
 
     by_category: Dict[str, Dict[str, int]] = defaultdict(lambda: {"correct": 0, "total": 0})
+    judge_by_category: Dict[str, Dict[str, int]] = defaultdict(lambda: {"correct": 0, "total": 0})
     for row in rows:
         bucket = by_category[row.query.category]
         bucket["total"] += 1
         bucket["correct"] += int(row.correct)
+        if judge_enabled:
+            judge_bucket = judge_by_category[row.query.category]
+            judge_bucket["total"] += 1
+            judge_bucket["correct"] += int(_judge_is_correct(row))
 
-    row_by_id = {row.query.query_id: row for row in rows}
-    featured_target = min(9, correct)
-    featured_rows = [row for row in rows if row.correct][:featured_target]
+    featured_target = min(9, judge_correct if judge_enabled else correct)
+    featured_rows = [row for row in rows if (_judge_is_correct(row) if judge_enabled else row.correct)][:featured_target]
 
     lines: List[str] = []
 
     # ── Title ──
     lines.append(f"# Memory Showcase: {pack.get('title') or pack.get('pack_id')}")
     lines.append("")
-    lines.append("> 这是一份产品化体验报告。评分基于内置标准答案的确定性匹配，不依赖 LLM judge。")
-    lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做规则评分与排版展示。")
+    if judge_enabled:
+        lines.append("> 这是一份产品化体验报告。评分统一采用 LLM-as-Judge 结果。")
+    else:
+        lines.append("> 这是一份产品化体验报告。评分基于内置标准答案的确定性匹配，不依赖 LLM judge。")
+    if judge_enabled:
+        lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做 Judge 评分与排版展示。")
+    else:
+        lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做规则评分与排版展示。")
     lines.append("")
     if retrieval_overrides:
         lines.append(f"> 本次检索注入参数：`{json.dumps(retrieval_overrides, ensure_ascii=False, sort_keys=True)}`")
@@ -557,14 +646,17 @@ def _render_report(
     lines.append("")
     lines.append("| 指标 | 值 |")
     lines.append("| --- | --- |")
-    lines.append(f"| 正确率 | **{correct}/{total}**（{accuracy:.0%}）|")
+    if judge_enabled:
+        lines.append(f"| Judge 召回 | **{display_correct}/{total}**（{display_accuracy:.0%}）|")
+    else:
+        lines.append(f"| 正确率 | **{display_correct}/{total}**（{display_accuracy:.0%}）|")
     lines.append(f"| 平均检索延迟 | {latency_str} |")
     lines.append("")
 
     # ── 能力画像 ──
     lines.append("## 能力画像")
     lines.append("")
-    lines.extend(_build_capability_profile(by_category))
+    lines.extend(_build_capability_profile(judge_by_category if judge_enabled else by_category))
     lines.append("")
 
     # ── 能力分项表格 ──
@@ -572,8 +664,9 @@ def _render_report(
     lines.append("")
     lines.append("| 能力 | 说明 | 结果 |")
     lines.append("| --- | --- | ---: |")
-    for category in sorted(by_category.keys()):
-        bucket = by_category[category]
+    source = judge_by_category if judge_enabled else by_category
+    for category in sorted(source.keys()):
+        bucket = source[category]
         cat_acc = (bucket["correct"] / bucket["total"]) if bucket["total"] else 0.0
         cn_name, cn_desc = _CATEGORY_CN.get(category, (category, ""))
         lines.append(f"| {cn_name} | {cn_desc} | {bucket['correct']}/{bucket['total']}（{cat_acc:.0%}）|")
@@ -582,7 +675,10 @@ def _render_report(
     # ── 问答展示（仅成功题）──
     lines.append("## 问答展示")
     lines.append("")
-    lines.append(f"以下按顺序展示本次前 {len(featured_rows)} 道成功题。未通过题目不在此展开，但已经计入总成功率。")
+    if judge_enabled:
+        lines.append(f"以下按顺序展示本次前 {len(featured_rows)} 道 Judge 判定成功题。未通过题目不在此展开，但已经计入总成功率。")
+    else:
+        lines.append(f"以下按顺序展示本次前 {len(featured_rows)} 道成功题。未通过题目不在此展开，但已经计入总成功率。")
     lines.append("")
     for row in featured_rows:
         lines.append(f"### ✅ {_display_title(row.query)}")
@@ -595,13 +691,16 @@ def _render_report(
         lines.append("")
         lines.append(f"💡 为什么这题有价值：{row.query.why_this_matters}")
         lines.append(f"   {row.commentary}")
+        if judge_enabled:
+            lines.append("")
+            lines.append(f"Judge 结论：`{row.judge_label or 'n/a'}`")
         lines.append("")
         retrieval_latency_ms = _effective_retrieval_latency(row)
         lines.append(f"补充信息：预期答案是 `{row.query.gold_answer}`，本次检索耗时约 `{retrieval_latency_ms:.0f}ms`。")
         lines.append("证据片段：")
         lines.extend(_format_evidence_lines(row.evidence_details))
         lines.append("")
-    if total > correct:
+    if total > display_correct:
         lines.append("详细失败排查、证据原文和 tokens / latency 信息请查看 `showcase_debug.md`。")
         lines.append("")
 
@@ -645,20 +744,28 @@ def _render_debug_report(
 
     correct = sum(1 for row in rows if row.correct)
     total = len(rows)
-    accuracy = (correct / total) if total else 0.0
+    judge_enabled = _judge_enabled(rows)
+    judge_correct = sum(1 for row in rows if _judge_is_correct(row))
+    judge_accuracy = (judge_correct / total) if total else 0.0
     retrieval_latency = _latency_stats([row.retrieval_latency_ms for row in rows if row.error is None and row.retrieval_latency_ms is not None])
     qa_latency = _latency_stats([row.qa_latency_ms for row in rows if row.error is None and row.qa_latency_ms is not None])
     remote_total_latency = _latency_stats(
         [row.remote_total_latency_ms for row in rows if row.error is None and row.remote_total_latency_ms is not None]
     )
     roundtrip_latency = _latency_stats([row.latency_ms for row in rows if row.error is None])
+    judge_latency = _latency_stats([row.judge_latency_ms for row in rows if row.error is None and row.judge_latency_ms is not None])
     avg_prompt_tokens = _scalar_mean([row.prompt_tokens for row in rows])
     avg_completion_tokens = _scalar_mean([row.completion_tokens for row in rows])
     avg_total_cost = _scalar_mean([row.total_cost_usd for row in rows])
 
     lines.append(f"- queries: `{total}`")
-    lines.append(f"- correct: `{correct}`")
-    lines.append(f"- accuracy: `{accuracy:.1%}`")
+    if judge_enabled:
+        lines.append(f"- judge_correct: `{judge_correct}`")
+        lines.append(f"- judge_accuracy: `{judge_accuracy:.1%}`")
+    else:
+        accuracy = (correct / total) if total else 0.0
+        lines.append(f"- correct: `{correct}`")
+        lines.append(f"- accuracy: `{accuracy:.1%}`")
     if retrieval_latency.get("count"):
         lines.append(
             f"- retrieval_latency: `mean={retrieval_latency.get('mean_ms'):.0f}ms p50={retrieval_latency.get('p50_ms'):.0f}ms p95={retrieval_latency.get('p95_ms'):.0f}ms`"
@@ -674,6 +781,10 @@ def _render_debug_report(
     if roundtrip_latency.get("count"):
         lines.append(
             f"- client_roundtrip_latency: `mean={roundtrip_latency.get('mean_ms'):.0f}ms p50={roundtrip_latency.get('p50_ms'):.0f}ms p95={roundtrip_latency.get('p95_ms'):.0f}ms`"
+        )
+    if judge_latency.get("count"):
+        lines.append(
+            f"- judge_latency: `mean={judge_latency.get('mean_ms'):.0f}ms p50={judge_latency.get('p50_ms'):.0f}ms p95={judge_latency.get('p95_ms'):.0f}ms`"
         )
     if avg_prompt_tokens is not None or avg_completion_tokens is not None:
         lines.append(
@@ -700,12 +811,21 @@ def _render_debug_report(
     lines.append("## Per-Query Details")
     lines.append("")
     for idx, row in enumerate(rows, 1):
-        status = "✅" if row.correct else "❌"
+        status = "✅" if (_judge_is_correct(row) if judge_enabled else row.correct) else "❌"
         lines.append(f"### {status} [{idx:02d}] {row.query.query_id} · {row.query.category}")
         lines.append(f"- **Question**: {row.query.question}")
         lines.append(f"- **Answer**: {row.answer or '(empty)'}")
         lines.append(f"- **Expected**: {row.query.gold_answer}")
-        lines.append(f"- **Correct**: {row.correct}")
+        if judge_enabled:
+            lines.append(f"- **Judge Label**: {row.judge_label or 'n/a'}")
+            if row.judge_latency_ms is not None:
+                lines.append(f"- **Judge latency**: {row.judge_latency_ms:.0f}ms")
+            if row.judge_error:
+                lines.append(f"- **Judge error**: {row.judge_error}")
+            if row.judge_reasoning:
+                lines.append(f"- **Judge reasoning**: {row.judge_reasoning}")
+        else:
+            lines.append(f"- **Correct**: {row.correct}")
         lines.append(f"- **Retrieval latency**: {_effective_retrieval_latency(row):.0f}ms")
         if row.qa_latency_ms is not None:
             lines.append(f"- **QA latency**: {row.qa_latency_ms:.0f}ms")
@@ -841,6 +961,7 @@ async def _run(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "showcase_report.md"
     state_path = output_dir / "showcase_state.json"
+    results_path = output_dir / "showcase_results.jsonl"
 
     state_data: Dict[str, Any] = {}
     if str(getattr(args, "state_file", "") or "").strip():
@@ -903,6 +1024,21 @@ async def _run(args: argparse.Namespace) -> int:
     ingest_metrics: Dict[str, Any] = {}
     rows: List[QueryResult] = []
     retrieval_overrides = _build_dialog_v2_request_overrides(args)
+    judge = None
+    judge_error: Optional[str] = None
+    query_concurrency = max(1, int(getattr(args, "query_concurrency", 1) or 1))
+
+    if bool(getattr(args, "llm_judge", False)):
+        judge = _build_judge_from_memory_config()
+        if judge is None:
+            judge_error = "judge_init_failed"
+            if bool(getattr(args, "judge_required", False)):
+                raise RuntimeError(judge_error)
+            print(f"-> LLM Judge disabled: {judge_error}")
+        else:
+            model = getattr(getattr(judge, "config", None), "model", "unknown")
+            backend = getattr(getattr(judge, "config", None), "backend", "unknown")
+            print(f"-> LLM Judge enabled: {backend}/{model}")
 
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         if bool(getattr(args, "skip_ingest", False)):
@@ -959,7 +1095,9 @@ async def _run(args: argparse.Namespace) -> int:
                 encoding="utf-8",
             )
 
-        for idx, query in enumerate(queries, 1):
+        progress_lock = asyncio.Lock()
+
+        async def _run_single_query(idx: int, query: QuerySpec) -> Tuple[int, QueryResult]:
             body_obj = {
                 "query": query.question,
                 "user_tokens": list(user_tokens),
@@ -994,7 +1132,30 @@ async def _run(args: argparse.Namespace) -> int:
             )
             answer = str(response.get("answer") or "")
             score = _score_answer(query, answer) if not error else QueryScore(False, tuple(), tuple())
-            commentary = _build_commentary(query, correct=bool(score.correct and not error))
+            judge_label: Optional[str] = None
+            judge_reasoning: Optional[str] = None
+            judge_latency_ms: Optional[float] = None
+            row_judge_error: Optional[str] = None
+            if judge is not None and not error:
+                try:
+                    j0 = time.perf_counter()
+                    judge_res = await asyncio.to_thread(
+                        judge.evaluate_binary,
+                        query.question,
+                        answer,
+                        query.gold_answer,
+                    )
+                    judge_latency_ms = (time.perf_counter() - j0) * 1000.0
+                    judge_label = str(getattr(judge_res, "label", "") or "").strip().upper() or None
+                    judge_reasoning = str(getattr(judge_res, "reasoning", "") or "").strip() or None
+                except Exception as exc:
+                    row_judge_error = f"{type(exc).__name__}: {str(exc)[:240]}"
+                    if bool(getattr(args, "judge_required", False)):
+                        raise RuntimeError(row_judge_error) from exc
+            display_correct = bool(score.correct and not error)
+            if judge_label is not None:
+                display_correct = str(judge_label).strip().upper() == "CORRECT"
+            commentary = _build_commentary(query, correct=display_correct)
             row = QueryResult(
                 query=query,
                 answer=(answer if not error else ""),
@@ -1011,15 +1172,41 @@ async def _run(args: argparse.Namespace) -> int:
                 matched_aliases=tuple(score.matched_aliases),
                 missing_required=tuple(score.missing_required),
                 error=error,
+                judge_label=judge_label,
+                judge_reasoning=judge_reasoning,
+                judge_latency_ms=judge_latency_ms,
+                judge_error=row_judge_error,
             )
-            rows.append(row)
-            status = "CORRECT" if row.correct else "WRONG"
-            latency_label = (
-                f"retrieval={row.retrieval_latency_ms:.0f}ms"
-                if row.retrieval_latency_ms is not None
-                else f"roundtrip={latency_ms:.0f}ms"
+            async with progress_lock:
+                if judge is not None:
+                    status = f"JUDGE={row.judge_label or 'n/a'}"
+                else:
+                    status = "CORRECT" if row.correct else "WRONG"
+                latency_label = (
+                    f"retrieval={row.retrieval_latency_ms:.0f}ms"
+                    if row.retrieval_latency_ms is not None
+                    else f"roundtrip={latency_ms:.0f}ms"
+                )
+                print(f"[{idx:02d}/{len(queries):02d}] {query.query_id} {status} {latency_label}")
+            return idx, row
+
+        if query_concurrency <= 1:
+            for idx, query in enumerate(queries, 1):
+                _, row = await _run_single_query(idx, query)
+                rows.append(row)
+        else:
+            print(f"-> Query concurrency: {query_concurrency}")
+            sem = asyncio.Semaphore(query_concurrency)
+
+            async def _guarded(idx: int, query: QuerySpec) -> Tuple[int, QueryResult]:
+                async with sem:
+                    return await _run_single_query(idx, query)
+
+            completed = await asyncio.gather(
+                *[_guarded(idx, query) for idx, query in enumerate(queries, 1)]
             )
-            print(f"[{idx:02d}/{len(queries):02d}] {query.query_id} {status} {latency_label}")
+            for _, row in sorted(completed, key=lambda item: item[0]):
+                rows.append(row)
 
     report = _render_report(
         pack=pack,
@@ -1043,12 +1230,19 @@ async def _run(args: argparse.Namespace) -> int:
     )
     debug_path = output_dir / "showcase_debug.md"
     debug_path.write_text(debug_report, encoding="utf-8")
+    with results_path.open("w", encoding="utf-8") as fp:
+        for row in rows:
+            fp.write(json.dumps(_query_result_to_dict(row), ensure_ascii=False) + "\n")
 
     print(f"-> Report written: {report_path}")
     print(f"-> Debug report written: {debug_path}")
+    print(f"-> Results written: {results_path}")
     if state_path.exists():
         print(f"-> Reuse state written: {state_path}")
-    print(f"-> Showcase accuracy: {sum(1 for row in rows if row.correct)}/{len(rows)}")
+    if judge is not None:
+        print(f"-> Showcase judge accuracy: {sum(1 for row in rows if _judge_is_correct(row))}/{len(rows)}")
+    else:
+        print(f"-> Showcase accuracy: {sum(1 for row in rows if row.correct)}/{len(rows)}")
     return 0
 
 
@@ -1066,6 +1260,9 @@ def main() -> int:
     parser.add_argument("--state-file", default="", help=argparse.SUPPRESS)
     parser.add_argument("--session-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--user-id", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--llm-judge", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--judge-required", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--query-concurrency", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument(
         "--pack",
         default=str(DEFAULT_PACK_PATH),
