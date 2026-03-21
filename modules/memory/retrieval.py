@@ -240,14 +240,13 @@ def _extract_event_hits_v2(hits) -> List[Dict[str, Any]]:
 _DIALOG_V2_DEFAULT_WEIGHTS: Dict[str, float] = {
     "event_vec": 0.6,
     "vec": 0.6,
-    # Temporary tuned default. Keep hardcoded until the larger benchmark sweep
-    # settles and we promote a config-driven version.
-    "knowledge": 0.6,
-    "entity": 0.3,
-    "time": 0.3,
+    "knowledge": 0.9,
+    "entity": 0.15,
+    "time": 0.15,
     "match": 1.0,
-    "recency": 0.35,
+    "recency": 0.0,
     "signal": 0.0,
+    "score_blend_alpha": 0.7,
     "multi": 0.03,
 }
 
@@ -958,7 +957,7 @@ async def retrieval(
     seed_topn: int = 15,
     e_vec_oversample: int = 3,
     graph_cap: int = 5,
-    rrf_k: int = 90,
+    rrf_k: int = 60,
     qa_evidence_cap_l2: int = 12,
     qa_evidence_cap_l4: int = 12,
     enable_event_route: bool = True,
@@ -2217,9 +2216,23 @@ async def _retrieval_dialog_v2(
         "entity": _ranked("score_en"),
         "time": _ranked("score_t"),
     }
+    route_score_keys = {
+        "event_vec": "score_event_vec",
+        "vec": "score_vec",
+        "knowledge": "score_k",
+        "entity": "score_en",
+        "time": "score_t",
+    }
     route_rank_maps = {
         route: {eid: rank for rank, eid in enumerate(items, start=1)} for route, items in route_lists.items()
     }
+    route_norm_score_maps: Dict[str, Dict[str, float]] = {}
+    for route, items in route_lists.items():
+        score_key = route_score_keys[route]
+        route_norm_score_maps[route] = _normalize_scores(
+            {eid: float(candidates[eid].get(score_key) or 0.0) for eid in items}
+        )
+    score_blend_alpha = max(0.0, min(1.0, float(weights.get("score_blend_alpha", 1.0) or 1.0)))
 
     for c in candidates.values():
         c["_rrf_score"] = 0.0
@@ -2228,9 +2241,15 @@ async def _retrieval_dialog_v2(
     for route, items in route_lists.items():
         weight = float(weights.get(route, 1.0))
         for rank, eid in enumerate(items, start=1):
-            delta = weight * (1.0 / (float(rrf_k) + rank))
-            candidates[eid]["_rrf_score"] = float(candidates[eid].get("_rrf_score") or 0.0) + delta
-            candidates[eid]["_route_support_score"] = float(candidates[eid].get("_route_support_score") or 0.0) + delta
+            rank_term = 1.0 / (float(rrf_k) + rank)
+            blended_term = (
+                score_blend_alpha * rank_term
+                + (1.0 - score_blend_alpha) * float(route_norm_score_maps.get(route, {}).get(eid, 0.0))
+            )
+            candidates[eid]["_rrf_score"] = float(candidates[eid].get("_rrf_score") or 0.0) + (weight * rank_term)
+            candidates[eid]["_route_support_score"] = (
+                float(candidates[eid].get("_route_support_score") or 0.0) + (weight * blended_term)
+            )
 
     for c in candidates.values():
         match_score, match_details = match_evaluator.score_candidate(text=str(c.get("text") or ""))
@@ -2642,6 +2661,8 @@ async def _retrieval_dialog_v2(
             "seed_topn": seed_k,
             "graph_cap": max(0, min(int(graph_cap), K)),
             "rrf_k": int(rrf_k),
+            "score_blend_alpha": float(score_blend_alpha),
+            "weights": {str(k): float(v) for k, v in weights.items()},
             "route_toggles": {
                 "event": bool(effective_enable_event_route),
                 "evidence": bool(effective_enable_evidence_route),
@@ -2706,6 +2727,13 @@ async def _retrieval_dialog_v2(
                         "knowledge": float(c.get("score_k") or 0.0),
                         "entity": float(c.get("score_en") or 0.0),
                         "time": float(c.get("score_t") or 0.0),
+                    },
+                    "route_norm_scores": {
+                        "event_vec": float(route_norm_score_maps["event_vec"].get(eid, 0.0)),
+                        "vec": float(route_norm_score_maps["vec"].get(eid, 0.0)),
+                        "knowledge": float(route_norm_score_maps["knowledge"].get(eid, 0.0)),
+                        "entity": float(route_norm_score_maps["entity"].get(eid, 0.0)),
+                        "time": float(route_norm_score_maps["time"].get(eid, 0.0)),
                     },
                     "route_ranks": {
                         "event_vec_rank": route_rank_maps["event_vec"].get(eid),

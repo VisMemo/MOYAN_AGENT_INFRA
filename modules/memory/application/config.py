@@ -214,6 +214,54 @@ def get_dialog_v2_reranker_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         return dict(default)
 
 
+def get_dialog_v2_ranking_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract dialog_v2 ranking defaults.
+
+    YAML keys under memory.search.dialog_v2.ranking:
+      - rrf_k: int
+      - weights.event_vec / vec / knowledge / entity / time
+      - weights.match / recency / signal
+      - weights.score_blend_alpha
+    """
+    default = {
+        "rrf_k": 60,
+        "weights": {
+            "event_vec": 0.6,
+            "vec": 0.6,
+            "knowledge": 0.9,
+            "entity": 0.15,
+            "time": 0.15,
+            "match": 1.0,
+            "recency": 0.0,
+            "signal": 0.0,
+            "score_blend_alpha": 0.7,
+        },
+    }
+    try:
+        node = cfg.get("memory", {}).get("search", {}).get("dialog_v2", {}).get("ranking", {}) or {}
+        out = {
+            "rrf_k": int(default["rrf_k"]),
+            "weights": dict(default["weights"]),
+        }
+        try:
+            out["rrf_k"] = max(1, int(node.get("rrf_k", default["rrf_k"]) or default["rrf_k"]))
+        except Exception:
+            out["rrf_k"] = int(default["rrf_k"])
+        raw_weights = node.get("weights")
+        if isinstance(raw_weights, dict):
+            for key, value in raw_weights.items():
+                try:
+                    out["weights"][str(key)] = float(value)
+                except Exception:
+                    continue
+        return out
+    except Exception:
+        return {
+            "rrf_k": int(default["rrf_k"]),
+            "weights": dict(default["weights"]),
+        }
+
+
 def resolve_dialog_v2_reranker_settings(
     cfg: Dict[str, Any],
     override: Optional[Dict[str, Any]] = None,

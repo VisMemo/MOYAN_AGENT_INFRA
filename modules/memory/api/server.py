@@ -40,6 +40,7 @@ from modules.memory.application.config import (
     load_memory_config,
     get_ann_settings,
     get_api_topk_defaults,
+    get_dialog_v2_ranking_settings,
     get_ingest_executor_settings,
     resolve_lexical_hybrid_settings,
     get_graph_settings,
@@ -2851,6 +2852,7 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             )
         )
     try:
+        dialog_v2_ranking = get_dialog_v2_ranking_settings(cfg)
         retrieval_kwargs: Dict[str, Any] = {
             "tenant_id": str(tenant_id),
             "user_tokens": list(user_tokens),
@@ -2872,6 +2874,8 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             "request_id": _request_id_from_request(request),
             "trace_id": str(request.headers.get("X-Trace-ID") or "").strip() or None,
             "byok_route": llm_route,
+            "rrf_k": int(dialog_v2_ranking.get("rrf_k") or 60),
+            "dialog_v2_weights": dict(dialog_v2_ranking.get("weights") or {}),
         }
         if body.candidate_k is not None:
             retrieval_kwargs["candidate_k"] = int(body.candidate_k)

@@ -203,6 +203,134 @@ def test_retrieval_dialog_v2_uses_public_store_embed_query_once() -> None:
     asyncio.run(_run())
 
 
+def test_retrieval_dialog_v2_score_blend_alpha_changes_default_selection() -> None:
+    async def _run() -> None:
+        class _ScoreBlendStore(_StubStoreV2):
+            async def search(self, query: str, *, topk: int = 10, filters: SearchFilters | None = None, expand_graph: bool = True, threshold=None, scope=None) -> SearchResult:  # type: ignore[override]
+                src = list((filters.source or []) if filters else [])
+                if set(src) == {"tkg_dialog_event_index_v1", "dialog_session_write_v1"}:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="event_a",
+                                score=0.51,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Event A"],
+                                    metadata={"tkg_event_id": "tA", "event_id": "eA", "timestamp_iso": "2025-01-01T00:00:00+00:00"},
+                                ),
+                            ),
+                            Hit(
+                                id="event_b",
+                                score=0.50,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Event B"],
+                                    metadata={"tkg_event_id": "tB", "event_id": "eB", "timestamp_iso": "2025-01-02T00:00:00+00:00"},
+                                ),
+                            ),
+                            Hit(
+                                id="event_c",
+                                score=0.10,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Event C"],
+                                    metadata={"tkg_event_id": "tC", "event_id": "eC", "timestamp_iso": "2025-01-03T00:00:00+00:00"},
+                                ),
+                            ),
+                        ]
+                    )
+                if src == ["locomo_text_pipeline"]:
+                    return SearchResult(
+                        hits=[
+                            Hit(
+                                id="fact_b",
+                                score=0.90,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Fact about Event B"],
+                                    metadata={"source_turn_ids": ["eB"], "fact_type": "semantic"},
+                                ),
+                            ),
+                            Hit(
+                                id="fact_a",
+                                score=0.10,
+                                entry=MemoryEntry(
+                                    kind="semantic",
+                                    modality="text",
+                                    contents=["Fact about Event A"],
+                                    metadata={"source_turn_ids": ["eA"], "fact_type": "semantic"},
+                                ),
+                            ),
+                        ]
+                    )
+                return SearchResult(hits=[])
+
+        base_weights = {
+            "event_vec": 1.2,
+            "vec": 0.0,
+            "knowledge": 0.6,
+            "entity": 0.0,
+            "time": 0.0,
+            "match": 0.0,
+            "recency": 0.0,
+            "signal": 0.0,
+        }
+
+        store = _ScoreBlendStore()
+        pure_res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about the strongest memory",
+            strategy="dialog_v2",
+            candidate_k=3,
+            topk=1,
+            debug=True,
+            tkg_explain=False,
+            enable_evidence_route=False,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_weights={**base_weights, "score_blend_alpha": 1.0},
+            rrf_k=45,
+        )
+        blended_res = await retrieval(
+            store,  # type: ignore[arg-type]
+            tenant_id="t",
+            user_tokens=["u:alice"],
+            query="Ask about the strongest memory",
+            strategy="dialog_v2",
+            candidate_k=3,
+            topk=1,
+            debug=True,
+            tkg_explain=False,
+            enable_evidence_route=False,
+            enable_entity_route=False,
+            enable_time_route=False,
+            dialog_v2_weights={**base_weights, "score_blend_alpha": 0.7},
+            rrf_k=45,
+        )
+
+        assert pure_res["evidence"] == ["eA"]
+        assert blended_res["evidence"] == ["eB"]
+
+        pure_debug = pure_res.get("debug", {})
+        blended_debug = blended_res.get("debug", {})
+        assert pure_debug.get("plan", {}).get("score_blend_alpha") == pytest.approx(1.0)
+        assert blended_debug.get("plan", {}).get("score_blend_alpha") == pytest.approx(0.7)
+
+        blended_candidates = blended_debug.get("candidate_details") or []
+        event_b = next(item for item in blended_candidates if item.get("logical_event_id") == "eB")
+        assert event_b["route_norm_scores"]["knowledge"] == pytest.approx(1.0)
+        assert event_b["route_norm_scores"]["event_vec"] > 0.9
+
+    asyncio.run(_run())
+
+
 def test_retrieval_dialog_v2_test_supports_route_ablation_switches() -> None:
     async def _run() -> None:
         store = _StubStoreV2()
@@ -922,6 +1050,17 @@ def test_retrieval_dialog_v2_preselect_score_promotes_question_fidelity() -> Non
             debug=True,
             enable_entity_route=False,
             enable_time_route=False,
+            dialog_v2_weights={
+                "event_vec": 0.2,
+                "vec": 0.6,
+                "knowledge": 0.2,
+                "entity": 0.0,
+                "time": 0.0,
+                "match": 2.0,
+                "recency": 0.0,
+                "signal": 0.0,
+                "score_blend_alpha": 0.7,
+            },
         )
 
         evidence = res.get("evidence") or []

@@ -69,6 +69,7 @@ modules/memory/config/runtime_overrides.json
 # Runtime outputs and benchmark artifacts
 modules/memory/outputs/ingest_jobs.db
 modules/memory/outputs/
+modules/memory/config/parameter_optimization/outputs
 benchmark/outputs/
 benchmark/**/outputs/
 benchmark/**/outputs/**
@@ -97,6 +98,8 @@ data/
 !benchmark/data/
 !benchmark/locomo/data/
 !benchmark/locomo/data/**
+!modules/memory/config/parameter_optimization/data/
+!modules/memory/config/parameter_optimization/data/**
 
 
 # Local scripts that shouldn't be committed

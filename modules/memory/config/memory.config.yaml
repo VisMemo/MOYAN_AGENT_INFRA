@@ -226,6 +226,18 @@ memory:
       session_boost: 0.0                 # run_id 加分（保持）
       # 说明：如需长期调整，请以此处为唯一正式配置来源；实验参数请记录到 config/experiments/
     dialog_v2:
+      ranking:
+        rrf_k: 60
+        weights:
+          event_vec: 0.6
+          vec: 0.6
+          knowledge: 0.9
+          entity: 0.15
+          time: 0.15
+          match: 1.0
+          recency: 0.0
+          signal: 0.0
+          score_blend_alpha: 0.7
       reranker:
         enabled: false                 # dialog_v2 是否启用 reranker（默认关闭，按实验显式开启）
         engine: native                   # noop | native | llm
