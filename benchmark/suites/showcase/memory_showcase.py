@@ -49,10 +49,11 @@ except Exception as exc:  # pragma: no cover - import-time dependency guard
     ) from exc
 
 
+HARD_CODED_DEFAULT_BASE_URL = "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory"
 DEFAULT_BASE_URL = (
     os.getenv("MEMORY_SHOWCASE_BASE_URL")
     or os.getenv("MEMORY_API_BASE_URL")
-    or "https://zdfdulpnyaci.sealoshzh.site/api/v1/memory"
+    or HARD_CODED_DEFAULT_BASE_URL
 )
 DEFAULT_API_TOKEN_HEADER = os.getenv("MEMORY_SHOWCASE_API_TOKEN_HEADER", "X-API-Token")
 ENV_TENANT_ID = os.getenv("MEMORY_SHOWCASE_TENANT", "")
@@ -257,6 +258,14 @@ def _judge_is_correct(row: QueryResult) -> bool:
     return str(row.judge_label or "").strip().upper() == "CORRECT"
 
 
+def _judge_is_scored(row: QueryResult) -> bool:
+    return row.judge_label is not None
+
+
+def _judge_is_unscored(row: QueryResult) -> bool:
+    return row.judge_label is None and row.judge_error is not None
+
+
 def _judge_enabled(rows: Sequence[QueryResult]) -> bool:
     return any(
         row.judge_label is not None
@@ -264,6 +273,15 @@ def _judge_enabled(rows: Sequence[QueryResult]) -> bool:
         or row.judge_latency_ms is not None
         for row in rows
     )
+
+
+def _judge_summary(rows: Sequence[QueryResult]) -> Dict[str, int]:
+    scored = [row for row in rows if _judge_is_scored(row)]
+    return {
+        "scored_total": len(scored),
+        "correct": sum(1 for row in scored if _judge_is_correct(row)),
+        "unscored": sum(1 for row in rows if _judge_is_unscored(row)),
+    }
 
 
 def _display_is_correct(row: QueryResult, *, judge_enabled: bool) -> bool:
@@ -580,9 +598,13 @@ def _render_report(
     correct = sum(1 for row in rows if row.correct)
     total = len(rows)
     judge_enabled = _judge_enabled(rows)
-    judge_correct = sum(1 for row in rows if _judge_is_correct(row))
+    judge_summary = _judge_summary(rows)
+    judge_correct = int(judge_summary["correct"])
+    judge_scored_total = int(judge_summary["scored_total"])
+    judge_unscored_total = int(judge_summary["unscored"])
     display_correct = judge_correct if judge_enabled else correct
-    display_accuracy = (display_correct / total) if total else 0.0
+    display_total = judge_scored_total if judge_enabled else total
+    display_accuracy = (display_correct / display_total) if display_total else 0.0
     latency = _latency_stats([_effective_retrieval_latency(row) for row in rows if row.error is None])
 
     by_category: Dict[str, Dict[str, int]] = defaultdict(lambda: {"correct": 0, "total": 0})
@@ -591,7 +613,7 @@ def _render_report(
         bucket = by_category[row.query.category]
         bucket["total"] += 1
         bucket["correct"] += int(row.correct)
-        if judge_enabled:
+        if judge_enabled and _judge_is_scored(row):
             judge_bucket = judge_by_category[row.query.category]
             judge_bucket["total"] += 1
             judge_bucket["correct"] += int(_judge_is_correct(row))
@@ -612,6 +634,8 @@ def _render_report(
         lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做 Judge 评分与排版展示。")
     else:
         lines.append("> 报告里的问答答案与证据片段，均来自本次真实 Memory 服务的 `/retrieval` 返回；本地脚本只负责写入体验包、发起查询、做规则评分与排版展示。")
+    if judge_enabled and judge_unscored_total:
+        lines.append(f"> 本次有 {judge_unscored_total} 道题 Judge 评分失败，已标记为 `UNSCORED`，不计入 Judge 统计。")
     lines.append("")
     if retrieval_overrides:
         lines.append(f"> 本次检索注入参数：`{json.dumps(retrieval_overrides, ensure_ascii=False, sort_keys=True)}`")
@@ -647,9 +671,14 @@ def _render_report(
     lines.append("| 指标 | 值 |")
     lines.append("| --- | --- |")
     if judge_enabled:
-        lines.append(f"| Judge 召回 | **{display_correct}/{total}**（{display_accuracy:.0%}）|")
+        if display_total:
+            lines.append(f"| Judge 召回 | **{display_correct}/{display_total}**（{display_accuracy:.0%}）|")
+        else:
+            lines.append("| Judge 召回 | **N/A**（无可评分样本）|")
+        if judge_unscored_total:
+            lines.append(f"| Judge 未评分 | {judge_unscored_total}（Judge 评分失败，不计入统计）|")
     else:
-        lines.append(f"| 正确率 | **{display_correct}/{total}**（{display_accuracy:.0%}）|")
+        lines.append(f"| 正确率 | **{display_correct}/{display_total}**（{display_accuracy:.0%}）|")
     lines.append(f"| 平均检索延迟 | {latency_str} |")
     lines.append("")
 
@@ -677,6 +706,8 @@ def _render_report(
     lines.append("")
     if judge_enabled:
         lines.append(f"以下按顺序展示本次前 {len(featured_rows)} 道 Judge 判定成功题。未通过题目不在此展开，但已经计入总成功率。")
+        if judge_unscored_total:
+            lines.append(f"另有 {judge_unscored_total} 道题因 Judge 评分失败被标记为 `UNSCORED`，不计入本页成功率。")
     else:
         lines.append(f"以下按顺序展示本次前 {len(featured_rows)} 道成功题。未通过题目不在此展开，但已经计入总成功率。")
     lines.append("")
@@ -745,8 +776,11 @@ def _render_debug_report(
     correct = sum(1 for row in rows if row.correct)
     total = len(rows)
     judge_enabled = _judge_enabled(rows)
-    judge_correct = sum(1 for row in rows if _judge_is_correct(row))
-    judge_accuracy = (judge_correct / total) if total else 0.0
+    judge_summary = _judge_summary(rows)
+    judge_correct = int(judge_summary["correct"])
+    judge_scored_total = int(judge_summary["scored_total"])
+    judge_unscored_total = int(judge_summary["unscored"])
+    judge_accuracy = (judge_correct / judge_scored_total) if judge_scored_total else 0.0
     retrieval_latency = _latency_stats([row.retrieval_latency_ms for row in rows if row.error is None and row.retrieval_latency_ms is not None])
     qa_latency = _latency_stats([row.qa_latency_ms for row in rows if row.error is None and row.qa_latency_ms is not None])
     remote_total_latency = _latency_stats(
@@ -761,7 +795,9 @@ def _render_debug_report(
     lines.append(f"- queries: `{total}`")
     if judge_enabled:
         lines.append(f"- judge_correct: `{judge_correct}`")
-        lines.append(f"- judge_accuracy: `{judge_accuracy:.1%}`")
+        lines.append(f"- judge_scored_total: `{judge_scored_total}`")
+        lines.append(f"- judge_unscored: `{judge_unscored_total}`")
+        lines.append(f"- judge_accuracy: `{judge_accuracy:.1%}`" if judge_scored_total else "- judge_accuracy: `N/A`")
     else:
         accuracy = (correct / total) if total else 0.0
         lines.append(f"- correct: `{correct}`")
@@ -817,7 +853,7 @@ def _render_debug_report(
         lines.append(f"- **Answer**: {row.answer or '(empty)'}")
         lines.append(f"- **Expected**: {row.query.gold_answer}")
         if judge_enabled:
-            lines.append(f"- **Judge Label**: {row.judge_label or 'n/a'}")
+            lines.append(f"- **Judge Label**: {row.judge_label or ('UNSCORED' if row.judge_error else 'n/a')}")
             if row.judge_latency_ms is not None:
                 lines.append(f"- **Judge latency**: {row.judge_latency_ms:.0f}ms")
             if row.judge_error:
@@ -1004,7 +1040,18 @@ async def _run(args: argparse.Namespace) -> int:
         tenant_id=tenant_id,
     )
 
+    using_hardcoded_default_base_url = (
+        str(args.base_url).strip() == HARD_CODED_DEFAULT_BASE_URL
+        and not str(os.getenv("MEMORY_SHOWCASE_BASE_URL") or "").strip()
+        and not str(os.getenv("MEMORY_API_BASE_URL") or "").strip()
+    )
+
     print(f"-> Memory showcase target: {args.base_url}")
+    if using_hardcoded_default_base_url:
+        print(
+            "-> WARNING: using built-in public default base URL. "
+            "Pass --base-url or set MEMORY_SHOWCASE_BASE_URL / MEMORY_API_BASE_URL for local or private targets."
+        )
     if tenant_id:
         tenant_note = " (auto-generated)" if auto_tenant and tenant_id == auto_tenant else ""
         print(f"-> Isolation tenant: {tenant_id}{tenant_note}")
@@ -1240,7 +1287,16 @@ async def _run(args: argparse.Namespace) -> int:
     if state_path.exists():
         print(f"-> Reuse state written: {state_path}")
     if judge is not None:
-        print(f"-> Showcase judge accuracy: {sum(1 for row in rows if _judge_is_correct(row))}/{len(rows)}")
+        judge_summary = _judge_summary(rows)
+        scored_total = int(judge_summary["scored_total"])
+        correct_total = int(judge_summary["correct"])
+        unscored_total = int(judge_summary["unscored"])
+        if scored_total:
+            print(f"-> Showcase judge accuracy: {correct_total}/{scored_total}")
+        else:
+            print("-> Showcase judge accuracy: N/A (no scored judge samples)")
+        if unscored_total:
+            print(f"-> Showcase judge unscored: {unscored_total}")
     else:
         print(f"-> Showcase accuracy: {sum(1 for row in rows if row.correct)}/{len(rows)}")
     return 0
@@ -1271,7 +1327,10 @@ def main() -> int:
     parser.add_argument(
         "--base-url",
         default=str(DEFAULT_BASE_URL),
-        help=argparse.SUPPRESS,
+        help=(
+            "Memory API base URL. Defaults to MEMORY_SHOWCASE_BASE_URL / "
+            "MEMORY_API_BASE_URL / built-in public demo endpoint."
+        ),
     )
     parser.add_argument(
         "--tenant",

@@ -67,6 +67,16 @@
 ### 备注
 - API/SDK 文档同步更新了 SearchFilters 新字段（见仓库根目录文档）。
 
+## 2026-03-21
+
+### GA 前收口 TODO
+- 收紧 `/retrieval` 的实验/消融开关暴露范围。
+  - 当前 `enable_*_route`、`dialog_v2_reranker`、`dialog_v2_test_ablation` 可由请求体直接覆盖。
+  - GA 前评估是否只保留内网 benchmark/admin 入口，或加显式 feature gate。
+- 提升 `query_vector` 兼容 fallback 的可观测性。
+  - 当前 `retrieval.py`、`service.py`、`vector_store_router.py` 在旧签名兼容时会静默 fallback。
+  - GA 前补充结构化日志或 warning，并增加单测覆盖，避免真实错误被误判成“降级成功”。
+
 ## 0. 历史背景（memory_scope / timeline_summary）
 - **目标**：在不破坏 Notebook/旧调用的前提下，引入更细粒度的隔离键 `memory_scope`（建议每视频稳定哈希），并新增时间线摘要能力。
 - **SearchFilters**：`user_id`, `memory_domain`, `run_id`, `memory_scope`（为空视为未启用；AND 收窄）。
