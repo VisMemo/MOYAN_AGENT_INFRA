@@ -14,16 +14,21 @@
 1. ID 一致性: events 和 queries 使用完全相同的 ID 格式
 2. 可追溯性: ID 格式为 `{sample_id}_{dia_id}`，如 `conv-26_D1_3`
 3. 图谱友好: 每个 event 包含 prev_event、timeslice、participants 字段
+4. 目录标准化: 默认输出为 `<output_root>/<sample_id>/events.jsonl|queries.jsonl`
 
 **输入**: locomo10.json (原始 LoCoMo 数据)
 **输出**:
-  - events.jsonl (Event + TimeSlice 节点)
-  - queries.jsonl (QA 评测数据集)
+  - `<output_root>/<sample_id>/events.jsonl`
+  - `<output_root>/<sample_id>/queries.jsonl`
 
 **用法**:
     python scripts/step1_convert_events.py \\
         --input data/raw/locomo10.json \\
-        --output-dir data/step1_events/conv26 \\
+        --output-dir data/step1_events
+
+    python scripts/step1_convert_events.py \\
+        --input data/raw/locomo10.json \\
+        --output-dir data/step1_events \\
         --sample-filter conv-26
 """
 
@@ -218,14 +223,38 @@ def convert_sample(sample: dict, tenant_id: str, user_id_prefix: str) -> tuple[l
     return events, queries
 
 
+def _sample_output_dir(root: Path, sample_id: str, flat_output: bool) -> Path:
+    if flat_output:
+        return root
+    if root.name == sample_id:
+        return root
+    return root / sample_id
+
+
+def _validate_sample(events: list[dict], queries: list[dict]) -> list[tuple[str, str]]:
+    event_ids = {e["id"] for e in events if e.get("kind") == "event"}
+    missing_evidence: list[tuple[str, str]] = []
+    for q in queries:
+        for eid in q.get("evidence_ids", []):
+            if eid not in event_ids:
+                missing_evidence.append((q["query_id"], eid))
+    return missing_evidence
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="[Step 1] Convert LoCoMo to Event/TimeSlice nodes")
     parser.add_argument("--input", type=str, 
                         default="data/raw/locomo10.json",
                         help="Input LoCoMo JSON file")
     parser.add_argument("--output-dir", type=str,
-                        default="data/step1_events/conv26",
-                        help="Output directory")
+                        default="data/step1_events",
+                        help="Output root directory. Default layout is <output-dir>/<sample_id>/...")
     parser.add_argument("--sample-filter", type=str, default=None,
                         help="Only process specific sample (e.g., conv-26)")
     parser.add_argument("--tenant", type=str, default="locomo_bench",
@@ -235,6 +264,11 @@ def main():
         type=str,
         default="locomo_user",
         help="User ID prefix. Actual user_id will be '{prefix}_{sample_id}'.",
+    )
+    parser.add_argument(
+        "--flat-output",
+        action="store_true",
+        help="Legacy mode: write all selected samples into a single output directory.",
     )
     
     args = parser.parse_args()
@@ -256,78 +290,85 @@ def main():
     
     # 转换
     print(f"\n[2] 转换数据")
-    all_events = []
-    all_queries = []
-    
-    # 过滤 sample (如果指定)
     sample_filter = args.sample_filter
     if sample_filter:
         print(f"    过滤: 只处理 {sample_filter}")
-    
+
+    selected_samples = []
     for sample in data:
         sample_id = sample.get("sample_id", "")
         if sample_filter and sample_id != sample_filter:
             continue
+        selected_samples.append(sample)
+
+    if not selected_samples:
+        print("    ❌ 没有匹配到任何样本")
+        return 1
+
+    output_root = Path(args.output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    total_event_count = 0
+    total_timeslice_count = 0
+    total_prev_event_count = 0
+    total_query_count = 0
+    first_event_sample: dict[str, Any] | None = None
+    first_query_sample: dict[str, Any] | None = None
+
+    print(f"\n[3] 逐样本写入")
+    for sample in selected_samples:
+        sample_id = sample.get("sample_id", "conv-0")
         events, queries = convert_sample(sample, args.tenant, args.user)
-        all_events.extend(events)
-        all_queries.extend(queries)
-        print(f"    {sample.get('sample_id', '?')}: {len(events)} events, {len(queries)} queries")
-    
-    # 统计
-    event_count = sum(1 for e in all_events if e.get('kind') == 'event')
-    ts_count = sum(1 for e in all_events if e.get('kind') == 'timeslice')
-    prev_event_count = sum(1 for e in all_events if e.get('prev_event'))
-    
-    print(f"\n[3] 统计")
-    print(f"    总事件数: {event_count}")
-    print(f"    时间片数: {ts_count}")
-    print(f"    有 prev_event: {prev_event_count}")
-    print(f"    总查询数: {len(all_queries)}")
-    
-    # 验证 ID 一致性
-    print(f"\n[4] 验证 ID 一致性")
-    event_ids = {e['id'] for e in all_events if e.get('kind') == 'event'}
-    missing_evidence = []
-    for q in all_queries:
-        for eid in q.get('evidence_ids', []):
-            if eid not in event_ids:
-                missing_evidence.append((q['query_id'], eid))
-    
-    if missing_evidence:
-        print(f"    ⚠️ 发现 {len(missing_evidence)} 个无法匹配的 evidence_ids:")
-        for qid, eid in missing_evidence[:5]:
-            print(f"       {qid} -> {eid}")
-    else:
-        print(f"    ✅ 所有 evidence_ids 都能匹配到 events")
-    
-    # 写入输出
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    events_path = output_dir / "events.jsonl"
-    queries_path = output_dir / "queries.jsonl"
-    
-    print(f"\n[5] 写入输出")
-    with events_path.open('w') as f:
-        for e in all_events:
-            f.write(json.dumps(e, ensure_ascii=False) + '\n')
-    print(f"    ✅ {events_path}")
-    
-    with queries_path.open('w') as f:
-        for q in all_queries:
-            f.write(json.dumps(q, ensure_ascii=False) + '\n')
-    print(f"    ✅ {queries_path}")
-    
+        missing_evidence = _validate_sample(events, queries)
+
+        sample_dir = _sample_output_dir(output_root, sample_id, bool(args.flat_output))
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        events_path = sample_dir / "events.jsonl"
+        queries_path = sample_dir / "queries.jsonl"
+
+        _write_jsonl(events_path, events)
+        _write_jsonl(queries_path, queries)
+
+        event_count = sum(1 for e in events if e.get("kind") == "event")
+        ts_count = sum(1 for e in events if e.get("kind") == "timeslice")
+        prev_event_count = sum(1 for e in events if e.get("prev_event"))
+
+        total_event_count += event_count
+        total_timeslice_count += ts_count
+        total_prev_event_count += prev_event_count
+        total_query_count += len(queries)
+
+        if first_event_sample is None:
+            first_event_sample = next((e for e in events if e.get("kind") == "event"), None)
+        if first_query_sample is None and queries:
+            first_query_sample = queries[0]
+
+        print(f"    {sample_id}: {event_count} events, {ts_count} timeslices, {len(queries)} queries")
+        print(f"      events  -> {events_path}")
+        print(f"      queries -> {queries_path}")
+        if missing_evidence:
+            print(f"      ⚠️ missing evidence refs: {len(missing_evidence)}")
+            for qid, eid in missing_evidence[:5]:
+                print(f"         {qid} -> {eid}")
+        else:
+            print("      ✅ evidence_ids 全部可映射")
+
+    print(f"\n[4] 汇总统计")
+    print(f"    样本数: {len(selected_samples)}")
+    print(f"    总事件数: {total_event_count}")
+    print(f"    时间片数: {total_timeslice_count}")
+    print(f"    有 prev_event: {total_prev_event_count}")
+    print(f"    总查询数: {total_query_count}")
+
     # 显示样例
-    print(f"\n[6] 样例输出")
+    print(f"\n[5] 样例输出")
     print(f"\n    Event 样例:")
-    sample_event = next((e for e in all_events if e.get('kind') == 'event'), None)
-    if sample_event:
-        print(f"    {json.dumps(sample_event, indent=2, ensure_ascii=False)[:500]}...")
+    if first_event_sample:
+        print(f"    {json.dumps(first_event_sample, indent=2, ensure_ascii=False)[:500]}...")
     
     print(f"\n    Query 样例:")
-    if all_queries:
-        print(f"    {json.dumps(all_queries[0], indent=2, ensure_ascii=False)}")
+    if first_query_sample:
+        print(f"    {json.dumps(first_query_sample, indent=2, ensure_ascii=False)}")
     
     print("\n" + "=" * 70)
     print("✅ 转换完成")

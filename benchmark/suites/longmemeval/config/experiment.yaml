@@ -1,0 +1,36 @@
+name: longmemeval_local_v1
+description: Local LongMemEval benchmark defaults aligned to the agreed experiment protocol.
+
+dataset:
+  input_path: data/longmemeval_s_cleaned.prepared.json
+
+qa:
+  provider: openrouter
+  model: openai/gpt-4.1-mini
+  api_key_env: OPENROUTER_API_KEY
+  base_url: https://openrouter.ai/api/v1
+  temperature: 0.0
+  max_tokens: 2048
+
+judge:
+  provider: openrouter
+  model: openai/gpt-4o-mini
+  api_key_env: OPENROUTER_API_KEY
+  base_url: https://openrouter.ai/api/v1
+  temperature: 0.0
+  max_tokens: 1024
+  protocol: binary_correct_wrong
+  implementation: benchmark/longmemeval/run_e2e.py::FileBackedBinaryJudge
+
+evaluation:
+  topk: 20
+  ingest_concurrency: 16
+  concurrency: 16
+  judge_runs: 1
+
+prompting:
+  qa_style: ever_memos
+  qa_prompt_path: prompts/qa/ever_memos/structured_cot.txt
+  judge_style: omnimemory
+  judge_system_prompt_path: prompts/judge/omnimemory/binary_system.txt
+  judge_user_prompt_path: prompts/judge/omnimemory/binary_user.txt

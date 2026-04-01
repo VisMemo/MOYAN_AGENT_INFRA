@@ -1,0 +1,4 @@
+Now it's time for the real question:
+Question: {question}
+Gold answer: {expected_answer}
+Generated answer: {ai_response}

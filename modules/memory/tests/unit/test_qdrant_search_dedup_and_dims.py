@@ -84,10 +84,98 @@ def test_ensure_collections_success(monkeypatch):
         status_code = 200
         def raise_for_status(self):
             return None
+        def json(self):
+            return {"result": {"payload_schema": {}}}
 
+    store.session.get = lambda url, timeout=10: _Resp()  # type: ignore
     store.session.put = lambda url, json, timeout=10: _Resp()  # type: ignore
 
     asyncio.run(store.ensure_collections())
+
+
+def test_ensure_collections_creates_payload_indexes(monkeypatch):
+    settings: Dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": 6333,
+        "collections": {"text": "memory_text"},
+        "embedding": {"dim": 3},
+    }
+    store = QdrantStore(settings)
+
+    calls = []
+
+    class _Resp:
+        status_code = 200
+        def json(self):
+            return {"result": {"payload_schema": {}}}
+
+    def _fake_put(url, json, timeout=10):  # type: ignore[no-untyped-def]
+        calls.append((url, json, timeout))
+        return _Resp()
+
+    store.session.get = lambda url, timeout=10: _Resp()  # type: ignore
+    store.session.put = _fake_put  # type: ignore
+
+    asyncio.run(store.ensure_collections())
+
+    index_calls = [
+        body.get("field_name")
+        for (url, body, _timeout) in calls
+        if isinstance(url, str) and url.endswith("/collections/memory_text/index")
+    ]
+    assert "metadata.tenant_id" in index_calls
+    assert "metadata.user_id" in index_calls
+    assert "metadata.timestamp" in index_calls
+    assert "published" in index_calls
+
+
+def test_ensure_collections_skips_existing_payload_indexes(monkeypatch):
+    settings: Dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": 6333,
+        "collections": {"text": "memory_text"},
+        "embedding": {"dim": 3},
+    }
+    store = QdrantStore(settings)
+
+    calls = []
+
+    class _GetResp:
+        status_code = 200
+        def json(self):
+            return {
+                "result": {
+                    "payload_schema": {
+                        "metadata.tenant_id": {"data_type": "keyword"},
+                        "metadata.user_id": {"data_type": "keyword"},
+                        "metadata.timestamp": {"data_type": "float"},
+                        "published": {"data_type": "bool"},
+                    }
+                }
+            }
+
+    class _PutResp:
+        status_code = 200
+
+    def _fake_put(url, json, timeout=10):  # type: ignore[no-untyped-def]
+        calls.append((url, json, timeout))
+        return _PutResp()
+
+    store.session.get = lambda url, timeout=10: _GetResp()  # type: ignore
+    store.session.put = _fake_put  # type: ignore
+
+    asyncio.run(store.ensure_collections())
+
+    index_calls = {
+        body.get("field_name")
+        for (url, body, _timeout) in calls
+        if isinstance(url, str) and url.endswith("/collections/memory_text/index")
+    }
+    assert "metadata.tenant_id" not in index_calls
+    assert "metadata.user_id" not in index_calls
+    assert "metadata.timestamp" not in index_calls
+    assert "published" not in index_calls
+    assert "metadata.memory_domain" in index_calls
 
 
 def test_only_text_compat(monkeypatch):

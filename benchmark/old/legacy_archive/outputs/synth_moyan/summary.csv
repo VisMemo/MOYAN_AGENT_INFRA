@@ -1,8 +1,0 @@
-benchmark,adapter,metric,value
-Synthetic_L3_L5,moyan_live,exact_match,0.0
-Synthetic_L3_L5,moyan_live,f1,0.0
-Synthetic_L3_L5,moyan_live,precision,0.0
-Synthetic_L3_L5,moyan_live,recall,0.0
-Synthetic_L3_L5,moyan_live,has_answer,0.0
-Synthetic_L3_L5,moyan_live,support_recall,1.0
-Synthetic_L3_L5,moyan_live,latency_ms,13.613541999802692
