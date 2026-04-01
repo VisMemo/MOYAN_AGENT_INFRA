@@ -1,0 +1,8 @@
+benchmark,adapter,metric,value
+LoCoMo_System_QA,moyan_memory_qa,has_answer,1.0
+LoCoMo_System_QA,moyan_memory_qa,latency_ms,2792.1455933249003
+LoCoMo_System_QA,moyan_memory_qa,j_completeness_mean,6.164149043303122
+LoCoMo_System_QA,moyan_memory_qa,j_factuality_mean,6.557905337361531
+LoCoMo_System_QA,moyan_memory_qa,j_overall_mean,7.6377643504531925
+LoCoMo_System_QA,moyan_memory_qa,j_reasoning_mean,8.55840886203424
+LoCoMo_System_QA,moyan_memory_qa,j_temporality_mean,9.670694864048338

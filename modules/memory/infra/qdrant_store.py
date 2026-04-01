@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from typing import List, Any, Dict
 import asyncio
-import concurrent.futures
-import httpx
 import requests
 import hashlib
 import logging
@@ -42,7 +40,6 @@ class QdrantStore:
         )
         self.session = requests.Session()
         self._session_lock = threading.Lock()
-        self._async_client: httpx.AsyncClient | None = None
         # Never use environment proxies for local Qdrant by default. Proxying localhost is a common source
         # of "writes succeeded but points_count is 0" confusion (writes go to a proxy/other endpoint).
         try:
@@ -52,13 +49,6 @@ class QdrantStore:
         self._closed: bool = False
         if self.api_key:
             self.session.headers.update({"api-key": self.api_key})
-        transport_cfg = self.settings.get("transport") or {}
-        if not isinstance(transport_cfg, dict):
-            transport_cfg = {}
-        self._use_async_http = bool(transport_cfg.get("use_async_http", False))
-        self._http_timeout_s = float(transport_cfg.get("timeout_seconds") or 15.0)
-        self._http_max_connections = int(transport_cfg.get("max_connections") or 128)
-        self._http_max_keepalive_connections = int(transport_cfg.get("max_keepalive_connections") or 32)
         # Build embedding functions (text + multi-modal slots)
         emb_cfg = self.settings.get("embedding", {}) or {}
         # Validate embedding/collections coherence (fail-fast for explicit dims)
@@ -101,7 +91,7 @@ class QdrantStore:
             self._mod_weights = {}
 
     def _request_sync(self, method: str, url: str, **kwargs: Any) -> requests.Response:
-        """Legacy sync HTTP request guarded by a session lock."""
+        """Sync HTTP request guarded by a session lock (requests.Session is not thread-safe)."""
         with self._session_lock:
             fn = getattr(self.session, method.lower(), None)
             if not callable(fn):
@@ -111,40 +101,7 @@ class QdrantStore:
                 raise AttributeError(f"qdrant_session_missing_method: {method.lower()}")
             return fn(url, **kwargs)
 
-    def _session_has_runtime_overrides(self) -> bool:
-        """Detect monkeypatched requests.Session methods and honor those overrides."""
-        try:
-            if not isinstance(self.session, requests.Session):
-                return True
-            session_dict = getattr(self.session, "__dict__", {})
-            for name in ("request", "get", "post", "put", "delete", "patch"):
-                if name in session_dict:
-                    return True
-        except Exception:
-            return False
-        return False
-
-    def _get_async_client(self) -> httpx.AsyncClient:
-        if self._async_client is None:
-            headers: Dict[str, str] = {}
-            if self.api_key:
-                headers["api-key"] = str(self.api_key)
-            self._async_client = httpx.AsyncClient(
-                trust_env=False,
-                headers=headers,
-                timeout=httpx.Timeout(self._http_timeout_s),
-                limits=httpx.Limits(
-                    max_connections=max(1, self._http_max_connections),
-                    max_keepalive_connections=max(1, self._http_max_keepalive_connections),
-                ),
-            )
-        return self._async_client
-
-    async def _request(self, method: str, url: str, **kwargs: Any) -> Any:
-        # True async concurrent path (default). Fall back to sync+lock when tests/runtime override session methods.
-        if self._use_async_http and not self._session_has_runtime_overrides():
-            client = self._get_async_client()
-            return await client.request(method.upper(), url, **kwargs)
+    async def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         return await asyncio.to_thread(self._request_sync, method, url, **kwargs)
 
     # ---- Lifecycle management ----
@@ -153,21 +110,6 @@ class QdrantStore:
         if getattr(self, "_closed", False):
             return
         try:
-            aclient = self._async_client
-            self._async_client = None
-            if aclient is not None:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    try:
-                        asyncio.run(aclient.aclose())
-                    except Exception:
-                        pass
-                else:
-                    try:
-                        loop.create_task(aclient.aclose())
-                    except Exception:
-                        pass
             try:
                 self.session.close()
             except Exception:
@@ -607,14 +549,7 @@ class QdrantStore:
                     ) from e
         return None
 
-    async def search_vectors(
-        self,
-        query: str,
-        filters: Dict[str, Any],
-        topk: int,
-        threshold: float | None = None,
-        query_vector: List[float] | None = None,
-    ) -> List[Dict[str, Any]]:
+    async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:
         """Search across modality-specific collections and merge results.
 
         - If filters.modality is provided, only those modalities are queried; otherwise defaults to ['text'].
@@ -634,8 +569,6 @@ class QdrantStore:
         async def _vec_for(mod: str) -> List[float]:
             try:
                 if mod == "text":
-                    if isinstance(query_vector, list) and query_vector:
-                        return list(query_vector)
                     return await asyncio.to_thread(self.embed_text, query)
                 if mod == "image":
                     return await asyncio.to_thread(self.embed_image, query)
@@ -1138,7 +1071,7 @@ class QdrantStore:
                 body = {"payload": payload, "points": chunk}
                 try:
                     resp = await self._request("POST", url, json=body, timeout=10)
-                    if int(getattr(resp, "status_code", 500)) < 400:
+                    if resp.ok:
                         updated += len(chunk)
                     else:
                         self._logger.warning("qdrant.set_published failed: %s %s", resp.status_code, resp.text[:200])
@@ -1160,7 +1093,7 @@ class QdrantStore:
             body = {"payload": payload, "filter": filters}
             try:
                 resp = await self._request("POST", url, json=body, timeout=10)
-                if int(getattr(resp, "status_code", 500)) < 400:
+                if resp.ok:
                     updated += 1
                 else:
                     self._logger.warning("qdrant.set_payload_by_filter failed: %s %s", resp.status_code, resp.text[:200])
@@ -1211,82 +1144,6 @@ class QdrantStore:
         except Exception:
             return {"status": "unknown", "endpoint": self.base}
 
-    def _payload_index_field_schemas(self) -> Dict[str, str]:
-        # Keep this list in sync with _build_filter usage.
-        return {
-            "metadata.tenant_id": "keyword",
-            "metadata.user_id": "keyword",
-            "metadata.memory_domain": "keyword",
-            "metadata.memory_scope": "keyword",
-            "metadata.run_id": "keyword",
-            "metadata.source": "keyword",
-            "metadata.character_id": "keyword",
-            "metadata.clip_id": "keyword",
-            "metadata.agent_persona": "keyword",
-            "metadata.session_id": "keyword",
-            "metadata.invoked_by": "keyword",
-            "metadata.memory_about": "keyword",
-            "metadata.topic_path": "keyword",
-            "metadata.tags": "keyword",
-            "metadata.keywords": "keyword",
-            "metadata.time_bucket": "keyword",
-            "metadata.tags_vocab_version": "keyword",
-            "metadata.api_key_id": "keyword",
-            "metadata.node_id": "keyword",
-            "metadata.timestamp": "float",
-            "published": "bool",
-            "modality": "keyword",
-            "kind": "keyword",
-        }
-
-    def _get_collection_payload_schema_sync(self, coll: str) -> Dict[str, Any]:
-        url = f"{self.base}/collections/{coll}"
-        timeout_s = max(10.0, float(self._http_timeout_s or 15.0))
-        try:
-            resp = self._request_sync("GET", url, timeout=timeout_s)
-        except Exception as exc:
-            self._logger.warning(
-                "qdrant.ensure_payload_indexes inspect error: collection=%s error=%s",
-                coll,
-                str(exc)[:200],
-            )
-            return {}
-        if int(getattr(resp, "status_code", 500)) >= 400:
-            self._logger.warning(
-                "qdrant.ensure_payload_indexes inspect failed: collection=%s status=%s",
-                coll,
-                getattr(resp, "status_code", "unknown"),
-            )
-            return {}
-        try:
-            data = resp.json()
-        except Exception as exc:
-            self._logger.warning(
-                "qdrant.ensure_payload_indexes inspect decode error: collection=%s error=%s",
-                coll,
-                str(exc)[:200],
-            )
-            return {}
-        result = data.get("result") if isinstance(data, dict) else None
-        schema = (result or {}).get("payload_schema") if isinstance(result, dict) else None
-        return schema if isinstance(schema, dict) else {}
-
-    def _payload_index_exists(self, payload_schema: Dict[str, Any], field_name: str, field_schema: str) -> bool:
-        if not isinstance(payload_schema, dict):
-            return False
-        existing = payload_schema.get(field_name)
-        if not isinstance(existing, dict):
-            return False
-        existing_type = str(existing.get("data_type") or existing.get("type") or "").strip().lower()
-        if not existing_type:
-            return False
-        aliases = {
-            "boolean": "bool",
-        }
-        normalized_existing = aliases.get(existing_type, existing_type)
-        normalized_expected = aliases.get(str(field_schema).strip().lower(), str(field_schema).strip().lower())
-        return normalized_existing == normalized_expected
-
     def _ensure_collections_sync(self) -> None:
         """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""
         def _create(coll: str, size: int, distance: str) -> None:
@@ -1299,64 +1156,6 @@ class QdrantStore:
             # 200 ok or 409 already exists (qdrant returns 200 for idempotent create)
             if r.status_code >= 400 and r.status_code != 409:
                 raise RuntimeError(f"qdrant create collection {coll} failed: {r.status_code}")
-
-        def _ensure_payload_indexes(coll: str) -> None:
-            field_schemas = self._payload_index_field_schemas()
-            index_url = f"{self.base}/collections/{coll}/index"
-            payload_schema = self._get_collection_payload_schema_sync(coll)
-            index_timeout_s = max(30.0, float(self._http_timeout_s or 15.0))
-            skipped = 0
-            missing_fields: List[tuple[str, str]] = []
-            for field_name, field_schema in field_schemas.items():
-                if self._payload_index_exists(payload_schema, field_name, field_schema):
-                    skipped += 1
-                else:
-                    missing_fields.append((field_name, field_schema))
-
-            def _create_index(field_name: str, field_schema: str) -> tuple[str, str, requests.Response]:
-                body = {"field_name": field_name, "field_schema": field_schema}
-                if self._session_has_runtime_overrides():
-                    response = self._request_sync("PUT", index_url, json=body, timeout=index_timeout_s)
-                    return field_name, field_schema, response
-                with requests.Session() as session:
-                    try:
-                        session.trust_env = False
-                    except Exception:
-                        pass
-                    if self.api_key:
-                        session.headers.update({"api-key": self.api_key})
-                    response = session.put(index_url, json=body, timeout=index_timeout_s)
-                    return field_name, field_schema, response
-
-            created = 0
-            if self._session_has_runtime_overrides() or len(missing_fields) <= 1:
-                results = [_create_index(field_name, field_schema) for field_name, field_schema in missing_fields]
-            else:
-                try:
-                    max_workers = int(os.getenv("MEMORY_QDRANT_PAYLOAD_INDEX_CONCURRENCY", "4") or 4)
-                except Exception:
-                    max_workers = 4
-                max_workers = max(1, min(max_workers, len(missing_fields)))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = [
-                        executor.submit(_create_index, field_name, field_schema)
-                        for field_name, field_schema in missing_fields
-                    ]
-                    results = [future.result() for future in concurrent.futures.as_completed(futures)]
-
-            for field_name, field_schema, r in results:
-                if r.status_code >= 400 and r.status_code != 409:
-                    raise RuntimeError(
-                        f"qdrant create payload index failed: collection={coll} field={field_name} status={r.status_code}"
-                    )
-                created += 1
-                payload_schema[field_name] = {"data_type": field_schema}
-            self._logger.info(
-                "qdrant.ensure_payload_indexes: collection=%s created=%d skipped=%d",
-                coll,
-                created,
-                skipped,
-            )
 
         emb = self.settings.get("embedding", {}) or {}
         txt_dim = int(emb.get("dim") or 768)
@@ -1378,14 +1177,6 @@ class QdrantStore:
         face_dim = int(((emb.get("face") or {}).get("dim") or 512))
         if self.collections.get("face"):
             _create(self.collections["face"], face_dim, dist)
-
-        seen: set[str] = set()
-        for collection_name in self.collections.values():
-            coll = str(collection_name or "").strip()
-            if not coll or coll in seen:
-                continue
-            seen.add(coll)
-            _ensure_payload_indexes(coll)
 
     async def ensure_collections(self) -> None:
         """Ensure required collections (text/image/audio/clip_image/face) exist with configured dims."""

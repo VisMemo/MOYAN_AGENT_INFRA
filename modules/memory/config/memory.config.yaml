@@ -39,8 +39,6 @@ memory:
       modality_weights:
         text: 1.0
         clip_image: 0.85
-    transport:
-      use_async_http: false  # 默认关闭，按灰度/压测结果显式开启
 
   # ---- Graph store (Neo4j) ----
   # 说明：图数据库配置，用于实体/事件/关系查询与邻域展开。
@@ -89,7 +87,7 @@ memory:
     # 知识抽取 LLM（用于 TKG 知识抽取）
     extract:
       provider: openrouter
-      model: google/gemini-2.5-flash
+      model: google/gemini-2.5-flash  # gemini-2.5-flash via OpenRouter
     # QA 回答生成 LLM
     qa:
       provider: dashscope
@@ -98,10 +96,6 @@ memory:
     judge:
       provider: openrouter
       model: openai/gpt-4o-mini
-    # Reranker LLM（可选；用于 retrieval dialog_v2 的模型重排）
-    reranker:
-      provider: dashscope
-      model: qwen3-rerank
     # Agentic 路由 LLM（Layer 2：工具路由，不生成自然语言答案）
     agentic_router:
       provider: openrouter
@@ -178,8 +172,8 @@ memory:
       aggregation: max            # 预留：多变体得分聚合策略：max|sum|mean
     ann:
       default_topk: 10               # ANN 召回候选数量（seed topk），不是高层 API 的返回 topk
-      threshold: null                 # 向量召回阈值（null 表示不启用阈值过滤）
-      relax_threshold_on_empty: false # 阈值导致空命中时是否回退无阈值
+      threshold: 0.1                  # 向量召回阈值（混合库粗筛后最佳）
+      relax_threshold_on_empty: true # 阈值导致空命中时允许回退无阈值
       # 默认模态（未在 filters.modality 指定时生效）
       # - 设置 default_modalities: [text, image, audio] 显式指定
       # - 或设置 default_all_modalities: true 使用全部模态
@@ -192,10 +186,10 @@ memory:
       lexical_topn: 50
       normalize_scores: true
     scoping:
-      default_scope: global            # 默认作用域：session|domain|user|global
+      default_scope: domain            # 默认作用域：session|domain|user
       user_match_mode: any             # user_id 匹配模式：any|all
       require_user: false              # 是否强制需要 user_id（true 时无 user 直接空结果）
-      fallback_order: []               # 回退顺序（空表示不做 scope 回退）
+      fallback_order: [session, domain, user]         # 回退顺序，可按需调整
     graph:
       expand: true                      # 是否进行图邻域展开
       max_hops: 2                       # 展开跳数（可按需求调整）
@@ -225,35 +219,6 @@ memory:
       domain_boost: 0.15                 # memory_domain 加分（保持）
       session_boost: 0.0                 # run_id 加分（保持）
       # 说明：如需长期调整，请以此处为唯一正式配置来源；实验参数请记录到 config/experiments/
-    dialog_v2:
-      ranking:
-        rrf_k: 60
-        weights:
-          event_vec: 0.6
-          vec: 0.6
-          knowledge: 0.9
-          entity: 0.15
-          time: 0.15
-          match: 1.0
-          recency: 0.0
-          signal: 0.0
-          score_blend_alpha: 0.7
-      reranker:
-        enabled: false                 # dialog_v2 是否启用 reranker（默认关闭，按实验显式开启）
-        engine: native                   # noop | native | llm
-        llm_kind: reranker               # 选择 memory.llm.<kind> 作为 reranker 模型来源
-        stage: preselect                 # preselect | final_only；preselect 推荐在 union 粗排后、selected50 截断前介入
-        score_mode: rerank_only          # base_only | rerank_only | fused；仅对 stage=preselect 生效
-        rerank_pool_size: 80             # 从 union 粗排中送入 reranker 的候选数
-        weight_base: 0.25                # 原始粗排分数权重
-        weight_rerank: 0.75              # 原生 reranker 分数权重
-        instruct: "Given a user query, rank the passages by how directly they help answer the query."
-        weight_type: 0.1                 # 证据类型偏置权重
-        type_bias:
-          fact: 0.15
-          reference: 0.10
-          event: 0.0
-          unknown: 0.0
 
   # ---- Events ----
   # 说明：是否在写入后发布 memory_ready 事件

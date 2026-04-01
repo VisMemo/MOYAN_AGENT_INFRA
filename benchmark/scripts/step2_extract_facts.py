@@ -18,20 +18,13 @@ import argparse
 import json
 import os
 import re
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
 
-try:
-    from benchmark.scripts.schema import FactItem, factitem_from_dict
-except ModuleNotFoundError:
-    _REPO_ROOT = Path(__file__).resolve().parents[2]
-    if str(_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(_REPO_ROOT))
-    from benchmark.scripts.schema import FactItem, factitem_from_dict
+from schema import FactItem, factitem_from_dict
 
 
 def _load_locomo_samples(path: Path) -> List[Dict[str, Any]]:

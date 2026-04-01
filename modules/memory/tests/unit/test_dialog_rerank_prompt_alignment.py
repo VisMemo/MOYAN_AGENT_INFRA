@@ -10,22 +10,10 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-def _read_benchmark_file(*relative_paths: str) -> str:
-    root = _repo_root()
-    for rel in relative_paths:
-        path = root / rel
-        if path.exists():
-            return path.read_text(encoding="utf-8")
-    raise FileNotFoundError(f"benchmark prompt source not found in any of: {relative_paths}")
-
-
 def _extract_benchmark_prompt() -> str:
-    text = _read_benchmark_file(
-        "benchmark/shared/adapters/rerank_service.py",
-        "benchmark/adapters/rerank_service.py",
-    )
+    text = (_repo_root() / "benchmark" / "adapters" / "rerank_service.py").read_text(encoding="utf-8")
     m = re.search(r'RERANK_PROMPT\s*=\s*\"\"\"(.*?)\"\"\"', text, re.S)
-    assert m, "RERANK_PROMPT not found in benchmark/shared/adapters/rerank_service.py"
+    assert m, "RERANK_PROMPT not found in benchmark/adapters/rerank_service.py"
     return m.group(1)
 
 

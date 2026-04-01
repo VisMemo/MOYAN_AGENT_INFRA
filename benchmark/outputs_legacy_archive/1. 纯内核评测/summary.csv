@@ -1,0 +1,5 @@
+benchmark,adapter,metric,value
+LoCoMo_Kernel_Eval,moyan_kernel,has_answer,1.0
+LoCoMo_Kernel_Eval,moyan_kernel,retrieval_success,0.0
+LoCoMo_Kernel_Eval,moyan_kernel,candidates_count,0.0
+LoCoMo_Kernel_Eval,moyan_kernel,latency_ms,24.686653048967383

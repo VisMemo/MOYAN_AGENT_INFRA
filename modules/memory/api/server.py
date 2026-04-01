@@ -40,7 +40,6 @@ from modules.memory.application.config import (
     load_memory_config,
     get_ann_settings,
     get_api_topk_defaults,
-    get_dialog_v2_ranking_settings,
     get_ingest_executor_settings,
     resolve_lexical_hybrid_settings,
     get_graph_settings,
@@ -2241,27 +2240,20 @@ async def lifespan(app: FastAPI):
     - Never fail startup if this step errors; keep service responsive.
     """
     try:
-        enable_startup_ensure = str(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS", "false")).strip().lower()
-        if enable_startup_ensure in ("1", "true", "yes", "on"):
+        svc_local: Optional[MemoryService] = _svc
+        override = _resolve_override("svc")
+        if svc_local is None and isinstance(override, MemoryService):
+            svc_local = override
+        if svc_local is not None and hasattr(svc_local, "vectors") and hasattr(svc_local.vectors, "ensure_collections"):
+            # QdrantStore.ensure_collections() uses blocking HTTP calls; never block the event loop on startup.
+            timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "2.0") or 2.0)
+
             async def _ensure_in_background() -> None:
                 try:
-                    svc_local: Optional[MemoryService] = _svc
-                    override = _resolve_override("svc")
-                    if svc_local is None and isinstance(override, MemoryService):
-                        svc_local = override
-                    if svc_local is None:
-                        svc_local = await asyncio.to_thread(_get_svc)
-                    vectors = getattr(svc_local, "vectors", None)
-                    if vectors is None or not hasattr(vectors, "ensure_collections"):
-                        return
-                    timeout_s = float(os.getenv("MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S", "120.0") or 120.0)
-                    ensure_coro = vectors.ensure_collections()  # type: ignore[attr-defined]
-                    if timeout_s > 0:
-                        await asyncio.wait_for(ensure_coro, timeout=timeout_s)
-                    else:
-                        await ensure_coro
+                    await asyncio.wait_for(svc_local.vectors.ensure_collections(), timeout=timeout_s)  # type: ignore[attr-defined]
                 except Exception:
-                    logger.warning("memory.startup.ensure_collections failed", exc_info=True)
+                    # Best-effort; keep startup responsive.
+                    return
 
             asyncio.create_task(_ensure_in_background())
     except Exception:
@@ -2468,14 +2460,9 @@ class RetrievalDialogBody(BaseModel):
     rrf_k: Optional[int] = None
     qa_evidence_cap_l2: Optional[int] = None
     qa_evidence_cap_l4: Optional[int] = None
-    enable_event_route: Optional[bool] = None
-    enable_evidence_route: Optional[bool] = None
-    enable_knowledge_route: Optional[bool] = None
     enable_entity_route: Optional[bool] = None
     enable_time_route: Optional[bool] = None
     dialog_v2_weights: Optional[Dict[str, float]] = None
-    dialog_v2_reranker: Optional[Dict[str, Any]] = None
-    dialog_v2_test_ablation: Optional[Dict[str, Any]] = None
 
 
 class TopicTimelineBody(BaseModel):
@@ -2852,7 +2839,6 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             )
         )
     try:
-        dialog_v2_ranking = get_dialog_v2_ranking_settings(cfg)
         retrieval_kwargs: Dict[str, Any] = {
             "tenant_id": str(tenant_id),
             "user_tokens": list(user_tokens),
@@ -2874,8 +2860,6 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             "request_id": _request_id_from_request(request),
             "trace_id": str(request.headers.get("X-Trace-ID") or "").strip() or None,
             "byok_route": llm_route,
-            "rrf_k": int(dialog_v2_ranking.get("rrf_k") or 60),
-            "dialog_v2_weights": dict(dialog_v2_ranking.get("weights") or {}),
         }
         if body.candidate_k is not None:
             retrieval_kwargs["candidate_k"] = int(body.candidate_k)
@@ -2891,22 +2875,12 @@ async def retrieval_dialog_v2(body: RetrievalDialogBody, request: Request):
             retrieval_kwargs["qa_evidence_cap_l2"] = int(body.qa_evidence_cap_l2)
         if body.qa_evidence_cap_l4 is not None:
             retrieval_kwargs["qa_evidence_cap_l4"] = int(body.qa_evidence_cap_l4)
-        if body.enable_event_route is not None:
-            retrieval_kwargs["enable_event_route"] = bool(body.enable_event_route)
-        if body.enable_evidence_route is not None:
-            retrieval_kwargs["enable_evidence_route"] = bool(body.enable_evidence_route)
-        if body.enable_knowledge_route is not None:
-            retrieval_kwargs["enable_knowledge_route"] = bool(body.enable_knowledge_route)
         if body.enable_entity_route is not None:
             retrieval_kwargs["enable_entity_route"] = bool(body.enable_entity_route)
         if body.enable_time_route is not None:
             retrieval_kwargs["enable_time_route"] = bool(body.enable_time_route)
         if isinstance(body.dialog_v2_weights, dict):
             retrieval_kwargs["dialog_v2_weights"] = dict(body.dialog_v2_weights)
-        if isinstance(body.dialog_v2_reranker, dict):
-            retrieval_kwargs["dialog_v2_reranker"] = dict(body.dialog_v2_reranker)
-        if isinstance(body.dialog_v2_test_ablation, dict):
-            retrieval_kwargs["dialog_v2_test_ablation"] = dict(body.dialog_v2_test_ablation)
 
         res = await asyncio.wait_for(
             retrieval(

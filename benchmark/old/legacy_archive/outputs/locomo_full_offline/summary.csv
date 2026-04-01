@@ -1,0 +1,8 @@
+benchmark,adapter,metric,value
+LoCoMo_Full_Offline,moyan_live,exact_match,0.0
+LoCoMo_Full_Offline,moyan_live,f1,0.021248025448919575
+LoCoMo_Full_Offline,moyan_live,precision,0.011432769233332748
+LoCoMo_Full_Offline,moyan_live,recall,0.2565214899011307
+LoCoMo_Full_Offline,moyan_live,has_answer,1.0
+LoCoMo_Full_Offline,moyan_live,support_recall,0.3095141436596107
+LoCoMo_Full_Offline,moyan_live,latency_ms,140.27601006812208

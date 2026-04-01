@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from modules.memory.application.config import get_dialog_v2_ranking_settings, load_memory_config
+from modules.memory.application.config import load_memory_config
 
 
 def test_hydra_loader_env_and_overrides(monkeypatch):
@@ -53,16 +53,3 @@ def test_api_topk_defaults_and_auth_coexist_in_loaded_config():
     api_hydra = (cfg_hydra.get("memory") or {}).get("api") or {}
     assert "topk_defaults" in api_hydra
     assert "auth" in api_hydra
-
-
-def test_dialog_v2_ranking_defaults_are_loadable():
-    cfg_plain = load_memory_config(use_hydra=False)
-    ranking_plain = get_dialog_v2_ranking_settings(cfg_plain)
-    assert ranking_plain["rrf_k"] == 60
-    assert ranking_plain["weights"]["knowledge"] == 0.9
-    assert ranking_plain["weights"]["score_blend_alpha"] == 0.7
-    assert ranking_plain["weights"]["recency"] == 0.0
-
-    cfg_hydra = load_memory_config(use_hydra=True, overrides=None)
-    ranking_hydra = get_dialog_v2_ranking_settings(cfg_hydra)
-    assert ranking_hydra == ranking_plain

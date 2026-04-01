@@ -4,11 +4,9 @@ from modules.memory.infra.vector_store_router import VectorStoreRouter
 
 
 class _FakeQdrant:
-    def __init__(self, exists_result, *, embed_result=None):
+    def __init__(self, exists_result):
         self.exists_result = exists_result
         self.called = 0
-        self.embed_calls = 0
-        self.embed_result = list(embed_result or [0.1, 0.2, 0.3])
 
     async def tenant_exists(self, tenant_id: str):
         self.called += 1
@@ -18,10 +16,6 @@ class _FakeQdrant:
 
     async def search_vectors(self, query, filters, topk, threshold=None):
         return [{"id": "q1"}]
-
-    def embed_text(self, query):
-        self.embed_calls += 1
-        return list(self.embed_result)
 
     async def fetch_text_corpus(self, filters, *, limit=500):
         return []
@@ -96,16 +90,3 @@ async def test_router_does_not_cache_milvus_route_on_probe_error():
     assert first[0]["id"] == "m1"
     assert second[0]["id"] == "q1"
     assert qdr.called == 2
-
-
-@pytest.mark.asyncio
-async def test_router_embed_query_uses_selected_backend():
-    qdr = _FakeQdrant(True, embed_result=[0.1, 0.2])
-    mil = _FakeMilvus(True, embed_result=[9.0, 9.1])
-    router = VectorStoreRouter(qdr, mil)
-
-    vec = await router.embed_query("hello", tenant_id="t1")
-
-    assert vec == [0.1, 0.2]
-    assert qdr.embed_calls == 1
-    assert mil.embed_calls == 0

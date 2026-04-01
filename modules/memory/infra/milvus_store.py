@@ -528,14 +528,7 @@ class MilvusStore:
             pass
         collection.insert(rows)
 
-    async def search_vectors(
-        self,
-        query: str,
-        filters: Dict[str, Any],
-        topk: int,
-        threshold: float | None = None,
-        query_vector: List[float] | None = None,
-    ) -> List[Dict[str, Any]]:
+    async def search_vectors(self, query: str, filters: Dict[str, Any], topk: int, threshold: float | None = None) -> List[Dict[str, Any]]:
         mods_req = []
         try:
             mods_req = list(filters.get("modality") or [])
@@ -547,8 +540,6 @@ class MilvusStore:
         async def _vec_for(mod: str) -> List[float]:
             try:
                 if mod == "text":
-                    if isinstance(query_vector, list) and query_vector:
-                        return list(query_vector)
                     return await asyncio.to_thread(self.embed_text, query)
                 if mod == "image":
                     return await asyncio.to_thread(self.embed_image, query)

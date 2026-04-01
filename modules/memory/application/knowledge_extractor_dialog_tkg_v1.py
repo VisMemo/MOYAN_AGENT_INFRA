@@ -3,7 +3,7 @@ from __future__ import annotations
 """Dialog TKG v1 knowledge extractor (benchmark-aligned).
 
 This module intentionally mirrors:
-- benchmark/archive/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt
+- benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt
 
 We keep the prompt here (not importing benchmark code) so that production usage does not depend on `benchmark/`.
 Tests assert prompt equality to prevent drift.
@@ -129,7 +129,7 @@ def build_dialogue_context(
 ) -> str:
     """Build a benchmark-compatible context block for the extractor prompt.
 
-    This mirrors benchmark/archive/v2/step2_extract_knowledge_tkg_v1.py::_build_context formatting:
+    This mirrors benchmark/v2/step2_extract_knowledge_tkg_v1.py::_build_context formatting:
     - multi-session header
     - per-session reference time normalization
     - optional image caption injection: `... [Image: <blip_caption>]`

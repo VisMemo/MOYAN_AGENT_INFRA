@@ -289,26 +289,6 @@ class MemoryService:
             "co_occurs",
         }
 
-    async def embed_query(self, query: str, *, tenant_id: Optional[str] = None) -> Optional[List[float]]:
-        embed_query = getattr(self.vectors, "embed_query", None)
-        if callable(embed_query):
-            try:
-                vec = await embed_query(str(query or ""), tenant_id=tenant_id)
-                if isinstance(vec, list) and vec:
-                    return list(vec)
-            except Exception:
-                return None
-        embed_text = getattr(self.vectors, "embed_text", None)
-        if not callable(embed_text):
-            return None
-        try:
-            vec = await asyncio.to_thread(embed_text, str(query or ""))
-        except Exception:
-            return None
-        if isinstance(vec, list) and vec:
-            return list(vec)
-        return None
-
     async def graph_upsert_v0(self, body: "GraphUpsertRequest") -> None:
         """Best-effort local Graph upsert entry (same surface as HTTP /graph/v0/upsert).
 
@@ -785,7 +765,6 @@ class MemoryService:
         threshold: Optional[float] = None,
         scope: Optional[str] = None,
         graph_params: Optional[Dict[str, Any]] = None,
-        query_vector: Optional[List[float]] = None,
     ) -> SearchResult:
         """ANN → graph neighborhood expansion → re-rank → hints.
 
@@ -1065,34 +1044,6 @@ class MemoryService:
         }
 
         # try cache per attempt, then query backend
-        async def _search_vectors_with_optional_query_vector(
-            q_text: str,
-            payload_filters: Dict[str, Any],
-            payload_topk: int,
-            payload_threshold: Optional[float],
-        ) -> List[Dict[str, Any]]:
-            if query_vector is not None:
-                try:
-                    return await self.vectors.search_vectors(
-                        q_text,
-                        payload_filters,
-                        payload_topk,
-                        payload_threshold,
-                        query_vector=query_vector,
-                    )
-                except TypeError as exc:
-                    # Backward compatibility for custom/fake vector stores used in tests.
-                    if "query_vector" not in str(exc):
-                        raise
-                    inc("query_vector_fallback_total", 1)
-                    inc("query_vector_fallback_service_total", 1)
-                    logging.getLogger(__name__).warning(
-                        "memory.search query_vector unsupported by vector store=%s; falling back to search without precomputed vector: %s",
-                        type(self.vectors).__name__,
-                        str(exc)[:200],
-                    )
-            return await self.vectors.search_vectors(q_text, payload_filters, payload_topk, payload_threshold)
-
         for sc, f in attempts:
             if self._search_cache_enabled:
                 key_try = self._search_cache_key(q, topk, f, expand_graph, graph_backend, threshold, scope=sc, graph_sig=gsig, weight_sig=weight_sig)
@@ -1116,11 +1067,11 @@ class MemoryService:
                 inc("search_cache_misses_total", 1)
             except Exception:
                 pass
-            vec_results = await _search_vectors_with_optional_query_vector(q, f, topk, threshold)
+            vec_results = await self.vectors.search_vectors(q, f, topk, threshold)
             # If config-default threshold filters everything out, retry without score_threshold.
             if (not vec_results) and threshold is not None and threshold_from_config and relax_threshold_on_empty:
                 try:
-                    vec_results = await _search_vectors_with_optional_query_vector(q, f, topk, None)
+                    vec_results = await self.vectors.search_vectors(q, f, topk, None)
                     trace_attempts.append(
                         {
                             "scope": sc,
@@ -1149,10 +1100,10 @@ class MemoryService:
                 f_fb["user_match"] = user_match
             if req_dom is not None:
                 f_fb["memory_domain"] = req_dom
-            vec_results = await _search_vectors_with_optional_query_vector(q, f_fb, topk, threshold)
+            vec_results = await self.vectors.search_vectors(q, f_fb, topk, threshold)
             if (not vec_results) and threshold is not None and threshold_from_config and relax_threshold_on_empty:
                 try:
-                    vec_results = await _search_vectors_with_optional_query_vector(q, f_fb, topk, None)
+                    vec_results = await self.vectors.search_vectors(q, f_fb, topk, None)
                     trace_attempts.append(
                         {
                             "scope": "session_fallback",

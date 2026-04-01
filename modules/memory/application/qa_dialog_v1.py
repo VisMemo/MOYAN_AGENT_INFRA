@@ -3,7 +3,7 @@ from __future__ import annotations
 """Dialog v1 QA generator (benchmark-aligned).
 
 This module intentionally mirrors:
-- benchmark/shared/adapters/moyan_memory_qa_adapter.py (QA_SYSTEM_PROMPT_GENERAL + user prompt formatting)
+- benchmark/adapters/moyan_memory_qa_adapter.py (QA_SYSTEM_PROMPT_GENERAL + user prompt formatting)
 
 We keep the prompt here (not importing benchmark code) so that production usage does not depend on `benchmark/`.
 Tests should assert prompt equality to prevent drift.

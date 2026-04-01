@@ -3,8 +3,8 @@ from __future__ import annotations
 """Dialog v1 rerank (benchmark-aligned).
 
 This module intentionally mirrors:
-- benchmark/shared/adapters/rerank_types.py
-- benchmark/shared/adapters/rerank_service.py
+- benchmark/adapters/rerank_types.py
+- benchmark/adapters/rerank_service.py
 
 We keep the prompt here (not importing benchmark code) so that production usage does not depend on `benchmark/`.
 Tests should assert prompt equality to prevent drift.
@@ -246,3 +246,4 @@ def build_llm_client_from_fn(fn: Callable[[str, str], str]) -> LLMClient:
             return str(fn(system_prompt, user_prompt))
 
     return _FnClient()
+

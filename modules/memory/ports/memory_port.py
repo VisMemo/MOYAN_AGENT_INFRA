@@ -30,9 +30,6 @@ class MemoryPort(Protocol):
     ) -> SearchResult:
         """ANN → graph neighborhood expansion → re-rank → hints."""
 
-    async def embed_query(self, query: str, *, tenant_id: Optional[str] = None) -> Optional[List[float]]:
-        """Compute a reusable query embedding through the store's public interface."""
-
     async def write(
         self,
         entries: List[MemoryEntry],

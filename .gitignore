@@ -66,17 +66,10 @@ modules/memory/config/runtime_overrides.json
 # Jupyter Notebook
 .ipynb_checkpoints
 
-# Runtime outputs and benchmark artifacts
+# Ingest outputs
 modules/memory/outputs/ingest_jobs.db
 modules/memory/outputs/
-modules/memory/config/parameter_optimization/outputs
 benchmark/outputs/
-benchmark/**/outputs/
-benchmark/**/outputs/**
-benchmark/archive/outputs_legacy_archive/
-benchmark/archive/outputs_legacy_archive/**
-benchmark/archive/**/outputs_old/
-benchmark/archive/**/outputs_old/**
 
 # pytest
 .pytest_cache/
@@ -96,10 +89,6 @@ dmypy.json
 *.pickle
 data/
 !benchmark/data/
-!benchmark/locomo/data/
-!benchmark/locomo/data/**
-!modules/memory/config/parameter_optimization/data/
-!modules/memory/config/parameter_optimization/data/**
 
 
 # Local scripts that shouldn't be committed

@@ -45,16 +45,6 @@ def test_formal_default_keys_match_hydra_mirror():
         "memory.search.rerank.user_boost",
         "memory.search.rerank.domain_boost",
         "memory.search.rerank.session_boost",
-        "memory.search.dialog_v2.ranking.rrf_k",
-        "memory.search.dialog_v2.ranking.weights.event_vec",
-        "memory.search.dialog_v2.ranking.weights.vec",
-        "memory.search.dialog_v2.ranking.weights.knowledge",
-        "memory.search.dialog_v2.ranking.weights.entity",
-        "memory.search.dialog_v2.ranking.weights.time",
-        "memory.search.dialog_v2.ranking.weights.match",
-        "memory.search.dialog_v2.ranking.weights.recency",
-        "memory.search.dialog_v2.ranking.weights.signal",
-        "memory.search.dialog_v2.ranking.weights.score_blend_alpha",
     ]
 
     mismatches = []

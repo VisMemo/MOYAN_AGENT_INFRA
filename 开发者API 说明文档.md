@@ -699,21 +699,6 @@ Turn 契约（推荐）：
 | `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示 |
 | `time_hints` | `object \| null` | 否 | `null` | 时间提示 |
 | `client_meta` | `object \| null` | 否 | `null` | `llm_mode/llm_provider/llm_model/llm_api_key/llm_base_url` |
-| `candidate_k` | `number \| null` | 否 | `50` | 候选 union 大小（dialog_v2 内部粗召回上限） |
-| `seed_topn` | `number \| null` | 否 | `15` | 送入 explain / QA 的前置种子数 |
-| `e_vec_oversample` | `number \| null` | 否 | `3` | utterance 向量路由 oversample 倍数 |
-| `graph_cap` | `number \| null` | 否 | `5` | explain 扩展时参与图信号的 seed 数上限 |
-| `rrf_k` | `number \| null` | 否 | `90` | RRF 融合常数 |
-| `qa_evidence_cap_l2` | `number \| null` | 否 | `12` | QA 二级证据上限 |
-| `qa_evidence_cap_l4` | `number \| null` | 否 | `12` | QA 四级证据上限 |
-| `enable_event_route` | `boolean \| null` | 否 | `true` | 是否启用 `event_search_event_vec` 路由 |
-| `enable_evidence_route` | `boolean \| null` | 否 | `true` | 是否启用 `event_search_utterance_vec` 路由 |
-| `enable_knowledge_route` | `boolean \| null` | 否 | `true` | 是否启用 `fact_search` 路由 |
-| `enable_entity_route` | `boolean \| null` | 否 | `true` | 是否启用 `entity_route` |
-| `enable_time_route` | `boolean \| null` | 否 | `true` | 是否启用 `time_route` |
-| `dialog_v2_weights` | `object \| null` | 否 | `null` | 覆盖各路融合权重（如 `event_vec/vec/knowledge/entity/time/recency/signal`） |
-| `dialog_v2_reranker` | `object \| null` | 否 | `null` | 覆盖 reranker 配置（如 `enabled/engine/stage/score_mode/rerank_pool_size/...`） |
-| `dialog_v2_test_ablation` | `object \| null` | 否 | `null` | 仅实验使用；用于关闭指定 route / signal / backlink |
 
 - Response（摘要）：
 
@@ -744,44 +729,13 @@ Turn 契约（推荐）：
 - `text`：证据文本（短摘要或原句片段）。
 - `timestamp`：证据时间（ISO 字符串）。
 - `_base_score`：主路召回得分（未开启时可能为 `null`）。
-- `_preselect_score`：rerank / final score 之前的粗排分。
-- `_match_fidelity_score`：query-candidate fidelity 打分。
 - `_recency_score`：时间新鲜度加权（未开启时可能为 `null`）。
-- `_rerank_score`：若启用 reranker，则为 reranker 归一化得分。
-- `_multi_bonus`：多路命中统计项（当前仅调试使用）。
+- `_multi_bonus`：多路命中加成（0~4）。
 - `sources`：命中的路由集合（如 `["graph","vec","knowledge"]`）。
-- `route_scores`：各路得分明细 `{event_vec, vec, knowledge, entity, time}`。
-- `evaluation_event_ids`：评测口径下与该证据关联的逻辑事件 ID 列表。
+- `route_scores`：各路得分明细 `{graph, vec, knowledge, entity, time}`。
 - `tkg_explain`：当 `tkg_explain=true` 时返回图解释 bundle（含 `event/entities/places/timeslices/evidences/utterances/knowledge`）。
 - `unmapped_to_event`：仅“未映射证据”返回 `true`。
 - `evidence_id`/`utterance_id`：未映射证据的原始索引 ID（可回放）。
-
-`debug=true` 时的补充字段：
-- `evaluation_evidence`：按 benchmark 评测口径归一后的逻辑事件 ID 列表。
-- `debug.plan.route_toggles`：本次请求实际启用的 route 开关。
-- `debug.plan.reranker`：reranker 是否启用、是否生效、stage、score_mode、latency 等。
-- `debug.candidate_stats` / `debug.candidate_details`：候选 union、selection、rerank pool 和每个 candidate 的细粒度调试信息；仅供实验与排障使用，不承诺稳定。
-
-`dialog_v2_test_ablation` 结构（实验接口，行为可能调整）：
-
-```json
-{
-  "disabled_routes": ["event", "knowledge"],
-  "disabled_backlinks": ["event"],
-  "disabled_signals": ["graph_signal", "recency"],
-  "source_native_only": false
-}
-```
-
-语义说明：
-- `disabled_routes`：完全关闭对应 route 的执行。当前允许值：`event / evidence / knowledge / entity / time`。
-- `disabled_backlinks`：关闭“证据回链 Event”的路径。当前仅 `event` 有实际效果，会同时关闭 `tkg_explain`/`graph_signal`。
-- `disabled_signals`：关闭对应打分信号。当前允许值：`event / evidence / knowledge / entity / time / recency / timestamp / graph_signal`。
-- `source_native_only`：保留 source-native candidate，不再强制把 utterance / fact 命中映射回逻辑事件。
-
-稳定性说明：
-- 推荐正式流量使用 `strategy=dialog_v2`。
-- `strategy=dialog_v2_test`、`dialog_v2_test_ablation` 与 `dialog_v2_reranker` 主要面向 benchmark / 实验，不建议作为对外稳定契约依赖。
 
 BYOK 行为（基于 `client_meta`）：
 - 如果 `client_meta.llm_*` 能解析出 LLM 配置（`llm_provider/llm_model/llm_api_key`），本次请求优先使用该配置（视为 BYOK 路径），`llm_mode` 仅作来源标记。
@@ -1030,24 +984,6 @@ POST body（`ModalityWeightsBody`）：
 - `POST /admin/ensure_collections`：确保 Qdrant collections 存在（**可能需要签名**）
 - `POST /admin/run_ttl`：立即跑一次 TTL 清理（**可能需要签名**）
 - `POST /admin/decay_edges`：衰减图边权重（注意：当前实现未做 auth 强制；应只在可信网络调用）
-
-`POST /admin/ensure_collections` 补充说明：
-
-- 该接口除了确保 collection 存在，还会检查 Qdrant `payload_schema`，并为缺失字段补建 payload index。
-- 当前 payload index 补齐采用“受控并发建索引”策略；仅在显式执行 `ensure_collections()` 时生效，不会默认在每次服务启动时自动执行。
-- 默认行为是保守模式：
-  - `MEMORY_STARTUP_ENSURE_COLLECTIONS=false`
-  - 也就是服务启动后不会自动触发 schema / index 补齐
-- 显式启用方式有两种：
-  - 手工调用 `POST /admin/ensure_collections`
-  - 或在启动前设置环境变量 `MEMORY_STARTUP_ENSURE_COLLECTIONS=true`
-- 启动时自动执行若被开启，还可通过以下环境变量控制：
-  - `MEMORY_STARTUP_ENSURE_COLLECTIONS_TIMEOUT_S`：启动后台 ensure 的超时时间，默认 `120`
-  - `MEMORY_QDRANT_PAYLOAD_INDEX_CONCURRENCY`：payload index 建索引并发度，默认 `4`
-- 生产建议：
-  - 默认保持 `MEMORY_STARTUP_ENSURE_COLLECTIONS=false`
-  - 在 schema 变更、首次部署、或补索引场景下，由运维手工调用 `/admin/ensure_collections`
-  - 避免把 schema migration 与每次服务重启强绑定
 
 ### 5.21 Graph-first（Typed TKG Graph）
 
@@ -2086,24 +2022,8 @@ Status 枚举（当前实现）：`RECEIVED`, `STAGE2_RUNNING`, `STAGE2_FAILED`,
 | `tkg_explain` | `boolean` | 否 | `true` | 是否返回/生成图谱解释链（若后端支持） |
 | `entity_hints` | `string[] \| null` | 否 | `null` | 实体提示（可用于提升召回/对齐） |
 | `time_hints` | `object \| null` | 否 | `null` | 时间提示（例如 `{"gte":"2025-01-01","lte":"2025-01-02"}`） |
-| `candidate_k` | `number \| null` | 否 | `50` | 候选 union 大小 |
-| `seed_topn` | `number \| null` | 否 | `15` | explain / QA 的前置种子数 |
-| `e_vec_oversample` | `number \| null` | 否 | `3` | utterance route oversample 倍数 |
-| `graph_cap` | `number \| null` | 否 | `5` | explain 图扩展参与上限 |
-| `rrf_k` | `number \| null` | 否 | `90` | RRF 融合常数 |
-| `qa_evidence_cap_l2` | `number \| null` | 否 | `12` | QA 二级证据上限 |
-| `qa_evidence_cap_l4` | `number \| null` | 否 | `12` | QA 四级证据上限 |
-| `enable_event_route` | `boolean \| null` | 否 | `true` | 是否启用 event vec 路由 |
-| `enable_evidence_route` | `boolean \| null` | 否 | `true` | 是否启用 utterance vec 路由 |
-| `enable_knowledge_route` | `boolean \| null` | 否 | `true` | 是否启用 fact vec 路由 |
-| `enable_entity_route` | `boolean \| null` | 否 | `true` | 是否启用 entity route |
-| `enable_time_route` | `boolean \| null` | 否 | `true` | 是否启用 time route |
-| `dialog_v2_weights` | `object \| null` | 否 | `null` | 覆盖路由融合权重 |
-| `dialog_v2_reranker` | `object \| null` | 否 | `null` | 覆盖 reranker 配置 |
-| `dialog_v2_test_ablation` | `object \| null` | 否 | `null` | 实验消融配置（仅 benchmark/实验使用） |
 
 - Response：返回 `usage` 字段（请求级聚合回执），`debug=true` 时可能附带 `usage.details`。
-- 若 `debug=true`，还可能返回 `evaluation_evidence`、`debug.plan.route_toggles`、`debug.plan.reranker`、`debug.candidate_details` 等实验调试字段；这些字段不属于稳定契约。
 
 示例：
 ```bash

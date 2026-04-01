@@ -10,22 +10,10 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-def _read_benchmark_file(*relative_paths: str) -> str:
-    root = _repo_root()
-    for rel in relative_paths:
-        path = root / rel
-        if path.exists():
-            return path.read_text(encoding="utf-8")
-    raise FileNotFoundError(f"benchmark prompt source not found in any of: {relative_paths}")
-
-
 def _extract_benchmark_prompt() -> str:
-    text = _read_benchmark_file(
-        "benchmark/shared/adapters/moyan_memory_qa_adapter.py",
-        "benchmark/adapters/moyan_memory_qa_adapter.py",
-    )
+    text = (_repo_root() / "benchmark" / "adapters" / "moyan_memory_qa_adapter.py").read_text(encoding="utf-8")
     m = re.search(r'QA_SYSTEM_PROMPT_GENERAL\s*=\s*\"\"\"(.*?)\"\"\"', text, re.S)
-    assert m, "QA_SYSTEM_PROMPT_GENERAL not found in benchmark/shared/adapters/moyan_memory_qa_adapter.py"
+    assert m, "QA_SYSTEM_PROMPT_GENERAL not found in benchmark/adapters/moyan_memory_qa_adapter.py"
     return m.group(1)
 
 

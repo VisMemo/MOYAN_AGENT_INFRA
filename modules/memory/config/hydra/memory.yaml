@@ -38,8 +38,6 @@
       modality_weights:
         text: 1.0
         clip_image: 0.85
-    transport:
-      use_async_http: false
 
   graph_store:
     kind: neo4j
@@ -54,9 +52,6 @@
     fallback: heuristic
 
   llm:
-    extract:
-      provider: openrouter
-      model: google/gemini-2.5-flash
     text:
       provider: glm
       model: glm-4.6
@@ -66,9 +61,6 @@
     judge:
       provider: openrouter
       model: openai/gpt-4o-mini
-    reranker:
-      provider: dashscope
-      model: qwen3-rerank
     agentic_router:
       provider: glm
       model: glm-4.6
@@ -133,7 +125,7 @@
     ann:
       default_topk: 10
       threshold: null
-      relax_threshold_on_empty: false
+      relax_threshold_on_empty: true
       default_modalities: [text, clip_image]
       default_all_modalities: false
     lexical_hybrid:
@@ -142,10 +134,10 @@
       lexical_topn: 50
       normalize_scores: true
     scoping:
-      default_scope: global
+      default_scope: domain
       user_match_mode: any
       require_user: false
-      fallback_order: []
+      fallback_order: [session, domain, user]
     graph:
       expand: true
       max_hops: 3
@@ -173,35 +165,6 @@
       user_boost: 0.0
       domain_boost: 0.15
       session_boost: 0.0
-    dialog_v2:
-      ranking:
-        rrf_k: 60
-        weights:
-          event_vec: 0.6
-          vec: 0.6
-          knowledge: 0.9
-          entity: 0.15
-          time: 0.15
-          match: 1.0
-          recency: 0.0
-          signal: 0.0
-          score_blend_alpha: 0.7
-      reranker:
-        enabled: false
-        engine: native
-        llm_kind: reranker
-        stage: preselect  # preselect | final_only
-        score_mode: rerank_only  # only applies when stage=preselect
-        rerank_pool_size: 80
-        weight_base: 0.25
-        weight_rerank: 0.75
-        instruct: "Given a user query, rank the passages by how directly they help answer the query."
-        weight_type: 0.1
-        type_bias:
-          fact: 0.15
-          reference: 0.10
-          event: 0.0
-          unknown: 0.0
 
   events:
     publish_memory_ready: true

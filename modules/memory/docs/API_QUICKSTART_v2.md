@@ -319,7 +319,7 @@ print(res["evidence"][:3])
 
 `retrieval(strategy="dialog_v1", ...)` 的目标是把当前 benchmark 中效果最好的“3 路检索 + 融合 + 可选 rerank”固化下来，对上层暴露一个统一的“对话检索”API。
 
-设计草图（对齐 `benchmark/shared/adapters/moyan_memory_qa_adapter.py::_execute_fixed_3way_search` 的精神，而非逐行复制）：
+设计草图（对齐 `benchmark/adapters/moyan_memory_qa_adapter.py::_execute_fixed_3way_search` 的精神，而非逐行复制）：
 
 1. **Fact Search**（语义事实）  
    - 调用一次 `/search`：

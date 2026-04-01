@@ -51,7 +51,6 @@ Layer 2: Semantic Router API（已实现：单工具 v1）
 - 不做自然语言答案生成
 - 不做多步工具编排（如 `quotes → explain` 自动串联）
 - 不直接实现 retrieval / graph search（依赖 Infra 的内置选路与 fallback）
-- 不直接暴露 Layer 0 `/retrieval/dialog/v2` 的实验调参项（如 `dialog_v2_reranker`、`dialog_v2_test_ablation`、各 route toggle）
 - 不修改 Infra API 契约（只做包装和映射）
 - 不处理 HTTP 鉴权（鉴权是 InfraAdapter 的责任）
 
@@ -845,16 +844,6 @@ pytest modules/memory/tests -q
 - 不在 Router 内吞掉 `needs_disambiguation`
 - 不把 `ToolDebugTrace` 整包塞给 LLM
 - 不把 `explain` 变成"先搜索再解释"的复合工具
-
-### 12.4 与 Layer 0 新增检索实验参数的关系
-
-- 当前 Layer 0 `/retrieval/dialog/v2` 已支持一批面向 benchmark / 实验的高级参数：
-  - `candidate_k`、`seed_topn`、`e_vec_oversample`、`graph_cap`、`rrf_k`
-  - `enable_event_route`、`enable_evidence_route`、`enable_knowledge_route`、`enable_entity_route`、`enable_time_route`
-  - `dialog_v2_reranker`
-  - `dialog_v2_test_ablation`
-- **ADK 默认不透出这些参数**。`create_memory_runtime(...)` 和 Layer 1 工具仍以稳定语义查询为主，不把 benchmark / 消融参数暴露给普通 Agent。
-- 如果确实需要做检索实验、排序调参或消融分析，应直接调用 Layer 0 HTTP API，并以 `开发者API 说明文档.md` 中 `/retrieval/dialog/v2` 的参数说明为准。
 
 ---
 

@@ -210,24 +210,17 @@ def build_service_from_env() -> MemoryService:
 
 
 def _load_llm_judge_module() -> Optional[Any]:
-    # Load llm_judge.py by file path without importing package __init__.
+    # Load benchmark/evaluation/llm_judge.py without importing benchmark.evaluation.__init__.
     try:
         root = Path(__file__).resolve().parents[3]
-        candidates = [
-            root / "benchmark" / "shared" / "evaluation" / "llm_judge.py",
-            root / "benchmark" / "evaluation" / "llm_judge.py",
-        ]
-        for llm_path in candidates:
-            if not llm_path.exists():
-                continue
-            spec = importlib.util.spec_from_file_location("llm_judge_local", llm_path)
-            if spec is None or spec.loader is None:
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = mod
-            spec.loader.exec_module(mod)  # type: ignore[call-arg]
-            return mod
-        return None
+        llm_path = root / "benchmark" / "evaluation" / "llm_judge.py"
+        spec = importlib.util.spec_from_file_location("llm_judge_local", llm_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)  # type: ignore[call-arg]
+        return mod
     except Exception:
         return None
 
