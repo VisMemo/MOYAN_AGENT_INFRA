@@ -70,6 +70,11 @@ modules/memory/config/runtime_overrides.json
 modules/memory/outputs/ingest_jobs.db
 modules/memory/outputs/
 benchmark/outputs/
+benchmark/outputs_legacy_archive/
+benchmark/archive/outputs_legacy_archive/
+benchmark/archive/old/legacy_archive/outputs/
+benchmark/suites/**/outputs/
+modules/memory/config/parameter_optimization/outputs/
 
 # pytest
 .pytest_cache/
