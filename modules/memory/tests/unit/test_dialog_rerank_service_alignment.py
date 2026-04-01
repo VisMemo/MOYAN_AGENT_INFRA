@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import benchmark.adapters.rerank_service as bench_service
-from benchmark.adapters.rerank_types import EvidenceType as BenchEvidenceType
-from benchmark.adapters.rerank_types import RetrievalCandidate as BenchCandidate
-from benchmark.adapters.rerank_types import RerankConfig as BenchConfig
+import benchmark.shared.adapters.rerank_service as bench_service
+from benchmark.shared.adapters.rerank_types import EvidenceType as BenchEvidenceType
+from benchmark.shared.adapters.rerank_types import RetrievalCandidate as BenchCandidate
+from benchmark.shared.adapters.rerank_types import RerankConfig as BenchConfig
 
 from modules.memory.application.rerank_dialog_v1 import (
     EvidenceType,
@@ -45,4 +45,3 @@ def test_dialog_rerank_service_matches_benchmark_scores_and_ranks() -> None:
         assert a.rank == b.rank
         assert abs(a.rerank_score - b.rerank_score) < 1e-9
         assert abs(a.final_score - b.final_score) < 1e-9
-

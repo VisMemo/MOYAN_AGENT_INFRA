@@ -67,6 +67,16 @@
 ### 备注
 - API/SDK 文档同步更新了 SearchFilters 新字段（见仓库根目录文档）。
 
+## 2026-03-21
+
+### GA 前收口 TODO
+- 收紧 `/retrieval` 的实验/消融开关暴露范围。
+  - 当前 `enable_*_route`、`dialog_v2_reranker`、`dialog_v2_test_ablation` 可由请求体直接覆盖。
+  - GA 前评估是否只保留内网 benchmark/admin 入口，或加显式 feature gate。
+- 提升 `query_vector` 兼容 fallback 的可观测性。
+  - 当前 `retrieval.py`、`service.py`、`vector_store_router.py` 在旧签名兼容时会静默 fallback。
+  - GA 前补充结构化日志或 warning，并增加单测覆盖，避免真实错误被误判成“降级成功”。
+
 ## 0. 历史背景（memory_scope / timeline_summary）
 - **目标**：在不破坏 Notebook/旧调用的前提下，引入更细粒度的隔离键 `memory_scope`（建议每视频稳定哈希），并新增时间线摘要能力。
 - **SearchFilters**：`user_id`, `memory_domain`, `run_id`, `memory_scope`（为空视为未启用；AND 收窄）。
@@ -238,6 +248,24 @@
 - **范围**：`modules/memory/outputs/readme.md`（优化，从随手笔记升级为实验决策指南）。
 - **决策（Why）**：
   - 实验输出不仅是“分数的堆砌”，更是“决策的底座”。随手记录的笔记难以被新加入的开发者（或 AI Agent）高效演绎；
+
+### P1：`dialog_v2_test` ablation 语义解耦（2026-03-17）
+- **范围**：
+  - `modules/memory/retrieval.py`
+  - `modules/memory/tests/unit/test_retrieval_dialog_v2.py`
+- **决策（Why）**：
+  - `disabled_backlinks`、`source_native_only`、`disabled_routes` 本应是三套独立控制，但实现里被错误耦合：
+    - 只禁 event backlink 时，会意外切成 source-native 输出；
+    - event backlink / no-event ablation 时，会顺带把 entity/time route 也关掉，导致实验臂定义失真。
+- **实现（What/How）**：
+  - `should_use_source_native_candidates()` 只再受 `source_native_only` 控制，不再被 `disabled_backlinks=['event']` 隐式触发。
+  - `should_disable_explain()` 仍在 event backlink 被禁或 graph signal 被禁时关闭 explain，避免图侧回挂重新污染实验。
+  - 删除 event backlink 对 entity/time route 的隐式联动关闭，保持 route 开关只由 `enable_*` 与 `disabled_routes` 控制。
+- **验证（Test）**：
+  - `pytest modules/memory/tests/unit/test_retrieval_dialog_v2.py -q`
+  - 新增覆盖：
+    - event backlink ablation 保留 canonical event 输出；
+    - no-event ablation 仍保持 entity/time route 可用。
   - 必须明确“QA 模型”与“Top-K”这两大核心变量的 Trade-off，将其沉淀为工程共识，而非隐藏在代码注释或个人头脑中。
 - **实现（What/How）**：
   - **权衡体系化**：将 QA 模型（qwen-flash vs grok-fast）的质量与延时权衡，以及 Top-K（30 vs 15）的精度与 Token 效率权衡正式文档化；
@@ -1321,7 +1349,7 @@
   - 新增：`modules/memory/application/knowledge_extractor_dialog_tkg_v1.py`
     - prompt：`modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
     - 通过 `build_llm_from_env()` 调用真实 LLM，输出 `{"knowledge":[...]}`（硬要求每条都有 `source_turn_ids`）。
-    - 测试锁定：与 `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt` 保持一致，防止 drift。
+    - 测试锁定：与 `benchmark/archive/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt` 保持一致，防止 drift。
   - 更新：`modules/memory/session_write.py`
     - 默认抽取器从 `fact_extractor_dialog_v1` 切换为 TKG knowledge extractor：
       - `llm_policy=require` 且无 LLM 配置时失败并写 failed marker（保持“认知层入口”的铁律）。
@@ -1598,7 +1626,7 @@
 - 实现（What）
   - `modules/memory/application/prompts/dialog_tkg_knowledge_extractor_system_prompt_v1.txt`
     - 增加 temporal grounding 强约束规则与 one-shot 示例。
-  - `benchmark/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt`
+  - `benchmark/archive/v2/prompts/tkg_knowledge_extractor_system_prompt_v1.txt`
     - 与生产 prompt 同步，保证 benchmark 对齐。
 
 - 测试（Test）
@@ -1976,7 +2004,7 @@
       - 可选：`LONGMEMEVAL_TRACE_INCLUDE_CONTEXT=1` 将每个 chunk 的 context 一并落盘（默认关闭，避免重复存储对话原文）。
 
 - 验证（Test）
-  - 该脚本为外部依赖型（Qdrant/Neo4j/LLM），不在单元测试中强制执行；子集抽样的确定性与分布由 `benchmark/tests/test_longmemeval_subset.py` 覆盖。
+  - 该脚本为外部依赖型（Qdrant/Neo4j/LLM），不在单元测试中强制执行；子集抽样的确定性与分布由 `benchmark/tests/suites/longmemeval/test_longmemeval_subset.py` 覆盖。
 
 ---
 

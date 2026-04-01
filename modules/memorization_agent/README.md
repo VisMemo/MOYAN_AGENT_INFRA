@@ -6,6 +6,10 @@
 - 将 VideoGraph 映射为统一记忆条目与关系并写入 Memory 服务。
 - 可选 LLM 语义增强与等价候选建议。
 
+开发者入口
+- 面向测试与调用方的 service / API / 脚本说明：`开发者API 说明文档.md`
+- 模块文档索引：`docs/README.md`
+
 公共 API（从 `modules.memorization_agent` 入口导入）
 - `Orchestrator`, `OrchestratorConfig`
 - 默认流水线步骤：`step_probe|step_slice|step_vision|step_audio|step_fusion|step_build_graph|step_semantic_enhance|step_write_memory|step_report`

@@ -945,7 +945,12 @@ def build_llm_from_env() -> Optional[LLMAdapter]:
     key = os.getenv("LLM_API_KEY")
     model = os.getenv("LLM_MODEL")
     if base and key and model:
-        return _litellm_adapter(model=model, api_base=base, api_key=key)
+        return _litellm_adapter(
+            model=model,
+            api_base=base,
+            api_key=key,
+            custom_llm_provider="openai",
+        )
 
     # Direct model routing via LiteLLM
     model2 = os.getenv("LLM_MODEL")
@@ -1089,7 +1094,13 @@ def build_llm_from_config(kind: str = "text") -> Optional[LLMAdapter]:
 
         # Final fallback to litellm
         if adapter is None:
-            adapter = _litellm_adapter(model=m_final, api_base=base, api_key=key)
+            custom_provider = "openai" if provider == "openai_compat" and base and key else None
+            adapter = _litellm_adapter(
+                model=m_final,
+                api_base=base,
+                api_key=key,
+                custom_llm_provider=custom_provider,
+            )
             if adapter is None:
                 return build_llm_from_env()
 
@@ -1166,7 +1177,12 @@ def build_llm_from_byok(
         )
 
     if prov in {"openai", "openai_compat", "openai-compatible", "openai_compatible"}:
-        return _litellm_adapter(model=mdl, api_base=base_url, api_key=key)
+        return _litellm_adapter(
+            model=mdl,
+            api_base=base_url,
+            api_key=key,
+            custom_llm_provider="openai",
+        )
 
     # Default: let LiteLLM infer provider from model.
     return _litellm_adapter(model=mdl, api_base=base_url, api_key=key)

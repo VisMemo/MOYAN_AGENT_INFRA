@@ -1,7 +1,7 @@
 import pytest
 from unittest.mock import MagicMock, patch
 from modules.memory.application.embedding_adapter import _build_openai_sdk_embedder
-from modules.memory.application.llm_adapter import LLMAdapter, _litellm_adapter, _LLM_USAGE_HOOK
+from modules.memory.application.llm_adapter import LLMAdapter, build_llm_from_config, build_llm_from_env
 from modules.memory.contracts.usage_models import EmbeddingUsage, LLMUsage
 
 class MockOpenAIResponse:
@@ -99,3 +99,69 @@ def test_openrouter_embedding_cost_is_not_null(monkeypatch):
     assert usage is not None
     assert usage.provider == "openrouter"
     assert usage.cost_usd is not None
+
+
+def test_build_llm_from_config_openai_compat_sets_custom_provider(monkeypatch):
+    from modules.memory.application import config as cfgmod
+    from modules.memory.application import llm_adapter as ladapter
+
+    captured = {}
+
+    monkeypatch.setattr(
+        cfgmod,
+        "load_memory_config",
+        lambda: {"memory": {"llm": {"extract": {"provider": "openai_compat", "model": "Kimi-K2.5"}}}},
+    )
+    monkeypatch.setattr(cfgmod, "get_llm_selection", lambda _cfg, kind: {"provider": "openai_compat", "model": "Kimi-K2.5"})
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+
+    def _fake_litellm_adapter(*, model, api_base=None, api_key=None, custom_llm_provider=None):
+        captured.update(
+            {
+                "model": model,
+                "api_base": api_base,
+                "api_key": api_key,
+                "custom_llm_provider": custom_llm_provider,
+            }
+        )
+        return LLMAdapter(lambda *_args, **_kwargs: "{}")
+
+    monkeypatch.setattr(ladapter, "_litellm_adapter", _fake_litellm_adapter)
+
+    adapter = build_llm_from_config("extract")
+    assert adapter is not None
+    assert captured["model"] == "Kimi-K2.5"
+    assert captured["api_base"] == "https://example.com/v1"
+    assert captured["api_key"] == "sk-test"
+    assert captured["custom_llm_provider"] == "openai"
+
+
+def test_build_llm_from_env_openai_compat_sets_custom_provider(monkeypatch):
+    from modules.memory.application import llm_adapter as ladapter
+
+    captured = {}
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "Kimi-K2.5")
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+
+    def _fake_litellm_adapter(*, model, api_base=None, api_key=None, custom_llm_provider=None):
+        captured.update(
+            {
+                "model": model,
+                "api_base": api_base,
+                "api_key": api_key,
+                "custom_llm_provider": custom_llm_provider,
+            }
+        )
+        return LLMAdapter(lambda *_args, **_kwargs: "{}")
+
+    monkeypatch.setattr(ladapter, "_litellm_adapter", _fake_litellm_adapter)
+
+    adapter = build_llm_from_env()
+    assert adapter is not None
+    assert captured["model"] == "Kimi-K2.5"
+    assert captured["api_base"] == "https://example.com/v1"
+    assert captured["api_key"] == "sk-test"
+    assert captured["custom_llm_provider"] == "openai"
